@@ -778,6 +778,43 @@ def test_wait_project_ready_fails_for_an_ended_project_and_times_out_while_prepa
     assert error.info.details == {"state": "stop_requested", "error": "-"}
 
 
+def test_a_failed_image_pull_ends_the_wait_at_once_and_says_why(setup, monkeypatch):
+    """The worker leaves the Project in ``pulling`` with an error and pulls again only when it is asked to
+    prepare it again, so waiting on would only end at the timeout."""
+    controller, plugin, spec = setup
+
+    prepare = plugin.prepare_project
+    failed_pull = ProviderError(
+        "image_pull_failed", "Project preparation failed", {"cause_code": "registry_login_required"}
+    )
+
+    async def fail_the_pull(project):
+        handle = await prepare(project)
+        plugin.snapshots[handle] = replace(
+            plugin.snapshots[handle], state=ProjectState.PULLING, container_id=None, error=failed_pull.info
+        )
+        return handle
+
+    monkeypatch.setattr(plugin, "prepare_project", fail_the_pull)
+
+    async def scenario():
+        handle = await controller.prepare_project(spec)
+        with pytest.raises(ProviderError) as error:
+            await asyncio.wait_for(
+                controller.wait_project_ready(handle, timeout_seconds=60, poll_seconds=0.01), 5
+            )
+        return error.value
+
+    error = asyncio.run(scenario())
+    assert error.code == "project_not_ready"
+    assert error.info.details == {
+        "state": "pulling",
+        "error": "image_pull_failed",
+        "cause": "registry_login_required",
+    }
+    assert "registry_login_required" in error.info.message
+
+
 def test_submit_when_dispatched_asks_again_only_while_the_request_was_not_sent(setup, monkeypatch):
     from khai.integrations.compute.delivery import RequestNotSentError
 

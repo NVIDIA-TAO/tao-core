@@ -702,21 +702,25 @@ class StatusTests(ComputeBackendTestCase):
 
 class LostJobTests(ComputeBackendTestCase):
     def test_a_job_its_restarted_worker_lost_fails_with_a_retryable_code_not_running_forever(self):
-        """A restarted worker that cannot say how a Job's execution ended reports it UNKNOWN with
-        ``job_execution_uncertain``: the Job is lost, its status failed with that code (a step runs it
-        again); any other UNKNOWN stays running."""
+        """A restarted worker that cannot say what came of a Job reports it UNKNOWN: it was cut off while
+        it ran, while it was started or while its files moved. The Job is lost, its status failed with
+        one code (a step runs it again); any other UNKNOWN stays running."""
         self.controller.hold = True
         self.site.submit(request())
         (job,) = self.controller.jobs.values()
         job.state = ComputeState.UNKNOWN
         self.assertEqual(self.state(), JobState.RUNNING)
-        job.error = ErrorInfo(
-            code="job_execution_uncertain",
-            message="Job execution requires reconciliation",
-            category=ErrorCategory.PROVIDER,
-        )
-        status = self.site.status(request())
-        self.assertEqual((status.state, status.error_code), (JobState.FAILED, "job_execution_uncertain"))
+        for code, state in (
+            ("job_completion_unknown", JobState.RUNNING),
+            ("job_execution_uncertain", JobState.FAILED),
+            ("job_start_uncertain", JobState.FAILED),
+            ("job_transfer_uncertain", JobState.FAILED),
+        ):
+            with self.subTest(code):
+                job.error = ErrorInfo(code=code, message="cut off", category=ErrorCategory.PROVIDER)
+                status = self.site.status(request())
+                lost = "job_execution_uncertain" if state is JobState.FAILED else None
+                self.assertEqual((status.state, status.error_code), (state, lost))
 
     def test_a_job_sent_as_its_worker_went_away_runs_until_it_stays_unconfirmed_then_is_lost(self):
         """The worker restarted while a Job was sent and holds no record of it: the submit is not the

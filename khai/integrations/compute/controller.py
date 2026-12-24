@@ -332,8 +332,10 @@ class ComputeController:
     ) -> ProjectSnapshot:
         """Poll the Project until it is ready or running; ``on_state`` sees each new state.
 
-        ``project_not_ready`` (details ``state`` and ``error``) when it ends or fails while
-        preparing; ``project_ready_timeout`` (retryable) past ``timeout_seconds``.
+        ``project_not_ready`` (details ``state``, ``error`` and, when the worker gave one, ``cause``)
+        when it ends or fails while preparing, a failed image pull included: the worker pulls again
+        only when it is asked to prepare the Project again. ``project_ready_timeout`` (retryable) past
+        ``timeout_seconds``.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_seconds
@@ -346,12 +348,15 @@ class ComputeController:
                     on_state(snapshot.state)
             if snapshot.state in _PROJECT_READY:
                 return snapshot
-            if snapshot.state not in _PROJECT_PREPARING:
-                cause = snapshot.error.code if snapshot.error is not None else "-"
+            failed_pull = snapshot.state is ProjectState.PULLING and snapshot.error is not None
+            if snapshot.state not in _PROJECT_PREPARING or failed_pull:
+                code = snapshot.error.code if snapshot.error is not None else "-"
+                cause = snapshot.error.details.get("cause_code") if snapshot.error is not None else None
+                reason = snapshot.state.value + ": " + (code if cause in (None, code) else f"{code}, {cause}")
                 raise ProviderError(
                     "project_not_ready",
-                    f"Project {handle.key.project_id} did not become ready ({snapshot.state.value}: {cause})",
-                    {"state": snapshot.state.value, "error": cause},
+                    f"Project {handle.key.project_id} did not become ready ({reason})",
+                    {"state": snapshot.state.value, "error": code, **({"cause": cause} if cause else {})},
                 )
             if loop.time() >= deadline:
                 raise ProviderError(

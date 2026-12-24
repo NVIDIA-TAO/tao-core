@@ -279,6 +279,10 @@ _COMPUTE_STATES = {
     ComputeState.CANCELLED: JobState.CANCELLED,
 }
 
+# The errors of an UNKNOWN Job that never ends by itself: the worker restarted while it was started, moved
+# its files or ran, and cannot say what came of it.
+_LOST_JOB_CODES = frozenset({JOB_LOST, "job_start_uncertain", "job_transfer_uncertain"})
+
 # How each worker instance gets a site's files, by (worker id, instance id, mounts, transfers URL): a
 # restarted worker registers with a new instance id and is checked again; a worker that gets them by no
 # means is not kept. One check runs at a time: two would overwrite each other's tokens.
@@ -1296,11 +1300,11 @@ class GearSite:
         lost = (
             snapshot_.state is ComputeState.UNKNOWN
             and snapshot_.error is not None
-            and snapshot_.error.code == JOB_LOST
+            and snapshot_.error.code in _LOST_JOB_CODES
         )
         if lost or (snapshot_.state is ComputeState.FAILED and stopped == CONTAINER_FAILED):
-            # the worker restarted and cannot say how the Job's execution ended, or the Job's container
-            # died under it: the Job is lost (not running, not its work's failure)
+            # the worker restarted and cannot say what came of the Job (``_LOST_JOB_CODES``), or the Job's
+            # container died under it: the Job is lost (not running, not its work's failure)
             reason = snapshot_.error.message if snapshot_.error is not None else "its container stopped"
             return JobStatus(JobState.FAILED, f"{JOB_LOST}: {reason}", 0.0, JOB_LOST)
         if stopped == ACCOUNTING_STOP and snapshot_.state in (ComputeState.FAILED, ComputeState.CANCELLED):

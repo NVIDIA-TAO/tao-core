@@ -461,9 +461,10 @@ def test_credentials_name_variables_and_join_the_identity_only_when_declared(spe
     assert job_spec_digest(with_key) != job_spec_digest(spec)
     # A Job without credentials keeps the digest it had before the field existed.
     payload = spec.to_dict()
-    for name in ("pre_transfers", "post_transfers"):
+    for name in ("pre_transfers", "post_transfers", "links"):
         del payload[name]
-    del payload["container"]["data_dir_mount"], payload["container"]["credentials"]
+    for name in ("data_dir_mount", "data_mounts", "credentials"):
+        del payload["container"][name]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     assert job_spec_digest(spec) == hashlib.sha256(encoded.encode("utf-8")).hexdigest()
     # A record written before the field existed reads with no credentials.

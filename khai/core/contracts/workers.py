@@ -14,9 +14,11 @@ added the readiness check (``CHECK_READINESS``): whether the worker could run a 
 now (its Docker holds the image, or can pull it with the registry login it has; the NVIDIA driver,
 the GPUs the container asks for and the NVIDIA Container Toolkit), and the free space of the disk
 holding its state. Schema version 5 added a Job's credentials (``ContainerSpec.credentials``): the
-worker asks its host for their values when it starts the Job's operation. Every field is always
-serialized, so peers of different versions reject each other's messages; upgrade the host and its
-workers together.
+worker asks its host for their values when it starts the Job's operation. Schema version 6 added
+what a container for one workflow step needs: GPUs of its own (``ProjectSpec.exclusive_gpus`` and
+the readiness check ``READINESS_GPU_FREE``), and over object storage only its own files
+(``ContainerSpec.data_mounts`` and ``JobSpec.links``). Every field is always serialized, so peers of
+different versions reject each other's messages; upgrade the host and its workers together.
 """
 
 from collections.abc import Mapping
@@ -38,7 +40,7 @@ from khai.core.contracts.jobs import (
 from khai.core.errors import ErrorInfo, ValidationError
 from khai.core.validation import require_non_empty
 
-WORKER_MESSAGE_VERSION = 5
+WORKER_MESSAGE_VERSION = 6
 MAX_REQUEST_ID_CHARS = 256
 # The mount check: the host writes a random token into this file of each folder it would mount, and
 # the worker returns what it reads there (at most MAX_MOUNT_TOKEN_CHARS characters).
@@ -46,11 +48,13 @@ MOUNT_CHECK_FILE = ".khai-mount-check"
 MAX_MOUNT_TOKEN_CHARS = 256
 # The readiness check's checks: the worker's Docker holds the container's pinned image, or can pull it
 # with the registry login it has (READINESS_IMAGE); the NVIDIA driver, the GPUs the container asks for
-# and the NVIDIA Container Toolkit with Docker's nvidia runtime (READINESS_GPU). A failed check's
+# and the NVIDIA Container Toolkit with Docker's nvidia runtime (READINESS_GPU); and, for a Project with
+# ``exclusive_gpus``, that nothing else uses those GPUs now (READINESS_GPU_FREE). A failed check's
 # reason is at most MAX_READINESS_ERROR_CHARS characters.
 READINESS_IMAGE = "image"
 READINESS_GPU = "gpu"
-READINESS_CHECKS = (READINESS_IMAGE, READINESS_GPU)
+READINESS_GPU_FREE = "gpu_free"
+READINESS_CHECKS = (READINESS_IMAGE, READINESS_GPU, READINESS_GPU_FREE)
 MAX_READINESS_ERROR_CHARS = 2048
 
 

@@ -8,9 +8,9 @@ payload: a container operation, object transfers between object storage and the
 worker before and after it, or transfers alone. Providers resolve targets,
 enforce resource support, operate the container runtime and interpret object
 URLs. All records use schema version one; ``JobSpec.pre_transfers``,
-``JobSpec.post_transfers``, ``ContainerSpec.data_dir_mount`` and
-``ContainerSpec.credentials`` are compatible additions whose empty values leave
-Job and Project identities unchanged.
+``JobSpec.post_transfers``, ``JobSpec.links``, ``ContainerSpec.data_dir_mount``,
+``ContainerSpec.data_mounts`` and ``ContainerSpec.credentials`` are compatible
+additions whose empty values leave Job and Project identities unchanged.
 """
 
 import hashlib
@@ -37,9 +37,9 @@ MAX_JOB_TRANSFERS = 256
 MAX_OBJECT_URL_CHARS = 2048
 _FIRST_PRINTABLE = 0x20
 _DELETE_CONTROL = 0x7F
-_OPTIONAL_TRANSFER_PHASES = ("pre_transfers", "post_transfers")
+_OPTIONAL_JOB_FIELDS = ("pre_transfers", "post_transfers", "links")  # left out of the digest while empty
 # ContainerSpec fields added later, by their unset wire value: left out of identity digests while unset.
-_OPTIONAL_CONTAINER_FIELDS = {"data_dir_mount": None, "credentials": []}
+_OPTIONAL_CONTAINER_FIELDS = {"data_dir_mount": None, "data_mounts": [], "credentials": []}
 
 
 def _text(name: str, value: str) -> None:
@@ -120,6 +120,31 @@ class BindMount(WireRecord):
 
 
 @dataclass(frozen=True, kw_only=True)
+class DataMount(WireRecord):
+    """One folder of the worker's data directory exposed at a container path.
+
+    ``folder`` is relative to that directory, which only the worker knows. The provider creates a
+    missing folder. A container that names its folders sees nothing else of the data directory,
+    unlike one with ``ContainerSpec.data_dir_mount``.
+    """
+
+    folder: str
+    target: str
+    read_only: bool = True
+
+    def _validate(self) -> None:
+        _text("folder", self.folder)
+        path = PurePosixPath(self.folder)
+        if path.is_absolute() or ".." in path.parts or str(path) != self.folder or not path.parts:
+            raise ValidationError(
+                "invalid_job_path",
+                "Expected a folder inside the data directory, without parent traversal",
+                {"field": "folder"},
+            )
+        _absolute_path("target", self.target)
+
+
+@dataclass(frozen=True, kw_only=True)
 class ResourceRequirements(WireRecord):
     """Requested limits and devices; an empty GPU tuple requests no GPU access.
 
@@ -171,7 +196,9 @@ class ContainerSpec(WireRecord):
     ``data_dir_mount`` is the container path where the worker mounts its data
     directory read-write: the directory a Job's transfers save to and read from.
     The worker chooses that directory, so the request never names a worker path.
-    It is part of the persistent container's profile, like ``mounts``.
+    It is part of the persistent container's profile, like ``mounts``. ``data_mounts``
+    mounts single folders of that directory instead, so a container sees only the
+    files it was given; it cannot be combined with ``data_dir_mount``.
 
     ``credentials`` names the environment variables that hold the operation's
     secrets (an API key): distinct names, none also given a value in
@@ -190,6 +217,7 @@ class ContainerSpec(WireRecord):
     environment: Mapping[str, str] = field(default_factory=dict, repr=False)
     mounts: tuple[BindMount, ...] = ()
     data_dir_mount: str | None = None
+    data_mounts: tuple[DataMount, ...] = ()
     resources: ResourceRequirements = field(default_factory=ResourceRequirements)
     workdir: str | None = None
     docker_options: Mapping[str, Any] = field(default_factory=dict, repr=False)
@@ -221,7 +249,13 @@ class ContainerSpec(WireRecord):
                 "invalid_job_credentials",
                 "Credentials are distinct environment names not also given a value in the environment",
             )
-        destinations = [str(PurePosixPath(mount.target)) for mount in self.mounts]
+        destinations = [str(PurePosixPath(mount.target)) for mount in (*self.mounts, *self.data_mounts)]
+        if self.data_mounts and self.data_dir_mount is not None:
+            raise ValidationError(
+                "invalid_job_path",
+                "A container mounts the whole data directory or folders of it, not both",
+                {"field": "data_mounts"},
+            )
         if self.data_dir_mount is not None:
             _absolute_path("data_dir_mount", self.data_dir_mount)
             if len(PurePosixPath(self.data_dir_mount).parts) < 2:
@@ -282,6 +316,30 @@ class ObjectTransfer(WireRecord):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ObjectLinks(WireRecord):
+    """Downloaded objects that a Job reads under names of its own.
+
+    Many Jobs read the same objects, so a worker keeps each one once, by its SHA-256, under the
+    prefix ``source``. ``listing`` is an object the Job downloads first: a JSON object that maps
+    each name to the SHA-256 of the file behind it. The worker links every name into the prefix
+    ``destination``, the Job's own folder, without another copy. As with ``ObjectTransfer``, the
+    request names no worker path: each URL stands for the path its storage provider derives from it.
+    """
+
+    listing: str
+    source: str
+    destination: str
+
+    def _validate(self) -> None:
+        for url in (self.listing, self.source, self.destination):
+            _require_object_url(url)
+        if self.listing.endswith("/") or not self.source.endswith("/") or not self.destination.endswith("/"):
+            raise ValidationError(
+                "invalid_object_links", "Links need the URL of a listing and two prefixes that end in /"
+            )
+
+
+@dataclass(frozen=True, kw_only=True)
 class JobSpec(WireRecord):
     """Immutable operation request; a submission key must never name new work.
 
@@ -289,7 +347,8 @@ class JobSpec(WireRecord):
     operation, then its ``post_transfers``. Each phase is optional, but a Job has at least
     one, and a phase starts only after the previous one succeeded. Transfers run in order
     inside the worker service, not in the container, and no two transfers of a Job may move
-    the same URL in the same direction. Input references identify already published artifacts of the
+    the same URL in the same direction. ``links`` belong to the first phase: they are made once the
+    ``pre_transfers`` are done. Input references identify already published artifacts of the
     container operation. They do not authorize implicit download, source mutation or upload
     by a compute plugin.
     """
@@ -300,6 +359,7 @@ class JobSpec(WireRecord):
     input_artifacts: tuple[ArtifactRef, ...] = ()
     pre_transfers: tuple[ObjectTransfer, ...] = ()
     post_transfers: tuple[ObjectTransfer, ...] = ()
+    links: ObjectLinks | None = None
 
     @property
     def transfers(self) -> tuple[ObjectTransfer, ...]:
@@ -319,6 +379,11 @@ class JobSpec(WireRecord):
             raise ValidationError(
                 "too_many_transfers", f"A Job carries at most {MAX_JOB_TRANSFERS} transfers"
             )
+        if self.links is not None and not any(
+            transfer.url == self.links.listing and transfer.direction is TransferDirection.DOWNLOAD
+            for transfer in self.pre_transfers
+        ):
+            raise ValidationError("invalid_object_links", "A Job downloads the listing of its links first")
         moves = {(transfer.direction, transfer.url) for transfer in transfers}
         if len(moves) != len(transfers):
             raise ValidationError(
@@ -474,16 +539,16 @@ def job_spec_digest(spec: JobSpec) -> str:
     Object keys are sorted and non-ASCII characters are JSON-escaped. Equivalent
     mapping insertion orders produce the same digest; sequence order remains
     significant. The digest binds all version envelopes and execution settings.
-    Empty ``pre_transfers`` and ``post_transfers`` lists, an unset
-    ``data_dir_mount`` and empty ``credentials`` are left out, so Jobs keep the
-    digests they had before those fields existed, and stored identities stay valid.
+    Empty ``pre_transfers`` and ``post_transfers`` lists, unset ``links`` and
+    ``data_dir_mount``, and empty ``data_mounts`` and ``credentials`` are left out, so Jobs
+    keep the digests they had before those fields existed, and stored identities stay valid.
     """
     if not isinstance(spec, JobSpec):
         raise ValidationError("invalid_job_spec", "Expected a validated JobSpec")
     canonical = spec.to_dict()
-    for phase in _OPTIONAL_TRANSFER_PHASES:
-        if not canonical[phase]:
-            del canonical[phase]
+    for name in _OPTIONAL_JOB_FIELDS:
+        if not canonical[name]:
+            del canonical[name]
     if canonical["container"] is not None:
         canonical["container"] = canonical_container(canonical["container"])
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)

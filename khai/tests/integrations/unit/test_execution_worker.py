@@ -26,10 +26,12 @@ from khai.core.contracts.compute_projects import ProjectKey, ProjectSpec, Projec
 from khai.core.contracts.jobs import (
     BindMount,
     ContainerSpec,
+    DataMount,
     JobAdmissionState,
     JobKey,
     JobSpec,
     JobState,
+    ObjectLinks,
     ObjectTransfer,
     ResourceRequirements,
     TransferDirection,
@@ -100,6 +102,11 @@ class FakeRuntime:
         self.calls.append(("check_prerequisites", gpu_devices))
         if "check_prerequisites" in self.readiness_failures:
             raise self.readiness_failures["check_prerequisites"]
+
+    def check_gpus_free(self, gpu_devices):
+        self.calls.append(("check_gpus_free", gpu_devices))
+        if "check_gpus_free" in self.readiness_failures:
+            raise self.readiness_failures["check_gpus_free"]
 
     def pull_image(self, profile):
         self.calls.append(("pull_image", profile.image))
@@ -437,6 +444,154 @@ def test_a_project_that_asks_for_the_data_directory_gets_it_mounted(tmp_path, pr
 
     asyncio.run(scenario())
     assert runtime.launched.mounts == (BindMount(source=str(data_dir), target="/khai/data", read_only=False),)
+
+
+def test_a_project_that_names_folders_of_the_data_directory_gets_them_made_and_mounted(tmp_path, project):
+    class RecordingRuntime(FakeRuntime):
+        def create_container(self, profile, name, labels):
+            self.launched = profile
+            return super().create_container(profile, name, labels)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    runtime = RecordingRuntime()
+    policy = LaunchPolicy(
+        allowed_mount_roots=(tmp_path,), docker_socket=tmp_path / "docker.sock", data_dir=data_dir
+    )
+    own = (DataMount(folder="steps/a", target="/khai/data"),)
+    mounted = replace(project, container=replace(project.container, data_mounts=own))
+    executor = worker(tmp_path, mounted, runtime, launch_policy=policy)
+    others = replace(job(mounted, "elsewhere").container, data_mounts=(replace(own[0], folder="steps/b"),))
+
+    async def scenario():
+        await executor.start()
+        try:
+            await executor.prepare_project(mounted)
+            with pytest.raises(ConflictError) as error:
+                await executor.submit(replace(job(mounted, "elsewhere"), container=others))
+            assert error.value.code == "project_profile_mismatch"
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+    assert runtime.launched.mounts == (BindMount(source=str(data_dir / "steps/a"), target="/khai/data"),)
+    assert [path.name for path in (data_dir / "steps").iterdir()] == ["a"]
+
+
+def on_gpus(project, name, *gpus, alone=True):
+    """``project`` under another name with the GPUs ``gpus``, alone on them unless it says otherwise."""
+    resources = ResourceRequirements(gpu_devices=gpus)
+    return replace(
+        project,
+        key=replace(project.key, project_id=name),
+        container=replace(project.container, resources=resources),
+        exclusive_gpus=alone,
+    )
+
+
+def test_a_project_alone_on_its_gpus_shares_them_with_no_other_until_it_ends(tmp_path, project):
+    runtime = FakeRuntime()
+    executor = worker(tmp_path, project, runtime, max_active_projects=8)
+
+    async def refused(spec):
+        with pytest.raises(ConflictError) as error:
+            await executor.prepare_project(spec)
+        assert (error.value.code, error.value.info.retryable) == ("worker_gpu_busy", True)
+
+    async def scenario():
+        await executor.start()
+        try:
+            first = await executor.prepare_project(on_gpus(project, "first", "0"))
+            assert await executor.prepare_project(on_gpus(project, "first", "0")) == first  # asked again
+            await executor.prepare_project(on_gpus(project, "second", "1"))
+            await executor.prepare_project(on_gpus(project, "no-gpu"))
+            for name, gpus, alone in (
+                ("same", ("0",), True),
+                ("one-of-two", ("1", "2"), True),
+                ("all", ("all",), True),
+                ("by-uuid", ("GPU-1",), True),  # it may be the same GPU
+                ("shares", ("0",), False),
+                ("shares-all", ("all",), False),
+            ):
+                await refused(on_gpus(project, name, *gpus, alone=alone))
+            kept = {entry.handle.key.project_id for entry in executor.projects.entries()}
+            assert kept == {"first", "second", "no-gpu"}  # a refused Project leaves nothing behind
+            await executor.close_project(first)
+            await executor.prepare_project(on_gpus(project, "same", "0"))
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_projects_that_share_their_gpus_still_do(tmp_path, project):
+    executor = worker(tmp_path, project, FakeRuntime(), max_active_projects=8)
+
+    async def scenario():
+        await executor.start()
+        try:
+            await executor.prepare_project(on_gpus(project, "first", "all", alone=False))
+            await executor.prepare_project(on_gpus(project, "second", "all", alone=False))
+            with pytest.raises(ConflictError) as error:
+                await executor.prepare_project(on_gpus(project, "alone", "3"))
+            assert error.value.code == "worker_gpu_busy"
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+    assert count(executor.runtime, "check_gpus_free") == 0
+
+
+def test_a_project_waits_while_a_program_outside_khai_uses_its_gpu(tmp_path, project):
+    runtime = FakeRuntime()
+    runtime.readiness_failures["check_gpus_free"] = ConflictError("gpu_in_use", "in use", retryable=True)
+    executor = worker(tmp_path, project, runtime)
+    alone = on_gpus(project, "alone", "0")
+
+    async def scenario():
+        await executor.start()
+        try:
+            with pytest.raises(ConflictError) as error:
+                await executor.prepare_project(alone)
+            assert error.value.code == "gpu_in_use"
+            assert not executor.projects.entries()  # nothing is left to clean up
+            del runtime.readiness_failures["check_gpus_free"]
+            owner = await executor.prepare_project(alone)
+            assert (await executor.get_project(owner)).state is ProjectState.READY
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+    assert runtime.calls.count(("check_gpus_free", ("0",))) == 2
+
+
+def test_a_gpu_taken_while_the_image_was_pulled_is_noticed_before_the_container_exists(tmp_path, project):
+    class Pulling(FakeRuntime):
+        def check_ready(self, profile):
+            if not count(self, "pull_image"):
+                raise CapabilityError("container_image_missing", "Prepare the pinned container image")
+
+        def pull_image(self, profile):
+            super().pull_image(profile)
+            self.readiness_failures["check_gpus_free"] = ConflictError("gpu_in_use", "in use", retryable=True)
+
+    runtime = Pulling()
+    executor = worker(tmp_path, project, runtime)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(on_gpus(project, "alone", "0"))
+            await wait_for(lambda: not executor._preparing)
+            return await executor.get_project(owner)
+        finally:
+            await executor.shutdown()
+
+    snapshot = asyncio.run(scenario())
+    assert snapshot.state is ProjectState.PULLING
+    assert (snapshot.error.code, snapshot.error.retryable) == ("image_pull_failed", True)
+    assert snapshot.error.details == {"cause_code": "gpu_in_use"}
+    assert count(runtime, "create_container") == 0
 
 
 def test_project_requires_prepare_profile_match_and_one_active_job(tmp_path, project):
@@ -2720,8 +2875,8 @@ class FakeTransfers:
         if self.refusal is not None:
             raise self.refusal
 
-    async def run(self, handle, transfers):
-        self.runs.append((handle, transfers))
+    async def run(self, handle, transfers, links=None):
+        self.runs.append((handle, transfers) if links is None else (handle, transfers, links))
         self.started.set()
         try:
             await self.release.wait()
@@ -2930,7 +3085,7 @@ class PhasedTransfers:
     def check(self, spec):
         pass
 
-    async def run(self, handle, transfers):
+    async def run(self, handle, transfers, links=None):
         operations = [operation.running for operation in self.runtime.execs.values()]
         self.phases.append((transfers, operations))
         if self.runtime.execs:
@@ -2980,6 +3135,34 @@ def test_a_job_transfers_before_and_after_its_container_operation(tmp_path, proj
     assert owner.state is ProjectState.READY
     # Running its pre transfers, the Job never goes back to starting for its operation.
     assert not [line for line in caplog.messages if "-> starting" in line]
+
+
+def test_a_jobs_links_are_made_with_its_downloads_before_its_operation(tmp_path, project):
+    runtime, transfers = FakeRuntime(), FakeTransfers()
+    listing = "s3://khaibucket/steps/a/inputs.json"
+    links = ObjectLinks(
+        listing=listing, source="s3://khaibucket/objects/", destination="s3://khaibucket/steps/a/inputs/"
+    )
+    download = ObjectTransfer(direction=TransferDirection.DOWNLOAD, url=listing)
+    spec = replace(job(project), pre_transfers=(download,), links=links)
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime, transfers=transfers)
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            handle = await executor.submit(spec)
+            await asyncio.wait_for(transfers.started.wait(), 1)
+            assert count(runtime, "create_exec") == 0
+            transfers.release.set()
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            runtime.finish("exec-1")
+            return await terminal(executor, handle)
+        finally:
+            await executor.shutdown()
+
+    assert asyncio.run(scenario()).state is JobState.SUCCEEDED
+    assert transfers.runs == [(job_handle(spec), (download,), links)]
 
 
 def test_a_failed_container_operation_skips_post_transfers(tmp_path, project):
@@ -3240,6 +3423,17 @@ def test_readiness_check_passes_with_no_reasons_and_checks_again_each_time(tmp_p
     assert first[1] > 0
     asked = [call for call in runtime.calls if call[0] in ("check_pull_access", "check_prerequisites")]
     assert len(asked) == 4
+
+
+def test_readiness_says_whether_a_gpu_is_free_only_for_a_project_alone_on_it(tmp_path, project):
+    runtime = FakeRuntime()
+    runtime.readiness_failures["check_gpus_free"] = ConflictError("gpu_in_use", "GPU 0 is in use")
+    executor = worker(tmp_path, project, runtime)
+    ((errors, _),) = _checked(executor, on_gpus(project, "alone", "0"))
+    assert errors == {"gpu_free": "gpu_in_use: GPU 0 is in use"}
+    shares = on_gpus(project, "shares", "0", alone=False)
+    ((errors, _),) = _checked(worker(tmp_path, project, runtime), shares)
+    assert errors == {}
 
 
 def test_a_readiness_reason_is_bounded(tmp_path, project):

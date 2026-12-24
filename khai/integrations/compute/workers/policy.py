@@ -40,8 +40,10 @@ class LaunchPolicy:
 
     ``data_dir`` is the worker's data directory, where transfers save and read
     files. A container that asks for it with ``ContainerSpec.data_dir_mount``
-    gets it mounted read-write at that path. It lies inside an approved root, so
-    that mount passes the same checks as every other.
+    gets it mounted read-write at that path. One that names folders of it
+    (``ContainerSpec.data_mounts``) gets only those, made first by ``make_folders``.
+    It lies inside an approved root, so those mounts pass the same checks as every
+    other.
     """
 
     allowed_mount_roots: tuple[Path, ...]
@@ -65,15 +67,52 @@ class LaunchPolicy:
             )
 
     def mounted(self, container: ContainerSpec) -> ContainerSpec:
-        """Return ``container`` as it is launched: its data directory request as a bind mount."""
-        if container.data_dir_mount is None:
+        """Return ``container`` as it is launched: its data directory request, or its folders of that
+        directory, as bind mounts."""
+        if container.data_dir_mount is None and not container.data_mounts:
             return container
+        data_dir = self._data_dir()
+        added = tuple(
+            BindMount(source=str(data_dir / mount.folder), target=mount.target, read_only=mount.read_only)
+            for mount in container.data_mounts
+        )
+        if container.data_dir_mount is not None:
+            added = (BindMount(source=str(data_dir), target=container.data_dir_mount, read_only=False),)
+        return replace(
+            container, mounts=(*container.mounts, *added), data_dir_mount=None, data_mounts=()
+        )
+
+    def make_folders(self, container: ContainerSpec) -> None:
+        """Create the folders of the data directory that ``container`` mounts, where they are missing. A
+        folder that leads out of the data directory through a link is refused."""
+        if not container.data_mounts:
+            return
+        data_dir = self._data_dir()
+        try:
+            root = data_dir.resolve(strict=True)
+            for mount in container.data_mounts:
+                folder = data_dir / mount.folder
+                existing = folder
+                while not existing.exists():
+                    existing = existing.parent
+                inside = existing.resolve(strict=True).is_relative_to(root)
+                if inside:
+                    folder.mkdir(parents=True, exist_ok=True)
+                if not inside or not folder.resolve(strict=True).is_relative_to(root):
+                    raise ValidationError(
+                        "unsafe_mount_source", "A mounted folder leads out of the data directory"
+                    )
+        except (OSError, RuntimeError):
+            raise ValidationError(
+                "mount_source_unavailable", "Cannot create a folder in the worker's data directory"
+            ) from None
+
+    def _data_dir(self) -> Path:
         if self.data_dir is None:
             raise CapabilityError(
                 "data_dir_not_configured", "This worker has no data directory to mount"
             )
-        mount = BindMount(source=str(self.data_dir), target=container.data_dir_mount, read_only=False)
-        return replace(container, mounts=(*container.mounts, mount), data_dir_mount=None)
+        return self.data_dir
 
     def validate(self, container: ContainerSpec) -> None:
         """Reject unsupported Docker options, escaping mounts and socket exposure.

@@ -41,6 +41,7 @@ from khai.core.contracts.jobs import (
     JobSnapshot,
     JobSpec,
     JobState,
+    ObjectLinks,
     ObjectTransfer,
     job_handle,
 )
@@ -50,6 +51,7 @@ from khai.core.contracts.workers import (
     MAX_READINESS_ERROR_CHARS,
     MOUNT_CHECK_FILE,
     READINESS_GPU,
+    READINESS_GPU_FREE,
     READINESS_IMAGE,
 )
 from khai.core.errors import (
@@ -253,6 +255,16 @@ def _mount_token(path: Path) -> str:
     return text
 
 
+def _may_share_a_gpu(first: tuple[str, ...], second: tuple[str, ...]) -> bool:
+    """Whether two requests for GPUs can name the same one. ``all`` is every GPU, and an index and a UUID
+    may be the same GPU, so only two lists of the same kind without a common entry are surely apart."""
+    if not first or not second:
+        return False
+    if ("all",) in (first, second) or set(first) & set(second):
+        return True
+    return any(a.isdigit() != b.isdigit() for a in first for b in second)
+
+
 def _engine_unavailable(error: KhaiError) -> bool:
     """Recognize engine uncertainty without hiding durable-state or validation faults."""
     return isinstance(error, ProviderError) and error.code in {
@@ -323,6 +335,10 @@ class ExecutionWorker:
     that operation's ``docker exec`` environment, never into a journal or a log; a refused or
     unanswered one fails the Job before its operation starts. A worker without ``credentials``
     refuses such Jobs (``credentials_unsupported``).
+
+    A Project with ``exclusive_gpus`` is alone on its GPUs. It is refused while another active Project
+    of this worker may use one of them (``worker_gpu_busy``) or a program this worker did not start
+    holds memory there (``gpu_in_use``), and other Projects are refused those GPUs until it ends.
 
     A container operation's output (its stdout and stderr) is kept with its Job, bounded (``logs``),
     and with ``forward_output`` also written to this service's log line by line (``JOB_OUTPUT``,
@@ -783,10 +799,12 @@ class ExecutionWorker:
         existing = await asyncio.to_thread(self.projects.lookup, spec.key)
         if existing is None:
             await self._require_budget(spec)
+            await asyncio.to_thread(self.launch_policy.make_folders, spec.container)
             await asyncio.to_thread(self.launch_policy.validate, spec.container)
             active = await asyncio.to_thread(self.projects.active_entries)
             if len(active) >= self.max_active_projects:
                 raise ConflictError("worker_project_capacity", "Close a Project before preparing another")
+            await asyncio.to_thread(self._require_gpus, spec)
         entry = await asyncio.to_thread(self.projects.reserve, spec)
         project_profile(self.telemetry, entry)
         project_state(self.telemetry, entry.snapshot, entry.snapshot.state)
@@ -915,6 +933,25 @@ class ExecutionWorker:
         )
         return entry.handle
 
+    def _require_gpus(self, spec: ProjectSpec) -> None:
+        """Refuse ``spec`` its GPUs while a Project that is, or wants to be, alone on one of them is in
+        the way; one with ``exclusive_gpus`` also while a program outside KHAI uses them."""
+        wanted = spec.container.resources.gpu_devices
+        if not wanted:
+            return
+        for entry in self.projects.active_entries():
+            if entry.handle.key == spec.key:
+                continue
+            # A Project from before its settings were kept may use any GPU.
+            used = entry.spec.container.resources.gpu_devices if entry.spec else ("all",)
+            alone = spec.exclusive_gpus or (entry.spec is not None and entry.spec.exclusive_gpus)
+            if alone and _may_share_a_gpu(wanted, used):
+                raise ConflictError(
+                    "worker_gpu_busy", "Another Project of this worker uses one of these GPUs", retryable=True
+                )
+        if spec.exclusive_gpus:
+            self.runtime.check_gpus_free(wanted)
+
     async def lookup_project(self, key: ProjectKey) -> ProjectHandle | None:
         """Find the accepted Project handle for the configured worker scope."""
         self._scope(key)
@@ -955,7 +992,8 @@ class ExecutionWorker:
         """Whether this worker could run ``spec``'s container now, by readiness check
         (``READINESS_CHECKS``): its Docker holds the container's pinned image, or can pull it with the
         registry login this account has (``check_pull_access``), and the NVIDIA driver, the GPUs the
-        container asks for and the NVIDIA Container Toolkit are ready (``check_prerequisites``).
+        container asks for and the NVIDIA Container Toolkit are ready (``check_prerequisites``). For a
+        Project with ``exclusive_gpus``, also whether nothing else uses those GPUs now.
 
         Returns each failed check's reason (its error code and message) and the bytes free on the disk
         holding this worker's state directory. Nothing is prepared, pulled or changed, and nothing is
@@ -968,6 +1006,8 @@ class ExecutionWorker:
             READINESS_IMAGE: lambda: self.runtime.check_pull_access(container),
             READINESS_GPU: lambda: self.runtime.check_prerequisites(container.resources.gpu_devices),
         }
+        if spec.exclusive_gpus:
+            checks[READINESS_GPU_FREE] = lambda: self._require_gpus(spec)
         errors = {}
         for name, check in checks.items():
             try:
@@ -1063,6 +1103,8 @@ class ExecutionWorker:
                 try:
                     if pull_failure is not None:
                         raise pull_failure
+                    # A pull can take long enough for another program to take the GPUs.
+                    await asyncio.to_thread(self._require_gpus, spec)
                     await self._prepare_project(spec)
                 except Exception as failure:
                     current = await asyncio.to_thread(self.projects.load, handle)
@@ -1493,12 +1535,14 @@ class ExecutionWorker:
             spec.container.image,
             spec.container.mounts,
             spec.container.data_dir_mount,
+            spec.container.data_mounts,
             spec.container.resources,
             spec.container.docker_options,
         ) != (
             profile.image,
             profile.mounts,
             profile.data_dir_mount,
+            profile.data_mounts,
             profile.resources,
             profile.docker_options,
         ):
@@ -1681,7 +1725,7 @@ class ExecutionWorker:
         Job itself (see ``_get_job``) unless post transfers follow it; otherwise the last
         transfer phase records the Job's success.
         """
-        if spec.pre_transfers and not await self._transfer(handle, owner, spec.pre_transfers):
+        if spec.pre_transfers and not await self._transfer(handle, owner, spec.pre_transfers, spec.links):
             return
         if spec.container is not None:
             await self._execute(handle, owner, spec.container)
@@ -1716,9 +1760,13 @@ class ExecutionWorker:
 
     @observed("worker.job.transfer", component="execution_worker")
     async def _transfer(
-        self, handle: JobHandle, owner: ProjectHandle, transfers: tuple[ObjectTransfer, ...]
+        self,
+        handle: JobHandle,
+        owner: ProjectHandle,
+        transfers: tuple[ObjectTransfer, ...],
+        links: ObjectLinks | None = None,
     ) -> bool:
-        """Run one transfer phase of a Job; whether every transfer of it succeeded.
+        """Run one transfer phase of a Job, its ``links`` last; whether every part of it succeeded.
 
         A failed transfer fails the Job. Cancellation (a Project stop or worker shutdown)
         propagates: the stop has recorded the outcome already, and one left unrecorded becomes
@@ -1728,7 +1776,7 @@ class ExecutionWorker:
             if not await _settle(self._begin_transfers(handle, owner)):
                 return False
             try:
-                artifacts = await self.transfers.run(handle, transfers)
+                artifacts = await self.transfers.run(handle, transfers, links)
             except KhaiError as error:
                 await _settle(self._transfers_failed(handle, owner, error.info))
                 return False

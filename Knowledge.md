@@ -560,7 +560,7 @@ The command prints `passed: ...` and exits 0, or prints `error [<code>]: ...` an
 
 Limits:
 - **The secret stays on the gateway.** The S3 access key and secret travel in the request to the gateway (loopback) and stay in its memory; the worker only gets a presigned URL for the probe object, over the plaintext worker channel. The secret is visible in the CLI's shell history and process list, so prefer a key limited to the test bucket.
-- **Host and workers upgrade together.** Worker messages are at schema version 5 (a Job's credentials); a worker running an earlier version rejects every request.
+- **Host and workers upgrade together.** Worker messages are at schema version 6 (GPUs and files of a workflow step's own); a worker running an earlier version rejects every request.
 - **Files stay.** Each run leaves its PNG in the Job folders, the model in the models store, a `.khai-mount-check` file in each gear folder and its probe object under `khai-gpu-smoke/` in the bucket (in transfers mode also the model and the PNG under `transfers_url` and in the worker's data directory); nothing deletes them.
 
 ### GPU smoke test in an OpenShell sandbox

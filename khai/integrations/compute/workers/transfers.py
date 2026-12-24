@@ -16,18 +16,26 @@ names a worker path, and a Job cannot read or replace any file outside the data 
   destination atomically once its size, and any expected size or SHA-256, match.
 - An upload is hashed (SHA-256) before it is sent, sent with one PUT (at most 5 GiB), and
   reported as an ``ArtifactRef``.
+- A download with an expected SHA-256 is skipped when its destination already holds that
+  content: a worker fetches an object that many Jobs read once.
 - A prefix download lists the prefix page by page and downloads every object under it into
   the prefix's directory; a prefix upload sends every regular file under that directory
   (symlinks and special files are skipped).
+- Links (``ObjectLinks``) come after the downloads: each name of the listing becomes a hard link
+  to its object, or a copy where the file system has no hard links.
 
 Items run in order and the first failure ends the Job. Presigned URLs are never logged: logs
 name the object URLs the Job declared.
 """
 
 import asyncio
+import errno
 import hashlib
+import json
 import logging
 import os
+import re
+import shutil
 import stat
 import tempfile
 import threading
@@ -42,7 +50,7 @@ from urllib.parse import unquote_plus
 from xml.etree import ElementTree
 
 from khai.core.contracts.artifacts import ArtifactRef
-from khai.core.contracts.jobs import JobHandle, JobSpec, ObjectTransfer, TransferDirection
+from khai.core.contracts.jobs import JobHandle, JobSpec, ObjectLinks, ObjectTransfer, TransferDirection
 from khai.core.errors import CapabilityError, KhaiError, NotFoundError, ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.delivery import error_from_info
@@ -66,6 +74,9 @@ _TEMPORARY_PREFIX = ".khai-transfer-"
 _TEMPORARY_SUFFIX = ".part"
 _S3_NAMESPACE = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+# What ``os.link`` answers when a file cannot get another hard link here; a copy does the same job.
+_NO_HARD_LINK = frozenset({errno.EXDEV, errno.EPERM, errno.EMLINK, errno.EOPNOTSUPP, errno.EACCES})
 _EXPECTED_METHODS = {ObjectAccess.READ: "GET", ObjectAccess.LIST: "GET", ObjectAccess.WRITE: "PUT"}
 
 ObjectUrlResolver = Callable[[ObjectUrlRequest], Awaitable[ObjectUrlReply]]
@@ -254,7 +265,8 @@ class WorkerTransfers:
         """Refuse a Job whose transfers do not map to distinct files in the data directory.
 
         Every URL must be an S3 URL below its bucket's root, and no two downloads may write the
-        same file, as the same key in two buckets would.
+        same file, as the same key in two buckets would. Links go into a folder apart from the one
+        that holds their objects.
         """
         downloads: set[Path] = set()
         for transfer in spec.transfers:
@@ -266,6 +278,14 @@ class WorkerTransfers:
                     "duplicate_transfer_destination", "Two downloads of a Job write the same file"
                 )
             downloads.add(path)
+        if spec.links is not None:
+            source, destination = (
+                self._local_path(parse_object_url(url)) for url in (spec.links.source, spec.links.destination)
+            )
+            if source.is_relative_to(destination) or destination.is_relative_to(source):
+                raise ValidationError(
+                    "duplicate_transfer_destination", "The links of a Job lie in the folder of their objects"
+                )
 
     def _local_path(self, target: ObjectUrl) -> Path:
         """Return where ``target`` lives in the data directory: the path its key names."""
@@ -276,9 +296,13 @@ class WorkerTransfers:
         return self._data_dir.joinpath(*target.key.rstrip("/").split("/"))
 
     async def run(
-        self, handle: JobHandle, transfers: tuple[ObjectTransfer, ...]
+        self,
+        handle: JobHandle,
+        transfers: tuple[ObjectTransfer, ...],
+        links: ObjectLinks | None = None,
     ) -> tuple[ArtifactRef, ...]:
-        """Run the items in order; return an ArtifactRef for every uploaded object."""
+        """Run the items in order, then make the ``links``; return an ArtifactRef for every uploaded
+        object."""
         if self._resolve is None:
             raise CapabilityError("object_urls_unavailable", "The worker has no host to resolve URLs")
         http = await asyncio.to_thread(self._http_factory)
@@ -287,6 +311,8 @@ class WorkerTransfers:
             uploaded: list[ArtifactRef] = []
             for transfer in transfers:
                 uploaded.extend(await job.run(transfer))
+            if links is not None:
+                await job.link(links)
             return tuple(uploaded)
         finally:
             await asyncio.to_thread(http.close)
@@ -375,6 +401,9 @@ class _JobTransfers:
         self, target: ObjectUrl, worker_path: Path, expectation: _Expectation = _Expectation()
     ) -> None:
         destination = await asyncio.to_thread(self._prepare_destination, worker_path)
+        if await run_cooperatively(partial(_holds, destination, expectation), _SETTLE_SECONDS):
+            _LOGGER.info("Job %s: %s is here already", self._label, target.text)
+            return
         signed = await self._presigned(target, ObjectAccess.READ)
         download = _Download(signed.url, destination, expectation)
         size = await run_cooperatively(partial(self._receive_blocking, download), _SETTLE_SECONDS)
@@ -389,6 +418,32 @@ class _JobTransfers:
         for item in listed:
             relative = item.key[len(prefix.key) :]
             await self._download(_child(prefix, relative), directory.joinpath(*relative.split("/")))
+
+    async def link(self, links: ObjectLinks) -> None:
+        """Give the downloaded objects the names of the listing, in the Job's own folder."""
+        count = await run_cooperatively(partial(self._link_blocking, links), _SETTLE_SECONDS)
+        _LOGGER.info("Job %s: linked %d files", self._label, count)
+
+    def _link_blocking(self, links: ObjectLinks, cancel: threading.Event) -> int:
+        listing, source, destination = (
+            self._owner._local_path(parse_object_url(url))
+            for url in (links.listing, links.source, links.destination)
+        )
+        names = _read_names(self._approved_file(listing))
+        self._prepare_directory(destination)
+        objects = self._prepare_directory(source)
+        missing = {sha256 for sha256 in names.values() if not _is_own_file(objects / sha256)}
+        if missing:
+            raise ProviderError(
+                "linked_object_missing",
+                f"The worker does not hold {len(missing)} of the objects that the Job reads",
+                {"missing": len(missing)},
+                retryable=True,
+            )
+        for name, sha256 in names.items():
+            raise_if_cancelled(cancel)
+            _link_or_copy(objects / sha256, self._prepare_destination(destination / name))
+        return len(names)
 
     async def _upload(self, target: ObjectUrl, worker_path: Path) -> ArtifactRef:
         source = await asyncio.to_thread(self._approved_file, worker_path)
@@ -576,6 +631,65 @@ def _child(prefix: ObjectUrl, relative: str) -> ObjectUrl:
         raise ValidationError(
             "object_key_unsupported", "An object name cannot be expressed as an object URL"
         ) from None
+
+
+def _holds(path: Path, expectation: _Expectation, cancel: threading.Event) -> bool:
+    """Whether ``path`` already has the content a download must bring. Without an expected SHA-256
+    nothing is known about the content, so the object is downloaded."""
+    if expectation.sha256 is None or not path.is_file():
+        return False
+    if expectation.size_bytes is not None and path.stat().st_size != expectation.size_bytes:
+        return False
+    return _hash_file(path, cancel).sha256 == expectation.sha256
+
+
+def _is_own_file(path: Path) -> bool:
+    """Whether ``path`` is a regular file itself, not a link to one."""
+    return path.is_file() and not path.is_symlink()
+
+
+def _read_names(listing: Path) -> dict[str, str]:
+    """The names of an ``ObjectLinks`` listing with the SHA-256 of the object behind each."""
+    try:
+        if listing.stat().st_size > MAX_LISTING_BYTES:
+            raise ValueError("too large")
+        names = json.loads(listing.read_text(encoding="utf-8"))
+        if type(names) is not dict:
+            raise ValueError("not an object")
+        for name, sha256 in names.items():
+            parts = name.split("/")
+            if any(part in ("", ".", "..") or "\x00" in part for part in parts):
+                raise ValueError("a name leaves the folder")
+            if type(sha256) is not str or _SHA256.fullmatch(sha256) is None:
+                raise ValueError("not a SHA-256")
+    except (OSError, ValueError):
+        raise ValidationError(
+            "object_links_invalid", "The listing of a Job's links is not a list of names and objects"
+        ) from None
+    return names
+
+
+def _link_or_copy(source: Path, target: Path) -> None:
+    """Make ``target`` the same file as ``source``, or a copy of it where a hard link is not possible."""
+    handle, temporary = tempfile.mkstemp(
+        prefix=_TEMPORARY_PREFIX, suffix=_TEMPORARY_SUFFIX, dir=target.parent
+    )
+    os.close(handle)
+    path = Path(temporary)
+    try:
+        path.unlink()
+        try:
+            os.link(source, path)
+        except OSError as error:
+            if error.errno not in _NO_HARD_LINK:
+                raise
+            shutil.copyfile(source, path)
+            os.chmod(path, _DOWNLOADED_FILE_MODE)
+        os.replace(path, target)
+    except OSError:
+        raise ValidationError("worker_path_unavailable", "Cannot link a file of the Job") from None
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def _hash_file(path: Path, cancel: threading.Event) -> _HashedFile:

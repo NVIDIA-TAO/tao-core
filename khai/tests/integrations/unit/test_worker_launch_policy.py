@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from khai.core.contracts.jobs import BindMount, ContainerSpec
+from khai.core.contracts.jobs import BindMount, ContainerSpec, DataMount
 from khai.core.errors import CapabilityError, ValidationError
 from khai.integrations.compute.workers.policy import LaunchPolicy
 
@@ -294,6 +294,54 @@ def test_the_data_directory_mount_passes_the_same_checks_as_others(policy, tmp_p
         with pytest.raises(ValidationError) as caught:
             configured.validate(requested)
         assert caught.value.code == code
+
+
+def test_a_container_that_names_folders_of_the_data_directory_gets_only_those(policy):
+    data_dir = policy.allowed_mount_roots[0] / "work"
+    data_dir.mkdir()
+    configured = replace(policy, data_dir=data_dir)
+    requested = replace(
+        container(),
+        data_mounts=(
+            DataMount(folder="steps/a/inputs", target="/khai/data"),
+            DataMount(folder="steps/a/outputs", target="/khai/jobs/a", read_only=False),
+        ),
+    )
+    with pytest.raises(ValidationError) as missing:
+        configured.validate(requested)
+    assert missing.value.code == "mount_source_unavailable"
+    configured.make_folders(requested)
+    configured.make_folders(requested)  # a second time changes nothing
+    configured.validate(requested)
+    launched = configured.mounted(requested)
+    assert launched.mounts == (
+        BindMount(source=str(data_dir / "steps/a/inputs"), target="/khai/data", read_only=True),
+        BindMount(source=str(data_dir / "steps/a/outputs"), target="/khai/jobs/a", read_only=False),
+    )
+    assert launched.data_mounts == ()
+
+
+def test_a_named_folder_never_leads_out_of_the_data_directory(policy, tmp_path):
+    data_dir = policy.allowed_mount_roots[0] / "work"
+    data_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (data_dir / "steps").symlink_to(outside)
+    configured = replace(policy, data_dir=data_dir)
+    requested = replace(container(), data_mounts=(DataMount(folder="steps/a", target="/khai/data"),))
+    with pytest.raises(ValidationError) as error:
+        configured.make_folders(requested)
+    assert error.value.code == "unsafe_mount_source"
+    assert list(outside.iterdir()) == []
+
+
+def test_a_worker_without_a_data_directory_has_no_folders_to_give(policy):
+    requested = replace(container(), data_mounts=(DataMount(folder="steps/a", target="/khai/data"),))
+    for step in (policy.make_folders, policy.validate):
+        with pytest.raises(CapabilityError) as error:
+            step(requested)
+        assert error.value.code == "data_dir_not_configured"
+    policy.make_folders(container())  # a container that names none needs none
 
 
 def test_check_source_returns_the_folder_a_project_would_mount(policy):

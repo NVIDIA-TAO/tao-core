@@ -50,6 +50,11 @@ class ContainerRuntime(Protocol):
         """Validate engine and GPU prerequisites for ``gpu_devices`` without mutation."""
         ...
 
+    def check_gpus_free(self, gpu_devices: tuple[str, ...]) -> None:
+        """Confirm that no program the worker did not start uses ``gpu_devices`` now; ``gpu_in_use``
+        otherwise. The caller knows its own containers and asks only while none of them has these GPUs."""
+        ...
+
     def check_pull_access(self, profile: ContainerSpec) -> None:
         """Confirm the engine holds the profile's pinned image, or could pull it with its registry
         login, without pulling it."""

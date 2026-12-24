@@ -46,6 +46,9 @@ class ProjectSpec(WireRecord):
     execution_budget_group optionally shares that allowance across every Project
     and generation with the same scope, target, Plan and group. Group members
     must declare the same allowance; closed Projects retain their usage.
+    exclusive_gpus: the container is alone on its GPUs. The provider refuses to
+    prepare it while another active Project, or a program it does not know, uses
+    one of them, and refuses other Projects on them while this one is active.
     The startup container declares no credentials: only a Job's operation gets
     secrets (``ContainerSpec.credentials``).
     """
@@ -54,6 +57,7 @@ class ProjectSpec(WireRecord):
     container: ContainerSpec
     execution_budget_seconds: float | None = None
     execution_budget_group: str | None = None
+    exclusive_gpus: bool = False
 
     def _validate(self) -> None:
         if self.execution_budget_seconds is not None and (
@@ -180,6 +184,8 @@ def project_handle(spec: ProjectSpec) -> ProjectHandle:
     canonical = spec.to_dict()
     if canonical.get("execution_budget_group") is None:
         canonical.pop("execution_budget_group", None)  # preserve pre-group Project identities
+    if not canonical.get("exclusive_gpus"):
+        canonical.pop("exclusive_gpus", None)  # and those from before GPUs could be exclusive
     canonical["container"] = canonical_container(canonical["container"])
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return ProjectHandle(key=spec.key, request_digest=hashlib.sha256(encoded.encode("utf-8")).hexdigest())
