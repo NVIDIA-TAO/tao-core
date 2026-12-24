@@ -1,0 +1,132 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""The closed sets of names the workflow files, the engine and its readers agree on.
+
+Every member is its wire string. A stop reason of a step card is not in a set: a skill's developer names it
+(``target_met``, ``no_gain``). Only the engine's own reasons are here.
+"""
+
+import re
+from enum import Enum
+
+CARD_VERSION = "khai.skill/v1"  # ``apiVersion`` of a step card, ``skill.yaml``
+WORKFLOW_VERSION = "khai.workflow/v1"  # of a workflow file, ``workflow.yaml``
+LOCK_VERSION = "khai.workflow.lock/v1"  # of the compiled file, ``workflow.lock.yaml``
+WORKFLOW_KIND = "Workflow"
+
+SKILL_NAME = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+STEP_NAME = r"[a-z][a-z0-9_-]{0,47}"  # a step's id, a loop's id and the name of one step of a card
+VALUE_NAME = r"[A-Za-z_][A-Za-z0-9_-]{0,63}"  # an input, a setting, an output or a value a loop carries
+CARD_NAME = rf"{SKILL_NAME}(?:/{STEP_NAME})?"  # what ``uses:`` names: ``deft-mine``, ``deft-train/train``
+
+_SKILL_NAME = re.compile(SKILL_NAME)
+
+
+def is_skill_name(value: object) -> bool:
+    """Whether ``value`` can be a skill's name: lowercase letters and digits, joined by hyphens."""
+    return isinstance(value, str) and _SKILL_NAME.fullmatch(value) is not None
+
+
+class _Name(str, Enum):
+    """A closed set whose members are their wire strings."""
+
+    def __str__(self) -> str:
+        """The member's wire string."""
+        return self.value
+
+
+class StepType(_Name):
+    """What a step runs: a program in a container, a fixed rule of KHAI or a small agent loop."""
+
+    DOCKER = "docker"
+    CODE = "code"
+    AGENT = "agent"
+
+
+class StepState(_Name):
+    """Where one step of one round is. ``WAITING`` covers a step that waits for others or for a GPU."""
+
+    WAITING = "waiting"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+
+    @property
+    def ended(self) -> bool:
+        """Whether nothing more happens to the step by itself."""
+        return self not in (StepState.WAITING, StepState.RUNNING)
+
+
+class RunState(_Name):
+    """Where one workflow run is.
+
+    ``READY``: saved, not started (or its next pass has not started). ``RUNNING``: its steps run.
+    ``ATTENTION``: it stands still until someone decides or a problem outside is fixed. ``ENDED``: its steps
+    are done, or a stop rule ended it; its results are handed on. ``CANCELLED``: the user or the plan's
+    deadline stopped it.
+    """
+
+    READY = "ready"
+    RUNNING = "running"
+    ATTENTION = "attention"
+    ENDED = "ended"
+    CANCELLED = "cancelled"
+
+
+class Reason(_Name):
+    """Why the engine itself ends a run or its loop (a step card adds its own reasons)."""
+
+    COMPLETED = "completed"  # every step is done, and no stop rule fired
+    MAX_ROUNDS = "max_rounds"
+    BUDGET = "budget"
+    WALL_CLOCK = "wall_clock"
+    USER = "user"  # the user stopped the plan
+    SUPERVISOR = "supervisor"  # the plan supervisor finished it with what it has
+
+
+class Cause(_Name):
+    """Why a try of a step failed.
+
+    ``outside`` causes have nothing to do with the step itself: the same step works once the problem is
+    fixed, so no AI decision is needed.
+    """
+
+    WORKER_LOST = "worker_lost"
+    WORKER_NOT_READY = "worker_not_ready"  # its registry login, GPUs, disk or files
+    IMAGE_PULL_FAILED = "image_pull_failed"
+    RATE_LIMITED = "rate_limited"
+    PROGRAM_ERROR = "program_error"
+    KILLED = "killed"  # the machine killed it, most often because it was out of memory
+    TIMEOUT = "timeout"
+    BAD_REQUEST = "bad_request"  # its inputs or settings do not fit, so nothing was started
+    BAD_OUTPUT = "bad_output"  # it ended well, but an output is missing or has the wrong form
+    AGENT_FAILED = "agent_failed"  # an agent loop ended without a valid answer
+    CANCELLED = "cancelled"
+    BUDGET = "budget"
+
+    @property
+    def outside(self) -> bool:
+        """Whether the cause lies outside the step: trying the same again can work."""
+        return self in _OUTSIDE
+
+
+_OUTSIDE = frozenset({Cause.WORKER_LOST, Cause.WORKER_NOT_READY, Cause.IMAGE_PULL_FAILED, Cause.RATE_LIMITED})
+
+__all__ = [
+    "CARD_NAME",
+    "CARD_VERSION",
+    "Cause",
+    "LOCK_VERSION",
+    "Reason",
+    "RunState",
+    "SKILL_NAME",
+    "STEP_NAME",
+    "StepState",
+    "StepType",
+    "VALUE_NAME",
+    "WORKFLOW_KIND",
+    "WORKFLOW_VERSION",
+    "is_skill_name",
+]

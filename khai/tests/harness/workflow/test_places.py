@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Which worker a step gets, which GPUs, and what a waiting step says it waits for."""
+
+import pytest
+from workflow_support import A100, RTX, Clock, Workers, lock, step, worker
+
+from khai.core.workflow.files import parse_lock
+from khai.core.workflow.names import StepState
+from khai.harness.workflow.store import NewRun, StepKey, TryRecord, WorkflowStore
+from khai.harness.workflow.workers import NoPlace, Placement, Placer
+
+
+class Desk:
+    """A placer with its database, for one run of one plan."""
+
+    def __init__(self, folder, *workers):
+        self.fleet, self.clock = Workers(*workers), Clock()
+        self.store = WorkflowStore(folder / "engine.sqlite")
+        self.placer = Placer(self.store, self.fleet, clock=self.clock)
+        document = lock(step("any"))
+        self.store.create_run(NewRun("run-1", "plan-1", "data_gear", 1, folder / "run", "", document))
+
+    def place(self, name="train", gpu=1, near=(), **wanted):
+        """Place a step; the worker it gets then has one more step that runs."""
+        one = parse_lock(lock(step(name, gpu=gpu, requirements=wanted))).steps[0]
+        key = StepKey("run-1", name, 0, 1)
+        place = self.placer.place(key, one, near)
+        if isinstance(place, Placement):
+            self.store.save_try(TryRecord(key, "main", StepState.RUNNING, place.worker_id, place.gpus))
+        return place
+
+
+def test_the_worker_with_the_least_work_is_taken_and_each_gpu_once(tmp_path):
+    desk = Desk(tmp_path, worker("w1", RTX, RTX), worker("w2", RTX))
+    assert desk.place("a") == Placement("w1", (0,))
+    assert desk.place("b") == Placement("w2", (0,))
+    assert desk.place("c") == Placement("w1", (1,))
+    assert desk.place("d") == NoPlace("a free GPU")
+
+
+def test_a_step_goes_where_its_files_are(tmp_path):
+    desk = Desk(tmp_path, worker("w1", RTX), worker("w2", RTX))
+    assert desk.place("a", near=["w2"]).worker_id == "w2"
+    assert desk.place("b", near=["w2"]).worker_id == "w1"  # the GPU of w2 is in use
+
+
+def test_a_step_without_a_gpu_books_none_and_fits_everywhere(tmp_path):
+    desk = Desk(tmp_path, worker("w1"), worker("w2", RTX))
+    assert desk.place("a", gpu=0) == Placement("w1", ())
+    assert desk.place("b", gpu=0) == Placement("w2", ())  # the first one has a step already
+    assert desk.store.booked() == {}
+
+
+@pytest.mark.parametrize(
+    ("wanted", "place"),
+    [
+        ({"gpu_type": "A100"}, Placement("w1", (1,))),
+        ({"gpu_type": "RTX PRO 6000"}, Placement("w1", (0,))),
+        ({"gpu_devices": [1]}, Placement("w1", (1,))),
+        ({"worker": "w2"}, Placement("w2", (0,))),
+        ({"gpu": 2, "gpu_type": "RTX PRO 6000"}, Placement("w2", (0, 1))),
+        ({"gpu": 3}, NoPlace("a worker with 3 GPUs (none of the connected workers has that)")),
+        ({"worker": "w9"}, NoPlace("the worker w9 (it is not connected)")),
+        ({"gpu_type": "H200"}, NoPlace("a worker with a H200 GPU (none of the connected workers has that)")),
+    ],
+)
+def test_the_plan_can_name_the_worker_the_type_and_the_gpus(tmp_path, wanted, place):
+    desk = Desk(tmp_path, worker("w1", RTX, A100), worker("w2", RTX, RTX))
+    assert desk.place(**{"gpu": 1, **wanted}) == place
+
+
+def test_what_a_step_waits_for_when_the_right_gpus_are_in_use(tmp_path):
+    desk = Desk(tmp_path, worker("w1", RTX, RTX))
+    desk.place("a", gpu=2)
+    assert desk.place("b", gpu=1, gpu_type="RTX PRO 6000") == NoPlace("a free RTX PRO 6000 GPU")
+    assert desk.place("c", gpu=2, worker="w1") == NoPlace("2 free GPUs on the worker w1")
+    assert desk.place("d", gpu=1, gpu_devices=[1]) == NoPlace("GPU 1 to be free")
+    assert desk.place("e", gpu=1, gpu_devices=[0, 1]) == NoPlace("1 of the GPUs 0, 1 to be free")
+
+
+def test_no_worker_at_all(tmp_path):
+    assert Desk(tmp_path).place() == NoPlace("a worker (none is connected)")
+
+
+def test_a_worker_that_could_not_take_a_step_is_passed_over_and_then_comes_last(tmp_path):
+    desk = Desk(tmp_path, worker("w1", RTX))
+    key = StepKey("run-1", "train", 0, 1)
+    desk.placer.avoid(key, "w1", 60.0)
+    assert desk.place() == NoPlace("a free GPU")
+    assert desk.place("another").worker_id == "w1"  # other steps still use it
+    desk.placer.release(StepKey("run-1", "another", 0, 1))
+    desk.clock.now += 61
+    desk.fleet.connected.append(worker("w2", RTX))
+    assert desk.place().worker_id == "w2"
+    desk.placer.release(key)
+    desk.fleet.connected.pop()
+    assert desk.place().worker_id == "w1"  # with no other worker it is better than none

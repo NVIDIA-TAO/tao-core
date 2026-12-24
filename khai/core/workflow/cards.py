@@ -1,0 +1,404 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Step cards: ``skill.yaml``, what one step of a skill runs, needs, takes in and gives out.
+
+A card is written by the skill's developer and read by code; ``SKILL.md`` beside it is for the AI. A skill
+with one step puts the step's fields at the top of the file, a skill with several lists them under
+``steps:``. A workflow names a step as ``<skill>`` or ``<skill>/<step>``.
+
+``parse_cards`` checks one file and returns its cards with every default filled in. It reads no file and
+knows no image, component or method: the compile step checks those against the site.
+"""
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from khai.core.errors import ValidationError
+from khai.core.workflow.names import (
+    CARD_NAME,
+    CARD_VERSION,
+    SKILL_NAME,
+    STEP_NAME,
+    VALUE_NAME,
+    Cause,
+    StepType,
+)
+from khai.core.workflow.problems import problems, refuse
+from khai.core.workflow.references import CARD_SOURCES, reference_problems, references
+
+GPUS_OF_PLAN = "plan"  # ``gpu: plan``: as many GPUs as the plan says
+NO_NETWORK = "none"
+IN_LOOP = "in_loop"  # an input that must be connected inside a loop, though it may be empty in round 1
+ADDED_BY_KHAI = "khai"  # an input that code connects; a workflow file cannot
+FOLDER_FORMAT = "folder"  # an input that is a folder of the user: its files can change between plans
+VALUE_TYPES = ("string", "integer", "number", "boolean", "object", "array", "json")
+RETRY_CAUSES = tuple(
+    cause.value
+    for cause in Cause
+    if cause.outside or cause in (Cause.PROGRAM_ERROR, Cause.KILLED, Cause.BAD_OUTPUT, Cause.AGENT_FAILED)
+)
+MAX_ATTEMPTS = 5
+DEFAULT_TIMEOUT = {StepType.DOCKER: "24h", StepType.CODE: "10m", StepType.AGENT: "10m"}
+
+_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+_DURATION = re.compile(r"([1-9][0-9]*)([smhd])")
+_BYTES = r"[1-9][0-9]*[kmg]"
+_REFERENCE = r"\$\{[^{}]+\}"
+
+
+def seconds(value: str | int) -> int:
+    """A duration in seconds: ``90s``, ``30m``, ``2h``, ``1d``, or a number of seconds."""
+    if type(value) is int and value > 0:
+        return value
+    match = _DURATION.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValidationError("invalid_duration", "A duration is a number with s, m, h or d, such as 2h")
+    return int(match[1]) * _UNITS[match[2]]
+
+
+def _mapping(properties: Mapping[str, Any], *required: str) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": dict(properties),
+        **({"required": list(required)} if required else {}),
+    }
+
+
+def _named(value: Mapping[str, Any], pattern: str = VALUE_NAME) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": dict(value),
+        "propertyNames": {"pattern": f"^{pattern}$"},
+    }
+
+
+_TEXT = {"type": "string", "minLength": 1}
+_TEMPLATE = {}  # any JSON value; its references are checked apart
+_DURATION_SCHEMA = {
+    "anyOf": [{"type": "string", "pattern": f"^{_DURATION.pattern}$"}, {"type": "integer", "minimum": 1}],
+    "description": "must be a duration such as 90s, 30m or 2h",
+}
+_LIMITS = {
+    "enum": {"type": "array", "minItems": 1},
+    "min": {"type": "number"},
+    "max": {"type": "number"},
+    "description": {"type": "string"},
+}
+_VALUE = {
+    "format": _TEXT,
+    "type": {"enum": list(VALUE_TYPES)},
+    "description": {"type": "string"},
+}
+_INPUT = _mapping(
+    {**_VALUE, "required": {"enum": [True, False, IN_LOOP]}, "added_by": {"const": ADDED_BY_KHAI}}
+)
+_PARAM = _mapping(
+    {**_LIMITS, "type": {"enum": list(VALUE_TYPES)}, "default": _TEMPLATE, "required": {"type": "boolean"}},
+    "type",
+)
+_OUTPUT = _mapping({**_VALUE, **_LIMITS, "from": _TEXT, "path": _TEXT, "required": {"type": "boolean"}})
+_JOB = _mapping(
+    {
+        "operation": _TEXT,
+        "component": _TEXT,
+        "method": _named({"type": "string", "minLength": 1}),
+        "request": {"type": "object"},
+        "request_from": _TEXT,
+    },
+    "operation",
+)
+_TASKS = {
+    StepType.DOCKER.value: _mapping(
+        {
+            "type": {"const": StepType.DOCKER.value},
+            "image": _TEXT,
+            "command": {"type": "array", "items": _TEXT, "minItems": 1},
+            "job": _JOB,
+            "env": _named({"type": "string"}, "[A-Za-z_][A-Za-z0-9_]*"),
+        },
+        "type",
+        "image",
+    ),
+    StepType.CODE.value: _mapping(
+        {"type": {"const": StepType.CODE.value}, "function": _TEXT, "request": {"type": "object"}},
+        "type",
+        "function",
+    ),
+    StepType.AGENT.value: _mapping(
+        {
+            "type": {"const": StepType.AGENT.value},
+            "image": _TEXT,
+            "tools": {"type": "array", "items": _TEXT, "minItems": 1, "uniqueItems": True},
+            "limits": _mapping(
+                {
+                    "model_turns": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "tool_calls": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "seconds": {"type": "integer", "minimum": 10, "maximum": 86400},
+                }
+            ),
+        },
+        "type",
+        "tools",
+    ),
+}
+_NAMES = {"type": "array", "items": {"type": "string", "pattern": f"^{VALUE_NAME}$"}, "uniqueItems": True}
+_REQUIREMENTS = _mapping(
+    {
+        "gpu": {
+            "anyOf": [{"type": "integer", "minimum": 0, "maximum": 64}, {"const": GPUS_OF_PLAN}],
+            "description": "must be a number of GPUs, or plan",
+        },
+        "gpu_type": _TEXT,
+        "shm": {"type": "string", "pattern": f"^{_BYTES}$"},
+        "memory": {"type": "string", "pattern": f"^{_BYTES}$"},
+        "cpus": {"type": "number", "exclusiveMinimum": 0},
+        "network": {
+            "anyOf": [{"const": NO_NETWORK}, _NAMES],
+            "description": "must be none, or a list of the services the step calls",
+        },
+        "secrets": _NAMES,
+        "sandbox": {"enum": ["gateway", "gpu"]},
+    }
+)
+_STOP = _mapping(
+    {
+        "value": {"type": "string", "pattern": rf"^{_REFERENCE}$"},
+        "equals": {"type": ["string", "number", "boolean"]},
+        "reason": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "in_a_row": {
+            "anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": rf"^{_REFERENCE}$"}],
+            "description": "must be a number of rounds, or one reference to it",
+        },
+    },
+    "value",
+    "equals",
+    "reason",
+)
+_STEP_FIELDS = {
+    "description": _TEXT,
+    "task": {"type": "object", "required": ["type"], "properties": {"type": {"enum": list(_TASKS)}}},
+    "requirements": _REQUIREMENTS,
+    "after": {"type": "array", "items": {"type": "string", "pattern": f"^{CARD_NAME}$"}, "uniqueItems": True},
+    "inputs": _named(_INPUT),
+    "params": _named(_PARAM),
+    "params_from": _TEXT,
+    "outputs": {**_named(_OUTPUT), "minProperties": 1},
+    "stop_if": {"type": "array", "items": _STOP},
+    "timeout": _DURATION_SCHEMA,
+    "retry": _mapping(
+        {
+            "max_attempts": {"type": "integer", "minimum": 1, "maximum": MAX_ATTEMPTS},
+            "on": {"type": "array", "items": {"enum": list(RETRY_CAUSES)}, "uniqueItems": True},
+        },
+        "max_attempts",
+        "on",
+    ),
+    "on_error": _mapping({"use": {"type": "object"}}, "use"),
+}
+_HEADER = {
+    "apiVersion": {"const": CARD_VERSION},
+    "name": {"type": "string", "pattern": f"^{SKILL_NAME}$"},
+    "version": {"type": "string", "pattern": r"^[0-9]+\.[0-9]+\.[0-9]+$"},
+    "description": _TEXT,
+}
+_ONE_STEP = _mapping({**_HEADER, **_STEP_FIELDS}, *_HEADER, "task", "outputs")
+_STEPS = _mapping(
+    {
+        **_HEADER,
+        "steps": {**_named(_mapping(_STEP_FIELDS, "task", "outputs"), STEP_NAME), "minProperties": 1},
+    },
+    *_HEADER,
+    "steps",
+)
+
+
+@dataclass(frozen=True)
+class StepCard:
+    """One step of a skill: ``uses`` is its name in a workflow file, ``body`` its fields with every default
+    filled in (``task``, ``requirements``, ``after``, ``inputs``, ``params``, ``params_from``, ``outputs``,
+    ``stop_if``, ``timeout`` in seconds, ``retry``, ``on_error``)."""
+
+    uses: str
+    skill: str
+    version: str
+    description: str
+    body: Mapping[str, Any]
+
+    @property
+    def type(self) -> StepType:
+        """What the step runs."""
+        return StepType(self.body["task"]["type"])
+
+    @property
+    def inputs(self) -> Mapping[str, Mapping[str, Any]]:
+        """The inputs by name: ``format`` or ``type``, ``required`` and perhaps ``added_by``."""
+        return self.body["inputs"]
+
+    @property
+    def params(self) -> Mapping[str, Mapping[str, Any]]:
+        """The settings a workflow may change, by name."""
+        return self.body["params"]
+
+    @property
+    def outputs(self) -> Mapping[str, Mapping[str, Any]]:
+        """The outputs by name."""
+        return self.body["outputs"]
+
+
+def value_kind(rule: Mapping[str, Any]) -> str:
+    """What an input or an output holds: its format, or the type of a plain value."""
+    return rule.get("format") or rule["type"]
+
+
+def parse_cards(document: Any, name: str) -> tuple[StepCard, ...]:
+    """The cards of the skill ``name`` from its ``skill.yaml`` (already read as YAML). ``ValidationError``
+    (``invalid_step_card``) lists every problem at once."""
+    found = _document_problems(document, name)
+    if not found:
+        for step, body in _bodies(document).items():
+            found += _body_problems(body, step or "")
+    refuse("invalid_step_card", f"The step card of the skill {name} has problems:", found)
+    return tuple(
+        StepCard(
+            uses=name if step is None else f"{name}/{step}",
+            skill=name,
+            version=document["version"],
+            description=body.get("description", document["description"]),
+            body=_with_defaults(body),
+        )
+        for step, body in _bodies(document).items()
+    )
+
+
+def _bodies(document: Mapping[str, Any]) -> dict[str | None, Mapping[str, Any]]:
+    """The step bodies by step name; None is the only step of a card without ``steps:``."""
+    if "steps" in document:
+        return dict(document["steps"])
+    return {None: {field: value for field, value in document.items() if field in _STEP_FIELDS}}
+
+
+def _document_problems(document: Any, name: str) -> list[str]:
+    if not isinstance(document, Mapping):
+        return ["the file must be a mapping"]
+    if document.get("apiVersion") != CARD_VERSION:
+        return [f"apiVersion must be {CARD_VERSION}: this KHAI reads no other version"]
+    found = problems(document, _STEPS if "steps" in document else _ONE_STEP)
+    if not found and document["name"] != name:
+        found.append(f"name must be the skill's folder name, {name}")
+    return found
+
+
+def _body_problems(body: Mapping[str, Any], where: str) -> list[str]:
+    """What the JSON Schema of the whole card cannot say about one step."""
+    task = body["task"]
+    prefix = f"{where}." if where else ""
+    found = problems(task, _TASKS[task["type"]], f"{prefix}task")
+    if found:
+        return found
+    if task["type"] == StepType.DOCKER and ("command" in task) == ("job" in task):
+        found.append(f"{prefix}task: a docker step has either a command or a job")
+    for side in ("inputs", "outputs"):
+        for key, rule in body.get(side, {}).items():
+            if ("format" in rule) == ("type" in rule):
+                found.append(f"{prefix}{side}.{key}: must have either a format or a type")
+    found += _output_problems(body, prefix)
+    found += _reference_problems(body, prefix)
+    for key, rule in body.get("params", {}).items():
+        if not rule.get("required", True) and "default" in rule:
+            found.append(f"{prefix}params.{key}: a setting with a default is never empty, so drop required")
+    if body.get("on_error") is not None:
+        found += [
+            f"{prefix}on_error.use.{key}: the step has no such output"
+            for key in body["on_error"]["use"]
+            if key not in body["outputs"]
+        ]
+    return found
+
+
+def _output_problems(body: Mapping[str, Any], prefix: str) -> list[str]:
+    """Where each output comes from depends on what the step runs."""
+    task, found = body["task"], []
+    for key, rule in body["outputs"].items():
+        sources = [name for name in ("from", "path") if name in rule]
+        if "job" in task and sources != ["from"]:
+            found.append(
+                f"{prefix}outputs.{key}: a job's output says where it is in the result (from: result.…)"
+            )
+        elif "command" in task and sources != ["path"]:
+            found.append(
+                f"{prefix}outputs.{key}: a command's output names the file the program writes (path:)"
+            )
+        elif task["type"] != StepType.DOCKER and sources:
+            found.append(f"{prefix}outputs.{key}: only a docker step has from: or path:")
+        if "from" in rule and rule["from"].split(".")[0] != "result":
+            found.append(f"{prefix}outputs.{key}: from: must start with result")
+        if "path" in rule and (rule["path"].startswith("/") or ".." in rule["path"].split("/")):
+            found.append(f"{prefix}outputs.{key}: path: must stay inside the step's output folder")
+    return found
+
+
+def _reference_problems(body: Mapping[str, Any], prefix: str) -> list[str]:
+    """Each reference names a source a card may use, and an input, a setting or an output it lists."""
+    found = [f"{prefix[:-1] or 'the card'}: {text}" for text in reference_problems(body)]
+    if found:
+        return found
+    listed = {"inputs": body.get("inputs", {}), "with": body.get("params", {}), "outputs": body["outputs"]}
+    kinds = {"inputs": "input", "with": "setting", "outputs": "output"}
+    for reference in references(body):
+        source = reference.source
+        if source not in CARD_SOURCES:
+            found.append(f"{prefix}{reference}: a step card cannot read {source}")
+        elif source in listed and reference.path[0] not in listed[source]:
+            if (
+                source != "with" or "params_from" not in body
+            ):  # the method's own settings: the site knows them
+                found.append(f"{prefix}{reference}: the card lists no such {kinds[source]}")
+    early = {field: value for field, value in body.items() if field != "stop_if"}
+    found += [
+        f"{prefix}{reference}: only stop_if can read an output, because it has no value before the step ends"
+        for reference in references(early)
+        if reference.source == "outputs"
+    ]
+    if body["task"]["type"] == StepType.DOCKER:
+        read = {reference.path[0] for reference in references(body["task"]) if reference.source == "inputs"}
+        found += [
+            f"{prefix}inputs.{name}: the task never reads this input"
+            for name in listed["inputs"]
+            if name not in read
+        ]
+    return found
+
+
+def _with_defaults(body: Mapping[str, Any]) -> dict[str, Any]:
+    kind = StepType(body["task"]["type"])
+    requirements = body.get("requirements", {})
+    return {
+        "task": body["task"],
+        "requirements": {"gpu": 0, "network": NO_NETWORK, "secrets": [], **requirements},
+        "after": list(body.get("after", [])),
+        "inputs": {name: {"required": True, **rule} for name, rule in body.get("inputs", {}).items()},
+        "params": {name: {"required": True, **rule} for name, rule in body.get("params", {}).items()},
+        "params_from": body.get("params_from"),
+        "outputs": {name: {"required": True, **rule} for name, rule in body["outputs"].items()},
+        "stop_if": list(body.get("stop_if", [])),
+        "timeout": seconds(body.get("timeout", DEFAULT_TIMEOUT[kind])),
+        "retry": dict(body.get("retry", {"max_attempts": 1, "on": []})),
+        "on_error": body.get("on_error"),
+    }
+
+
+__all__ = [
+    "ADDED_BY_KHAI",
+    "FOLDER_FORMAT",
+    "GPUS_OF_PLAN",
+    "IN_LOOP",
+    "NO_NETWORK",
+    "StepCard",
+    "VALUE_TYPES",
+    "parse_cards",
+    "seconds",
+    "value_kind",
+]
