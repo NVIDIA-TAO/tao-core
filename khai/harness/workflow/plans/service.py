@@ -31,7 +31,7 @@ from khai.core.errors import ConflictError, KhaiError, NotFoundError, Validation
 from khai.core.workflow.names import CommandKind, PlanStatus, Reason, RunState
 from khai.harness.logs import log_event
 from khai.harness.masking import loggable
-from khai.harness.workflow.compile import compile_workflow, settings_problems
+from khai.harness.workflow.compile import compile_workflow, joined_settings, settings_problems
 from khai.harness.workflow.documents import read_yaml
 from khai.harness.workflow.engine import WORKFLOW_FILE
 from khai.harness.workflow.plans.domain import Header, NewPlan, PlanFacts
@@ -291,7 +291,7 @@ class PlanService:
                 self.store.answer(question.question_id, answer, agreed)
                 settings = dict(plan.settings)
                 for card, values in question.settings.items() if agreed else ():
-                    settings[card] = {**settings.get(card, {}), **values}
+                    settings[card] = joined_settings(settings.get(card, {}), values)
                 failed = self._failed_run(plan)
                 if failed is not None:
                     self.engine.allow_repairs(failed.run_id)

@@ -52,7 +52,9 @@ A card cannot know the approved model, the method's settings or the site. `CvKit
 everything that a Job will be asked:
 
 - **The model** with all its settings, for each Job that runs it. The file has these settings once; the steps point to
-  them.
+  them. A training has the ones on top that the user has agreed to for it (`hyperparameters`), such as a smaller batch
+  size. They are no part of the Job's request: there the training program takes only settings that a search may change
+  (`tunable_fields`).
 - **The method** of the plan with all its settings (`params_from` on the card), and every other value that the Job
   decides with. The worker images decide nothing themselves.
 - **The servers.** A Job reaches only the servers that its method calls, and gets only their keys.

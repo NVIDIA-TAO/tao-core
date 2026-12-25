@@ -242,7 +242,7 @@ def settings_problems(
             found.append(f"{uses} is no step that this plan can use")
             continue
         rules = _setting_rules(card, kit.settings(card, approved))
-        together = {**approved.settings.get(uses, {}), **values}
+        together = joined_settings(approved.settings.get(uses, {}), values)
         for name, value in values.items():
             if name not in rules:
                 found.append(f"{uses} has no setting {name}. It has {_listed(rules)}")
@@ -251,6 +251,16 @@ def settings_problems(
         if not found and (problem := kit.settings_problem(card, together)):
             found.append(f"{uses}: {problem}")
     return found
+
+
+def joined_settings(before: Mapping[str, Any], more: Mapping[str, Any]) -> dict[str, Any]:
+    """The settings of a step with ``more`` on top. A setting that is itself a list of named values, such as
+    the training settings of a model, keeps the others that it has."""
+    joined = {**before, **more}
+    for name, value in more.items():
+        if isinstance(value, Mapping) and isinstance(before.get(name), Mapping):
+            joined[name] = {**before[name], **value}
+    return joined
 
 
 # ---- the work ----------------------------------------------------------------------------------------------
@@ -1037,5 +1047,6 @@ __all__ = [
     "OwnSettings",
     "Part",
     "compile_workflow",
+    "joined_settings",
     "settings_problems",
 ]

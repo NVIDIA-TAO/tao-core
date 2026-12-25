@@ -65,6 +65,7 @@ JOB_FOLDER = "job"  # in a try's folder: the Job, its result and its log
 # the sections of a model config that run on GPUs (khai.core.cv.config.common): a missing num_gpus in one
 # means its default, 1
 GPU_SECTIONS = ("train", "evaluate", "inference")
+GPU_FIELDS = ("num_gpus", "gpu_ids")  # of such a section: how many GPUs it runs on, and which ones
 # Why a Job failed, where its own error or its exit code says more than that the program failed
 _CAUSE_OF_ERROR = {ErrorCode.VLM_RATE_LIMITED.value: Cause.RATE_LIMITED}
 _CAUSE_OF_EXIT = {Exit.USAGE: Cause.BAD_REQUEST, Exit.NOT_IMPLEMENTED: Cause.BAD_REQUEST}
@@ -295,7 +296,7 @@ def pin_gpus(config: Mapping[str, Any], count: int) -> dict[str, Any]:
     pinned = dict(config)
     for name, section in config.items():
         if isinstance(section, Mapping) and (
-            name in GPU_SECTIONS or "num_gpus" in section or "gpu_ids" in section
+            name in GPU_SECTIONS or not section.keys().isdisjoint(GPU_FIELDS)
         ):
             pinned[name] = {**section, "num_gpus": count, "gpu_ids": list(range(count))}
     return pinned
@@ -386,4 +387,4 @@ def _failing_as(cause: Cause) -> Iterator[None]:
         raise StepFailed(cause, mask_secrets(str(error))) from error
 
 
-__all__ = ["GPU_SECTIONS", "JOB_FOLDER", "JobTask", "pin_gpus"]
+__all__ = ["GPU_FIELDS", "GPU_SECTIONS", "JOB_FOLDER", "JobTask", "pin_gpus"]

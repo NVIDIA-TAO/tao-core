@@ -31,6 +31,9 @@ Step cards (`skill.yaml`): `deft-train/accumulate` (a fixed rule), `deft-train/t
 - `train` trains on these rows. Its `checkpoint` is `${plan.start_checkpoint}` in every round.
 - `train_on_set` trains on a training set that the user has. It needs no loop and no mining.
 - Leave the settings out. The epochs and the hyperparameters come from the plan.
+- A setting that the user has agreed to (`ask_user`) can be any setting of the model's config, also one that a
+  search may not change, such as `dataset.train.batch_size`. KHAI writes it into the config of the Job. The
+  number of GPUs is no such setting: the plan says it.
 
 ## Step 1, accumulate (host)
 
@@ -49,7 +52,7 @@ and counts `provenance.iterations`. deft.py runs it inside the pytorch image, of
 | `training` | alternative | A whole `training` bundle instead of pool + selection (KHAI's `train` workflow, not DEFT) |
 | `generated` | no, default `[]` | Every GenerateResult so far. Results with `count: 0` are skipped. Their rows and images join the training set under `images/sdg-<namespace>/` |
 | `epochs` | no | Overrides `train.num_epochs` (siglip2-pas supports it) |
-| `hyperparameters` | no | Flat dot-path keys to values, checked against the model's config schema, e.g. `{"train.optim.vision_lr": 5e-6}` |
+| `hyperparameters` | no | Flat dot-path keys to values, e.g. `{"train.optim.vision_lr": 5e-6}`. Only settings that a search may change (the `tunable` fields of the model's config schema). Any other one, such as `dataset.train.batch_size`, belongs into `payload.config` |
 
 The Job stages the start checkpoint and the whole pool and proxy, with their images (12,779
 objects on the small PAS set). The whole pool is copied into the workspace, and the selected
@@ -117,9 +120,9 @@ image with pinned GPUs (`--gpus '"device=0"' -e CUDA_VISIBLE_DEVICES=0`) and `--
   namespace, so they made the same sample ids.
 - `epochs` was given for a model without epoch support.
 - fp16 without CUDA, or no GPU.
-- A hyperparameter key that the model's config schema does not have, or a value of the wrong
-  type. The binding fingerprint stays the same with hyperparameters, so keep-best still
-  compares the result.
+- A hyperparameter key that the model's config schema does not have or that no search may change
+  ("dataset.train.batch_size is not a tunable field"), or a value of the wrong type. The binding
+  fingerprint stays the same with hyperparameters, so keep-best still compares the result.
 
 ## Real run (small PAS set, 1 epoch, one RTX PRO 4500)
 

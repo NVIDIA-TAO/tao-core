@@ -36,6 +36,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from khai.core.cv.config.models import loader
+from khai.core.cv.config.tuning import check_overrides
 from khai.core.cv.schema import canonical_role
 from khai.core.cv.vocab import (
     ArtifactSchema,
@@ -314,7 +316,8 @@ class Work:
 
     def train(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """A model that knows the rows it was trained on: those of a training set, or a selection of the pool
-        with all made rows."""
+        with all made rows. Like the real program it takes only those settings that a search may change."""
+        check_overrides(request.get("hyperparameters") or {}, loader.model_schema(self.job["model"]))
         validation = dataset_rows(self.artifacts, request["validation"], Role.PROXY)
         sets = [one for one in request.get("generated") or () if one.get("count")]
         if "training" in request:

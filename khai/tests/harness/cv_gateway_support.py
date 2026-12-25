@@ -196,6 +196,11 @@ class CvGateway(PlanBench):
         """The file of the next gear, just as the plan's status says."""
         return follow(self.view(plan_id)["next_gears"][0])
 
+    def written(self, plan_id: str) -> dict[str, Any]:
+        """The newest file of the plan, as the supervisor wrote it."""
+        text = self.backend.view.workflow_file(self.store.plan(plan_id))["workflow"]
+        return read_yaml(text, "workflow.yaml")
+
     def finish(self, plan_id: str, gear: str = "data") -> dict[str, Any]:
         """Run a gear that needs no repair, and let KHAI end the plan when nothing is left; its status."""
         self.run(plan_id, gear)

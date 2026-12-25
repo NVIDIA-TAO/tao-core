@@ -29,6 +29,7 @@ from khai.core.workflow.references import references, whole
 from khai.harness.cv.contracts import OPERATION_USES, contract
 from khai.harness.cv.deft.steps import KEEP_BEST, ROUTE
 from khai.harness.cv.formats import CHECKPOINT, EVALUATION, GENERATED, ROWS, SELECTION, formats
+from khai.harness.cv.jobs import GPU_FIELDS
 from khai.harness.cv.methods import called_servers, missing_servers
 from khai.harness.cv.mining import KNN, KNN_POLICY
 from khai.harness.cv.registries.models import ModelBinding
@@ -37,7 +38,7 @@ from khai.harness.cv.schema import merged
 from khai.harness.workflow.compile import Approved, Draft, DraftStep, OwnSettings, Part
 
 BEST = "best"  # under ``deliver``: the best model, with its score
-HYPERPARAMETERS = "hyperparameters"  # the setting of a training step that changes the model's configuration
+HYPERPARAMETERS = "hyperparameters"  # of a training step: changes of the model's settings, by dotted name
 NAMESPACE_CHARS = 32  # of the name that keeps the rows of one generation apart from all others
 # What a step that made rows hands on, when nothing trains on them
 _ROWS_OF = {Operation.MINE: (SELECTION, "picks"), Operation.GENERATE: (GENERATED, "makes")}
@@ -122,7 +123,7 @@ class CvKit:
             yield f"KHAI has no Job {operation}{f' with {component}' if component else ''} for {spec.id}"
             return
         if component == operation_component(operation, spec.id):
-            job.update(model=self.binding.model, pack=self.binding.pack, config=self.config)
+            job.update(model=self.binding.model, pack=self.binding.pack, config=self._config_of(step))
             job.update(binding=self.binding.fingerprint, task_profiles=[self.binding.profile])
         elif operation == Operation.ANALYZE:
             job.update(model=spec.id, task_profiles=[spec.task_profile])
@@ -137,9 +138,22 @@ class CvKit:
         if step.runtime and (problem := self._config_problem(step.runtime)):
             yield problem
 
+    def _config_of(self, step: DraftStep) -> dict[str, Any]:
+        """The model's settings for a step. Those that the user has approved for a training step are part of
+        them, and not of its request: there the training program takes only what a search may change, and
+        refuses any other setting, such as the batch size."""
+        approved = step.settings.get(HYPERPARAMETERS)
+        if not isinstance(approved, Mapping):  # there are none, or another step gives them
+            return self.config
+        del step.settings[HYPERPARAMETERS]
+        return merged(self.config, as_config(approved))
+
     def settings_problem(self, card: StepCard, settings: Mapping[str, Any]) -> str | None:
         """Whether the model takes the training settings of a step (``hyperparameters``)."""
-        changes = settings.get(HYPERPARAMETERS)
+        changes = settings.get(HYPERPARAMETERS) or {}
+        for name in changes:
+            if name.rsplit(".", 1)[-1] in GPU_FIELDS:
+                return f"{name}: a step runs on all the GPUs that it gets, so nobody sets this"
         return self._config_problem(changes) if changes else None
 
     def _config_problem(self, changes: Mapping[str, Any]) -> str | None:

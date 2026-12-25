@@ -266,6 +266,7 @@ def test_a_runtime_setting_has_a_value_that_the_model_takes():
             {"train.optim.lr": 0.0001},
             "train.optim: Additional properties are not allowed ('lr' was unexpected)",
         ),
+        ({"train.num_gpus": 4}, "train.num_gpus: a step runs on all the GPUs that it gets"),
     ],
 )
 def test_training_settings_are_checked_with_the_model_before_the_user_is_asked(changes, problem):

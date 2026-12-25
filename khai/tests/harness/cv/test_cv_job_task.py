@@ -124,6 +124,19 @@ class Site:
         }
         return self.call("mine", inputs, gpus=(0,), round=1, **changes)
 
+    def training(self, **changes):
+        """A try that trains on one row of the pool."""
+        pool = self.data("mining_pool", "p1")
+        rows = {"schema_version": 1, "count": 1, "sample_ids": ["p1"], "pool": pool, "provenance": {}}
+        rows["training_manifest"] = self.objects.put_json(["p1"], ArtifactSchema.TRAINING_SAMPLES)
+        inputs = {
+            "checkpoint": self.model(),
+            "validation": self.data("proxy", "q1"),
+            "pool": pool,
+            "rows": {"selection": rows, "generated": None},
+        }
+        return self.call("train", inputs, round=1, **{"gpus": (0,), **changes})
+
 
 @pytest.fixture
 def site(tmp_path):
@@ -209,15 +222,22 @@ def test_the_model_runs_on_the_gpus_of_the_step_with_its_runtime_settings(tmp_pa
     train = next(step for step in document["steps"][-1]["loop"]["steps"] if step["id"] == "train")
     train["with"] = {"runtime": {"dataset.train.num_workers": 3}}
     site = Site(tmp_path, document, gpus=2)
-    pool = site.data("mining_pool", "p1")
-    rows = {"schema_version": 1, "count": 1, "sample_ids": ["p1"], "pool": pool, "provenance": {}}
-    rows["training_manifest"] = site.objects.put_json(["p1"], ArtifactSchema.TRAINING_SAMPLES)
-    inputs = {"checkpoint": site.model(), "validation": site.data("proxy", "q1"), "pool": pool}
-    inputs["rows"] = {"selection": rows, "generated": None}
-    config = site.job(site.call("train", inputs, gpus=(4, 6), round=1))["payload"]["config"]
+    config = site.job(site.training(gpus=(4, 6)))["payload"]["config"]
     assert (config["train"]["num_gpus"], config["train"]["gpu_ids"]) == (2, [0, 1])
     assert config["evaluate"]["gpu_ids"] == [0, 1]
     assert config["dataset"]["train"]["num_workers"] == 3
+
+
+def test_a_training_setting_that_the_user_has_agreed_to_is_in_the_configuration_of_the_job(tmp_path):
+    """In its request the training program takes only what a search may change, and refuses a batch size."""
+    changes = {"train.optim.vision_lr": 0.0001, "dataset.train.batch_size": 16}
+    site = Site(tmp_path, settings={"deft-train/train": {"hyperparameters": changes}})
+    payload = site.job(site.training())["payload"]
+    assert "hyperparameters" not in payload["options"]["request"]
+    config, others = payload["config"], site.job(site.scoring())["payload"]["config"]
+    assert (config["train"]["optim"]["vision_lr"], config["dataset"]["train"]["batch_size"]) == (0.0001, 16)
+    assert config["train"]["optim"]["text_lr"] == others["train"]["optim"]["text_lr"]
+    assert others["dataset"]["train"]["batch_size"] == 64  # the other steps have the model as it is
 
 
 def test_a_job_without_a_model_says_so(site):
