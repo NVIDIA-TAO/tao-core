@@ -13,7 +13,7 @@ from typing import Any
 
 from khai.core.errors import ConflictError, NotFoundError
 from khai.core.workflow.names import PlanStatus, RunState, StepState
-from khai.harness.masking import mask_secrets
+from khai.harness.readers import read_tail
 from khai.harness.workflow.engine import round_hours
 from khai.harness.workflow.plans.domain import PlanFacts
 from khai.harness.workflow.plans.parts import PlanParts
@@ -29,7 +29,6 @@ from khai.harness.workflow.plans.records import (
 from khai.harness.workflow.store import FINAL, OPEN, RunRecord, TryRecord
 
 LOG_LINES, MAX_LOG_LINES = 60, 400  # of a step's log, from its end
-LOG_BYTES = 64 * 1024  # most bytes of a log that one call reads
 LOGS = ("job/operation.log", "log.txt")  # in a try's folder: what the Job wrote, and what its container did
 TEST_SET = "benchmark"  # the stage that is shown while the test set is scored
 
@@ -155,7 +154,7 @@ class PlanView:
         if run is None:
             return None
         status, scoring = self.engine.status(run.run_id), run.part == FINAL
-        final, round = self._final(run), status.get("round", 0)
+        final, round = self.final_steps(run), status.get("round", 0)
         steps = [
             _progress(one)
             for one in status["steps"]
@@ -216,7 +215,7 @@ class PlanView:
     def workflow(self, plan: Plan, gear: str | None = None) -> dict[str, Any]:
         """The run of a gear, or of the newest one, with all its steps."""
         run = self._run(plan, gear)
-        view, closed = self.engine.status(run.run_id), set() if plan.status.ended else self._final(run)
+        view, closed = self.engine.status(run.run_id), set() if plan.status.ended else self.final_steps(run)
         for step in view["steps"]:
             if step["step"] in closed:
                 step.pop("error", None)  # it may quote the program's output
@@ -245,15 +244,13 @@ class PlanView:
         gear: str | None = None,
         lines: int = LOG_LINES,
     ) -> dict[str, Any]:
-        """The end of a step's log, from its newest try: the Job's own log if there is one, else what the
-        container printed."""
+        """The end of a step's log (``log_of``), from its newest try."""
         run, record = self._try(plan, step, round, gear)
-        files = [record.key.folder(run.folder) / name for name in LOGS]
-        log = next((file for file in files if file.is_file()), None)
+        log = log_of(record.key.folder(run.folder))
         return {
             **_try_view(plan, run, record),
             "log": str(log) if log else None,
-            "text": _tail(log, max(1, min(lines, MAX_LOG_LINES))) if log else "",
+            "text": read_tail(log, max(1, min(lines, MAX_LOG_LINES))) if log else "",
         }
 
     def _run(self, plan: Plan, gear: str | None) -> RunRecord:
@@ -288,9 +285,14 @@ class PlanView:
             )
         return run, record
 
-    def _final(self, run: RunRecord) -> set[str]:
+    def final_steps(self, run: RunRecord) -> set[str]:
         """The steps that score the test set, as far as they have had their turn."""
         return {one.key.step for one in self.engine.store.tries(run.run_id) if one.part == FINAL}
+
+
+def log_of(folder: Path) -> Path | None:
+    """The log in a try's folder: the Job's own if there is one, else what the container printed."""
+    return next((folder / name for name in LOGS if (folder / name).is_file()), None)
 
 
 def _next(plan: Plan) -> str:
@@ -352,13 +354,4 @@ def _try_view(plan: Plan, run: RunRecord, record: TryRecord) -> dict[str, Any]:
     }
 
 
-def _tail(log: Path, lines: int) -> str:
-    """The last ``lines`` of a log, its secrets masked."""
-    with log.open("rb") as stream:
-        size = stream.seek(0, 2)
-        stream.seek(max(0, size - LOG_BYTES))
-        text = stream.read().decode("utf-8", "replace")
-    return mask_secrets("\n".join(text.splitlines()[-lines:]))
-
-
-__all__ = ["LOG_LINES", "MAX_LOG_LINES", "PlanView"]
+__all__ = ["LOG_LINES", "MAX_LOG_LINES", "PlanView", "log_of"]

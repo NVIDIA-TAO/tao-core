@@ -9,13 +9,14 @@ structured task, a ``FeedbackTask``, handed over by Intake through the ``feedbac
 user's ``question`` in Intake's words, the ``plan_id`` it is about and the ``report`` Intake got about
 the failure (the CV agent's, when it could not propose), each when there is one.
 
-It gathers the evidence with the read-only khai-cv tools of ``FEEDBACK_ROLE`` (``diagnose``: the
-conversation's refused calls, or one plan attempt's stages, steps, gear sessions and Jobs;
-``plan_history``, ``read_file``, ``search_logs``; a plan's state, the proposal, the catalog), finds the
-cause and reports it with that evidence; Intake tells the user. For a question about past plans (of
-every conversation on the gateway), it finds them with ``plan_search`` (a query over the plan index,
-``cv/loop/plan_index.py``), has each observed with ``plan_observations`` (``agents/plan_observations.py``)
-and compares them from those results. Nothing it can call changes anything.
+It gathers the evidence with tools that only read (``diagnose``: the refused calls of the conversation, or
+what failed in one plan; ``plan_history``, ``read_file``, ``search_logs``; a plan's state, the proposal, the
+catalog), finds the cause and reports it with that evidence; Intake tells the user. On a site that runs its
+plans as segments these are the khai-cv tools of ``FEEDBACK_ROLE``, and on one that runs them as workflows
+the ``FEEDBACK_TOOLS`` of ``plan_tools``. For a question about past plans (of every conversation on the
+gateway), it finds them with ``plan_search`` (a query over the plan index, ``cv/report/plan_index.py``), has
+each observed with ``plan_observations`` (``agents/plan_observations.py``) and compares them from those
+results. Nothing it can call changes anything.
 """
 
 from collections.abc import Mapping
@@ -27,8 +28,10 @@ from khai.core.contracts.llm import AgentModelConfig, Role
 from khai.core.contracts.tools import ToolDefinition
 from khai.harness import __version__
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolRef
+from khai.harness.agents.instructions import FEEDBACK, agent_instructions
 from khai.harness.agents.khai_cv_tool import FEEDBACK_ROLE, khai_cv_instructions, khai_cv_tool_refs
-from khai.harness.agents.plan_observations import PLAN_OBSERVATIONS_TOOL
+from khai.harness.agents.plan_observations import HISTORY_RULES, PLAN_OBSERVATIONS_TOOL
+from khai.harness.agents.plan_tools import FEEDBACK_TOOLS, TOOL_RULES, plan_tool_refs
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.agents.task_agent import SubAgent, SubAgentHandler
 from khai.harness.agents.tool_support import REPORTS_SCHEMA, TEXT_SCHEMA
@@ -64,8 +67,8 @@ results, of any conversation (for example "compare the mAP of the plans of the l
 "which gap analysis method gives the best results"). Put in the `question` what to compare, over
 which plans or time, and which results.
 
-The Feedback agent reads the evidence (the gateway log, the plan store, the plan index, the gear
-sessions' records, the Jobs' files) and changes nothing. It returns its `report`: for a failure,
+The Feedback agent reads the evidence (the gateway's log, the records of the plans, the files and
+logs of their steps) and changes nothing. It returns its `report`: for a failure,
 what failed and when, why and whose cause it is (the request, the site or KHAI), the evidence, and
 what the user can do; for past plans, the answer with the plans and numbers it is based on.
 """
@@ -123,19 +126,28 @@ def feedback_task(arguments: Mapping[str, Any]) -> FeedbackTask:
 
 
 def feedback_agent_definition(
-    model: AgentModelConfig, limits: ExecutionLimits, retrieval: RetrievalPolicy | None = None
+    model: AgentModelConfig,
+    limits: ExecutionLimits,
+    retrieval: RetrievalPolicy | None = None,
+    *,
+    workflows: bool = False,
 ) -> AgentDefinition:
     """The Feedback agent: its rules, then the khai.cv tool rules and its agent instructions
     (``instructions/feedback.md``); the Feedback-role khai.cv tools and ``plan_observations``, which
-    only read."""
+    only read. With ``workflows`` (the site runs its plans so), the instructions and tools for that."""
+    if workflows:
+        tools = plan_tool_refs(FEEDBACK_TOOLS)
+        about = f"{TOOL_RULES}{HISTORY_RULES}\n{agent_instructions(FEEDBACK, workflows=True)}"
+    else:
+        tools, about = khai_cv_tool_refs(FEEDBACK_ROLE), khai_cv_instructions(FEEDBACK_ROLE)
     return AgentDefinition(
         ref=FEEDBACK_AGENT,
         task_name=FEEDBACK_TASK_NAME,
-        instructions=f"{FEEDBACK_AGENT_RULES}\n{khai_cv_instructions(FEEDBACK_ROLE)}",
+        instructions=f"{FEEDBACK_AGENT_RULES}\n{about}",
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,
-        allowed_tools=(*khai_cv_tool_refs(FEEDBACK_ROLE), PLAN_OBSERVATIONS_TOOL),
+        allowed_tools=(*tools, PLAN_OBSERVATIONS_TOOL),
         input_schema=TASK_SCHEMA,
         retrieval=retrieval,
     )
@@ -150,9 +162,9 @@ def feedback_agent_binding(agent: SubAgent) -> BoundTool:
         version=FEEDBACK_TOOL.version,
         description=(
             "Ask the KHAI Feedback agent why something failed, what happened to a plan, or to find "
-            "and compare past plans and their results. It reads the evidence (the gateway log, the "
-            "plan store and index, gear sessions, Jobs) and reports the cause, or the comparison, "
-            "with that evidence."
+            "and compare past plans and their results. It reads the evidence (the gateway's log, the "
+            "records of the plans, the files and logs of their steps) and reports the cause, or the "
+            "comparison, with that evidence."
         ),
         input_schema=DELEGATE_SCHEMA,
     )

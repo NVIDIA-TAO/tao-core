@@ -80,8 +80,8 @@ their instructions are in `agents/instructions/`. An agent with skills has its
 instructions end with the index of its own skills, and the `skill_load` tool ([skills](skills.md)). The application registers them
 in one `AgentCatalog` and resolves each by its exact reference.
 
-A site runs its plans as segments (the CV service) or as [workflows](workflow-plans.md). The three definitions take
-`workflows=True` for the second way: the agent then has the instructions and the tools for it (`agents/plan_tools.py`). An
+A site runs its plans as segments (the CV service) or as [workflows](workflow-plans.md). The definitions of Intake, the
+CV agent, the plan supervisor and the Feedback agent take `workflows=True` for the second way: the agent then has the instructions and the tools for it (`agents/plan_tools.py`). An
 agent never has the tools of both ways.
 
 Intake remains the configured public gateway. Internal agents receive structured

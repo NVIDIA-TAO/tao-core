@@ -29,6 +29,7 @@ from khai.harness.cv.loop.records import (
     StepRecord,
     StepStatus,
 )
+from khai.harness.cv.report.plan_index import PastPlan
 from khai.harness.cv.targets import Gear
 
 SCHEMA_VERSION = 14
@@ -389,6 +390,22 @@ class LoopStore:
             " FROM plans ORDER BY created_at, plan_id"
         )
         return [tuple(row) for row in rows]
+
+    def past_plan(self, plan_id: str) -> PastPlan:
+        """The plan as the plan index reads it; it ended when its last stage did."""
+        plan = self.plan(plan_id)
+        ends = [stage.ended_at for stage in self.stages(plan_id) if stage.ended_at is not None]
+        return PastPlan(
+            plan_id=plan.plan_id,
+            owner=plan.owner,
+            status=plan.status.value,
+            reason=plan.reason,
+            spec=plan.spec,
+            parent_plan_id=plan.parent_plan_id,
+            created_at=plan.created_at,
+            started_at=plan.started_at,
+            ended_at=max(ends) if plan.status.terminal and ends else None,
+        )
 
     def active_plans(self) -> list[Plan]:
         """Plans whose loop has not ended, of every owner, oldest first."""

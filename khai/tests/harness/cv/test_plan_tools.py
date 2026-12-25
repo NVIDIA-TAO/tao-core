@@ -13,19 +13,23 @@ from plan_support import ANNA, BEN, PlanBench, score
 from workflow_support import fails
 
 from khai.core.contracts.tools import ToolCall, ToolFailureKind
+from khai.core.workflow.names import StepState
 from khai.harness.agents.cv_agent import CV_AGENT
 from khai.harness.agents.plan_tools import (
     CV_AGENT_TOOLS,
     FEEDBACK_TOOLS,
     INTAKE_TOOLS,
     SUPERVISOR_TOOLS,
+    past_plan_facts,
     plan_tool_bindings,
     plan_tool_refs,
     plan_tools,
 )
 from khai.harness.planning.manager import automatic_message
+from khai.harness.readers import MAX_LOG_LINES, LogReader
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
 from khai.harness.tools.registry import ToolContext, ToolRegistry
+from khai.harness.workflow.plans.evidence import PlanEvidence
 
 QUICK = {"workflow": {"intent": {"evaluate": True}}}  # it only scores the start model
 EVENT = {"text": "Plan plan-1 has news."}
@@ -100,8 +104,20 @@ def bench(tmp_path):
 
 
 @pytest.fixture
-def talk(bench):
-    return Talk(SimpleNamespace(service=bench.service, backend=bench.backend, domain=lambda _: bench.domain))
+def plans(bench, tmp_path):
+    """The plans, as the tools see them."""
+    return SimpleNamespace(
+        service=bench.service,
+        backend=bench.backend,
+        domain=lambda _: bench.domain,
+        evidence=PlanEvidence(bench.parts, LogReader(tmp_path / "logs")),
+        past_plans=None,  # those of a made-up field of work cannot be searched
+    )
+
+
+@pytest.fixture
+def talk(plans):
+    return Talk(plans)
 
 
 # ---- which agent has which tools ---------------------------------------------------------------------------
@@ -112,6 +128,10 @@ def test_each_agent_has_the_tools_of_its_role(talk):
     assert writes & set(CV_AGENT_TOOLS) == {"plan_propose"}
     assert writes & set(FEEDBACK_TOOLS) == set()
     assert writes & set(INTAKE_TOOLS) == {"plan_approve", "plan_command", "plan_answer", "plan_resume"}
+    # the evidence is for the agent that explains, and nobody else needs it
+    evidence = {"diagnose", "plan_history", "read_file", "search_logs", "plan_search"}
+    assert evidence <= set(FEEDBACK_TOOLS)
+    assert not evidence & {*INTAKE_TOOLS, *CV_AGENT_TOOLS, *SUPERVISOR_TOOLS}
     # nobody but the user, through Intake, approves a plan or answers the supervisor
     assert not {"plan_approve", "plan_answer", "plan_command", "plan_propose"} & set(SUPERVISOR_TOOLS)
     for name, tool in tools.items():
@@ -161,6 +181,47 @@ def test_the_tools_are_enough_for_a_plan_from_the_request_to_the_result(cv_gatew
     made = talk.feedback("step_result", plan_id=plan_id, step="baseline")
     assert made["outputs"]["evaluation"]["metrics"]["retrieval_map"] == 0.5
     assert talk.feedback("workflow_file", plan_id=plan_id)["workflow"] == file
+
+    talk = Talk(gateway.plans, BEN)  # another conversation compares the plans of this gateway
+    [row] = talk.feedback("plan_search", sql="SELECT plan_id, status, this_conversation FROM plans")["rows"]
+    assert row == {"plan_id": plan_id, "status": "completed", "this_conversation": 0}
+    assert talk.feedback("plan_search", sql="DELETE FROM plans") == "invalid_query"
+    [read] = asyncio.run(past_plan_facts(gateway.plans)(BEN, [plan_id]))["plans"]
+    assert (read["found"], read["facts"]["teacher"]) == (True, "siglip2-pas")
+    assert talk.feedback("diagnose", plan_id=plan_id) == "unknown_plan"  # its evidence is not theirs
+
+
+def test_the_evidence_leads_to_the_step_that_failed(bench, talk, tmp_path):
+    (tmp_path / "logs").mkdir()
+    plan_id = bench.start()
+    bench.run(plan_id)
+    bench.carry_on(plan_id)
+    lines = [
+        f"2026-12-25 10:00:0{number} WARNING khai {what} plan_id={plan_id}"
+        for number, what in enumerate(("one", "two"))
+    ]
+    (tmp_path / "logs" / "gateway-1.log").write_text("\n".join(lines) + "\n")
+
+    assert talk.feedback("diagnose")["plans"][0]["plan_id"] == plan_id
+    [failure] = talk.feedback("diagnose", plan_id=plan_id)["failures"]
+    assert (failure["step"], failure["cause"], failure["now"]) == ("baseline", "program_error", "failed")
+    page = talk.feedback("read_file", path=f"{failure['folder']}/request.json", start=2)
+    assert (page["start"], page["next_start"]) == (2, None)
+    whole = talk.feedback("read_file", path=f"{failure['folder']}/request.json")
+    assert whole["lines"][1:] == page["lines"]
+    happened = talk.feedback("plan_history", plan_id=plan_id)["events"]
+    assert happened[0]["what"] == "created" and happened[-1]["what"] == "attention"
+    assert talk.feedback("search_logs", plan_id=plan_id)["lines"] == lines
+    assert talk.feedback("search_logs", text="TWO", last=5)["lines"] == lines[1:]
+    assert talk.feedback("search_logs", until="2026-12-25 10:00:00")["lines"] == lines[:1]
+
+    assert talk.feedback("read_file", path="/etc/hostname") == "unknown_file"
+    assert talk.feedback("search_logs", since="yesterday") == "invalid_arguments"
+    assert talk.feedback("search_logs", last=MAX_LOG_LINES + 1) is ToolFailureKind.INVALID_ARGUMENTS
+    bench.service.run(ANNA, bench.key(), plan_id)
+    bench.carry_on(plan_id)
+    [failure] = talk.feedback("diagnose", plan_id=plan_id)["failures"]
+    assert failure["now"] == StepState.SUCCEEDED.value
 
 
 def test_a_model_of_the_catalog_shows_its_settings(cv_gateway):

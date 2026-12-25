@@ -400,16 +400,23 @@ def test_the_report_of_a_running_plan_shows_the_rounds_that_are_over(cv_gateway)
     gateway.run(plan_id)
     [run] = gateway.engine_store.runs(plan_id)
     folder = Folder(gateway, plan_id)
+    numbers = "SELECT record_state, stop_case, rounds, kpi_baseline, kpi_value, images_added FROM plans"
     with gateway.background(plan_id):
         over = lambda: any(one.state != OPEN for one in gateway.engine_store.rounds(run.run_id))  # noqa: E731
         until(over, "the first round is over")
         gateway.work.refresh_reports()
         report, files = folder.report, folder.files
+        [so_far] = gateway.plans.past_plans.search(ANNA, numbers)["rows"]
     assert files == ALWAYS - {"model_card.json"}
     assert report[2].startswith("_Record running, ")
     assert "- **Model to use:** not chosen yet: the plan is running" in report
     assert any(line.startswith("| r1 |") for line in report)
     assert folder.report[2].startswith("_Record final, ")
+
+    # the search over past plans reads the same report
+    [in_the_end] = gateway.plans.past_plans.search(ANNA, numbers)["rows"]
+    assert list(so_far.values()) == ["running", "running", 1, 0.5, 0.5003, 3]
+    assert list(in_the_end.values()) == ["final", "max_rounds", 2, 0.5, 0.5106, 106]
 
 
 def test_a_file_that_is_not_copied_well_is_no_part_of_the_delivery(cv_gateway, monkeypatch):

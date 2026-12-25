@@ -4,7 +4,7 @@
 from the plan's facts, which the Feedback agent answers a question about past plans with.
 
 The Feedback agent finds the plans with ``plan_search`` and hands their ids to this tool. For each plan the
-tool reads its facts (the ``plan-facts`` khai-cv action: what it ran with and what came of it, from its
+tool reads its facts (``PastPlans.facts``: what it ran with and what came of it, from its
 ``plan.json``, ``report.json`` and model card) and asks the model, with the plan observer's instructions
 (``instructions/plan-observer.md``) as its system prompt, for one observation: how the plan ran, what came
 of it, and what the user's request asks of it. The request is the user's own words in this turn
@@ -21,7 +21,7 @@ the facts alone (``fallback_observation``); ``missing`` when the plan's artifact
 
 import asyncio
 import math
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -34,13 +34,14 @@ from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.agent_tasks import AgentTask, AnsweredBy, LlmAgentTasks
 from khai.harness.agents.definitions import ToolRef
 from khai.harness.agents.instructions import PLAN_OBSERVER, agent_instructions
-from khai.harness.agents.khai_cv_tool import run_action_async
-from khai.harness.agents.tool_support import MAX_OUTPUT_BYTES, TEXT_SCHEMA, KhaiCvToolSettings
-from khai.harness.cv.loop.service import MAX_FACTS_PLANS
+from khai.harness.agents.tool_support import MAX_OUTPUT_BYTES, TEXT_SCHEMA
+from khai.harness.cv.report.plan_index import MAX_FACTS_PLANS, MAX_ROWS, columns_help
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
 
+# Reads the facts of some plans for a conversation, as ``PastPlans.facts`` gives them.
+PlanFacts = Callable[[str, Sequence[str]], Awaitable[Mapping[str, Any]]]
+
 PLAN_OBSERVATIONS_TOOL = ToolRef(name="plan_observations", version="1")
-FACTS_ACTION = "plan-facts"
 TASK_NAME = "observe.plan"
 MAX_PLANS = MAX_FACTS_PLANS
 MAX_CONCURRENT = 4
@@ -76,15 +77,36 @@ INPUT_SCHEMA = {
 }
 
 
+# What an agent has to know of the two tools for past plans.
+HISTORY_RULES = (
+    "- Past plans: `plan_search` and `plan_observations` see every plan this gateway ran, in every"
+    " conversation (the other tools see only this conversation's plans). `plan_search` runs one"
+    " SQLite `SELECT` (or `WITH` ... `SELECT`) over the table `plans`, one row per plan, and returns"
+    f" at most {MAX_ROWS} rows: select the columns you compare, filter with `WHERE`, order with"
+    " `ORDER BY`. Times are UTC text in SQLite's form (`created_at >= datetime('now', '-2 days')`);"
+    " JSON columns are read with `json_extract` (`json_extract(mining, '$.params.top_k')`), their"
+    " elements with `json_each` and their paths with `json_tree`; a configuration without a column is"
+    " in `plan_config`. `workflow_kind` tells a full DEFT loop from a single workflow. A refused"
+    " query (`invalid_query`) says why and lists the columns: fix it and run it again. Its columns:\n"
+    + columns_help()
+    + "\n"
+)
+
+
 class PlanObservationsHandler:
-    """Run ``plan_observations``: each plan's facts (``plan-facts``, with ``settings``), then one
-    observation each from ``tasks`` (the plan observer), at most ``max_concurrent`` at a time."""
+    """Run ``plan_observations``: each plan's ``facts``, then one observation each from ``tasks`` (the plan
+    observer), at most ``max_concurrent`` at a time, all within ``tool_timeout_seconds``."""
 
     def __init__(
-        self, settings: KhaiCvToolSettings, tasks: LlmAgentTasks, max_concurrent: int = MAX_CONCURRENT
+        self,
+        facts: PlanFacts,
+        tasks: LlmAgentTasks,
+        tool_timeout_seconds: float,
+        max_concurrent: int = MAX_CONCURRENT,
     ) -> None:
-        self._settings = settings
+        self._facts = facts
         self._tasks = tasks
+        self._tool_timeout_seconds = tool_timeout_seconds
         self._max_concurrent = max_concurrent
 
     async def __call__(
@@ -92,7 +114,7 @@ class PlanObservationsHandler:
     ) -> Mapping[str, Any] | ToolFailure:
         plan_ids = list(arguments["plan_ids"])
         try:
-            read = await run_action_async(self._settings, context.owner, FACTS_ACTION, {"plan_ids": plan_ids})
+            read = await self._facts(context.owner, plan_ids)
         except KhaiError as error:
             info = error.info
             return ToolFailure(
@@ -100,7 +122,7 @@ class PlanObservationsHandler:
             )
         request = _request(context, arguments.get("focus"))
         waves = math.ceil(len(plan_ids) / self._max_concurrent)
-        share = DEADLINE_SHARE * self._settings.tool_timeout_seconds / waves
+        share = DEADLINE_SHARE * self._tool_timeout_seconds / waves
         tasks = replace(self._tasks, timeout_seconds=min(self._tasks.timeout_seconds, share))
         limit = asyncio.Semaphore(self._max_concurrent)
 
@@ -132,16 +154,17 @@ class PlanObservationsHandler:
 
 
 def plan_observations_binding(
-    settings: KhaiCvToolSettings,
+    facts: PlanFacts,
+    tool_timeout_seconds: float,
     llm: LLMPort,
     model: AgentModelConfig,
     timeout_seconds: float,
     telemetry: TelemetryRecorder | None = None,
     retries: RetryPolicy | None = None,
 ) -> BoundTool:
-    """The ``plan_observations`` tool as a registry binding: the khai-cv ``settings`` it reads the plans'
-    facts with, and the model (``llm``, ``model``) that writes each observation within ``timeout_seconds``
-    (bounded by the tool's deadline), its rate-limited calls retried as ``retries`` says. It only reads."""
+    """The ``plan_observations`` tool as a registry binding: how it reads the plans' ``facts``, and the model
+    (``llm``, ``model``) that writes each observation within ``timeout_seconds`` (bounded by the tool's
+    deadline, ``tool_timeout_seconds``), its rate-limited calls retried as ``retries`` says. It only reads."""
     tasks = LlmAgentTasks(
         llm,
         model,
@@ -164,7 +187,7 @@ def plan_observations_binding(
     )
     return BoundTool(
         definition=definition,
-        handler=PlanObservationsHandler(settings, tasks),
+        handler=PlanObservationsHandler(facts, tasks, tool_timeout_seconds),
         effect=ToolEffect.READ_ONLY,
         max_output_bytes=MAX_OUTPUT_BYTES,
     )
@@ -266,9 +289,11 @@ def _request(context: ToolContext, focus: str | None) -> dict[str, str]:
 
 
 __all__ = [
+    "HISTORY_RULES",
     "MAX_PLANS",
     "MISSING",
     "PLAN_OBSERVATIONS_TOOL",
+    "PlanFacts",
     "PlanObservationsHandler",
     "fallback_observation",
     "plan_observations_binding",

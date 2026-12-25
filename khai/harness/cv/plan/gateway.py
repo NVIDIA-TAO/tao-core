@@ -7,6 +7,8 @@ the plans on top of them. What the site is like is in its configuration (``khai.
 only the gateway knows, so it hands that in: its workers, its settings, and where model files come from.
 
     <folder of db>/plans.sqlite       the plans, their runs and every step
+    <folder of db>/plans.plan-index.sqlite
+                                      one row per plan, for the search over past plans
     <workspace>/<plan>/               a plan's own folder: its record, its workflow files, its steps, and what
                                       the user gets
     <data_gear root>/objects/         what the steps have made, by checksum
@@ -38,11 +40,14 @@ from khai.harness.cv.jobs import JobTask
 from khai.harness.cv.methods import site_servers
 from khai.harness.cv.objects import ObjectStore
 from khai.harness.cv.plan.domain import CvDomain, CvSite
+from khai.harness.cv.plan.past_plans import WorkflowPlans
 from khai.harness.cv.plan.prepare import ModelFiles
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.report.delivery import PlanReports, Usage
+from khai.harness.cv.report.plan_index import PastPlans, index_path
 from khai.harness.cv.site import CvConfig, site_context, site_stores
 from khai.harness.cv.stores import Stores
+from khai.harness.readers import LogReader
 from khai.harness.skills import SKILLS_ROOT
 from khai.harness.workflow.compile import Offer
 from khai.harness.workflow.containers import Computes
@@ -51,6 +56,7 @@ from khai.harness.workflow.engine import WorkflowEngine
 from khai.harness.workflow.files import SiteFolder
 from khai.harness.workflow.plans.backend import WorkflowPlanBackend
 from khai.harness.workflow.plans.driver import PlanDriver
+from khai.harness.workflow.plans.evidence import PlanEvidence
 from khai.harness.workflow.plans.parts import PlanOptions, PlanParts
 from khai.harness.workflow.plans.service import PlanService
 from khai.harness.workflow.plans.store import PlanStore
@@ -85,7 +91,11 @@ class CvPlans:
     ``computes``: the gateway's workers. ``settings``: its servers now. ``keys``: the environment variables
     whose values it gives to workers; a server whose key is not among them is called without one.
     ``model_store``: makes the folder of model files, with the places where they come from. ``usage``: what a
-    plan has used of the planning model. ``driver``: how often the engine looks at what runs."""
+    plan has used of the planning model. ``log_dir``: the gateway's log files; None: it keeps none.
+    ``driver``: how often the engine looks at what runs.
+
+    ``service`` is what one can do with the plans, and ``backend`` what the plan threads see of them.
+    ``evidence`` explains what went wrong with one, and ``past_plans`` searches and compares all."""
 
     def __init__(
         self,
@@ -96,6 +106,7 @@ class CvPlans:
         *,
         model_store: ModelStore | None = None,
         usage: Usage | None = None,
+        log_dir: Path | None = None,
         clock: Callable[[], float] = time.time,
         options: PlanOptions | None = None,
         driver: DriverOptions = DriverOptions(),
@@ -108,8 +119,9 @@ class CvPlans:
         self._skills = SkillFolders(SKILLS_ROOT)
         self._cards = self._skills.cards()
 
+        database = config.db.with_name(DATABASE)
         self.objects = ObjectStore(config.data_gear_root / OBJECTS_FOLDER)
-        self.engine_store = WorkflowStore(config.db.with_name(DATABASE), clock=clock)
+        self.engine_store = WorkflowStore(database, clock=clock)
         self.store = PlanStore(self.engine_store)
         self._rules = deft_rules(self.objects)
         self.steps = DockerSteps(computes, _container_site(config, self.stores), self._tasks())
@@ -142,6 +154,8 @@ class CvPlans:
         self.driver = PlanDriver(self.work)
         self.service = PlanService(self.parts, changed=self.driver.wake)
         self.backend = WorkflowPlanBackend(self.service)
+        self.evidence = PlanEvidence(self.parts, LogReader(log_dir), (self.stores.models,))
+        self.past_plans = PastPlans(WorkflowPlans(self.store), config.workspace, index_path(database), clock)
 
     def close(self) -> None:
         """Close the database. Nothing may use the plans any more."""

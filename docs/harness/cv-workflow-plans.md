@@ -24,6 +24,7 @@ plans still run through the CV service (`harness/cv/loop/`).
 | `report/delivery.py` (`PlanReports`) | The report while the plan runs, and the folder that the user gets |
 | `report/rounds.py`, `report/steps.py` | What each round did, read from what the engine has saved |
 | `report/record.py`, `report/root_causes.py` | `report.json` and `report.md`; the report on the root causes |
+| `report/plan_index.py` (`PastPlans`), `plan/past_plans.py` | The search over the plans that this gateway ran |
 
 ## The plans of a gateway (`plan/gateway.py`)
 
@@ -35,6 +36,7 @@ and then `close()`.
 | Where | What |
 | --- | --- |
 | `plans.sqlite`, beside the config's `db` | The plans, their runs and every step |
+| `plans.plan-index.sqlite`, at the same place | One row per plan, for the search over past plans. It is made from the plans, so it can be deleted |
 | `<workspace>/<plan>/` | A plan's own folder: its record, its workflow files, its steps and what the user gets |
 | `<data_gear.root>/objects/` | What the steps have made, by checksum |
 | `<data_gear.root>/steps/` | The folders of the steps that run now, as their containers see them |
@@ -150,11 +152,21 @@ Each file is written beside its place and then moved, and a copy is compared wit
 or not at all. A plan that has failed and goes on gets a new delivery at its end; files that no longer belong to it are
 taken away.
 
+## Past plans
+
+The Feedback agent answers questions such as "which gap analysis method gives the best results?". It finds the plans with one
+SQL query (`plan_search`) and has a model describe each one (`plan_observations`). Both see the plans of every
+conversation, also those that still run: their numbers are those of the last report, which is new after each round.
+
+The index has the same columns for both ways to run plans, but each way has its own plans. So a gateway that runs workflows
+does not find the plans that ran as segments before.
+
 ## How it is tested
 
 - `tests/harness/cv/test_cv_plans.py`: whole plans, each way to end, a second model, a restart, a plan that takes over.
   They run on `CvPlans` with KHAI's own config file and a site file (`tests/harness/cv_gateway_support.py`).
 - `test_cv_plan_gateway.py`: the servers of a plan, the site's settings, and what is refused at the start.
+- `test_cv_past_plans.py`: the search over past plans, with the plans of two conversations.
 - `test_cv_plan_request.py`, `test_cv_plan_changes.py`, `test_cv_plan_choices.py`, `test_cv_plan_models.py`,
   `test_cv_plan_prepare.py`, `test_cv_plan_results.py`, `test_cv_plan_texts.py`, `test_cv_report_rounds.py`: every rule
   on this page.

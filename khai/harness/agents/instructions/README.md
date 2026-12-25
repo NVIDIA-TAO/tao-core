@@ -15,8 +15,8 @@ directory has to be configured.
 
 ## Parts for one kind of site
 
-A site runs its plans as segments or as workflows. Most of what Intake and the CV agent do is the same
-either way, so they have one file with parts for each. A mark on a line of its own starts a part:
+A site runs its plans as segments or as workflows. Most of what Intake, the CV agent and the Feedback
+agent do is the same either way, so they have one file with parts for each. A mark on a line of its own starts a part:
 
 ```markdown
 This is for every site.
@@ -39,5 +39,5 @@ not named `SKILL.md`, so coding assistants do not load them. Each file follows o
 `# Agent:` title and the role, then `## Inputs`, `## Tools`, `## Execution Contract` (numbered
 steps tagged `[TOOL — <tools>]` or `[INLINE]`), `## Output`, `## Errors` and `## Rules`.
 
-Guarantees are enforced by the khai-cv actions, never by these files: they only describe good
-moves.
+Guarantees are enforced by the plans (the khai-cv actions, or `harness/workflow/plans/`), never by
+these files: they only describe good moves.

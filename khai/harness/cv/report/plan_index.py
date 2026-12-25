@@ -3,13 +3,16 @@
 """The plan index: one row per plan the gateway ran, kept in its own SQLite file to search past plans,
 and each plan's facts, which its row and an observation of the plan are written from.
 
-``plan_facts`` reads a plan from the loop store and from its folder (``layout``): its record
+``PastPlans`` is what the agents use: ``search`` runs one query over the rows, ``facts`` returns the facts of
+some plans. It reads the plans from a ``PlanSource``: the store that the gateway runs its plans with.
+
+``plan_facts`` reads a plan from that store and from its folder (``layout``): its record
 (``plan.json``: the approved proposal's summary, the methods resolved when it was created, the
 PlanSpec), its run record (``report.json``: the KPI, the rounds, the root causes, the outcome of a
 plan that runs one workflow) and its model card. ``index_row`` projects the facts onto ``COLUMNS``.
 
-``PlanIndex`` keeps the rows in ``<loop store>.plan-index.sqlite`` (``index_path``). They are derived
-data: ``sync`` copies the loop store and the plans' folders into the index, re-reading a plan only when
+``PlanIndex`` keeps the rows in ``<plan store>.plan-index.sqlite`` (``index_path``). They are derived
+data: ``sync`` copies the plan store and the plans' folders into the index, re-reading a plan only when
 its state or one of its files changed (``fingerprint``), so the index holds every plan, those older
 than the index too, each time it is read. Each row also keeps the plan's configuration as one JSON
 document, ``plan_config`` (``plan_config``: the approved summary, the resolved methods and training
@@ -19,7 +22,7 @@ A plan configuration becomes a column of its own in one of two ways:
 
 - ``COLUMNS``, computed in Python when a plan is indexed. Changing them raises ``SCHEMA_VERSION``
   (``PRAGMA user_version``): an index of another version (or another ``CONFIG_ENCODING``) is rebuilt
-  from the loop store and the plans' folders, never migrated.
+  from the plan store and the plans' folders, never migrated.
 - ``CONFIG_COLUMNS``, SQLite generated (``VIRTUAL``) columns: a formula over ``plan_config`` that SQLite
   works out when the row is read. Adding one needs no version: opening the index adds it with
   ``ALTER TABLE ... ADD COLUMN``, which rewrites no row and fills every plan indexed before, at once.
@@ -29,12 +32,12 @@ Each ``CONFIG_COLUMNS`` entry lists the paths of its value in ``plan_config``, n
 when a plan configuration moves, add its new path in front and keep the old one, so plans of either
 layout fill the column (``coalesce``). The tests index a plan of each layout. Configurations without a
 column are still searchable: ``json_extract(plan_config, '$.config.train.optim.weight_decay')``. The
-loop store stays the only source of truth.
+plan store stays the only source of truth.
 
 ``run_query`` runs one SQLite query a model wrote over a copy of the rows in an in-memory database:
 the query may only read the ``plans`` table (and the ``json_each`` and ``json_tree`` of its JSON),
 stops past ``QUERY_SECONDS`` and returns at most ``MAX_ROWS`` rows and about ``MAX_RESULT_CHARS``
-characters. It never reaches the index file or the loop store. ``plan_config`` is copied in only for
+characters. It never reaches the index file or the plan store. ``plan_config`` is copied in only for
 a query that names it (``names_config``).
 """
 
@@ -42,19 +45,20 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from khai.core.cv.schema import workflow_id
-from khai.core.errors import KhaiError, ValidationError
-from khai.harness.cv.loop.records import Plan, Stage
+from khai.core.errors import KhaiError, NotFoundError, ValidationError
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.report import record as run_record
 from khai.harness.cv.report.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
+from khai.harness.cv.schema import require_schema
 from khai.harness.cv.targets import ACCURACY, targets
 from khai.harness.masking import masked_json
 from khai.harness.workflow.plans import trace as request_trace
@@ -75,6 +79,14 @@ QUERY_SECONDS = 2.0
 MAX_SQL_CHARS = 10_000
 MAX_VALUE_CHARS = 1_000_000  # the longest string or blob a query may make (SQLite's length limit)
 MAX_RESULT_CHARS = 120_000
+MAX_FACTS_PLANS = 20  # plans whose facts one call reads
+PLAN_IDS_SCHEMA = {
+    "type": "array",
+    "minItems": 1,
+    "maxItems": MAX_FACTS_PLANS,
+    "uniqueItems": True,
+    "items": {"type": "string", "minLength": 1},
+}
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # SQLite's own: datetime('now', '-2 days') compares with it
 DEFT_LOOP = "deft_loop"  # a plan's workflow kind: rounds the plan supervisor proposes
 SINGLE_WORKFLOW = "single_workflow"  # its steps once: mining, an evaluation, a gap analysis, ...
@@ -131,11 +143,17 @@ COLUMNS = (
     Column(
         "status",
         "TEXT",
-        "queued, running, awaiting_decision, scoring (its benchmark scores its final checkpoint), stopping,"
-        " candidate_found, exhausted, completed, stopped or failed",
+        "queued, running, awaiting_decision, awaiting_answer (it asked the user something), scoring (its"
+        " benchmark scores its final checkpoint), stopping, candidate_found, exhausted, completed, stopped or"
+        " failed",
     ),
     Column("reason", "TEXT", "why it has its status, in the plan supervisor's or the loop's words"),
-    Column("revision", "INTEGER", "its current revision: 1, and one more per plan supervisor decision"),
+    Column(
+        "revision",
+        "INTEGER",
+        "its current revision: 1, and one more per plan supervisor decision (always 1 when the plan runs"
+        " workflow files)",
+    ),
     Column("created_at", "TEXT", f"when it was created: {TIME_HELP}"),
     Column("started_at", "TEXT", "when it started running, the same way; null if it never started"),
     Column("ended_at", "TEXT", "when it ended, the same way; null while it runs"),
@@ -289,8 +307,84 @@ THIS_CONVERSATION = Column("this_conversation", "INTEGER", "1 when this conversa
 QUERY_COLUMNS = (*COLUMNS, *CONFIG_COLUMNS, CONFIG, THIS_CONVERSATION)
 
 
+@dataclass(frozen=True)
+class PastPlan:
+    """What a plan store says of a plan; everything else comes from the plan's folder. ``started_at`` and
+    ``ended_at`` are None while the plan has not started, or not ended."""
+
+    plan_id: str
+    owner: str
+    status: str
+    reason: str
+    spec: Mapping[str, Any]
+    parent_plan_id: str | None
+    created_at: float
+    started_at: float | None
+    ended_at: float | None
+
+
+class PlanSource(Protocol):
+    """A store of plans, as the index reads it."""
+
+    def plan_heads(self) -> Sequence[Sequence[Any]]:
+        """Every plan, of every conversation, oldest first: its id, then what changes whenever the plan
+        does. Cheap, because each search asks for it."""
+
+    def past_plan(self, plan_id: str) -> PastPlan:
+        """One plan; ``NotFoundError`` for an unknown one."""
+
+
+class PastPlans:
+    """The plans of a gateway, of every conversation, to search and to compare. ``source``: its plan store.
+    ``workspace``: the folder with a folder for each plan. ``path``: the index file (``index_path``); None:
+    this gateway cannot search."""
+
+    def __init__(
+        self,
+        source: PlanSource,
+        workspace: Path,
+        path: Path | None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._source, self._workspace, self._path, self._clock = source, workspace, path, clock
+        self._lock = threading.Lock()  # one writer of the index file at a time
+
+    def search(self, owner: str, sql: str) -> dict[str, Any]:
+        """Run ``sql``, one SQLite query that a model wrote, over the table ``plans`` (``QUERY_COLUMNS``): one
+        row per plan, with ``this_conversation`` 1 for those of ``owner``. The index is brought up to date
+        first. Returns the result of ``run_query``; ``invalid_query`` for a query that it refuses."""
+        if self._path is None:
+            raise ValidationError("plan_search_unavailable", "This gateway keeps no plan index")
+        with self._lock, PlanIndex(self._path) as index:
+            index.sync(self._source, self._workspace, self._clock())
+            rows = index.rows(config=names_config(sql))
+        visible = [{**row, THIS_CONVERSATION.name: int(row["session_id"] == owner)} for row in rows]
+        return run_query(visible, sql)
+
+    def facts(self, plan_ids: Any) -> dict[str, Any]:
+        """The facts of each plan of ``plan_ids`` (``plan_facts``), of any conversation, for an observation of
+        it: ``{"plans": [{plan_id, found, facts}]}`` in the order given. ``found`` is false, with no facts,
+        for a plan that this gateway does not have, or whose record (``plan.json``) or run record
+        (``report.json``) cannot be read. A plan that has not ended need not have a run record yet."""
+        require_schema(
+            PLAN_IDS_SCHEMA, plan_ids, "invalid_arguments", "The arguments do not match the tool schema"
+        )
+        return {"plans": [self._facts(plan_id) for plan_id in plan_ids]}
+
+    def _facts(self, plan_id: str) -> dict[str, Any]:
+        try:
+            plan = self._source.past_plan(plan_id)
+        except NotFoundError:
+            return {"plan_id": plan_id, "found": False, "facts": None}
+        documents = read_documents(self._workspace / plan_id)
+        reported = documents.report or plan.ended_at is None
+        if not (documents.record and reported):
+            return {"plan_id": plan_id, "found": False, "facts": None}
+        return {"plan_id": plan_id, "found": True, "facts": plan_facts(plan, documents)}
+
+
 def index_path(store: Path) -> Path:
-    """Where the plan index of the loop store file ``store`` is: beside it."""
+    """Where the plan index of the plan store file ``store`` is: beside it."""
     return store.with_name(f"{store.stem}{INDEX_SUFFIX}")
 
 
@@ -325,7 +419,7 @@ def plan_files(folder: Path) -> dict[str, str]:
 
 
 def fingerprint(head: Sequence[Any], folder: Path) -> str:
-    """What changes when the plan's row must: its state in the loop store (``LoopStore.plan_heads``)
+    """What changes when the plan's row must: its state in the plan store (``PlanSource.plan_heads``)
     and the size and time of each of its files."""
     files = []
     for name, parts in FILES.items():
@@ -356,10 +450,11 @@ def read_documents(folder: Path) -> PlanDocuments:
     return PlanDocuments(files, record, report, card)
 
 
-def plan_facts(plan: Plan, stages: Sequence[Stage], documents: PlanDocuments) -> dict[str, Any]:
-    """The facts of ``plan`` (its ``stages``, its folder's ``documents``): what it ran with and what came
-    of it, from the loop store and the documents (any of which may be missing; ``files`` lists the paths
-    that exist). Secrets in its configuration are masked."""
+def plan_facts(plan: PastPlan, documents: PlanDocuments) -> dict[str, Any]:
+    """The facts of ``plan`` (its folder's ``documents``): what it ran with and what came of it, from the
+    plan store and the documents (any of which may be missing; ``files`` lists the paths that exist).
+    A plan that has not ended and has no run record yet has the record state ``running`` and no results.
+    Secrets in its configuration are masked."""
     files, record, report, card = documents.files, documents.record, documents.report, documents.card
     spec = _mapping(plan.spec)
     task, gears = _mapping(spec.get("source_task")), _mapping(spec.get("gears"))
@@ -367,15 +462,18 @@ def plan_facts(plan: Plan, stages: Sequence[Stage], documents: PlanDocuments) ->
     resolved = _mapping(record.get("resolved"))
     header = _mapping(report.get("header"))
     budget = _mapping(spec.get("budget"))
+    results = _results(report, card)
+    if not report and plan.ended_at is None:
+        results["record_state"] = run_record.RUNNING
     return {
         "plan_id": plan.plan_id,
-        "status": plan.status.value,
+        "status": plan.status,
         "reason": (plan.reason or "")[:REASON_CHARS],
         "revision": spec.get("revision"),
         "parent_plan_id": plan.parent_plan_id,
         "created_at": sql_time(plan.created_at),
         "started_at": sql_time(plan.started_at),
-        "ended_at": _ended_at(plan, stages, header),
+        "ended_at": _ended_at(plan, header),
         "task": _profiles(task.get("task")),
         "workflow": _workflow(task),
         "teacher": summary.get("teacher") or _mapping(gears.get("model")).get("model_id"),
@@ -389,13 +487,13 @@ def plan_facts(plan: Plan, stages: Sequence[Stage], documents: PlanDocuments) ->
             "max_runtime_s": _number(budget.get("wall_clock_s")),
         },
         "kpi": _kpi(gears, report, card),
-        "results": _results(report, card),
+        "results": results,
         "files": files,
     }
 
 
-def plan_config(plan: Plan, record: Mapping[str, Any]) -> dict[str, Any]:
-    """The plan's configuration document (``plan_config``), from the loop store and its record
+def plan_config(plan: PastPlan, record: Mapping[str, Any]) -> dict[str, Any]:
+    """The plan's configuration document (``plan_config``), from the plan store and its record
     (``plan.json``, empty when missing): ``summary`` (the approved proposal's), ``methods`` and ``config``
     (resolved when it was created) and ``task`` (its TaskSpec); a part it lacks is null. Secrets are
     masked."""
@@ -462,8 +560,8 @@ def index_row(facts: Mapping[str, Any], session_id: str) -> dict[str, Any]:
 
 
 class PlanIndex:
-    """The plan index file at ``path`` (``index_path``): ``sync`` it with the loop store, then read its
-    ``rows``. Its writer holds the loop lock (``service_session``), as every khai-cv action does."""
+    """The plan index file at ``path`` (``index_path``): ``sync`` it with the plan store, then read its
+    ``rows``. It has one writer at a time (``PastPlans``)."""
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -547,10 +645,10 @@ class PlanIndex:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
-    def sync(self, store: Any, workspace: Path, now: float) -> int:
-        """Bring every plan of ``store`` (a ``LoopStore``) up to date from it and from its folder in
-        ``workspace``: (re)index the plans that are new or changed (``fingerprint``) and drop the rows of
-        plans the store no longer has. Returns how many rows it wrote."""
+    def sync(self, store: PlanSource, workspace: Path, now: float) -> int:
+        """Bring every plan of ``store`` up to date from it and from its folder in ``workspace``: (re)index
+        the plans that are new or changed (``fingerprint``) and drop the rows of plans the store no longer
+        has. Returns how many rows it wrote."""
         connection = self._connection
         indexed = dict(connection.execute(f"SELECT plan_id, fingerprint FROM {TABLE}"))
         names = [*NAMES, "fingerprint", "indexed_at"]
@@ -567,9 +665,9 @@ class PlanIndex:
                 current = fingerprint(head, folder)
                 if indexed.pop(plan_id, None) == current:
                     continue
-                plan = store.plan(plan_id)
+                plan = store.past_plan(plan_id)
                 documents = read_documents(folder)
-                row = index_row(plan_facts(plan, store.stages(plan_id), documents), plan.owner)
+                row = index_row(plan_facts(plan, documents), plan.owner)
                 config = json.dumps(plan_config(plan, documents.record))
                 connection.execute(insert, [*(row[name] for name in NAMES), current, now, config])
                 written += 1
@@ -871,8 +969,8 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
     }
 
 
-def _ended_at(plan: Plan, stages: Sequence[Stage], header: Mapping[str, Any]) -> str | None:
-    """When the plan ended: its final run record's time, else, for an ended plan, its last stage's end."""
+def _ended_at(plan: PastPlan, header: Mapping[str, Any]) -> str | None:
+    """When the plan ended: its final run record's time, else what its store says."""
     if header.get("record_state") == run_record.FINAL:
         try:
             return sql_time(
@@ -880,19 +978,21 @@ def _ended_at(plan: Plan, stages: Sequence[Stage], header: Mapping[str, Any]) ->
             )
         except ValueError:
             pass
-    if plan.status.terminal:
-        ended = [stage.ended_at for stage in stages if stage.ended_at is not None]
-        return sql_time(max(ended)) if ended else None
-    return None
+    return sql_time(plan.ended_at)
 
 
 __all__ = [
     "COLUMNS",
+    "MAX_FACTS_PLANS",
     "MAX_ROWS",
+    "PLAN_IDS_SCHEMA",
     "QUERY_COLUMNS",
     "SCHEMA_VERSION",
+    "PastPlan",
+    "PastPlans",
     "PlanDocuments",
     "PlanIndex",
+    "PlanSource",
     "columns_help",
     "index_path",
     "index_row",

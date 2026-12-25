@@ -129,7 +129,6 @@ from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.extract import extract
 from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
-from khai.harness.cv.loop import plan_index
 from khai.harness.cv.loop.records import (
     DEFAULT_OWNER,
     SECONDS_PER_HOUR,
@@ -161,6 +160,7 @@ from khai.harness.cv.registries.workflows import CHECKPOINT, PlanProfile, Workfl
 from khai.harness.cv.report import record as run_record
 from khai.harness.cv.report import root_causes as root_cause_report
 from khai.harness.cv.report.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
+from khai.harness.cv.report.plan_index import PastPlans
 from khai.harness.cv.runner.mining import mining_method
 from khai.harness.cv.runner.operations import killed_job
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
@@ -178,7 +178,8 @@ from khai.harness.cv.task import (
     Replan,
 )
 from khai.harness.logs import log_event
-from khai.harness.masking import loggable, mask_secrets, masked_json
+from khai.harness.masking import loggable, masked_json
+from khai.harness.readers import LogReader, read_page
 from khai.harness.runs.bridge import StageRunner
 from khai.harness.runs.supervisor import (
     WALL_TIME_REASON,
@@ -193,19 +194,7 @@ QUEUED_REASON = "waiting for the plan executor"
 # expected to take (their median), for the queue's wait estimates.
 TYPICAL_PLAN_SAMPLE = 20
 _RAN_TO_END = (LoopStatus.CANDIDATE_FOUND, LoopStatus.EXHAUSTED, LoopStatus.COMPLETED)
-# The diagnosis reads' bounds (``diagnose``, ``read_file``, ``search_logs``).
-READ_LINES, READ_BYTES = 400, 64 * 1024  # most lines and bytes one read_file call returns
-READ_LINE_BYTES = 4096  # a longer line comes back in pieces
-READ_SCAN_BYTES = 64 * 1024 * 1024  # most bytes read_file passes over to reach its start line
-TEXT_PROBE_BYTES = 8192  # a file with a NUL byte in its first bytes is binary
-LOG_FILES = 10  # how many of the newest gateway logs a search reads
-LOG_SCAN_BYTES = 64 * 1024 * 1024  # most log bytes a search reads, the newest
-LOG_LINE_CHARS = 600
-DEFAULT_LOG_LINES, MAX_LOG_LINES = 50, 200
 GEAR_LOG_LINES = 40  # a diagnosed gear session's last log lines
-TRACEBACK_LINES = 30  # unstamped lines kept after a kept log line (its traceback)
-LOG_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}(?::\d{2})?)?")  # a search's since / until
-LOG_STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")  # how a gateway log line starts
 # The CV service's evidence lines, which ``diagnose`` reads back from the gateway log: each drafted task
 # (``draft_task``) and each refused call, with why (``_logged_refusal``, ``validate_revision``).
 DRAFTED_EVENT = "task.drafted"
@@ -358,14 +347,6 @@ DELIVERY_FILES = {
 }
 
 _REASON = {"type": "string", "minLength": 1, "maxLength": 1000}
-MAX_FACTS_PLANS = 20  # plans one ``plan_facts`` call reads
-PLAN_IDS_SCHEMA = {
-    "type": "array",
-    "minItems": 1,
-    "maxItems": MAX_FACTS_PLANS,
-    "uniqueItems": True,
-    "items": {"type": "string", "minLength": 1},
-}
 _STAGE_REF = {
     "attempt": {"type": "integer", "minimum": 1},
     "stage": {"enum": [gear.value for gear in JUDGED_GEARS]},
@@ -823,7 +804,7 @@ class CvService:
                 continue
             sessions = self._runner.evidence(stage)
             for session in sessions:
-                session["log"] = self._log_lines([f"[khai-gear-{session['job_id']}]"], last=GEAR_LOG_LINES)
+                session["log"] = self._logs.lines([f"[khai-gear-{session['job_id']}]"], last=GEAR_LOG_LINES)
             stages.append({**self._stage_detail(stage), "sessions": sessions})
         attempt_facts = {"attempt": number, "revision": chosen.revision, "attempt_reason": chosen.reason}
         return masked_json({**found, **attempt_facts, "stages": stages})
@@ -852,48 +833,16 @@ class CvService:
         )
 
     def search_plans(self, sql: str) -> dict[str, Any]:
-        """Find past plans: run ``sql``, one SQLite query a model wrote, over the plan index's ``plans``
-        table (``plan_index.QUERY_COLUMNS``): one row per plan this gateway has, of every conversation,
-        ``this_conversation`` 1 for this owner's. The index is brought up to date first. Returns
-        ``plan_index.run_query``'s result; ``invalid_query`` for a query it refuses."""
-        with self._plan_index() as index:
-            rows = index.rows(config=plan_index.names_config(sql))
-        visible = [{**row, "this_conversation": int(row["session_id"] == self._owner)} for row in rows]
-        return plan_index.run_query(visible, sql)
+        """Find past plans (``PastPlans.search``), of every conversation."""
+        return self._past_plans.search(self._owner, sql)
 
     def plan_facts(self, plan_ids: Any) -> dict[str, Any]:
-        """The facts of each plan of ``plan_ids`` (``plan_index.plan_facts``), of any conversation, for an
-        observation of it: ``{"plans": [{plan_id, found, facts}]}`` in the order given. ``found`` is false,
-        with no facts, for a plan this gateway does not have or whose record (``plan.json``) or run record
-        (``report.json``) cannot be read."""
-        require_schema(PLAN_IDS_SCHEMA, plan_ids, "invalid_arguments", ARGUMENTS_MESSAGE)
-        found = []
-        for plan_id in plan_ids:
-            try:
-                plan = self._store.plan(plan_id)
-            except NotFoundError:
-                found.append({"plan_id": plan_id, "found": False, "facts": None})
-                continue
-            documents = plan_index.read_documents(self._workspace / plan_id)
-            if not (documents.record and documents.report):
-                found.append({"plan_id": plan_id, "found": False, "facts": None})
-                continue
-            facts = plan_index.plan_facts(plan, self._store.stages(plan_id), documents)
-            found.append({"plan_id": plan_id, "found": True, "facts": facts})
-        return {"plans": found}
+        """The facts of some past plans, for an observation of each (``PastPlans.facts``)."""
+        return self._past_plans.facts(plan_ids)
 
-    @contextmanager
-    def _plan_index(self) -> Iterator[plan_index.PlanIndex]:
-        """The plan index, brought up to date with the loop store and the plans' folders."""
-        path = self._ports.plan_index
-        if path is None:
-            raise ValidationError("plan_search_unavailable", "This gateway keeps no plan index")
-        index = plan_index.PlanIndex(path)
-        try:
-            index.sync(self._store, self._workspace, self._ports.clock())
-            yield index
-        finally:
-            index.close()
+    @property
+    def _past_plans(self) -> PastPlans:
+        return PastPlans(self._store, self._workspace, self._ports.plan_index, self._ports.clock)
 
     def plan_history(self, plan_id: str) -> dict[str, Any]:
         """The plan store's record of the plan: every attempt with its stages and steps (errors, codes,
@@ -935,30 +884,9 @@ class CvService:
         """Lines of one text file a diagnosis may read, from line ``start`` (1-based): a file in one of
         this owner's plan folders, a gear session record of one of its plans, or a text file of the
         models store (a release's listing, a model's training spec). ``path`` is absolute, as a tool
-        result names it; links are followed only within those places. At most ``READ_LINES`` lines and
-        ``READ_BYTES`` bytes a call (``next_start``: where the next call continues, None at the end);
-        secrets are masked. ``unknown_file`` for any other path, ``binary_file`` for a binary file."""
-        target = self._readable(path)
-        lines: list[str] = []
-        size, scanned, number, next_start = 0, 0, 0, None
-        with target.open("rb") as stream:
-            if b"\0" in stream.read(TEXT_PROBE_BYTES):
-                raise ValidationError("binary_file", f"{path} is not a text file", {"path": path})
-            stream.seek(0)
-            while raw := stream.readline(READ_LINE_BYTES):
-                number += 1
-                scanned += len(raw)
-                if number < start:
-                    if scanned > READ_SCAN_BYTES:
-                        break
-                    continue
-                if len(lines) >= READ_LINES or size >= READ_BYTES:
-                    next_start = number
-                    break
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                lines.append(mask_secrets(line))
-                size += len(raw)
-        return {"path": str(target), "start": start, "lines": lines, "next_start": next_start}
+        result names it; links are followed only within those places. A page a call (``read_page``);
+        ``unknown_file`` for any other path, ``binary_file`` for a binary file."""
+        return read_page(self._readable(path), start)
 
     def search_logs(
         self,
@@ -968,13 +896,8 @@ class CvService:
         until: str | None = None,
         last: int | None = None,
     ) -> dict[str, Any]:
-        """The gateway log's latest lines about this conversation: lines naming one of its plans
-        (``plan_id``: only that one) or the conversation itself, with ``text`` in them (any case) when
-        given, logged from ``since`` to ``until`` when given (``YYYY-MM-DD[ HH:MM[:SS]]``, the log's
-        own clock); the ``last`` ones (default ``DEFAULT_LOG_LINES``, at most ``MAX_LOG_LINES``), oldest
-        first, with the traceback lines that follow them, each cut to ``LOG_LINE_CHARS`` and its secrets
-        masked. Only the newest ``LOG_FILES`` logs are read. ``log_dir`` is None when this gateway keeps
-        no log folder."""
+        """The gateway log's latest lines about this conversation (``LogReader.search``): lines naming one
+        of its plans (``plan_id``: only that one) or the conversation itself."""
         if plan_id is not None:
             self._owned_plan(plan_id)
             scope = [plan_id]
@@ -982,17 +905,11 @@ class CvService:
             scope = [plan.plan_id for plan in self._store.plans(self._owner)]
             if self._owner != DEFAULT_OWNER:
                 scope.append(self._owner)
-        for limit in (since, until):
-            if limit is not None and LOG_TIME.fullmatch(limit) is None:
-                raise ValidationError(
-                    "invalid_arguments",
-                    f"{limit!r} is not a log time: use YYYY-MM-DD, YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS",
-                    {"value": limit},
-                )
-        count = DEFAULT_LOG_LINES if last is None else max(1, min(last, MAX_LOG_LINES))
-        log_dir = self._ports.log_dir
-        lines = self._log_lines(scope, text=text, since=since, until=until, last=count) if scope else []
-        return {"log_dir": None if log_dir is None else str(log_dir), "lines": lines}
+        return self._logs.search(scope, text=text, since=since, until=until, last=last)
+
+    @property
+    def _logs(self) -> LogReader:
+        return LogReader(self._ports.log_dir)
 
     def _readable(self, path: str) -> Path:
         """``path`` resolved, when ``read_file`` may read it (see there); ``unknown_file`` otherwise."""
@@ -1033,66 +950,15 @@ class CvService:
             return target
         raise unknown
 
-    def _log_lines(
-        self,
-        tokens: list[str],
-        *,
-        text: str | None = None,
-        since: str | None = None,
-        until: str | None = None,
-        last: int,
-    ) -> list[str]:
-        """The ``last`` gateway log lines naming one of ``tokens`` (see ``search_logs``)."""
-        wanted = text.lower() if text else None
-        # A token is not part of a longer id: plan-2 does not match plan-21.
-        naming = re.compile("|".join(f"{re.escape(token)}(?![\\w-])" for token in tokens))
-        kept: deque[str] = deque(maxlen=last)
-        for log, offset in self._chosen_logs():
-            follow = 0  # traceback lines still kept after a kept line
-            for line in _log_file_lines(log, offset):
-                if LOG_STAMP.match(line) is None:
-                    if follow and line.strip():
-                        kept.append(mask_secrets(line[:LOG_LINE_CHARS]))
-                        follow -= 1
-                    continue
-                follow = 0
-                stamp = line[:19]
-                if (since and stamp[: len(since)] < since) or (until and stamp[: len(until)] > until):
-                    continue
-                if naming.search(line) is None:
-                    continue
-                if wanted is not None and wanted not in line.lower():
-                    continue
-                kept.append(mask_secrets(line[:LOG_LINE_CHARS]))
-                follow = TRACEBACK_LINES
-        return list(kept)
-
-    def _chosen_logs(self) -> list[tuple[Path, int]]:
-        """The gateway logs a search reads, oldest first, each with the byte its reading starts at: the
-        newest ``LOG_FILES`` logs, together their newest ``LOG_SCAN_BYTES``. None without a log folder."""
-        log_dir = self._ports.log_dir
-        if log_dir is None or not log_dir.is_dir():
-            return []
-        logs = sorted(path for path in log_dir.glob("*.log") if path.is_file())[-LOG_FILES:]
-        chosen, budget = [], LOG_SCAN_BYTES
-        for log in reversed(logs):  # the newest bytes first, within the budget
-            if budget <= 0:
-                break
-            size = log.stat().st_size
-            chosen.append((log, max(0, size - budget)))
-            budget -= size
-        return chosen[::-1]
-
     def _log_records(self, events: frozenset[str]) -> Iterator[dict[str, Any]]:
         """The gateway log's records of ``events``, oldest first, each parsed (``_log_record``): its
         ``time``, ``level``, ``logger``, ``event`` and ``fields``. Whole lines, not cut."""
-        for log, offset in self._chosen_logs():
-            for line in _log_file_lines(log, offset):
-                if not any(event in line for event in events):
-                    continue
-                record = _log_record(line)
-                if record is not None and record["event"] in events:
-                    yield record
+        for line in self._logs.all_lines():
+            if not any(event in line for event in events):
+                continue
+            record = _log_record(line)
+            if record is not None and record["event"] in events:
+                yield record
 
     def _execution_events(self, plan_id: str) -> list[dict[str, Any]]:
         """The plan's latest execution facts in the gateway log (``EXECUTION_EVENTS``, at most
@@ -3554,16 +3420,6 @@ def _reason(error: KhaiError) -> dict[str, Any]:
         "issues": error.detail.get("issues"),
         "details": shown or None,
     }
-
-
-def _log_file_lines(log: Path, offset: int) -> Iterator[str]:
-    """The lines of the gateway log ``log`` from byte ``offset`` on (a partial first line skipped)."""
-    with log.open("rb") as stream:
-        if offset:
-            stream.seek(offset)
-            stream.readline()  # a partial line
-        for raw in stream:
-            yield raw.decode("utf-8", "replace").rstrip("\r\n")
 
 
 # A gateway log line as ``harness/logs.py`` writes it: ``TextFormatter``'s ``time level logger [thread]

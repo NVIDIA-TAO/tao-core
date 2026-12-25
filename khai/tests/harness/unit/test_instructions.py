@@ -15,6 +15,7 @@ from khai.core.contracts.llm import AgentModelConfig, ModelRef
 from khai.harness.agents import instructions
 from khai.harness.agents.cv_agent import cv_agent_definition
 from khai.harness.agents.definitions import ExecutionLimits
+from khai.harness.agents.feedback_agent import feedback_agent_definition
 from khai.harness.agents.instructions import (
     CV_AGENT,
     FEEDBACK,
@@ -57,6 +58,10 @@ def cv_agent(workflows):
     return cv_agent_definition(MODEL, LIMITS, workflows=workflows)
 
 
+def feedback(workflows):
+    return feedback_agent_definition(MODEL, LIMITS, workflows=workflows)
+
+
 def supervisor(workflows, **options):
     return plan_supervisor_definition(MODEL, LIMITS, load_skills(), workflows=workflows, **options)
 
@@ -84,7 +89,7 @@ def test_no_mark_of_a_part_reaches_an_agent(agent, workflows):
 
 
 def test_each_site_reads_the_parts_for_its_own_plans():
-    for agent in (INTAKE, CV_AGENT):
+    for agent in (INTAKE, CV_AGENT, FEEDBACK):
         old, new = agent_instructions(agent), agent_instructions(agent, workflows=True)
         assert old != new
         shared = set(old.splitlines()) & set(new.splitlines())
@@ -97,10 +102,18 @@ def test_each_site_reads_the_parts_for_its_own_plans():
 
 
 @pytest.mark.parametrize("workflows", [False, True], ids=["segments", "workflows"])
-@pytest.mark.parametrize("make", [intake, cv_agent])
+@pytest.mark.parametrize("make", [intake, cv_agent, feedback])
 def test_the_instructions_name_the_tools_of_the_agent(make, workflows):
     definition = make(workflows)
     assert tools_in(definition.instructions) == tools_of(definition)
+
+
+def test_the_feedback_agent_knows_the_columns_of_past_plans():
+    for workflows in (False, True):
+        text = feedback(workflows).instructions
+        assert text.count("- `kpi_value` (REAL)") == 1 and "json_extract" in text
+    assert "gear session" in feedback(False).instructions
+    assert "gear session" not in feedback(True).instructions and "attempt`" not in feedback(True).instructions
 
 
 def test_the_supervisor_of_workflows_knows_its_tools_and_its_skills():
@@ -126,9 +139,8 @@ def test_every_name_that_the_agents_read_is_one_that_khai_knows():
     sources = [path for part in ("core", "harness") for path in (root / part).rglob("*.*")]
     code = "\n".join(path.read_text() for path in sources if path.suffix in (".py", ".yaml"))
     known = set(re.findall(r"\b[a-z]+(?:_[a-z0-9]+)+\b", code))
-    texts = {
-        name: agent_instructions(name, workflows=True) for name in (INTAKE, CV_AGENT, WORKFLOW_SUPERVISOR)
-    }
+    agents = (INTAKE, CV_AGENT, FEEDBACK, WORKFLOW_SUPERVISOR, PLAN_OBSERVER)
+    texts = {name: agent_instructions(name, workflows=True) for name in agents}
     skills = load_skills().skills
     texts |= {name: skills[name].instructions for name in PROCEDURES}
     for name, text in texts.items():

@@ -23,9 +23,12 @@ from khai.harness.workflow.plans.records import (
     PlanLimits,
     Proposal,
     Question,
+    Refusal,
     WrittenFile,
 )
 from khai.harness.workflow.store import WorkflowStore, dump, load
+
+KEPT_REFUSALS = 50  # of each conversation, the newest
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,14 @@ class PlanStore:
             _plan(row)
             for row in self._rows(f"SELECT * FROM plans{condition} ORDER BY created_at, rowid", *values)
         ]
+
+    def heads(self) -> list[tuple[Any, ...]]:
+        """Every plan's id with what changes when the plan does, oldest first: its status, why, and its times.
+        What was approved is not read, so this is quick."""
+        rows = self._rows(
+            "SELECT plan_id, status, reason, started_at, ended_at FROM plans ORDER BY created_at, rowid"
+        )
+        return [tuple(row) for row in rows]
 
     def update(self, plan_id: str, **changes: Any) -> Plan:
         """Change fields of a plan. ``since`` follows a new ``status`` by itself."""
@@ -259,6 +270,29 @@ class PlanStore:
         """Let an event be told again: the plan was resumed, and ends once more."""
         with self.transaction() as db:
             db.execute("DELETE FROM told WHERE plan_id = ? AND event = ?", (plan_id, event))
+
+    # ---- refused calls -----------------------------------------------------------------------------------
+    def add_refusal(self, refusal: Refusal) -> None:
+        """Keep why a call was refused. Of each conversation, the newest ``KEPT_REFUSALS`` stay."""
+        with self.transaction() as db:
+            self._insert("refusals", vars(refusal))
+            db.execute(
+                "DELETE FROM refusals WHERE owner = ? AND seq <= (SELECT seq FROM refusals WHERE owner = ?"
+                " ORDER BY seq DESC LIMIT 1 OFFSET ?)",
+                (refusal.owner, refusal.owner, KEPT_REFUSALS),
+            )
+
+    def refusals(self, owner: str, last: int, plan_id: str | None = None) -> list[Refusal]:
+        """The last refused calls of a conversation, oldest first; with ``plan_id``, those about that plan."""
+        condition, values = (" AND plan_id = ?", (plan_id,)) if plan_id else ("", ())
+        rows = self._rows(
+            "SELECT owner, action, code, message, details, arguments, created_at, plan_id FROM refusals"
+            f" WHERE owner = ?{condition} ORDER BY seq DESC LIMIT ?",
+            owner,
+            *values,
+            last,
+        )
+        return [Refusal(**_fields(row, "details", "arguments")) for row in reversed(rows)]
 
     # ---- request ids -------------------------------------------------------------------------------------
     def response(self, owner: str, request_id: str) -> SavedResponse | None:

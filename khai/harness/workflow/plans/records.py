@@ -163,6 +163,21 @@ class Question:
 
 
 @dataclass(frozen=True)
+class Refusal:
+    """A call that KHAI has refused, and why. ``arguments``: what the caller gave it. In these and in the
+    ``details`` long values are cut and secrets are masked. ``plan_id``: the plan that the call was about."""
+
+    owner: str
+    action: str
+    code: str
+    message: str
+    details: Mapping[str, Any]
+    arguments: Mapping[str, Any]
+    created_at: float
+    plan_id: str | None = None
+
+
+@dataclass(frozen=True)
 class AgentReport:
     """What an agent said after it had acted on a plan. Its private history is stored elsewhere."""
 
@@ -182,6 +197,7 @@ __all__ = [
     "PlanLimits",
     "Proposal",
     "Question",
+    "Refusal",
     "SECONDS_PER_HOUR",
     "SUPERVISOR",
     "USER",

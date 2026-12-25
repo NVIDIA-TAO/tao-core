@@ -20,7 +20,7 @@ call runs the action as a function call in this process (``run_action``), on a w
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +28,7 @@ from khai.core.contracts.tools import ToolDefinition, ToolFailure
 from khai.core.errors import KhaiError
 from khai.harness.agents.definitions import ToolRef
 from khai.harness.agents.instructions import CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, agent_instructions
+from khai.harness.agents.plan_observations import HISTORY_RULES, PlanFacts
 from khai.harness.agents.tool_support import (
     MAX_OUTPUT_BYTES,
     TEXT_SCHEMA,
@@ -40,7 +41,6 @@ from khai.harness.agents.tool_support import (
 )
 from khai.harness.cv.approval import CREATED_NOTICE, created_notice
 from khai.harness.cv.loop.actions import ACTIONS, ORIGIN, USER_PROMPTS, Action, Kind, Param, run_action
-from khai.harness.cv.loop.plan_index import MAX_ROWS, columns_help
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
 
 TOOL_VERSION = "1"
@@ -89,6 +89,7 @@ READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
 DIAGNOSIS_ACTIONS = frozenset({"diagnose", "plan-history", "read-file", "search-logs"})
 # What finds and compares past plans, of every conversation on the gateway: the plan index's search.
 HISTORY_ACTIONS = frozenset({"plan-search"})
+FACTS_ACTION = "plan-facts"  # no tool: ``plan_observations`` reads the plans that it is given with it
 # What checks a plan's next workflow segment and reads its segments, their steps' results and Jobs.
 WORKFLOW_READ_ACTIONS = frozenset({"workflow-validate", "workflow-status", "step-result", "step-logs"})
 # What checks a draft or shows a model binding, storing nothing.
@@ -130,20 +131,6 @@ DIAGNOSIS_RULES = (
     " conversation's plans (`text`, `plan_id`, `since`, `until`); `plan_history` lists every attempt,"
     " stage and step of a plan with their errors, and its plan commands. They read nothing else, and"
     " secrets come back masked.\n"
-)
-
-HISTORY_RULES = (
-    "- Past plans: `plan_search` and `plan_observations` see every plan this gateway ran, in every"
-    " conversation (the other tools see only this conversation's plans). `plan_search` runs one"
-    " SQLite `SELECT` (or `WITH` ... `SELECT`) over the table `plans`, one row per plan, and returns"
-    f" at most {MAX_ROWS} rows: select the columns you compare, filter with `WHERE`, order with"
-    " `ORDER BY`. Times are UTC text in SQLite's form (`created_at >= datetime('now', '-2 days')`);"
-    " JSON columns are read with `json_extract` (`json_extract(mining, '$.params.top_k')`), their"
-    " elements with `json_each` and their paths with `json_tree`; a configuration without a column is"
-    " in `plan_config`. `workflow_kind` tells a full DEFT loop from a single workflow. A refused"
-    " query (`invalid_query`) says why and lists the columns: fix it and run it again. Its columns:\n"
-    + columns_help()
-    + "\n"
 )
 
 # The CV agent proposes plans; it never creates one (only the user's approval does).
@@ -316,6 +303,15 @@ async def run_action_async(
         "log_dir": settings.log_dir,
     }
     return await asyncio.to_thread(run_action, settings.config_path, owner, action, values, **providers)
+
+
+def plan_facts_reader(settings: KhaiCvToolSettings) -> PlanFacts:
+    """How ``plan_observations`` reads the facts of past plans."""
+
+    async def read(owner: str, plan_ids: Sequence[str]) -> Mapping[str, Any]:
+        return await run_action_async(settings, owner, FACTS_ACTION, {"plan_ids": list(plan_ids)})
+
+    return read
 
 
 def _definition(action: str) -> ToolDefinition:

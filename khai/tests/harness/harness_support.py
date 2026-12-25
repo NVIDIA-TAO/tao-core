@@ -14,12 +14,12 @@ from typing import Any
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedModelGear
-from khai.harness.cv.loop.plan_index import index_path
 from khai.harness.cv.loop.records import DEFAULT_OWNER
 from khai.harness.cv.loop.service import CvService, ServicePorts
 from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.registries.bindings import BindingCatalog
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
+from khai.harness.cv.report.plan_index import index_path
 from khai.harness.cv.schema import digest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))

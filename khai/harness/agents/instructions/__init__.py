@@ -6,10 +6,10 @@ prompt. They ship with khai.harness as package data (``<agent>.md``, read with
 ``importlib.resources``) and are not skills (``khai/skills/``, which an agent loads only when it
 needs one: ``khai.harness.skills``): no front matter, not named ``SKILL.md``.
 
-A site runs its plans as segments or as workflows. Most of what Intake and the CV agent do is the same
-either way, so they have one file for both. A line ``<!-- segments -->`` or ``<!-- workflows -->`` starts
-a part that is only for sites of that kind, and ``<!-- both -->`` ends it. The plan supervisor does
-something else altogether, so it has a file for each.
+A site runs its plans as segments or as workflows. Most of what Intake, the CV agent and the Feedback
+agent do is the same either way, so they have one file for both. A line ``<!-- segments -->`` or
+``<!-- workflows -->`` starts a part that is only for sites of that kind, and ``<!-- both -->`` ends it.
+The plan supervisor does something else altogether, so it has a file for each.
 """
 
 import re

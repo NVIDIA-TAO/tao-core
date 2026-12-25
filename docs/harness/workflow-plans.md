@@ -99,6 +99,26 @@ the supervisor has to decide, it also shows how the results stand (`standing`), 
 its skill and the ready file to start from) and the values that a file can use (`plan_values`). `workflow`, `step_result`
 and `step_logs` look into a gear.
 
+## What explains a failure (`evidence.py`)
+
+The Feedback agent has to say why something went wrong. `PlanEvidence` gives it what KHAI has saved. It asks no worker
+and no server.
+
+| Method | What it gives |
+| --- | --- |
+| `of_plan` | The newest failed tries of steps (at most 5) with their error, their files, the end of their log and the state of the step now; the wrong workflow files with their problems; the refused calls about the plan |
+| `of_conversation` | The last 5 refused calls of the conversation, the proposal that waits, and the plans |
+| `history` | Everything that has happened to the plan, oldest first: files, rounds, steps, repairs, commands, questions, the end |
+| `read_file` | A page of a text file in the folder of a plan of this conversation, or in the site's model store |
+| `search_logs` | The newest lines of the gateway's log about a plan or about the conversation |
+
+- **Refused calls are kept** (the table `refusals`, the newest 50 of a conversation), because the reason of a refusal is
+  often the answer to "why does it not work?". `completed_by_khai` marks a refused request that KHAI had completed itself:
+  then the user has said nothing wrong.
+- **Secrets are masked** in everything that an agent reads.
+- **The test set stays closed**: before the plan has ended, no step that scores it is shown, and its files cannot be read
+  (`test_set_closed`).
+
 ## The tools of the agents (`harness/agents/plan_tools.py`)
 
 An agent reaches the plans only through its tools. Each agent has the tools of its role and no other.
@@ -113,6 +133,8 @@ An agent reaches the plans only through its tools. Each agent has the tools of i
 | `plan_proposal` | yes | | | yes |
 | `plan_approve`, `plan_command`, `plan_answer`, `plan_resume` | yes | | | |
 | `workflow_compile`, `workflow_run`, `workflow_cancel`, `ask_user`, `finish`, `replan` | | | yes | |
+| `diagnose`, `plan_history`, `read_file`, `search_logs` | | | | yes |
+| `plan_search` (and `plan_observations`): the plans of every conversation | | | | yes |
 
 A tool that changes something takes an `idempotency_key`, which is the request id of the call. A refused call gives the
 `code`, the `message` and the `details` of the refusal, and has changed nothing.
@@ -150,7 +172,7 @@ a plan keeps the servers that it was approved with (`Plan.servers`), whatever th
 
 | Where | What |
 | --- | --- |
-| The engine's database (`store.py`) | Plans, proposals, the supervisor's files, commands, questions, reports, what the user was told, request ids |
+| The engine's database (`store.py`) | Plans, proposals, the supervisor's files, commands, questions, reports, what the user was told, request ids, refused calls |
 | `<workspace>/<plan>/plan.json` (`record.py`) | What was approved, and the site's values at that moment. Written once |
 | `<workspace>/<plan>/<n>-<gear>/` | The gear's workflow files and steps |
 | `<workspace>/<plan>/delivery/` | What the user gets, with `request_trace.json` (`trace.py`): the user's requests that the plan came from |

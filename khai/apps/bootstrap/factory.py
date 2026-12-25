@@ -33,7 +33,7 @@ from khai.harness.agents.feedback_agent import (
     feedback_agent_definition,
 )
 from khai.harness.agents.intake import IntakeAgent, intake_definition
-from khai.harness.agents.khai_cv_tool import khai_cv_bindings
+from khai.harness.agents.khai_cv_tool import khai_cv_bindings, plan_facts_reader
 from khai.harness.agents.plan_observations import plan_observations_binding
 from khai.harness.agents.plan_supervisor import (
     PlanSupervisor,
@@ -708,7 +708,13 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     # agent, whose tools must all be
     registry.register(
         plan_observations_binding(
-            cv, provider, agent_model, llm.timeout_seconds, telemetry=settings.telemetry, retries=retries
+            plan_facts_reader(cv),
+            cv.tool_timeout_seconds,
+            provider,
+            agent_model,
+            llm.timeout_seconds,
+            telemetry=settings.telemetry,
+            retries=retries,
         )
     )
     registry.register(feedback_agent_binding(SubAgent(definitions.resolve(FEEDBACK_AGENT), provider, builder)))

@@ -22,19 +22,14 @@ from typing import Any
 
 from khai.core.errors import KhaiError, ValidationError
 from khai.core.telemetry import TelemetryRecorder, observe
-from khai.harness.cv.loop import plan_index
 from khai.harness.cv.loop.records import CommandKind
-from khai.harness.cv.loop.service import (
-    DEFAULT_LOG_LINES,
-    MAX_LOG_LINES,
-    PLAN_IDS_SCHEMA,
-    REPORT_EVENTS,
-    CvService,
-)
+from khai.harness.cv.loop.service import REPORT_EVENTS, CvService
 from khai.harness.cv.loop.session import service_session
+from khai.harness.cv.report import plan_index
 from khai.harness.cv.site import CvConfig
 from khai.harness.cv.task_schema import draft_input_schema
 from khai.harness.logs import elapsed_ms, log_event
+from khai.harness.readers import DEFAULT_LOG_LINES, MAX_LOG_LINES
 
 DEFAULT_RUNS = 5
 # Actions that change nothing and that the plan runtime polls: logged at DEBUG.
@@ -375,7 +370,14 @@ ACTIONS: dict[str, Action] = {
     "plan-facts": Action(
         "Show the facts of past plans, of any conversation, for observations of them: each plan's"
         " configuration and results from its plan.json, report.json and model card.",
-        (Param("plan_ids", "The plans' ids, in order", Kind.JSON, schema=lambda: PLAN_IDS_SCHEMA),),
+        (
+            Param(
+                "plan_ids",
+                "The plans' ids, in order",
+                Kind.JSON,
+                schema=lambda: plan_index.PLAN_IDS_SCHEMA,
+            ),
+        ),
         lambda service, v: service.plan_facts(v["plan_ids"]),
         False,
     ),

@@ -69,6 +69,11 @@ CREATE TABLE agent_reports (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL REFERENCES plans(plan_id),
     agent TEXT NOT NULL, report TEXT NOT NULL, command_id TEXT, created_at REAL NOT NULL);
 CREATE INDEX agent_reports_plan ON agent_reports(plan_id, seq);
+CREATE TABLE refusals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, plan_id TEXT, action TEXT NOT NULL,
+    code TEXT NOT NULL, message TEXT NOT NULL, details TEXT NOT NULL, arguments TEXT NOT NULL,
+    created_at REAL NOT NULL);
+CREATE INDEX refusals_owner ON refusals(owner, seq);
 CREATE TABLE told (
     plan_id TEXT NOT NULL REFERENCES plans(plan_id), event TEXT NOT NULL, ref TEXT NOT NULL,
     at REAL NOT NULL, PRIMARY KEY (plan_id, event, ref));

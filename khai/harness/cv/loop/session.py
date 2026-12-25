@@ -34,11 +34,11 @@ from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.execution.fake import ScriptedBenchmark, ScriptedExecution, ScriptedModelGear
 from khai.harness.cv.execution.model_gear import UnavailableModelGear
 from khai.harness.cv.gear_session import JOBS_DIR, RUNNER_DIR, SESSIONS_DIR, GearSite, routes
-from khai.harness.cv.loop.plan_index import index_path
 from khai.harness.cv.loop.service import CvService, ServicePorts
 from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.model_gear import MODEL_GEAR_STEPS, ModelGearSessions
 from khai.harness.cv.recipes import STAGES
+from khai.harness.cv.report.plan_index import index_path
 from khai.harness.cv.schema import read_json
 from khai.harness.cv.segment_session import SegmentSessions
 from khai.harness.cv.site import PRODUCTION_DOMAIN, CvConfig, load_site

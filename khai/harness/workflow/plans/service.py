@@ -48,6 +48,7 @@ from khai.harness.workflow.plans.records import (
     PlanLimits,
     Proposal,
     Question,
+    Refusal,
     WrittenFile,
     timestamp,
 )
@@ -97,7 +98,7 @@ class PlanService:
     def draft(self, owner: str, task: Any) -> dict[str, Any]:
         """Complete and check a request, without keeping anything of it. The ``digest`` names exactly this
         draft (``propose``)."""
-        with self._refusals_logged(owner, "draft", {"task": task}):
+        with self._refusals_kept(owner, "draft", {"task": task}):
             return self.parts.domain(None).draft(task)
 
     def propose(
@@ -582,22 +583,32 @@ class PlanService:
     ) -> Iterator[_Call]:
         """A call that changes something. The calls of one conversation run one after the other."""
         with self._locks.setdefault(owner, threading.RLock()):
-            with self._refusals_logged(owner, action, arguments, idempotency_key=request_id):
+            with self._refusals_kept(owner, action, arguments, idempotency_key=request_id):
                 yield _Call(self.parts, owner, request_id, action, arguments)
         self.changed()
 
     @contextmanager
-    def _refusals_logged(
+    def _refusals_kept(
         self, owner: str, action: str, arguments: Mapping[str, Any], **ids: str
     ) -> Iterator[None]:
-        """Log a refusal with its reason, because the diagnosis of a plan shows it."""
+        """Keep and log each refusal with its reason, so that an agent can explain it later
+        (``khai.harness.workflow.plans.evidence``). What the refused call has begun is undone by then."""
         try:
             yield
         except KhaiError as error:
-            said = {**arguments, "reason": error.message, "details": error.detail}
-            fields = {"session_id": owner, "error_code": error.code, **ids}
-            event = f"plan.{action}_refused"
-            log_event(_LOGGER, event, level=logging.WARNING, **fields, **loggable(said))
+            given, details = loggable(arguments), loggable(error.detail)
+            why = {"error_code": error.code, "reason": error.message, "details": details}
+            log_event(
+                _LOGGER,
+                f"plan.{action}_refused",
+                level=logging.WARNING,
+                session_id=owner,
+                **ids,
+                **{**given, **why},
+            )
+            now, plan_id = self.store.clock(), given.get("plan_id")
+            refusal = Refusal(owner, action, error.code, error.message, details, given, now, plan_id)
+            self.store.add_refusal(refusal)
             raise
 
     def owned(self, owner: str, plan_id: str) -> Plan:

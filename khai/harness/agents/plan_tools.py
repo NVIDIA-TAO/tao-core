@@ -19,7 +19,7 @@ Some tools have the name of an old one (``khai_cv_tool``), so these have a versi
 """
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -27,6 +27,7 @@ from khai.core.contracts.tools import ToolDefinition, ToolFailure
 from khai.core.errors import KhaiError
 from khai.core.workflow.names import CommandKind
 from khai.harness.agents.definitions import ToolRef
+from khai.harness.agents.plan_observations import PlanFacts
 from khai.harness.agents.tool_support import (
     MAX_OUTPUT_BYTES,
     TEXT_SCHEMA,
@@ -40,9 +41,13 @@ from khai.harness.agents.tool_support import (
 )
 from khai.harness.cv.approval import CREATED_NOTICE, created_notice
 from khai.harness.cv.plan.domain import CvDomain
+from khai.harness.cv.report.plan_index import MAX_ROWS, PastPlans
 from khai.harness.cv.task_schema import draft_input_schema
+from khai.harness.readers import DEFAULT_LOG_LINES as GATEWAY_LINES
+from khai.harness.readers import MAX_LOG_LINES as MAX_GATEWAY_LINES
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
 from khai.harness.workflow.plans.backend import WorkflowPlanBackend
+from khai.harness.workflow.plans.evidence import PlanEvidence
 from khai.harness.workflow.plans.records import Plan
 from khai.harness.workflow.plans.service import PlanService
 from khai.harness.workflow.plans.view import LOG_LINES, MAX_LOG_LINES, PlanView
@@ -81,7 +86,16 @@ SUPERVISOR_TOOLS = (
     "finish",
     "replan",
 )
-FEEDBACK_TOOLS = (*READING_TOOLS, "catalog", "plan_proposal")
+FEEDBACK_TOOLS = (
+    *READING_TOOLS,
+    "catalog",
+    "plan_proposal",
+    "diagnose",
+    "plan_history",
+    "read_file",
+    "search_logs",
+    "plan_search",
+)
 
 TOOL_RULES = """\
 ## The tools for plans
@@ -106,6 +120,8 @@ class Plans(Protocol):
 
     service: PlanService
     backend: WorkflowPlanBackend
+    evidence: PlanEvidence
+    past_plans: PastPlans
 
     def domain(self, plan_id: str | None) -> CvDomain:
         """The CV domain, for a request (None) or for a plan."""
@@ -222,6 +238,15 @@ def plan_tool_refs(names: tuple[str, ...]) -> tuple[ToolRef, ...]:
     return tuple(ToolRef(name=name, version=TOOL_VERSION) for name in names)
 
 
+def past_plan_facts(plans: Plans) -> PlanFacts:
+    """How ``plan_observations`` reads the facts of past plans."""
+
+    async def read(owner: str, plan_ids: Sequence[str]) -> Mapping[str, Any]:
+        return await asyncio.to_thread(plans.past_plans.facts, list(plan_ids))
+
+    return read
+
+
 # ---- the tools ---------------------------------------------------------------------------------------------
 def _text(help: str) -> dict[str, Any]:
     return {**TEXT_SCHEMA, "description": help}
@@ -240,7 +265,13 @@ _ROUND = _count("The round. Without it: the last round that has the step")
 
 def plan_tools() -> tuple[PlanTool, ...]:
     """Every tool."""
-    return (*_reading_tools(), *_request_tools(), *_user_tools(), *_supervisor_tools())
+    return (
+        *_reading_tools(),
+        *_evidence_tools(),
+        *_request_tools(),
+        *_user_tools(),
+        *_supervisor_tools(),
+    )
 
 
 def _reading_tools() -> tuple[PlanTool, ...]:
@@ -309,6 +340,75 @@ def _reading_tools() -> tuple[PlanTool, ...]:
                 "lines": _count(f"How many lines. Without it: {LOG_LINES}", MAX_LOG_LINES),
             },
             optional=("round", "gear", "lines"),
+        ),
+    )
+
+
+def _evidence_tools() -> tuple[PlanTool, ...]:
+    """What explains a failure, and what finds the plans of the past."""
+    log_time = "YYYY-MM-DD, YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS"
+    return (
+        PlanTool(
+            "diagnose",
+            "The evidence of what went wrong. With a plan_id: the failed steps of the plan with their errors,"
+            " their files and the end of their logs, its wrong workflow files, and the calls about it that"
+            " KHAI refused. Without one: the refused calls of this conversation, its proposal and its plans.",
+            lambda call: (
+                call.plans.evidence.of_plan(call.plan)
+                if "plan_id" in call.arguments
+                else call.plans.evidence.of_conversation(call.owner)
+            ),
+            {"plan_id": _PLAN},
+            optional=("plan_id",),
+        ),
+        PlanTool(
+            "plan_history",
+            "Everything that has happened to a plan, oldest first: its workflow files, rounds and steps, what"
+            " failed and was tried again, the commands, the questions and their answers.",
+            lambda call: call.plans.evidence.history(call.plan),
+            {"plan_id": _PLAN},
+        ),
+        PlanTool(
+            "read_file",
+            "A page of a text file from the folder of a plan of this conversation, or from the models of this"
+            " site.",
+            lambda call: call.plans.evidence.read_file(
+                call.owner, call.arguments["path"], **call.given("start")
+            ),
+            {
+                "path": _text("The full path of the file, as another result names it"),
+                "start": _count(
+                    "The first line to read. Without it: 1. The next_start of a result is where its next"
+                    " page starts"
+                ),
+            },
+            optional=("start",),
+        ),
+        PlanTool(
+            "search_logs",
+            "The newest lines of the gateway's log about a plan, or about this conversation and all its"
+            " plans.",
+            lambda call: call.plans.evidence.search_logs(
+                call.owner,
+                call.plan if "plan_id" in call.arguments else None,
+                **call.given("text", "since", "until", "last"),
+            ),
+            {
+                "text": _text("Only lines with this text, in small or capital letters"),
+                "plan_id": _text("Only lines about this plan"),
+                "since": _text(f"Only lines from this time on: {log_time}"),
+                "until": _text("Only lines up to this time, written the same way"),
+                "last": _count(f"How many lines. Without it: {GATEWAY_LINES}", MAX_GATEWAY_LINES),
+            },
+            optional=("text", "plan_id", "since", "until", "last"),
+        ),
+        PlanTool(
+            "plan_search",
+            "Find plans of this gateway, of every conversation: one SQLite SELECT (or WITH ... SELECT) over"
+            " the table plans. It has a row for each plan, with its settings, status, results and files (the"
+            f" rules name the columns). Gives at most {MAX_ROWS} rows.",
+            lambda call: call.plans.past_plans.search(call.owner, call.arguments["sql"]),
+            {"sql": _text("The query, such as SELECT plan_id, kpi_value FROM plans")},
         ),
     )
 
@@ -583,6 +683,7 @@ __all__ = [
     "SUPERVISOR_TOOLS",
     "TOOL_RULES",
     "TOOL_VERSION",
+    "past_plan_facts",
     "plan_tool_bindings",
     "plan_tool_refs",
     "plan_tools",
