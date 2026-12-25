@@ -8,7 +8,8 @@ compiled, KHAI adds what a card cannot know (``khai.harness.cv.kit``):
 - ``model``, ``pack``, ``config``, ``binding``: the approved model with all its settings, for a Job that
   runs it
 - ``task_profiles``: the task that the model does
-- ``settings``: ``{module: [name, …]}``, the settings of the step that belong to the Job's own method
+- ``settings``: ``{module: [name, …]}``, the settings of the step that belong to the Job's own method; by
+  the name of the method when the step chooses it while the plan runs
 - ``configuration``: those of them that the request itself has to carry (mining)
 - ``values``: the other values that the work decides with (``khai.core.cv.resolved``)
 - ``stage``: ``final_benchmark`` for the score of the test set
@@ -47,7 +48,7 @@ from khai.core.errors import KhaiError
 from khai.core.workflow.cards import NO_NETWORK
 from khai.core.workflow.names import Cause
 from khai.core.workflow.references import fill, look_up
-from khai.harness.cv.contracts import Contract, check_json, contract
+from khai.harness.cv.contracts import Contract, check_json, contract, without_empty
 from khai.harness.cv.documents import SCHEMA_VERSION, plain
 from khai.harness.cv.methods import as_service, called_servers
 from khai.harness.cv.objects import ObjectStore
@@ -186,8 +187,8 @@ class JobTask:
     def _methods(self, call: StepCall, worker: WorkerRegistration) -> tuple[dict[str, Any], tuple[str, ...]]:
         """The Job's own methods with the settings of the step, and the names of the keys that they need."""
         job, chosen, keys = call.step.task["job"], {}, []
-        for module, names in job.get("settings", {}).items():
-            name = fill(job["method"][module], self._scope(call))
+        for module in job.get("settings", {}):
+            name, names = method_of(job, module, call.settings)
             model = params_model(module, name)
             if model is None:
                 raise ValueError(f"KHAI does not know the {module} method {name}")
@@ -244,8 +245,10 @@ class JobTask:
             result = PackResult.check(self.store.read_json(files[RESULT_FILE]), RESULT_FILE)
             if result.get("report") not in files:
                 raise ValueError("The Job wrote no answer")
-            answer = self.store.located(self.store.read_json(files[result["report"]]))
-            check_json(bare(answer), self._contract(job).result, f"answer of {job['operation']}")
+            form = self._contract(job).result
+            answer = without_empty(self.store.read_json(files[result["report"]]), form)
+            check_json(bare(answer), form, f"answer of {job['operation']}")
+            answer = self.store.located(answer)
         answer = _with_facts(job["operation"], answer, self._request(call))
         return {
             name: look_up({"result": answer}, tuple(rule["from"].split(".")))
@@ -287,6 +290,17 @@ class JobTask:
         return StepFailed(
             cause, mask_secrets(f"{error['message']} ({code})"), {"code": code, "error": details}
         )
+
+
+def method_of(job: Mapping[str, Any], module: str, settings: Mapping[str, Any]) -> tuple[str, list[str]]:
+    """The method of ``module`` that the ``job`` of a compiled step runs, and which of the step's ``settings``
+    belong to it."""
+    name, names = fill(job["method"][module], {"with": settings}), job["settings"][module]
+    if isinstance(names, Mapping):  # the plan has several of them
+        if name not in names:
+            raise ValueError(f"The approved plan has the {module} method {' or '.join(names)}, not {name}")
+        names = names[name]
+    return name, list(names)
 
 
 def pin_gpus(config: Mapping[str, Any], count: int) -> dict[str, Any]:
@@ -387,4 +401,4 @@ def _failing_as(cause: Cause) -> Iterator[None]:
         raise StepFailed(cause, mask_secrets(str(error))) from error
 
 
-__all__ = ["GPU_FIELDS", "GPU_SECTIONS", "JOB_FOLDER", "JobTask", "pin_gpus"]
+__all__ = ["GPU_FIELDS", "GPU_SECTIONS", "JOB_FOLDER", "JobTask", "method_of", "pin_gpus"]

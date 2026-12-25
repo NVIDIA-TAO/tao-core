@@ -1,0 +1,100 @@
+# The Model Gear: small copies of the best model, until one meets everything. Copy it, set the four names under
+# metadata, and take out the steps that the plan does not need. SKILL.md says which ones.
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata:
+  name: model-siglip2-pas     # any name
+  plan: plan-7f3a91           # the approved plan that this file belongs to
+  gear: model                 # the gear of the plan that it runs
+  skill: model-gear           # the skill that it was made from
+
+steps:
+  # 1. The same frozen data as in the Data Gear. KHAI finds the saved results, so this costs nothing.
+  - id: proxy
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.proxy}"}
+    with: {role: proxy}
+  - id: pool                  # an INT8 copy is made with a look at these images
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.mining_pool}"}
+    with: {role: mining_pool}
+  - id: benchmark
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.benchmark}"}
+    with: {role: benchmark}
+  - id: disjoint
+    uses: deft-data/check_disjoint
+    inputs:
+      proxy: ${steps.proxy.outputs.dataset}
+      mining_pool: ${steps.pool.outputs.dataset}
+      benchmark: ${steps.benchmark.outputs.dataset}
+
+  # 2. The copies. One round makes one copy: first FP16, then INT8.
+  - id: ladder
+    loop:
+      max_rounds: ${plan.max_precisions}
+      vars:
+        tried:                # every copy so far, with its numbers
+          start: null
+          next: ${steps.judge.outputs.tried}
+        best:                 # the copy that meets everything; empty until there is one
+          start: null
+          next: ${steps.judge.outputs.best}
+      steps:
+        - id: pick            # a fixed rule: the precision of this copy
+          uses: model-ladder/pick
+          inputs:
+            tried: ${vars.tried}
+            calibration: ${steps.pool.outputs.dataset}
+        - id: quantize
+          uses: model-quantize
+          inputs:
+            checkpoint: ${gears.data.best.checkpoint}
+            calibration: ${steps.pick.outputs.calibration}
+          with: {precision: "${steps.pick.outputs.precision}"}
+        - id: evaluate        # is the copy still accurate enough?
+          uses: deft-evaluate
+          inputs:
+            checkpoint: ${steps.quantize.outputs.checkpoint}
+            dataset: ${steps.proxy.outputs.dataset}
+        - id: export
+          uses: model-export
+          inputs: {checkpoint: "${steps.quantize.outputs.checkpoint}"}
+        - id: compile         # on a worker with the GPU that the model will run on
+          uses: model-compile
+          inputs: {graphs: "${steps.export.outputs.graphs}"}
+        - id: measure         # is it fast and small enough?
+          uses: model-measure
+          inputs: {engine: "${steps.compile.outputs.engine}"}
+        - id: judge           # a fixed rule: take the copy, try the next precision, or stop
+          uses: model-ladder/judge
+          inputs:
+            tried: ${vars.tried}
+            precision: ${steps.pick.outputs.precision}
+            evaluation: ${steps.evaluate.outputs.evaluation}
+            graphs: ${steps.export.outputs.graphs}
+            engine: ${steps.compile.outputs.engine}
+            measurement: ${steps.measure.outputs.measurement}
+
+# 3. The test set. KHAI runs this part once, after the last gear of the plan.
+final:
+  - id: small-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${vars.best.checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+  - id: trained-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${gears.data.best.checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+  - id: start-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+
+# 4. What this gear hands on. Without a copy that meets everything, the best model stays the one before.
+deliver:
+  best: ${vars.best}
+  tried: ${vars.tried}

@@ -212,6 +212,35 @@ def made(value: float, gear: str = "data", number: int = 1, *, rows: bool = Fals
     return ran(gear, number, delivered=delivered)
 
 
+def small(precision: str, value: float, *misses: str, **measured: float) -> dict[str, Any]:
+    """A small copy of a model with its score on the proxy set, the metrics that it ``misses``, and what was
+    ``measured`` of its engine (such as ``latency_ms=8.0``)."""
+    return {
+        "precision": precision,
+        "checkpoint": weights({"fp16": "1", "int8": "8"}[precision]),
+        "metrics": scored(value)["metrics"],
+        "measured": measured,
+        "misses": list(misses),
+    }
+
+
+def copied(*copies: Mapping[str, Any], gear: str = "model", number: int = 2, **changes: Any) -> RunRecord:
+    """The run of a Model Gear that has judged these copies (``small``). It hands on the last one, if that one
+    misses nothing."""
+    delivered, last = {"tried": {"copies": list(copies)}}, copies[-1]
+    if not last["misses"]:
+        score = scored(last["metrics"]["retrieval_map"])
+        delivered["best"] = {
+            "precision": last["precision"],
+            "checkpoint": last["checkpoint"],
+            "evaluation": {**score, "checkpoint": last["checkpoint"]},
+            "graphs": {},
+            "engine": {},
+            "measurement": {"measured": last["measured"]},
+        }
+    return ran(gear, number, delivered=delivered, **changes)
+
+
 class NoSteps:
     """A store for gears whose result is in what they deliver."""
 
@@ -224,11 +253,13 @@ __all__ = [
     "ANALYSIS",
     "CvDesk",
     "NoSteps",
+    "copied",
     "cv_context",
     "cv_request",
     "made",
     "ran",
     "scored",
+    "small",
     "weights",
     "write_site_data",
 ]

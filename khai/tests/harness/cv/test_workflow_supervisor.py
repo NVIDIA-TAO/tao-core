@@ -81,7 +81,8 @@ def test_the_examples_of_a_change_make_a_new_request(desk):
     shown = re.findall(
         r"^ *\| ([^|]+) \| `(\{.*?\})`", SKILLS.skills["plan-command"].instructions, re.MULTILINE
     )
-    before, after = desk.draft(), {}
+    here = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
+    before, after = desk.draft(deployment=here), {}
     for wish, change in shown:
         after[wish] = desk.requests.draft(desk.requests.changed(before, json.loads(change)))
     assert after["another target"]["task"]["kpi"]["objectives"][0]["target"] == 0.8
@@ -89,11 +90,15 @@ def test_the_examples_of_a_change_make_a_new_request(desk):
     assert after["20 GPU-hours"]["task"]["budget"]["gpu_hours"] == 20
     searches = after["a search for better training settings"]
     assert "gears" not in before["task"] and list(searches["task"]["gears"]) == ["hpo"]
-    assert len(after) == 4
-    # The same row says how to take the search out again.
-    [leave_out] = re.findall(r"`(\{[^`]*null\}\})`", SKILLS.skills["plan-command"].instructions)
-    without = desk.requests.draft(desk.requests.changed(searches, json.loads(leave_out)))
-    assert "gears" not in without["summary"]["execution_constraints"]
+    copies = after["small copies of the model"]
+    for changed in (copies, after["a limit on the speed"]):
+        assert changed["task"]["gears"] == {"model": {"precisions": ["fp16", "int8"]}}
+    assert len(after) == 6
+    # Two of the rows say how to take a gear out again.
+    out = re.findall(r"`(\{[^`]*null\}\})`", SKILLS.skills["plan-command"].instructions)
+    for with_gear, leave_out in zip((searches, copies), out, strict=True):
+        without = desk.requests.draft(desk.requests.changed(with_gear, json.loads(leave_out)))
+        assert "gears" not in without["summary"]["execution_constraints"]
 
 
 # ---- the agent ---------------------------------------------------------------------------------------------

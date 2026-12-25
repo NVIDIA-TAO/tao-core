@@ -3,6 +3,7 @@
 """A CV plan that the user changes: the new request, and when the user has to approve it again."""
 
 import pytest
+import worker_image
 from cv_plan_support import MODEL, endpoint
 from cv_request_support import cv_request
 
@@ -170,6 +171,62 @@ def test_more_gpus_and_longer_trainings_count_for_the_trials_too(desk):
         "the number of GPUs for each trial goes from 1 to 2",
         "the number of epochs of each trial goes from 2 to 3",
     ]
+
+
+# ---- small copies of the model -----------------------------------------------------------------------------
+HERE = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
+COPIES = {"gears": {"model": {"precisions": ["fp16", "int8"]}}, "deployment": HERE}
+FAST = {"kpi": {"objectives": [{"target": 0.85}], "guards": [LATENCY]}, "deployment": HERE}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"model": None}, {"model": {"precisions": ["fp16"]}}],
+    ids=["no copies", "one copy less"],
+)
+def test_fewer_small_copies_need_no_approval(desk, change):
+    assert reasons(desk, {"gears": change}, **COPIES) == []
+
+
+def test_more_small_copies_have_to_be_approved(desk):
+    assert reasons(desk, {"gears": {"model": {}}}, deployment=HERE) == [
+        "the plan may go on with small copies of its best model, at fp16 and int8"
+    ]
+    one = {"gears": {"model": {"precisions": ["fp16"]}}, "deployment": HERE}
+    assert reasons(desk, {"gears": COPIES["gears"]}, **one) == [
+        "the plan may also make a small copy of its best model at int8"
+    ]
+
+
+def test_other_images_for_the_int8_copy_have_to_be_approved(desk):
+    worker_image.write_data(desk.data, "calibration", 4, 90)
+    roles = ("proxy", "mining_pool")
+    more = {"data": {role: str(desk.data / role) for role in (*roles, "calibration")}}
+    assert reasons(desk, more, roles=roles, **COPIES) == [
+        f"data.calibration.uri changes from nothing to {desk.data}/calibration",
+        "the data that the int8 copy is made with changes from mining_pool to calibration",
+    ]
+
+
+def test_a_gear_that_khai_had_added_for_a_limit_goes_with_the_limit(desk):
+    spec, draft = changed(desk, {"kpi": {"guards": []}}, **FAST)
+    assert spec["source_task"]["gears"] == {"model": {"precisions": ["fp16", "int8"]}}
+    assert "model" not in (draft["task"].get("gears") or {})
+    assert desk.requests.costs_more(spec, draft) == []
+
+
+def test_a_gear_that_khai_had_added_is_the_usual_one_of_the_site_again(desk):
+    draft = desk.draft(**FAST)
+    desk.change(defaults={"planner": {"gears": {"model": {"precisions": ["fp16"]}}}})
+    task = desk.requests.changed(draft, {"deft_mining": {"iterations": 1}})
+    assert desk.requests.draft(task)["task"]["gears"] == {"model": {"precisions": ["fp16"]}}
+    own = desk.requests.changed(draft, {"gears": {"model": {"precisions": ["int8"]}}})
+    assert own["gears"] == {"model": {"precisions": ["int8"]}}
+
+
+def test_a_gear_that_the_user_has_named_stays_without_the_limit(desk):
+    _, draft = changed(desk, {"kpi": {"guards": []}}, **FAST, gears={"model": {"precisions": ["fp16"]}})
+    assert draft["task"]["gears"] == {"model": {"precisions": ["fp16"]}}
 
 
 # ---- targets, models, data and servers ---------------------------------------------------------------------

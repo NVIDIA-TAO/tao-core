@@ -23,8 +23,8 @@ that nobody has approved, and you need not check for it.
 | Field | What it says |
 |---|---|
 | `next_gears` | The gears that may run now, and `why` each one is offered |
-| `standing` | How the plan would end now (`would_end_as`, `because`). Its `result.targets` has each target with its `value` and whether it is `met` |
-| `gears` | What has run: the `reason` why each gear has ended, its `rounds` and `gpu_hours` |
+| `standing` | How the plan would end now (`would_end_as`, `because`). Its `result.targets` has each target with its `value` and whether it is `met`. A target without a `value` was not measured, and counts as missed |
+| `gears` | What has run: the `reason` why each gear has ended, its `rounds` (for `hpo` the trials, for `model` the small copies) and `gpu_hours` |
 | `budget` | `gpu_hours`, `gpu_hours_used` and `seconds_left`, for all gears together |
 
 ## How to decide
@@ -32,7 +32,9 @@ that nobody has approved, and you need not check for it.
 1. **Nothing has run yet: run the Data Gear** (`data`). It makes the model better at its task, and every later
    gear works on the best model that it gives.
 2. **A gear has ended. Look at the targets first.**
-   - Every target is met: nothing has to be better. End the plan with `finish`.
+   - Every target is met: nothing has to be better. End the plan with `finish`. (One exception: the plan
+     has no limit on speed or memory, but `next_gears` has `model`. Then the user has asked for the small
+     copy itself: run it.)
    - A target is missed: look for a gear in `next_gears` that can change the number which falls short.
      No gear in the list can change it: `finish`.
 
@@ -40,15 +42,24 @@ that nobody has approved, and you need not check for it.
    |---|---|---|
    | `data-2` | How good the model is at its task: another model of the plan starts from the beginning | The target is far away, or the last rounds of the first model brought almost nothing |
    | `hpo` | The same number: the best model is trained again with other training settings, on the same data | The target is close. A search most often brings a small gain |
+   | `model` | How fast the model is and how much memory it takes, on the GPU that it will run on. It makes small copies of the best model, each with its engine. A copy is never more accurate than its model | Every target for accuracy is met, and a limit on speed or memory is missed or was not measured |
 
-   The plan may offer both. Take `data-2` first when the target is far away: the search then works on the
-   better one of the two models.
-3. **Then ask whether it is worth it.** Do not run a gear when:
+   The plan may offer several. Take `data-2` before `hpo` when the target is far away: the search then works
+   on the better one of the two models. Take `model` last: while a target for accuracy is missed, no copy can
+   meet every target, and its GPU-hours are lost.
+3. **The small copies all miss something** (`model` has ended with `no_fit`). `because` says what each one
+   misses. Look at the last copy:
+   - It is accurate enough, but too slow or too large: another training changes nothing there, because the
+     model keeps its size. `finish`, and name that limit in the note.
+   - It is not accurate enough: a better model has more to lose. Run `hpo` or `data-2`, if there is one. That
+     gear does not stop at the target, which the model had met before. It looks for the best model that it can
+     find, so its `target` in `plan_values` has no number. After it, `model-2` makes copies of the new model.
+4. **Then ask whether it is worth it.** Do not run a gear when:
    - it has run already on the same best model, and there is nothing new for it to work with
    - what is left is clearly too little. Going by `gears`, divide the GPU-hours of the last gear by its rounds.
      When less than one such round is left, no new model comes out of it. A trial of `hpo` costs about as much
-     as one round
-4. **In doubt, run it.** The user approved the budget for all the gears of the plan, and KHAI keeps to it.
+     as one round. A small copy costs less, because nothing is trained for it
+5. **In doubt, run it.** The user approved the budget for all the gears of the plan, and KHAI keeps to it.
 
 ## Then
 

@@ -3,9 +3,18 @@
 """What the user reads in the chat about a round, a trial, a gear and the end of a CV plan."""
 
 import pytest
+from workflow_support import RTX
 
 from khai.core.workflow.names import PlanStatus
-from khai.harness.cv.plan.texts import ended_text, gear_text, limits_text, round_text, trial_text, why
+from khai.harness.cv.plan.texts import (
+    copy_text,
+    ended_text,
+    gear_text,
+    limits_text,
+    round_text,
+    trial_text,
+    why,
+)
 
 GOAL = {"metric": "retrieval_map", "target": 0.85, "direction": "maximize"}
 SPEED = {"metric": "latency_ms", "target": 40, "direction": "minimize"}
@@ -15,6 +24,11 @@ TRAIN_AND_KEEP = {**TRAIN, "workflow": {"intent": {"train": "training", "keep": 
 MINE = {"workflow": {"intent": {"mine": True}}}
 SEARCH = {"gears": {"hpo": {"trials": 6}}}
 RATE = {"train.optim.vision_lr": 0.000123456, "train.optim.scheduler": "linear"}
+HERE = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
+FAST = {
+    "kpi": {"guards": [{"task": "system", "metric": "latency_ms", "max": 5}]},
+    "deployment": HERE,
+}
 
 
 def judged(value, goal=GOAL):
@@ -34,6 +48,33 @@ def round_(before=0.5, after=0.61, rows=12, cause=None, settings=None, failed=No
             "failed": failed,
             "check": {"cause": cause, "reasons": []},
         },
+    }
+
+
+def small(misses=(), after=0.529, failed=None, **measured):
+    """The record of the second small copy of a model."""
+    return {
+        "iteration": 2,
+        "copy": {"precision": "int8", "misses": misses, "measured": measured, "measured_on": RTX},
+        "effect": {
+            "metric_before": {"retrieval_map": 0.53},
+            "metric_after": {} if after is None else {"retrieval_map": after},
+            "failed": failed,
+        },
+    }
+
+
+def row(number, precision, *misses, made_from="r2", score=0.6, kept=False, **measured):
+    """A small copy in a delivery."""
+    return {
+        "copy": f"model.r{number}",
+        "precision": precision,
+        "made_from": made_from,
+        "measured": measured,
+        "measured_on": RTX,
+        "misses": list(misses),
+        "scores": {"retrieval_map": score},
+        "kept": kept,
     }
 
 
@@ -77,7 +118,9 @@ def test_a_proposal_says_in_plain_words_what_the_plan_may_use(desk):
         " start and 2 rounds. When a limit is reached, KHAI stops what runs. That takes a moment, so it can"
         " use a little more. It ends earlier when the target is met or when more rounds would bring nothing."
         " The score on the test set comes last, and may use 1 GPU-hour on top of that. The plan keeps your"
-        " deployment target (orin, trt), but no step makes a file for it yet: you get the trained model."
+        " deployment target (orin, trt), but makes no file for it. KHAI cannot build an engine for it here:"
+        " no connected worker has the GPU orin, and an engine runs only on the type of GPU that it was built"
+        f" on. The connected workers have {RTX}."
     )
 
 
@@ -114,6 +157,32 @@ def test_a_proposal_says_what_a_search_may_do(desk, search, a_trial):
         "Unless the target is met by then, it may go on with a search for better training settings (HPO) of"
         f" at most 6 trials. A trial is {a_trial} train.optim.scheduler and train.optim.vision_lr. The score"
     ) in request["summary"]["execution_disclosure"]
+
+
+@pytest.mark.parametrize(
+    ("precisions", "device", "copies", "gpu"),
+    [
+        (["fp16", "int8"], "rtx-pro-6000", "at fp16 and then at int8", "the GPU rtx-pro-6000"),
+        (["int8"], "local", "at int8", "the GPU that the plan runs on"),
+    ],
+    ids=["two copies", "for this machine"],
+)
+def test_a_proposal_says_what_happens_with_small_copies(desk, precisions, device, copies, gpu):
+    request = {"gears": {"model": {"precisions": precisions}}, "deployment": {**HERE, "device": device}}
+    text = desk.draft(**request)["summary"]["execution_disclosure"]
+    assert (
+        f"For your deployment it may make small copies of its best model, {copies}. It builds a TensorRT"
+        f" engine of each copy and measures it on {gpu}. The first copy that meets every target is the"
+        " result. KHAI scores the copy, not its engine."
+    ) in text
+    assert "makes no file for it" not in text
+
+
+def test_a_plan_that_could_have_small_copies_says_how_to_get_them(desk):
+    assert desk.draft(deployment=HERE)["summary"]["execution_disclosure"].endswith(
+        "The plan keeps your deployment target (rtx-pro-6000, trt), but makes no file for it. If you want an"
+        " engine for it, ask for small copies of the model (the Model Gear)."
+    )
 
 
 # ---- while the plan runs -----------------------------------------------------------------------------------
@@ -175,6 +244,67 @@ def test_a_failed_round_does_not_end_the_plan(desk):
 )
 def test_a_trial_in_one_sentence(desk, state, made, text):
     assert trial_text(desk.work(**SEARCH), state, made) == text
+
+
+@pytest.mark.parametrize(
+    ("state", "made", "text"),
+    [
+        (
+            "done",
+            small(["latency_ms"], latency_ms=8.0, memory_mb=900.0),
+            "has retrieval_map 0.529 on the proxy set, and the model that it was made from 0.530; its engine"
+            " has latency_ms 8.000. It misses the target for latency_ms",
+        ),
+        (
+            "done",
+            small(["retrieval_map", "latency_ms"], latency_ms=8.0),
+            "has retrieval_map 0.529 on the proxy set, and the model that it was made from 0.530; its engine"
+            " has latency_ms 8.000. It misses the target for retrieval_map and latency_ms",
+        ),
+        (
+            "done",
+            small(latency_ms=4.0),
+            "has retrieval_map 0.529 on the proxy set, and the model that it was made from 0.530; its engine"
+            " has latency_ms 4.000. It meets every target",
+        ),
+        (
+            "failed",
+            small(None, after=None, failed="out of memory (op_failed)"),
+            "has failed, and the plan goes on without it: out of memory (op_failed)",
+        ),
+        ("stopped", small(None, after=None), ""),
+        ("stopped", small(None), ""),  # it has a score, but nobody has measured its engine
+    ],
+    ids=["too slow", "two misses", "it fits", "failed", "stopped", "stopped before the end"],
+)
+def test_a_small_copy_in_one_sentence(desk, state, made, text):
+    said = copy_text(desk.work(**FAST), state, made)
+    assert said == (f"small copy 2 of 2 (int8) {text}" if text else "")
+
+
+def test_without_a_limit_the_user_reads_how_fast_and_how_large_the_copy_is(desk):
+    work = desk.work(gears={"model": {}}, deployment=HERE)
+    said = copy_text(work, "done", small(latency_ms=4.0, memory_mb=1240.0, engine_mb=2.0))
+    assert said.endswith("; its engine has latency_ms 4.000 and memory_mb 1,240. It meets every target")
+    no_goal = {"objectives": [{"metric": "retrieval_map"}]}
+    train = {"workflow": {"intent": {"train": "training", "evaluate_after_train": True}}}
+    request = {**train, "roles": ("proxy", "training"), "kpi": no_goal, "gears": {"model": {}}}
+    said = copy_text(desk.work(**request, deployment=HERE), "done", small(latency_ms=4.0))
+    assert said.endswith("; its engine has latency_ms 4.000")  # there is no target that it could meet
+
+
+@pytest.mark.parametrize(
+    ("stop", "text"),
+    [
+        ("target_met", "because the target is met: the small copy reaches retrieval_map 0.900 on the proxy"
+         " set, and the target is 0.85 or more"),
+        ("no_fit", "because no small copy of the model meets every target"),
+    ],
+)  # fmt: skip
+def test_the_work_on_small_copies_says_what_came_of_it(desk, stop, text):
+    goal = judged(0.9 if stop == "target_met" else None)
+    said = gear_text(desk.work(**FAST), "model", "siglip2-pas", stop, {"kpi": goal})
+    assert said == f"the work on small copies of the model siglip2-pas has ended, {text}"
 
 
 @pytest.mark.parametrize(
@@ -260,6 +390,92 @@ def test_a_plan_says_which_settings_have_made_its_best_model(desk):
     assert "The gap analysis of the best model found 2 groups" in result
 
 
+def fast(value, limit=5):
+    """The target for how fast the model is, with what was measured."""
+    met = value is not None and value <= limit
+    return {"metric": "latency_ms", "target": limit, "direction": "minimize", "value": value, "met": met}
+
+
+SCORES = {"metric": "retrieval_map", "winner": 0.58, "original": 0.6, "baseline": 0.49}
+
+
+def test_a_plan_whose_copy_fits_says_what_the_copy_is_like(desk):
+    copies = [row(1, "fp16", "latency_ms", latency_ms=8.0), row(2, "int8", kept=True, latency_ms=4.0)]
+    met = {"targets": {"kpi": judged(0.9), "latency": fast(4.0)}, "stop": "target_met", "next": []}
+    test = {"test_set": "0.580 on the benchmark", "score": SCORES}
+    result, _ = ended(
+        desk,
+        request=FAST,
+        status=PlanStatus.CANDIDATE_FOUND,
+        round="model.r2",
+        copies=copies,
+        test=test,
+        **met,
+    )
+    assert result == (
+        "Plan plan-7f3a91 has ended after 2 rounds and 2 small copies. **Every target was met:** the small"
+        " copy at int8 reaches retrieval_map 0.900 on the proxy set, and the target is 0.85 or more. Its"
+        f" engine was measured on {RTX}: latency_ms is 4.000, and the target is 5 or less. The start model"
+        " had 0.500. On the test set, which has decided nothing, the small copy has retrieval_map 0.580, the"
+        " model that it was made from 0.600, and the start model 0.490."
+    )
+
+
+def test_a_copy_of_the_start_model_says_so(desk):
+    copies = [row(1, "fp16", made_from="start", kept=True, latency_ms=4.0)]
+    met = {"targets": {"kpi": judged(0.9), "latency": fast(4.0)}, "stop": "target_met"}
+    result, _ = ended(
+        desk, request=FAST, status=PlanStatus.CANDIDATE_FOUND, round="model.r1", copies=copies, **met
+    )
+    assert " That is a copy of the start model: no training has made a better one." in result
+    assert "The start model had" not in result
+
+
+def test_a_copy_of_a_trial_says_which_settings_the_model_was_trained_with(desk):
+    copies = [row(1, "fp16", made_from="hpo.r2", kept=True, latency_ms=4.0)]
+    met = {"targets": {"kpi": judged(0.9), "latency": fast(4.0)}, "stop": "target_met", "trials": TRIALS}
+    request = {**FAST, **SEARCH}
+    result, _ = ended(
+        desk, request=request, status=PlanStatus.CANDIDATE_FOUND, round="model.r1", copies=copies, **met
+    )
+    assert (
+        " A trial of the search has made the model that it was made from, with train.optim.scheduler linear,"
+        " train.optim.vision_lr 0.000123."
+    ) in result
+
+
+def test_a_plan_whose_copies_all_miss_says_what_each_one_misses(desk):
+    copies = [
+        row(1, "fp16", "latency_ms", score=0.899, latency_ms=8.0),
+        row(2, "int8", "retrieval_map", score=0.8, latency_ms=4.0),
+    ]
+    missed = {"targets": {"kpi": judged(0.9), "latency": fast(None)}, "stop": "no_fit"}
+    result, _ = ended(desk, request=FAST, copies=copies, **missed)
+    assert (
+        "after 2 rounds and 2 small copies, because no small copy of the model meets every target." in result
+    )
+    assert "**Not every target was met:** the best model reaches retrieval_map 0.900" in result
+    assert (
+        " No small copy of it meets every target: at fp16, latency_ms is 8.000 (target: 5 or less); at int8,"
+        " retrieval_map is 0.800 (target: 0.85 or more)."
+    ) in result
+    assert "was not measured" not in result  # its copies were
+
+
+@pytest.mark.parametrize(
+    "copies",
+    [[], [row(1, "fp16", "latency_ms", made_from="r1", latency_ms=8.0)]],
+    ids=["none", "of an earlier model"],
+)
+def test_a_best_model_without_copies_of_its_own_says_so(desk, copies):
+    missed = {"targets": {"kpi": judged(0.9), "latency": fast(None)}, "stop": "budget"}
+    result, _ = ended(desk, request=FAST, copies=copies, **missed)
+    assert (
+        " Its latency_ms was not measured, and the target is 5 or less."
+        " There is no finished small copy of it."
+    ) in result
+
+
 def test_training_once_is_no_round_of_a_loop(desk):
     result, _ = ended(desk, request=TRAIN_AND_KEEP, round="r1")
     assert result.startswith(
@@ -285,7 +501,7 @@ def test_a_target_that_was_met_is_said_once(desk):
 
 def test_a_limit_that_nobody_measured_keeps_the_target_from_being_met(desk):
     result, _ = ended(desk, targets={"kpi": judged(0.9), "latency": {**SPEED, "value": None, "met": False}})
-    assert "**The target was not met:** the best model reaches retrieval_map 0.900" in result
+    assert "**Not every target was met:** the best model reaches retrieval_map 0.900" in result
     assert "Its latency_ms was not measured, and the target is 40 or less." in result
 
 

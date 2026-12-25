@@ -20,7 +20,7 @@ from cv_plan_support import MODEL, workflow_file
 from khai.core.cv.container import Stage
 from khai.core.cv.vocab import Operation, RunState, operation_component
 from khai.harness.cv.formats import DATASET
-from khai.harness.cv.kit import BEST
+from khai.harness.cv.handed_on import BEST
 from khai.harness.cv.mining import mining_configuration
 from khai.harness.cv.registries.models import BindingRequest
 from khai.harness.cv.runner.compose import default_registry, register_model

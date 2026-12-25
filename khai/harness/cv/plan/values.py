@@ -4,34 +4,44 @@
 
 A file never repeats a value that the user has approved. It says ``${plan.epochs}``, and here is what that
 means: for this plan, this gear and the model that the gear works on. Each kind of gear has values of its own:
-the Data Gear has ``rounds``, and a search for better training settings has ``trials`` and ``search``.
+the Data Gear has ``rounds``, a search for better training settings has ``trials`` and ``search``, and the
+Model Gear has ``precisions``, ``deployment`` and ``limits``.
 """
 
 from collections.abc import Mapping
 from typing import Any
 
+from khai.core.cv.kpi import objectives
 from khai.core.cv.vocab import Module, Role
 from khai.core.workflow.files import parse_lock
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.hpo.space import searched_epochs
 from khai.harness.cv.jobs import pin_gpus
 from khai.harness.cv.kit import HYPERPARAMETERS, CvKit
-from khai.harness.cv.plan.choices import SEARCH_SKILLS, allowed_skills
-from khai.harness.cv.plan.data import folder, used_data
+from khai.harness.cv.plan.choices import (
+    MODEL_SKILLS,
+    SEARCH_SKILLS,
+    allowed_skills,
+    copied,
+    read_later,
+)
+from khai.harness.cv.plan.copies import LOCAL, PRECISIONS, copy_methods
+from khai.harness.cv.plan.data import folder
 from khai.harness.cv.plan.extra import SPACE
 from khai.harness.cv.plan.models import GearModel
 from khai.harness.cv.plan.prepare import MODELS, SKIPPED, WORKER
-from khai.harness.cv.plan.spec import EXTRA_GEARS, HPO_GEAR, PlannedWork
+from khai.harness.cv.plan.spec import EXTRA_GEARS, HPO_GEAR, MODEL_GEAR, PlannedWork
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.models import BindingRequest, ModelBinding
 from khai.harness.cv.roles import DATA
 from khai.harness.cv.schema import merged
-from khai.harness.cv.targets import own_kpi
+from khai.harness.cv.targets import deployment_limits, own_kpi
 from khai.harness.workflow.compile import Approved
 from khai.harness.workflow.plans.domain import PlanFacts
 from khai.harness.workflow.store import WorkflowStore
 
-ROUNDS, TRIALS = "rounds", "trials"  # the plan value that limits the loop of a gear
+# The plan value that limits the loop of a gear: of a Data Gear, of a search and of the Model Gear
+ROUNDS, TRIALS, MAX_PRECISIONS = "rounds", "trials", "max_precisions"
 START = "start_checkpoint"
 _TRAINING = ("deft-train/train", "deft-train/train_on_set")  # the steps that train a model
 
@@ -52,17 +62,26 @@ def task_name(binding: ModelBinding) -> str:
 
 def given_data(work: PlannedWork, prepared: Mapping[str, Any]) -> dict[str, str]:
     """The folders that the plan reads, by role: those of its request, without what is not there."""
-    data, skipped = used_data(work.workflow, work.task["data"]), prepared.get(SKIPPED) or ()
-    return {role: folder(entry) for role, entry in data.items() if role not in skipped}
+    skipped = prepared.get(SKIPPED) or ()
+    return {role: folder(entry) for role, entry in work.data.items() if role not in skipped}
 
 
 class GearValues:
     """What a plan allows the files of its gears, each with the kit that completes the file. ``facts``: the
     plan as things stand. ``work``: what it does. KHAI has prepared the gear
-    (``khai.harness.cv.plan.prepare``)."""
+    (``khai.harness.cv.plan.prepare``). ``beyond_target``: the model before meets the target, and the gear
+    looks for a better one all the same."""
 
-    def __init__(self, context: CvContext, store: WorkflowStore, facts: PlanFacts, work: PlannedWork) -> None:
+    def __init__(
+        self,
+        context: CvContext,
+        store: WorkflowStore,
+        facts: PlanFacts,
+        work: PlannedWork,
+        beyond_target: bool = False,
+    ) -> None:
         self.context, self.store, self.facts, self.work = context, store, facts, work
+        self.beyond_target = beyond_target
         self.data = given_data(work, facts.plan.prepared)
 
     def data_gear(self, gear: str, model: GearModel) -> tuple[Approved, CvKit]:
@@ -95,7 +114,7 @@ class GearValues:
             kinds=work.kinds,
             only_kinds=work.only_kinds,
             scores_model=work.scores_model,
-            hands_on_rows=work.is_loop and HPO_GEAR in work.extra_gears,
+            read_later=read_later(work),
         )
         return approved, kit
 
@@ -116,12 +135,11 @@ class GearValues:
             "epochs": None if searched else wanted["epochs"] or work.epochs,
             "patience": None,  # a trial that brings nothing says nothing about the next one
         }
-        source = next(run for run in self.facts.runs if run.gear == after)
         approved = self._approved(
             gear,
             files,
             self._values(binding, files) | values,
-            gears={after: _hands_on(self.store, source.run_id)},
+            gears=self._reads(after),
             skills=SEARCH_SKILLS,
             gpus=wanted["gpus_per_trial"],
             rounds=TRIALS,
@@ -132,18 +150,62 @@ class GearValues:
         training = {card: {**own, **agreed.get(card, {})} for card in _TRAINING}
         return approved, CvKit(self.context.defaults, binding, {}, training=training)
 
+    def copies(self, gear: str, model: GearModel, after: str) -> tuple[Approved, CvKit]:
+        """The gear that makes small copies of the best model, which the gear ``after`` has given."""
+        work, files, place = self.work, self._files(model), self.work.task["deployment"]
+        precisions = work.extra_gears[MODEL_GEAR][PRECISIONS]
+        # with the GPUs of the whole plan: only scores of the same model settings can be compared
+        binding = bind_model(self.context, model.host, files["config"], work.gpus)
+        methods = copy_methods(work.task, precisions)
+        values = {
+            PRECISIONS: list(precisions),
+            MAX_PRECISIONS: len(precisions),
+            "deployment": {
+                "device": place["device"],
+                "runtime": place["runtime"],
+                "batch": place.get("batch"),
+                "gpu_type": None if place["device"] == LOCAL else place["device"],
+            },
+            "limits": deployment_limits(work.gears["kpi"]),
+            "methods": {
+                module: one["name"] if isinstance(one, Mapping) else [each["name"] for each in one]
+                for module, one in methods.items()
+            },
+        }
+        approved = self._approved(
+            gear,
+            files,
+            self._values(binding, files) | values,
+            gears=self._reads(after),
+            skills=MODEL_SKILLS,
+            gpus=work.gpus,
+            rounds=MAX_PRECISIONS,
+            settings=self.facts.plan.settings,
+        )
+        return approved, CvKit(self.context.defaults, binding, methods, copied=copied(work, after))
+
+    def _reads(self, after: str) -> dict[str, Mapping[str, str]]:
+        """What the file of a gear can read when it goes on from the gear ``after``."""
+        source = next(run for run in self.facts.runs if run.gear == after)
+        return {after: _hands_on(self.store, source.run_id)}
+
     def _files(self, model: GearModel) -> Mapping[str, Any]:
         return self.facts.plan.prepared[MODELS][model.host.id]
 
     def _values(self, binding: ModelBinding, files: Mapping[str, Any]) -> dict[str, Any]:
         """The values that every gear can use."""
+        target = own_kpi(binding, self.work.gears["kpi"])
+        if self.beyond_target:  # without its number a target says which model is better, and never "enough"
+            goals = objectives(target)
+            goals = [{name: one for name, one in goal.items() if name != "target"} for goal in goals]
+            target = {**target, "objectives": goals}
         return {
             "model": binding.model,
             "task": task_name(binding),
             "data_format": binding.format,
             START: files["checkpoint"],
             DATA: self.data,
-            "target": own_kpi(binding, self.work.gears["kpi"]),
+            "target": target,
         }
 
     def _approved(
@@ -199,4 +261,13 @@ def _hands_on(store: WorkflowStore, run_id: str) -> Mapping[str, str]:
     return parse_lock(store.lock_document(run_id)).delivers
 
 
-__all__ = ["GearValues", "ROUNDS", "START", "TRIALS", "bind_model", "given_data", "task_name"]
+__all__ = [
+    "GearValues",
+    "MAX_PRECISIONS",
+    "ROUNDS",
+    "START",
+    "TRIALS",
+    "bind_model",
+    "given_data",
+    "task_name",
+]

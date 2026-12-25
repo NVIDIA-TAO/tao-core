@@ -13,7 +13,7 @@ from dataclasses import replace
 import pytest
 import yaml
 from cv_bench_support import BAGS, HATS, machine
-from cv_plan_support import inner, workflow_file
+from cv_plan_support import at_most, copy_plan, inner, workflow_file
 from workflow_support import RTX
 
 from khai.core.workflow.names import RunState
@@ -149,6 +149,52 @@ def test_a_file_that_only_mines_has_one_round_without_a_new_model(cv_site):
         "accessory=black hat",
         "accessory=black bag",
     ]
+
+
+def copies(site):
+    """The run of a Model Gear whose engines may take 5 ms, and the model that it makes small copies of. That
+    one scores 0.56."""
+    handed = site.trained()
+    best = handed["data"]["best"]
+    best["metrics"] = {"retrieval_map": 0.56}
+    objective = {"task": "embedding.retrieval.v1", "metric": "retrieval_map", "direction": "maximize"}
+    target = {"objectives": [{**objective, "target": 0.5}]}
+    plan = site.plan(make=copy_plan, limits=(at_most("latency_ms", 5),), values={"target": target})
+    return site.drive(plan, workflow_file("model-gear"), handed=handed), best["checkpoint"]
+
+
+def test_each_small_copy_has_a_round_with_the_numbers_of_its_engine(cv_site):
+    site = cv_site()
+    run, trained = copies(site)
+    first, second = rounds_of(site, run)
+    fp16, int8 = first["copy"], second["copy"]
+    assert (fp16["precision"], fp16["misses"], fp16["measured"]["latency_ms"]) == ("fp16", ["latency_ms"], 8)
+    assert (int8["precision"], int8["misses"], int8["measured"]["latency_ms"]) == ("int8", [], 4)
+    assert {(one["made_from"], one["measured_on"]) for one in (fp16, int8)} == {(trained["sha256"], RTX)}
+    # each one is compared with the model that it was made from, and not with the copy before
+    effects = [first["effect"], second["effect"]]
+    scores = [[one[name]["retrieval_map"] for name in ("metric_before", "metric_after")] for one in effects]
+    assert scores == [[0.56, 0.559], [0.56, 0.54]]
+    assert [one["kept"] for one in effects] == [False, True]
+    assert effects[1]["checkpoint"] == run.delivered["best"]["checkpoint"]["sha256"]
+    assert (first["action"]["trained_rows"], first["action"]["settings"]) == (None, None)
+    assert first["cost"]["gpu_hours"] > 0
+
+
+def test_a_copy_whose_engine_failed_was_judged_by_nobody(cv_site):
+    site = cv_site()
+    site.docker().failures = {"ladder.compile.r1": [{"code": "op_failed", "message": "no such layer"}]}
+    run, trained = copies(site)
+    assert run.state is RunState.ATTENTION
+    (only,) = rounds_of(site, run)
+    assert only["copy"] == {
+        "precision": "fp16",
+        "made_from": trained["sha256"],
+        "measured": {},
+        "measured_on": None,
+        "misses": None,
+    }
+    assert (only["effect"]["kept"], only["effect"]["metric_after"]["retrieval_map"]) == (None, 0.559)
 
 
 @pytest.mark.parametrize("name", ["score-only", "gap-only"])

@@ -15,8 +15,17 @@ from khai.core.cv.kpi import Direction
 from khai.core.cv.schema import workflow_id
 from khai.harness.cv.approval import duration_text
 from khai.harness.cv.defaults import DATA_ROOT_FIELD
+from khai.harness.cv.plan.copies import PRECISIONS
 from khai.harness.cv.plan.extra import SPACE
-from khai.harness.cv.plan.spec import EXTRA_GEARS, HPO_GEAR, PATIENCE, SERVERS, PlannedWork
+from khai.harness.cv.plan.spec import (
+    CALIBRATION,
+    EXTRA_GEARS,
+    HPO_GEAR,
+    MODEL_GEAR,
+    PATIENCE,
+    SERVERS,
+    PlannedWork,
+)
 from khai.harness.cv.schema import by_path, merged, require_schema
 from khai.harness.cv.targets import wanted
 
@@ -30,13 +39,18 @@ _RULED_SETTINGS = ("iterations", "epochs")
 _RULED_VALUES = ("model.max_candidates", f"decisions.{PATIENCE}")
 
 
-def changed_task(task: Mapping[str, Any], change: Any, default_runtime: bool) -> dict[str, Any]:
+def changed_task(
+    task: Mapping[str, Any], change: Any, default_runtime: bool = False, default_copies: bool = False
+) -> dict[str, Any]:
     """The request ``task`` with a ``change`` in it. ``default_runtime``: KHAI has added its longest run time
-    itself, so the new request gets the one that is the default then, unless the change names one."""
+    itself, so the new request gets the one that is the default then, unless the change names one.
+    ``default_copies``: the same for its Model Gear, which KHAI adds for a limit such as the one on speed."""
     require_schema(CHANGE_SCHEMA, change, "invalid_change", "The arguments do not match the tool schema")
     task, budget = deepcopy(dict(task)), change.get("budget")
     if default_runtime and not (isinstance(budget, Mapping) and "wall_clock_s" in budget):
         task["budget"].pop("wall_clock_s", None)
+    if default_copies:
+        task[EXTRA_GEARS].pop(MODEL_GEAR, None)
     if "workflow" in change:
         task.pop(workflow_id(task), None)  # the old workflow's settings go with it
     for block in REPLACED_BLOCKS:
@@ -56,6 +70,7 @@ def costs_more(before: PlannedWork, after: PlannedWork) -> list[str]:
         *_harder_targets(before, after),
         *_other_work(before, after),
         *_other_search(before.extra_gears.get(HPO_GEAR), after.extra_gears.get(HPO_GEAR)),
+        *_other_copies(before.extra_gears.get(MODEL_GEAR), after.extra_gears.get(MODEL_GEAR)),
     ]
 
 
@@ -165,6 +180,22 @@ def _other_search(before: Mapping[str, Any] | None, after: Mapping[str, Any] | N
     for name in sorted((before[SPACE].keys() | after[SPACE].keys()) - {"params"}):
         if before[SPACE].get(name) != after[SPACE].get(name):
             yield f"gears.hpo.space.{name} changes from {before[SPACE].get(name)} to {after[SPACE].get(name)}"
+
+
+def _other_copies(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> Iterator[str]:
+    """Small copies of the model (the Model Gear) that are new, or made with other data. A plan that does
+    without them, or with fewer, only gets smaller."""
+    if after is None:
+        return
+    precisions = " and ".join(after[PRECISIONS])
+    if before is None:
+        yield f"the plan may go on with small copies of its best model, at {precisions}"
+        return
+    if more := [one for one in after[PRECISIONS] if one not in before[PRECISIONS]]:
+        yield f"the plan may also make a small copy of its best model at {' and '.join(more)}"
+    was, now = before[CALIBRATION], after[CALIBRATION]
+    if now is not None and was not in (None, now):
+        yield f"the data that the int8 copy is made with changes from {was} to {now}"
 
 
 def _values(work: PlannedWork) -> dict[str, Any]:

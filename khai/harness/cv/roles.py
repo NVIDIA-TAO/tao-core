@@ -8,8 +8,9 @@ from it), ``training`` (a training set of the user), ``calibration`` (for a smal
 
 - a folder enters through one ``snapshot`` step, which freezes it, so every step reads the same rows
 - each step gets the data of the role that it is made for: nothing trains on the rows that models are
-  compared on
-- before rows are picked or a model is trained, one step has compared all data sets, also the test set
+  compared on, and no small copy is calibrated with them
+- before rows are picked, a model is trained or a copy is calibrated, one step has compared all data sets,
+  also the test set
 - the test set goes to three places and no other: that comparison, the picking of rows (which leaves out what
   looks like a test image; KHAI itself connects it) and the scores under ``final:``
 """
@@ -21,6 +22,7 @@ from khai.core.cv.vocab import Operation, Role
 from khai.core.workflow.references import Reference, references, whole
 from khai.harness.cv.deft.steps import ACCUMULATE
 from khai.harness.cv.formats import DATASET
+from khai.harness.cv.model.ladder import NEXT_PRECISION
 from khai.harness.workflow.compile import Approved, Draft, DraftStep, Part
 
 DATA = "data"  # ``${plan.data.<role>}``: the folders of the plan
@@ -32,16 +34,20 @@ _SHOWN = {
     Role.BENCHMARK.value: "the test set",
     Role.CALIBRATION.value: "the calibration set",
 }
-# The role that each part of a Job's request takes
+# The data that a small copy may be calibrated with: the first one that a plan has is the best one
+CALIBRATES = (Role.CALIBRATION.value, Role.MINING_POOL.value, Role.TRAINING.value)
+# The roles that each part of a Job's request takes
 _TAKES = {
-    Operation.EVALUATE: {"dataset": Role.PROXY},
-    Operation.MINE: {"proxy": Role.PROXY, "pool": Role.MINING_POOL},
+    Operation.EVALUATE: {"dataset": (Role.PROXY.value,)},
+    Operation.MINE: {"proxy": (Role.PROXY.value,), "pool": (Role.MINING_POOL.value,)},
     Operation.TRAIN: {
-        "validation": Role.PROXY,
-        "pool": Role.MINING_POOL,
-        "training": Role.TRAINING,
+        "validation": (Role.PROXY.value,),
+        "pool": (Role.MINING_POOL.value,),
+        "training": (Role.TRAINING.value,),
     },
+    Operation.QUANTIZE: {"calibration": CALIBRATES},
 }
+_NOTHING = "nothing"  # in place of a role: the step before was given no data, so there is none to read
 _CLOSED = 'the test set may not enter this step. Only the "final:" block can score it'
 
 
@@ -53,6 +59,11 @@ def connect_test_set(draft: Draft) -> None:
             for one in references(_request(step).get(HELD_OUT)):
                 if one.source == "inputs" and step.card.inputs[one.path[0]].get("added_by"):
                     step.inputs[one.path[0]] = test_set
+
+
+def frozen_data(draft: Draft, role: str) -> str | None:
+    """The reference to the data of ``role`` that a step of the file has frozen; None when none does."""
+    return _Data(draft).frozen(role)
 
 
 def data_problems(draft: Draft, approved: Approved) -> list[str]:
@@ -106,21 +117,24 @@ class _Data:
         """The test set in a step that may not have it, and data of the wrong role."""
         takes = _takes(step)
         for name, value in step.inputs.items():
-            role = takes.get(name)
-            if step.card.inputs[name].get("added_by"):
+            roles, rule = takes.get(name, ()), step.card.inputs[name]
+            if rule.get("added_by"):
                 continue  # KHAI itself has connected it
-            compares = role is not None and step.operation == Operation.CHECK_DISJOINT
-            if self._is_test_set(value) and role != Role.BENCHMARK and not compares:
+            compares = roles and step.operation == Operation.CHECK_DISJOINT
+            if self._is_test_set(value) and Role.BENCHMARK not in roles and not compares:
                 yield f"{step.name}: {_CLOSED}"
                 continue
-            if role is None:
+            if not roles:
                 continue
             found = self._roles_of(value, frozenset())
             if None in found:
                 continue  # the step that freezes this data has a problem of its own
-            if found != {role}:
-                other = " and ".join(_SHOWN[one] for one in sorted(found)) or "no data of the plan"
-                yield f"{step.name}.{name}: takes {_SHOWN[role]}, but {value} is {other}"
+            if found == {_NOTHING} and rule["required"] is False:
+                continue
+            if not found or not found.issubset(roles):
+                is_now = " and ".join(_SHOWN[one] for one in sorted(found - {_NOTHING}))
+                wanted = " or ".join(_SHOWN[role] for role in roles)
+                yield f"{step.name}.{name}: takes {wanted}, but {value} is {is_now or 'no data of the plan'}"
         closed = str(self.folders.get(Role.BENCHMARK) or "")
         if self._is_test_set(step.settings) or closed and _names(closed, [step.settings, step.task]):
             yield f"{step.name}: {_CLOSED}"
@@ -138,7 +152,7 @@ class _Data:
     def _roles_of(self, value: Any, seen: frozenset[str]) -> set[str | None]:
         """The roles of the data that ``value`` can hold; None among them for data of a step that freezes no
         folder of the plan. What a step made of a data set has the role of that data set, such as a mining
-        pool from which a step has removed rows."""
+        pool from which a step has removed rows. ``_NOTHING``: that step was given none."""
         found: set[str | None] = set()
         for one in self.draft.origins(value):
             step = self.draft.step(one.path[0]) if one.source == "steps" else None
@@ -148,9 +162,12 @@ class _Data:
                 role = self.roles[step.id]
                 found.add(role if role in self.folders else None)
                 continue
-            for name, given in step.inputs.items():
-                if step.card.inputs[name].get("format") == DATASET:
-                    found |= self._roles_of(given, seen | {step.id})
+            takes = [name for name, rule in step.card.inputs.items() if rule.get("format") == DATASET]
+            given = [step.inputs[name] for name in takes if name in step.inputs]
+            for data in given:
+                found |= self._roles_of(data, seen | {step.id})
+            if takes and not given:
+                found.add(_NOTHING)
         return found
 
     # ---- the test set ------------------------------------------------------------------------------------
@@ -165,8 +182,10 @@ class _Data:
                 yield f'{step.name}: only a score of the test set can be under "final:"'
 
     def _comparison_problems(self) -> Iterator[str]:
-        """Rows are picked and models are trained only after one step has compared all data sets."""
-        working = [step for step in self.draft.steps if step.operation in (Operation.MINE, Operation.TRAIN)]
+        """Rows are picked, models are trained and copies are calibrated only after one step has compared all
+        data sets."""
+        kinds = (Operation.MINE, Operation.TRAIN, Operation.QUANTIZE)
+        working = [step for step in self.draft.steps if step.operation in kinds]
         if not working:
             return
         if Role.BENCHMARK in self.folders and self.frozen(Role.BENCHMARK) is None:
@@ -185,7 +204,7 @@ class _Data:
         for step in self.draft.steps:
             if step.operation != Operation.CHECK_DISJOINT:
                 continue
-            for name, role in _takes(step).items():
+            for name, (role,) in _takes(step).items():
                 frozen = self.frozen(role)
                 if frozen and name not in step.inputs:
                     yield (
@@ -198,19 +217,22 @@ def _request(step: DraftStep) -> Mapping[str, Any]:
     return step.task.get("job", {}).get("request") or {}
 
 
-def _takes(step: DraftStep) -> dict[str, str]:
-    """The role that each input of the step takes, as far as KHAI knows it."""
-    if step.task.get("function") == ACCUMULATE:
-        return {"pool": Role.MINING_POOL.value}
-    parts: Mapping[str, str] = _TAKES.get(step.operation, {})
+def _takes(step: DraftStep) -> dict[str, tuple[str, ...]]:
+    """The roles that each input of the step takes, as far as KHAI knows them."""
+    function = step.task.get("function")
+    if function == ACCUMULATE:
+        return {"pool": (Role.MINING_POOL.value,)}
+    if function == NEXT_PRECISION:
+        return {"calibration": CALIBRATES}
+    parts: Mapping[str, tuple[str, ...]] = _TAKES.get(step.operation, {})
     request = _request(step)
     if step.operation == Operation.EVALUATE and step.part is Part.FINAL:
-        parts = {"dataset": Role.BENCHMARK}
+        parts = {"dataset": (Role.BENCHMARK.value,)}
     if step.operation == Operation.CHECK_DISJOINT:
         request = request.get("datasets") or {}
-        parts = {role: role for role in request}
-    asked = {role: whole(request.get(name)) for name, role in parts.items()}
-    return {one.path[0]: str(role) for role, one in asked.items() if one and one.source == "inputs"}
+        parts = {role: (role,) for role in request}
+    asked = [(whole(request.get(name)), roles) for name, roles in parts.items()]
+    return {one.path[0]: roles for one, roles in asked if one and one.source == "inputs"}
 
 
 def _folder_role(step: DraftStep) -> str | None:
@@ -240,4 +262,4 @@ def _names(folder: str, value: Any) -> bool:
     return any(_names(folder, child) for child in children)
 
 
-__all__ = ["connect_test_set", "data_problems"]
+__all__ = ["CALIBRATES", "DATA", "connect_test_set", "data_problems", "frozen_data"]

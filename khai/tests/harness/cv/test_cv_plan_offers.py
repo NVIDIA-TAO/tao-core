@@ -4,7 +4,7 @@
 
 import pytest
 from cv_plan_support import MODEL
-from cv_request_support import NoSteps, made, ran
+from cv_request_support import NoSteps, copied, made, ran, small
 from workflow_support import lock, step
 
 from khai.harness.cv.plan.models import GEARS
@@ -40,14 +40,25 @@ class Made(NoSteps):
         return lock(step("baseline"))
 
 
-def offers(desk, request, *runs, **prepared):
-    """The gears that may run after these ``runs``, each with its model and the gear that it goes on from.
-    ``prepared``: the model of each gear that KHAI has prepared."""
+def after(desk, request, *runs, **prepared):
+    """``Offers`` and what it needs to know of a plan, after these ``runs``. ``prepared``: the model of each
+    gear that KHAI has prepared."""
     new = desk.plan(**request)
     facts = desk.facts(new, *runs, prepared={GEARS: prepared})
     work = PlannedWork.of_plan(new.spec, desk.context.workflows)
-    found = Offers(desk.context, Made(), desk.requests.models, desk.requests.extra)
+    return Offers(desk.context, Made(), desk.requests.models, desk.requests.extra), work, facts
+
+
+def offers(desk, request, *runs, **prepared):
+    """The gears that may run after these ``runs``, each with its model and the gear that it goes on from."""
+    found, work, facts = after(desk, request, *runs, **prepared)
     return [(one.gear, one.model, one.after) for one in found.next(work, facts)]
+
+
+def why(desk, request, *runs, **prepared):
+    """Why each of these gears may run."""
+    found, work, facts = after(desk, request, *runs, **prepared)
+    return {one.gear: one.why for one in found.next(work, facts)}
 
 
 # ---- one model after the other -----------------------------------------------------------------------------
@@ -163,3 +174,95 @@ def test_each_best_model_gets_one_search(desk):
 def test_a_model_without_these_settings_is_not_searched(desk, monkeypatch):
     monkeypatch.setattr(desk.requests.extra, "space", lambda work, host: None)
     assert offers(desk, SEARCH, made(0.6, rows=True), data=MODEL) == []
+
+
+# ---- small copies of the best model ------------------------------------------------------------------------
+HERE = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
+LATENCY = {"task": "system", "metric": "latency_ms", "max": 5}
+FAST = {"kpi": {"objectives": [{"target": 0.85}], "guards": [LATENCY]}, "deployment": HERE}
+COPIES = {"gears": {"model": {}}, "deployment": HERE}
+SLOW = small("fp16", 0.89, "latency_ms", latency_ms=8.0)
+FITS = small("int8", 0.87, latency_ms=4.0)
+GEARS_OF = {"data": MODEL, "model": MODEL, "hpo": MODEL}
+
+
+def test_the_best_model_gets_small_copies_once(desk):
+    good = made(0.9, rows=True)
+    assert offers(desk, FAST, good, **GEARS_OF) == [("model", MODEL, "data")]
+    assert offers(desk, FAST, good, copied(SLOW), **GEARS_OF) == []
+    assert offers(desk, FAST, good, copied(SLOW, FITS), **GEARS_OF) == []
+    # also when the gear has ended before it had judged any copy
+    assert offers(desk, FAST, good, ran("model", 2), **GEARS_OF) == []
+
+
+@pytest.mark.parametrize(
+    ("request_", "run"),
+    [
+        ({"deployment": HERE}, made(0.9, rows=True)),
+        ({**FAST, "gears": {"model": None}}, made(0.9, rows=True)),
+        (FAST, ran()),
+    ],
+    ids=["the user has no limit", "the user wants none", "there is no model"],
+)
+def test_there_are_no_small_copies_when(desk, request_, run):
+    assert offers(desk, request_, run, data=MODEL) == []
+
+
+def test_the_supervisor_reads_why_small_copies_can_be_made(desk):
+    good, two = made(0.9), [LATENCY, {"task": "system", "metric": "memory_mb", "max": 600}]
+    assert why(desk, FAST, good, data=MODEL) == {
+        "model": "only an engine of a small copy shows the latency_ms"
+    }
+    both = {**FAST, "kpi": {**FAST["kpi"], "guards": two}}
+    assert why(desk, both, good, data=MODEL)["model"].endswith("shows the latency_ms and the memory_mb")
+    named = why(desk, COPIES, good, data=MODEL)
+    assert named == {"model": "the user wants a small copy of the best model"}
+    missed = why(desk, FAST, made(0.6), data=MODEL)["model"]
+    assert missed.endswith(". But the best model misses a target, and a small copy is never more accurate")
+
+
+def test_small_copies_are_made_of_the_best_model_of_all_gears(desk):
+    request = {**FAST, **SEARCH}
+    runs = [made(0.6, rows=True), made(0.9, "hpo", 2, model="b")]
+    assert offers(desk, request, *runs, **GEARS_OF) == [("model", MODEL, "hpo")]
+
+
+def test_a_better_model_can_help_when_no_copy_fits(desk):
+    """The model is good enough, but its copies are not: a more accurate one has more to lose."""
+    desk.change(bindings=[SECOND])
+    request, good = {**TWO, **FAST, "kpi": {**KPI, "guards": [LATENCY]}, **SEARCH}, made(0.9, rows=True)
+    models = {**GEARS_OF, "data-2": SECOND["id"]}
+    assert offers(desk, request, good, **models) == [("model", MODEL, "data")]
+    missed = why(desk, request, good, copied(SLOW), **models)
+    assert list(missed) == ["data-2", "hpo"]
+    assert all(
+        one.startswith("no small copy of the best model meets every target") for one in missed.values()
+    )
+    # a copy that fits is what the user wants
+    assert offers(desk, request, good, copied(SLOW, FITS), **models) == []
+
+    # the search has found a better model, which gets small copies of its own
+    better = made(0.95, "hpo", 3, model="b")
+    assert offers(desk, request, good, copied(SLOW), better, **models)[-1] == ("model-2", MODEL, "hpo")
+
+
+def test_such_a_gear_looks_for_the_best_model_that_it_can_find(desk):
+    request, good = {**FAST, **SEARCH}, made(0.9, rows=True)
+
+    def beyond(gear, *runs):
+        found, work, facts = after(desk, request, *runs, **GEARS_OF)
+        return found.beyond_target(work, facts, gear)
+
+    assert not beyond("data")
+    assert not beyond("hpo", made(0.6, rows=True))  # it goes on until the model meets its target
+    assert not beyond("model", good)
+    assert beyond("hpo", good, copied(SLOW))
+    assert beyond("hpo", good, copied(SLOW), ran("hpo", 3))  # the same when it runs already
+    assert not beyond("model-2", good, copied(SLOW), made(0.95, "hpo", 3, model="b"))
+
+
+def test_without_a_target_the_copy_is_the_last_thing_that_is_missing(desk):
+    request = {**COPIES, **TRAIN, "gears": {"model": {}, "hpo": {}}}
+    request["kpi"] = {"objectives": [{"metric": "retrieval_map"}]}
+    assert offers(desk, request, made(0.6), **GEARS_OF) == [("hpo", MODEL, "data"), ("model", MODEL, "data")]
+    assert offers(desk, request, made(0.6), copied(FITS), **GEARS_OF) == []

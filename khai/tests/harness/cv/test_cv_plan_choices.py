@@ -5,10 +5,23 @@
 from dataclasses import replace
 
 import pytest
+import worker_image
 from cv_gateway_support import follow
-from cv_plan_support import cv_plan, methods
+from cv_plan_support import copy_plan, cv_plan, methods
 
-from khai.harness.cv.plan.choices import SKILL, allowed_skills, problems, ready_file, search_file
+from khai.harness.cv.formats import EVALUATION
+from khai.harness.cv.plan.choices import (
+    MODEL_SKILL,
+    MODEL_SKILLS,
+    SKILL,
+    allowed_skills,
+    copied,
+    copies_file,
+    problems,
+    read_later,
+    ready_file,
+    search_file,
+)
 from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.cv.registries.workflows import resolve_workflow
 
@@ -130,6 +143,92 @@ def test_a_search_starts_from_the_file_that_reads_the_same_data(desk):
     assert search_file(once, test_set=False, after="data") == own_data
     another = ("Read the gear data-2: write ${gears.data-2.…} for every ${gears.data.…}",)
     assert search_file(loop, test_set=True, after="data-2") == {**whole, "change": another}
+
+
+HERE = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
+BEST = "${gears.data.best.checkpoint}"
+
+
+@pytest.mark.parametrize("test_set", [True, False], ids=["test set", "no test set"])
+@pytest.mark.parametrize(
+    ("name", "after", "calibration", "leave_out", "change"),
+    [
+        ("loop", "data", "mining_pool", (), ()),
+        ("loop", "hpo", "mining_pool", (), (f"Write ${{gears.hpo.best.checkpoint}} for every {BEST}",)),
+        ("loop", "data", None, ("pool",), ()),
+        (
+            "loop",
+            "data",
+            "calibration",
+            (),
+            (
+                "In the step pool, write ${plan.data.calibration} for ${plan.data.mining_pool}, and role:"
+                " calibration",
+                "In the step disjoint, the name of the line mining_pool becomes calibration",
+            ),
+        ),
+        (
+            "train and keep",
+            "data",
+            "training",
+            (),
+            (
+                "In the step pool, write ${plan.data.training} for ${plan.data.mining_pool}, and role:"
+                " training",
+                "In the step disjoint, the name of the line mining_pool becomes training",
+            ),
+        ),
+        (
+            "score",
+            "data",
+            None,
+            ("pool",),
+            (f"Write ${{gears.data.baseline.checkpoint}} for every {BEST}",),
+        ),
+    ],
+    ids=["the pool", "a trial", "fp16 only", "images of their own", "a training set", "a start model"],
+)
+def test_the_ready_file_of_small_copies_fits_every_plan(
+    desk, name, after, calibration, leave_out, change, test_set
+):
+    worker_image.write_data(desk.data, "calibration", 4, 90)
+    precisions = ["fp16"] if calibration is None else ["fp16", "int8"]
+    request = {**WORK[name], "gears": {"model": {"precisions": precisions}}, "deployment": HERE}
+    if calibration == "calibration":
+        request["roles"] = ("proxy", "mining_pool", "calibration")
+    work = desk.work(**request)
+    choice = copies_file(work, test_set=test_set, after=after)
+    if test_set:
+        # a plan that trains nothing makes copies of the start model, whose score is there already
+        leave_out = leave_out if work.trains else (*leave_out, "trained-on-benchmark")
+    else:
+        leave_out = (
+            *leave_out,
+            "benchmark",
+            "small-on-benchmark",
+            "trained-on-benchmark",
+            "start-on-benchmark",
+        )
+    assert choice == {"start_from": "workflow.yaml", "leave_out": leave_out, "change": change}
+
+    # the plan supervisor does what it says, and the compile step then takes the file
+    source, roles = copied(work, after), ("proxy", *([calibration] if calibration else ()))
+    plan = copy_plan(
+        *precisions,
+        roles=(*roles, *(["benchmark"] if test_set else ())),
+        gears={after: {source.split(".")[2]: EVALUATION}},
+        narrows={"copied": source},
+        skills=MODEL_SKILLS,
+    )
+    compiled = plan.compile(follow({"skill": MODEL_SKILL, **choice}))
+    assert set(compiled.document["deliver"]) == {"best", "tried"}
+
+
+def test_a_data_gear_hands_on_what_the_next_gears_read(desk):
+    copies = {"gears": {"model": {}}, "deployment": HERE}
+    assert read_later(desk.work(**WORK["score"], **copies)) == {"baseline"}  # there is no best model
+    assert read_later(desk.work(**WORK["train and keep"], **copies)) == set()
+    assert read_later(desk.work(gears={"model": {}, "hpo": {}}, deployment=HERE)) == {"rows"}
 
 
 def test_a_gear_may_only_use_the_skills_of_its_work(desk):

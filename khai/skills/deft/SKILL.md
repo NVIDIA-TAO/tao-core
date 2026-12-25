@@ -85,7 +85,7 @@ and every route step, in this order.
 | Budget spent (GPU hours, wall time) | `deft.py usage` (every ended Job's wall time and GPU hours, and their totals) | `deft.py cancel` the running Job, then stop with the kept checkpoint |
 | Start checkpoint unusable | the baseline evaluate fails on the checkpoint | Stop: KHAI calls this `invalid_checkpoint` |
 | A Job fails twice | exit 2 (fix the job or config), 20 (read the error), 3 (method not built) | Fix and retry once under a new name. A second failure ends the run |
-| KPI met, and the KPI has `system` guards (latency, memory) | keep-best `KPI met: True` | Hand the kept checkpoint over to the Model Gear (export, compile, measure). It is not part of these skills |
+| KPI met, and the KPI has `system` guards (latency, memory) | keep-best `KPI met: True` | Hand the kept checkpoint over to the Model Gear (the skill `model-gear`). deft.py has no commands for it |
 
 ## In KHAI
 
@@ -211,9 +211,9 @@ results/<step>.json  each step's result document
 
 - **A search for better training settings (HPO).** In KHAI it is a gear of its own, which can come
   after the loop: the skill `hpo`.
-- **Model Gear** (`export`, `quantize`, `distill`, and the deploy image's `compile` and `measure`).
-  KHAI starts it only when the KPI is met and a latency or memory target is set. Its
-  `compress` workflow cannot be built today, because its `fit` step is not built.
+- **Small copies of the model (the Model Gear).** In KHAI it is a gear of its own, which comes last:
+  the skill `model-gear`. (On a site that still runs its plans as segments, that gear fails at its step
+  `fit`, which is not built.) KHAI cannot run `distill` in a plan yet.
 - **Ops that DEFT does not use:** `profile`, `check_embeddings`, `embed`, `predict`, `infer` and
   `pseudo_label`.
 - **The KHAI gateway's own guarantees.** These are the run budget, the saved stop intent, and

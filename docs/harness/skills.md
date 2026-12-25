@@ -56,7 +56,7 @@ files, and has these skills instead (`PROCEDURES` and `Skills.of_gears()`):
 | `next-gear` | a plan has just started or a gear has ended: which gear runs next, or whether the plan ends here |
 | `workflow-yaml` | before it writes a workflow file or repairs one: the format, the values of the plan, the answers of the compile step, and what to do about each kind of failure |
 | `plan-command` | the user wants a change: `replan` |
-| `deft`, `deft-data`, `deft-mine`… | it writes the file of a gear: the skill that `next_gears` in the status names, and the skills of the steps in its ready file |
+| `deft`, `hpo`, `model-gear`, and `deft-data`, `deft-mine`, `model-quantize`… | it writes the file of a gear: the skill that `next_gears` in the status names, and the skills of the steps in its ready file |
 
 `Skills.of_gears()` finds the skills of the last row by themselves: each one with step cards (`skill.yaml`)
 or with a ready file (`workflow.yaml`). So a new gear or step is in the supervisor's index as soon as its
@@ -77,6 +77,11 @@ uses:
   `SKILL.md` says how to use them.
 - **Outside the gateway**, other agent harnesses (Claude Code, Codex) run the DEFT loop with
   `deft/scripts/deft.py` (`khai/skills/deft/README.md`).
+
+Two more gears have a skill set of their own, for KHAI alone: `hpo` with `hpo-propose` (a search for better training
+settings), and `model-gear` with `model-ladder`, `model-quantize`, `model-export`, `model-compile` and `model-measure`
+(small copies of the best model). `khai/tests/checks/test_gear_skills.py` checks that they match their step cards and ready
+files.
 
 While plans run as segments, no agent definition names these skills, so they are in no agent's index.
 When plans run as workflows, the plan supervisor has all of them in its index. Like any skill in the bundle, `skill_load` still serves them by name, its refusal of an unknown name

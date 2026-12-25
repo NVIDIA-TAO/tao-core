@@ -16,7 +16,7 @@ from khai.core.cv.vocab import ArtifactSchema, Module, Operation
 from khai.core.errors import ValidationError
 from khai.core.workflow.cards import VALUE_TYPES, value_kind
 from khai.core.workflow.names import Cause
-from khai.harness.cv.contracts import check_json, contract
+from khai.harness.cv.contracts import check_json, contract, without_empty
 from khai.harness.cv.formats import (
     CHECKPOINT,
     DATASET,
@@ -120,7 +120,9 @@ def test_the_job_of_each_step_card_has_a_contract_that_it_keeps(uses):
     form = contract(job["operation"], component, SPEC)
     assert set(job.get("request", {})) <= set(form.request["properties"])
     if "request_from" not in job:
-        assert set(form.request["required"]) - {"schema_version", "configuration"} <= set(job["request"])
+        by_khai = {"schema_version", "configuration"}
+        by_khai |= {"model", "pack"} if job["operation"] == Operation.QUANTIZE else set()  # (``CvKit``)
+        assert set(form.request["required"]) - by_khai <= set(job["request"])
     for rule in card.outputs.values():
         _, *names = rule["from"].split(".")
         added = {"checkpoint"} if job["operation"] == Operation.EVALUATE else set()  # by KHAI (``JobTask``)
@@ -132,6 +134,28 @@ def test_a_job_that_no_worker_runs_has_no_contract():
     assert contract("mine", f"mine.{MODEL}") is None  # which model?
     assert contract("train", "generate.synthetic", SPEC) is None  # another operation runs that component
     assert contract("freeze", None) is None
+
+
+def test_an_answer_may_have_null_for_a_field_without_a_value():
+    """The program that makes an FP16 copy writes null for its calibration, and the contract knows such a
+    field only as left out."""
+    form = contract("quantize", "student.quantize").result
+    checkpoint = {"uri": "file:///copy", "sha256": "a" * 64, "schema": ArtifactSchema.QUANTIZED_CHECKPOINT}
+    answer = {
+        "schema_version": 1,
+        "checkpoint": checkpoint,
+        "precision": "fp16",
+        "method": "ptq_fp16",
+        "calibration": None,
+        "provenance": {"seed": None},
+    }
+    with pytest.raises(ValidationError):
+        check_json(answer, form, "answer")
+    cleaned = without_empty(answer, form)
+    check_json(cleaned, form, "answer")
+    assert cleaned == {name: value for name, value in answer.items() if name != "calibration"}
+    with pytest.raises(ValidationError):  # a field that every answer has cannot be empty
+        check_json(without_empty({**answer, "checkpoint": None}, form), form, "answer")
 
 
 def test_the_scores_of_a_model_are_those_of_its_task():

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The rounds of a plan for its report: for each one its root causes, what was done about them, and what that
 brought. A trial of a search for better training settings is a round too: it has the settings that it tried.
+So is a small copy of the best model: it has its precision, and what was measured of its engine.
 
 ``round_record`` makes the record of a round from what its steps gave (``RoundParts``). ``RunRounds`` finds
 these parts in a workflow run, by what the steps do (``khai.harness.cv.report.steps``).
@@ -22,10 +23,11 @@ from typing import Any
 from khai.core.cv.vocab import ComponentId, Disposition, Operation, RoutingStatus
 from khai.core.workflow.files import LockedStep
 from khai.core.workflow.names import RunState, StepState
-from khai.core.workflow.references import fill
 from khai.harness.cv.deft.rows import row_count
 from khai.harness.cv.deft.steps import ACCUMULATE, KEEP_BEST, ROUTE
 from khai.harness.cv.hpo.propose import PROPOSE
+from khai.harness.cv.jobs import method_of
+from khai.harness.cv.model.ladder import JUDGE_PRECISION, NEXT_PRECISION, engine_numbers
 from khai.harness.cv.report.steps import Tries, run_steps, settings_of, work_of
 from khai.harness.workflow.objects import ObjectStore, bare
 from khai.harness.workflow.plans.records import SECONDS_PER_HOUR
@@ -55,8 +57,10 @@ class RoundParts:
     generating. ``selection``: the pool rows it mined. ``generated``: the rows it generated, and
     ``generation_seconds`` how long that took. ``training_rows``: the pool rows that were mined so far.
     ``trained_rows``, ``trained_synthetic``: the rows it trained on, and how many of them were generated.
-    ``model``: the sha256 of the model that it trained.
+    ``model``: the sha256 of the model that it trained, or of the small copy that it made.
     ``settings``: for a trial, the training settings that it tried by name; empty for those of the plan.
+    ``copy``: for a small copy, its ``precision``, the model that it was ``made_from`` (sha256), what was
+    ``measured`` of its engine and on which GPU (``measured_on``), and the targets that it ``misses``.
     ``kept``: whether its model is the best one so far. ``failed``: why it failed, when the work went on
     without it. ``check``: why the rounds ended with it (``cause``, ``reasons``). ``cost``: what it used.
     ``decisions``: those that an agent took in it.
@@ -75,6 +79,7 @@ class RoundParts:
     trained_synthetic: int | None = None
     epochs: int | None = None
     settings: Mapping[str, Any] | None = None
+    copy: Mapping[str, Any] | None = None
     model: str | None = None
     kept: bool | None = None
     failed: str | None = None
@@ -143,6 +148,7 @@ def round_record(parts: RoundParts, read_json: ReadJson) -> dict[str, Any]:
             "failed": parts.failed,
             "check": {"cause": parts.check.get("cause"), "reasons": parts.check.get("reasons", [])},
         },
+        "copy": None if parts.copy is None else dict(parts.copy),  # only of a small copy
         "cost": dict(parts.cost),
         "decisions": [dict(decision) for decision in parts.decisions],
     }
@@ -300,18 +306,18 @@ class RunRounds:
         """One record for each round of the run that is over, in order. When the run stands still or has ended
         in the middle of a round, that round has a record too, with what was done in it. A round of a search
         that has trained nothing is no trial, and has none: there were no settings left to try, or the search
-        ended first. A file without a loop has one round when it mines or trains, and none when it only scores
-        or analyses a model."""
+        ended first. A file without a loop has one round when it mines, trains or makes a small copy, and none
+        when it only scores or analyses a model."""
         steps, tries = run_steps(self.store, run), self._tries(run)
         rounds, goes_on = self.store.rounds(run.run_id), run.state in (RunState.READY, RunState.RUNNING)
         if not rounds:
-            whole = _Round(1, tries, steps)
-            worked = whole.last(Operation.MINE) or whole.last(Operation.TRAIN)
+            whole = _Round(1, tries, steps, handed=run.handed)
+            worked = any(map(whole.last, (Operation.MINE, Operation.TRAIN, Operation.QUANTIZE)))
             return [self._record(whole)] if worked else []
         records, searches = [], any(work_of(step) == PROPOSE for step in steps.values())
         for saved in rounds:
             its_tries = [one for one in tries if one.key.round == saved.round]
-            found = _Round(saved.round, its_tries, steps, saved)
+            found = _Round(saved.round, its_tries, steps, saved, run.handed)
             if searches and not found.has_trained:
                 continue
             if saved.state != OPEN:
@@ -330,9 +336,10 @@ class RunRounds:
             job, given = steps[record.key.step].task.get("job") or {}, settings_of(record)
             if record.state in (StepState.WAITING, StepState.SKIPPED):
                 continue
-            for module, names in (job.get("settings") or {}).items():
-                params = {name: given[name] for name in names if given.get(name) is not None}
-                found[module] = {"name": fill(job["method"][module], {"with": given}), "params": params}
+            for module in job.get("settings") or {}:
+                name, names = method_of(job, module, given)
+                params = {one: given[one] for one in names if given.get(one) is not None}
+                found[module] = {"name": name, "params": params}
         return found
 
     def _tries(self, run: RunRecord) -> list[TryRecord]:
@@ -344,7 +351,8 @@ class RunRounds:
 
 
 class _Round(Tries):
-    """The tries of one round. ``saved``: what the engine says of it; None in a file without a loop."""
+    """The tries of one round. ``saved``: what the engine says of it; None in a file without a loop.
+    ``handed``: what the gears before have handed on, by gear and name."""
 
     def __init__(
         self,
@@ -352,9 +360,10 @@ class _Round(Tries):
         tries: Sequence[TryRecord],
         steps: Mapping[str, LockedStep],
         saved: RoundRecord | None = None,
+        handed: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         super().__init__(tries, steps)
-        self.number = number
+        self.number, self.handed = number, handed or {}
         self.stop = None if saved is None else (saved.stop or {}).get("reason")
         self.left_out = saved is not None and saved.state == FAILED_ROUND
 
@@ -386,8 +395,11 @@ class _Round(Tries):
             trained_synthetic=synthetic,
             epochs=settings_of(train).get("epochs"),
             settings=self._tried_settings(),
-            model=(self.output(Operation.TRAIN, "checkpoint") or {}).get("sha256"),
-            kept=self.output(KEEP_BEST, "accepted"),
+            copy=self._copy(),
+            model=self._made().get("sha256"),
+            kept=self.output(JUDGE_PRECISION, "fits")
+            if self._copies()
+            else self.output(KEEP_BEST, "accepted"),
             failed=self._failure(),
             check={"cause": self.stop, "reasons": self._to_review()},
             cost={"gpu_hours": self._gpu_seconds(before, after) / SECONDS_PER_HOUR},
@@ -404,14 +416,46 @@ class _Round(Tries):
         """The training settings of a trial; None for a round that is none."""
         return (self.output(PROPOSE, "hyperparameters") or {}) if self.last(PROPOSE) else None
 
+    def _made(self) -> Mapping[str, Any]:
+        """The model that the round has trained, or the small copy that it has made; empty without one."""
+        made = self.output(Operation.TRAIN, "checkpoint") or self.output(Operation.QUANTIZE, "checkpoint")
+        return made or {}
+
+    def _copies(self) -> bool:
+        """Whether the round makes a small copy of a model."""
+        return bool(self.all(Operation.QUANTIZE) or self.last(NEXT_PRECISION))
+
+    def _copy(self) -> dict[str, Any] | None:
+        """What the small copy of the round is; None for a round that makes none."""
+        if not self._copies():
+            return None
+        made = next(reversed(self.all(Operation.QUANTIZE)), None)
+        source = ((made.request or {}).get("inputs") or {}).get("checkpoint") if made else None
+        measurement = self.output(Operation.MEASURE, "measurement") or {}
+        judged = ((self.output(JUDGE_PRECISION, "tried") or {}).get("copies") or [None])[-1]
+        return {
+            "precision": self.output(NEXT_PRECISION, "precision") or settings_of(made).get("precision"),
+            "made_from": None if source is None else source["sha256"],
+            "measured": engine_numbers(measurement),
+            "measured_on": (measurement.get("target") or {}).get("measured_on"),
+            "misses": None if judged is None else list(judged["misses"]),
+        }
+
+    def _handed_scores(self) -> list[Mapping[str, Any]]:
+        """The scores of the models that the gears before have handed on."""
+        values = [value for gear in self.handed.values() for value in gear.values()]
+        return [one for one in values if isinstance(one, Mapping) and one.keys() >= {"metrics", "checkpoint"}]
+
     def _scores(self) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-        """The evaluation of the model that the round started from (a trial: of the best model so far), and of
-        the one that it trained."""
+        """The evaluation of the model that the round started from (a trial: of the best model so far, a small
+        copy: of the model that it was made from), and of the one that it made."""
         if self.last(KEEP_BEST) is not None:  # it has compared them, and they can even be the same model
             return self.given(KEEP_BEST, "best"), self.given(KEEP_BEST, "candidate")
-        model = (self.output(Operation.TRAIN, "checkpoint") or {}).get("sha256")
+        model, copy = self._made().get("sha256"), self._copy()
         scored = [(one.outputs or {}).get("evaluation") for one in self.all(Operation.EVALUATE)]
         read = [self.given(Operation.ANALYZE, "evaluation"), self.given(Operation.MINE, "best")]
+        if copy is not None:
+            read = [one for one in self._handed_scores() if one["checkpoint"]["sha256"] == copy["made_from"]]
         found = [one for one in (*read, *scored) if one]
         its_own = [one["checkpoint"]["sha256"] == model for one in found]
         before = next((one for one, own in zip(found, its_own) if not own), {})

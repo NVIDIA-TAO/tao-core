@@ -24,7 +24,7 @@ from khai.core.cv.vocab import ArtifactSchema, ErrorCode, Module
 from khai.core.errors import ConflictError, ProviderError, ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.objects import ObjectStore
-from khai.harness.cv.plan.data import location, optional, used_data
+from khai.harness.cv.plan.data import location, optional
 from khai.harness.cv.plan.models import GEARS, GearModel
 from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.cv.planner.feasibility import (
@@ -99,17 +99,16 @@ class Preparation:
     # ---- the data ----------------------------------------------------------------------------------------
     def _missing(self, work: PlannedWork) -> list[str]:
         """The data sets that the user wants to use only if they are there, and that are not."""
-        data = used_data(work.workflow, work.task["data"])
         return sorted(
             role
-            for role, entry in data.items()
+            for role, entry in work.data.items()
             if optional(entry) and not dataset_folder_readable(role, location(entry))
         )
 
     def _check_folders(self, work: PlannedWork, skipped: Sequence[str]) -> None:
         """Every other folder has to be readable now; the plan may have waited for days."""
-        data = {role: entry for role, entry in work.task["data"].items() if role not in skipped}
-        found = [issue["message"] for issue in dataset_folder_issues(data, work.workflow)]
+        data = {role: entry for role, entry in work.data.items() if role not in skipped}
+        found = [issue["message"] for issue in dataset_folder_issues(data)]
         if found:
             raise ValidationError(ErrorCode.DATASET_NOT_FOUND.value, "; ".join(found), {"issues": found})
 

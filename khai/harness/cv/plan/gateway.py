@@ -39,6 +39,7 @@ from khai.harness.cv.formats import json_formats
 from khai.harness.cv.hpo.propose import hpo_rules
 from khai.harness.cv.jobs import JobTask
 from khai.harness.cv.methods import site_servers
+from khai.harness.cv.model.ladder import ladder_rules
 from khai.harness.cv.objects import ObjectStore
 from khai.harness.cv.plan.domain import CvDomain, CvSite
 from khai.harness.cv.plan.past_plans import WorkflowPlans
@@ -125,7 +126,7 @@ class CvPlans:
         self.engine_store = WorkflowStore(database, clock=clock)
         self.store = PlanStore(self.engine_store)
         models = ModelRegistry(catalog_specs(), defaults=load_cv_defaults())
-        self._rules = {**deft_rules(self.objects), **hpo_rules(models)}
+        self._rules = {**deft_rules(self.objects), **hpo_rules(models), **ladder_rules()}
         self.steps = DockerSteps(computes, _container_site(config, self.stores), self._tasks(models))
         self.engine = WorkflowEngine(
             self.engine_store,

@@ -6,16 +6,20 @@ A request names each gear that it wants, and may leave out every setting of it. 
 from the defaults of the site, checks that this plan can have the gear at all, and shows the user everything
 that the gear may do. The plan then runs it with exactly these values, whatever the site's defaults are by
 then.
+
+This module has the search for better training settings (HPO). ``copies`` has the Model Gear.
 """
 
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from typing import Any
 
+from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.cv.vocab import HpoMethod
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.hpo.sampler import grid_size
 from khai.harness.cv.hpo.space import is_epochs, search_space, searchable, searched_epochs
-from khai.harness.cv.plan.spec import EXTRA_GEARS, HPO_GEAR, PlannedWork
+from khai.harness.cv.plan.copies import SmallCopies
+from khai.harness.cv.plan.spec import EXTRA_GEARS, HPO_GEAR, MODEL_GEAR, PlannedWork
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.workflows import Workflow
 from khai.harness.cv.schema import by_path
@@ -26,17 +30,33 @@ _SPACE_LIMITS = ("grid_points", "sample_attempts")  # what the site says about e
 
 
 class ExtraGears:
-    """The gears after the Data Gear, for the requests and the plans of a site."""
+    """The gears after the Data Gear, for the requests and the plans of a site. ``workers``: the workers that
+    are connected now."""
 
-    def __init__(self, context: CvContext) -> None:
-        self.context = context
+    def __init__(
+        self, context: CvContext, workers: Callable[[], Sequence[WorkerRegistration]] | None = None
+    ) -> None:
+        self.context, self.copies = context, SmallCopies(context, workers)
 
     # ---- a request -----------------------------------------------------------------------------------------
     def complete(
-        self, task: dict[str, Any], workflow: Workflow, host: HostBinding, gpus: int | None
+        self,
+        task: dict[str, Any],
+        workflow: Workflow,
+        host: HostBinding,
+        gpus: int | None,
+        as_shown: bool = False,
     ) -> tuple[list[str], list[str]]:
-        """Fill in what the request leaves out, and check it (``khai.harness.cv.task.GearCheck``)."""
+        """Fill in what the request leaves out, and check it (``khai.harness.cv.task.GearCheck``).
+        ``as_shown``: the user has approved the request as it is, so KHAI adds no gear by itself."""
         work = PlannedWork(task, {}, {"budget": {"gpu_count": gpus}}, 1, workflow)
+        filled, found = self._complete_search(task, work, host, gpus)
+        more, wrong = self.copies.complete(task, work, host, as_shown)
+        return filled + more, found + wrong
+
+    def _complete_search(
+        self, task: dict[str, Any], work: PlannedWork, host: HostBinding, gpus: int | None
+    ) -> tuple[list[str], list[str]]:
         search = (task.get(EXTRA_GEARS) or {}).get(HPO_GEAR)
         if search is None:
             return [], []
@@ -72,20 +92,22 @@ class ExtraGears:
     # ---- the limits that the user sees ---------------------------------------------------------------------
     def shown(self, work: PlannedWork, host: HostBinding) -> dict[str, dict[str, Any]]:
         """Everything that the gears of a checked request may do (``PlannedWork.extra_gears``). ``host``: the
-        model that the plan starts with. ``epochs``: of each trial; None: as many as the model says itself, or
-        as the search tries out."""
+        model that the plan starts with. ``epochs`` of a search: of each trial; None: as many as the model
+        says itself, or as the search tries out."""
+        found = {HPO_GEAR: self._search_shown(work, host), MODEL_GEAR: self.copies.shown(work)}
+        return {gear: settings for gear, settings in found.items() if settings is not None}
+
+    def _search_shown(self, work: PlannedWork, host: HostBinding) -> dict[str, Any] | None:
         search = (work.task.get(EXTRA_GEARS) or {}).get(HPO_GEAR)
         if search is None:
-            return {}
+            return None
         space = self._space(work, host, _own_settings(work))
         epochs = search.get("epochs") or (None if searched_epochs(space) else work.epochs)
         return {
-            HPO_GEAR: {
-                **{name: search[name] for name in _FILLED_IN},
-                "epochs": epochs,
-                "gpus_per_trial": search.get("gpus_per_trial") or work.gpus,
-                SPACE: space,
-            }
+            **{name: search[name] for name in _FILLED_IN},
+            "epochs": epochs,
+            "gpus_per_trial": search.get("gpus_per_trial") or work.gpus,
+            SPACE: space,
         }
 
     # ---- an approved plan ----------------------------------------------------------------------------------

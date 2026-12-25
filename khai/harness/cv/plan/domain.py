@@ -22,13 +22,21 @@ from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.kit import CvKit
 from khai.harness.cv.objects import ObjectStore
 from khai.harness.cv.plan import texts
-from khai.harness.cv.plan.choices import SEARCH_SKILL, SKILL, ready_file, search_file
+from khai.harness.cv.plan.choices import (
+    MODEL_SKILL,
+    SEARCH_SKILL,
+    SKILL,
+    copies_file,
+    ready_file,
+    search_file,
+)
+from khai.harness.cv.plan.copies import COPY_MODULES, PRECISIONS, copy_methods
 from khai.harness.cv.plan.models import GearModel
 from khai.harness.cv.plan.offers import Offer, Offers
 from khai.harness.cv.plan.prepare import ModelFiles, Preparation, Workers
 from khai.harness.cv.plan.request import Requests
 from khai.harness.cv.plan.results import gear_result, judged_targets, verdict
-from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, PlannedWork, kind_of
+from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, MODEL_GEAR, PlannedWork, kind_of
 from khai.harness.cv.plan.values import GearValues, given_data
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.report.delivery import PlanReports, stop_name
@@ -114,9 +122,11 @@ class CvDomain:
         return tuple(self._choice(work, facts, offer) for offer in self.offers.next(work, facts))
 
     def _choice(self, work: PlannedWork, facts: PlanFacts, offer: Offer) -> GearChoice:
-        test_set = Role.BENCHMARK in given_data(work, facts.plan.prepared)
-        if kind_of(offer.gear) == HPO_GEAR:
+        test_set, kind = Role.BENCHMARK in given_data(work, facts.plan.prepared), kind_of(offer.gear)
+        if kind == HPO_GEAR:
             skill, file = SEARCH_SKILL, search_file(work, test_set=test_set, after=offer.after)
+        elif kind == MODEL_GEAR:
+            skill, file = MODEL_SKILL, copies_file(work, test_set=test_set, after=offer.after)
         else:
             generates = self.models.model(work, offer.model).generates
             skill, file = SKILL, ready_file(work, test_set=test_set, generates=generates)
@@ -131,11 +141,14 @@ class CvDomain:
     def approved(self, facts: PlanFacts, gear: str) -> tuple[Approved, CvKit]:
         """What the plan allows the workflow file of a gear."""
         work = self._work(facts)
-        model, values = self._model(work, facts, gear), GearValues(self.context, self.site.store, facts, work)
-        if kind_of(gear) == HPO_GEAR:
-            after, space = self.offers.source(work, facts, gear), self.extra.space(work, model.host)
-            return values.search(gear, model, after, space)
-        return values.data_gear(gear, model)
+        model, beyond = self._model(work, facts, gear), self.offers.beyond_target(work, facts, gear)
+        values = GearValues(self.context, self.site.store, facts, work, beyond)
+        if kind_of(gear) == DATA_GEAR:
+            return values.data_gear(gear, model)
+        after = self.offers.source(work, facts, gear)
+        if kind_of(gear) == MODEL_GEAR:
+            return values.copies(gear, model, after)
+        return values.search(gear, model, after, self.extra.space(work, model.host))
 
     def verdict(self, facts: PlanFacts) -> Verdict:
         """How the results stand."""
@@ -151,7 +164,7 @@ class CvDomain:
             "task": work.task["task"],
             "targets": judged_targets(work.targets, self.offers.best(work, facts.runs)),
             "work": {"id": work.workflow.id, "title": work.workflow.title, "rounds": work.rounds},
-            "models": [self._model_view(self._model(work, facts, gear), gear) for gear in gears],
+            "models": [self._model_view(work, self._model(work, facts, gear), gear) for gear in gears],
             "max_models": work.max_models,
         }
 
@@ -171,18 +184,18 @@ class CvDomain:
 
     def progress_text(self, facts: PlanFacts, run: RunRecord, round: RoundRecord | None) -> str:
         """What a round or a whole gear has brought. Empty for a round of a search that is no trial, because
-        nothing was left to try, and for a trial that was stopped."""
+        nothing was left to try, and for a trial or a small copy that was stopped."""
         work, rounds = self._work(facts), self.site.reports.rounds.of(run)
         if round is None:
             judged = judged_targets(work.targets, gear_result(self.site.store, run))
-            model, stop = self.models.of(work, facts, run.gear), stop_name(run.gear, run.reason)
+            model, stop = self.models.of(work, facts, run.gear), stop_name(work, run.gear, run.reason)
             better = any(one["effect"]["kept"] for one in rounds)
             return texts.gear_text(work, run.gear, model, stop, judged, better)
         made = next((one for one in rounds if one["iteration"] == round.round), None)
         if made is None:
             return ""
-        say = texts.trial_text if kind_of(run.gear) == HPO_GEAR else texts.round_text
-        return say(work, round.state, made)
+        say = {HPO_GEAR: texts.trial_text, MODEL_GEAR: texts.copy_text}
+        return say.get(kind_of(run.gear), texts.round_text)(work, round.state, made)
 
     def ended_text(self, facts: PlanFacts) -> str:
         """The result of a plan that has ended."""
@@ -195,12 +208,16 @@ class CvDomain:
     def _model(self, work: PlannedWork, facts: PlanFacts, gear: str) -> GearModel:
         return self.models.model(work, self.models.of(work, facts, gear))
 
-    def _model_view(self, model: GearModel, gear: str) -> dict[str, Any]:
-        """The model of a gear. A Data Gear also has methods; one that asks a vision model says which one."""
-        methods = {}
-        for module, method in (model.methods if kind_of(gear) == DATA_GEAR else {}).items():
-            vlm = self.context.vlm(module, method)
-            methods[module] = {**method, **({} if vlm is None else {"vlm": vlm})}
+    def _model_view(self, work: PlannedWork, model: GearModel, gear: str) -> dict[str, Any]:
+        """The model of a gear. A Data Gear also has methods; one that asks a vision model says which one. A
+        Model Gear has the ones for its copies and their engines."""
+        kind, methods = kind_of(gear), {}
+        if kind == MODEL_GEAR:
+            methods = copy_methods(work.task, work.extra_gears[MODEL_GEAR][PRECISIONS])
+        for module, method in (model.methods if kind == DATA_GEAR else {}).items():
+            if module not in COPY_MODULES:
+                vlm = self.context.vlm(module, method)
+                methods[module] = {**method, **({} if vlm is None else {"vlm": vlm})}
         return {"gear": gear, "model": model.host.id, "methods": methods}
 
 

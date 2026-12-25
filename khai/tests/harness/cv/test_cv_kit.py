@@ -380,7 +380,7 @@ def test_rows_that_nothing_trains_on_are_handed_on(lines):
 
 def test_rows_that_a_later_gear_trains_on_are_handed_on():
     document = loop()
-    plan = cv_plan(narrows={"hands_on_rows": True})
+    plan = cv_plan(narrows={"read_later": {"rows"}})
     plan.compile(document)
     del document["deliver"]["rows"]
     cv_plan().compile(document)  # they are in the model already

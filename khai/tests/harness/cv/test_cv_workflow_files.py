@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The workflow files that KHAI ships with the ``deft`` skill, from start to end.
+"""The workflow files that KHAI ships for the Data Gear and the Model Gear, from start to end.
 
 Every part is KHAI's own: the files, the step cards, the compile step, the engine, the worker service and the
 program in the container (``khai-op``). Only the model is made up (``worker_image``): its score is 0.5, and
@@ -9,10 +9,11 @@ program in the container (``khai-op``). Only the model is made up (``worker_imag
 
 import pytest
 from cv_bench_support import HATS, machine
-from cv_plan_support import workflow_file
-from workflow_support import RTX
+from cv_plan_support import at_most, copy_plan, workflow_file
+from workflow_support import A100, RTX
 
 from khai.core.workflow.names import RunState
+from khai.harness.cv.formats import COPY, TRIED, json_formats
 
 SMALL = ("proxy", "mining_pool")  # the data of a plan without a test set
 MINING_LOOP = ("deft", "benchmark", "generate")  # its workflow file
@@ -170,3 +171,81 @@ def test_a_job_that_fails_says_why_in_its_own_words_and_can_be_repeated(cv_site)
     run = site.engine.advance("run-1")
     assert run.state is RunState.ENDED, failures(site)
     assert [one.key.attempt for one in site.store.tries("run-1") if one.key.step == "gap"] == [1, 2]
+
+
+# ---- small copies of a model -------------------------------------------------------------------------------
+def copies(site, *precisions, target=0.5, latency_ms=None, reads=True, **changes):
+    """The ready file of the Model Gear, run after a Data Gear whose best model scores 0.56. The FP16 copy
+    takes 8 ms and scores 0.559, the INT8 copy 4 ms and 0.54."""
+    limits = (at_most("latency_ms", latency_ms),) if latency_ms else ()
+    objective = {"task": "embedding.retrieval.v1", "metric": "retrieval_map", "direction": "maximize"}
+    values = {"target": {"objectives": [{**objective, "target": target}]}}
+    plan = site.plan(*precisions, make=copy_plan, limits=limits, values=values, **changes)
+    document = workflow_file("model-gear", *([] if reads else ["pool"]))
+    return site.drive(plan, document, handed=site.trained())
+
+
+def tried(run):
+    """The precisions that were tried, each with what the copy missed."""
+    return {one["precision"]: one["misses"] for one in run.delivered["tried"]["copies"]}
+
+
+def test_the_first_small_copy_that_meets_everything_is_taken(cv_site):
+    """The engine is built and measured on the worker with the GPU that the model will run on."""
+    site = cv_site(machine("w1", RTX), machine("w2", A100))
+    run = copies(site, latency_ms=5, deployment={"device": "a100", "gpu_type": "A100"})
+    assert (run.state, run.reason) == (RunState.ENDED, "target_met"), failures(site)
+    assert tried(run) == {"fp16": ["latency_ms"], "int8": []}
+    best = run.delivered["best"]
+    assert (best["precision"], score(best["evaluation"])) == ("int8", 0.54)
+    assert best["checkpoint"] == best["evaluation"]["checkpoint"]
+    assert best["measurement"]["measured"]["latency_ms"] == 4
+    for name, form in (("best", COPY), ("tried", TRIED)):
+        json_formats()[form](run.delivered[name])  # they have the form that the card promises
+
+    where = {one.key.step: one.worker_id for one in site.store.tries("run-1") if one.key.round == 1}
+    assert (where["ladder.compile"], where["ladder.measure"]) == ("w2", "w2")
+    first, second = site.request("ladder.quantize#1"), site.request("ladder.quantize#2")
+    assert first["checkpoint"] == second["checkpoint"]  # never a copy of a copy
+    assert not first.keys() & {"calibration", "calibration_role"}
+    assert second["calibration_role"] == "mining_pool"
+
+    # the test set: the copy that is taken, the model that it was made from and the start model
+    assert site.engine.score("run-1").state is RunState.ENDED, failures(site)
+    scores = {
+        id: score(site.outputs(f"{id}-on-benchmark")["evaluation"]) for id in ("small", "trained", "start")
+    }
+    assert scores == {"small": 0.54, "trained": 0.56, "start": 0.5}
+
+
+@pytest.mark.parametrize(
+    ("precisions", "wants", "reason", "found"),
+    [
+        (("fp16", "int8"), {"latency_ms": 10}, "target_met", {"fp16": []}),
+        (("fp16", "int8"), {}, "target_met", {"fp16": []}),
+        (("fp16",), {"latency_ms": 5, "reads": False}, "no_fit", {"fp16": ["latency_ms"]}),
+        (
+            ("fp16", "int8"),
+            {"latency_ms": 5, "target": 0.56},
+            "no_fit",
+            {"fp16": ["retrieval_map", "latency_ms"]},
+        ),
+        (
+            ("fp16", "int8"),
+            {"latency_ms": 5, "target": 0.55},
+            "no_fit",
+            {"fp16": ["latency_ms"], "int8": ["retrieval_map"]},
+        ),
+    ],
+    ids=["fast enough", "no limit", "too slow, no other", "lost too much", "the smaller one lost too much"],
+)  # fmt: skip
+def test_when_the_ladder_stops(cv_site, precisions, wants, reason, found):
+    site = cv_site()
+    run = copies(site, *precisions, **wants)
+    assert (run.state, run.reason) == (RunState.ENDED, reason), failures(site)
+    assert tried(run) == found
+    assert ("best" in run.delivered) == (reason == "target_met")
+    if reason == "no_fit":  # there is no copy to score, so the test set is read for the other models only
+        site.engine.score("run-1")
+        assert site.states()["small-on-benchmark"] == "skipped"
+        assert score(site.outputs("trained-on-benchmark")["evaluation"]) == 0.56

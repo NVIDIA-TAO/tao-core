@@ -9,7 +9,7 @@ worker starts: ``khai-op``, with a made-up model that needs no GPU (``worker_ima
 import json
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ from khai.core.workflow.names import StepType
 from khai.harness.cv.deft.steps import deft_rules
 from khai.harness.cv.hpo.propose import hpo_rules
 from khai.harness.cv.jobs import JOB_FOLDER, JobTask
+from khai.harness.cv.model.ladder import ladder_rules
 from khai.harness.cv.objects import ObjectStore
 from khai.harness.cv.runner.compose import default_models
 from khai.harness.workflow.services import Services
@@ -93,8 +94,8 @@ class CvBench(Bench):
         return {**super().tasks(), "job": job}
 
     def runners(self) -> dict[StepType, Any]:
-        """Container steps, and the fixed rules of DEFT and of a search."""
-        rules = {**deft_rules(self.objects), **hpo_rules(default_models())}
+        """Container steps, and the fixed rules of every gear."""
+        rules = {**deft_rules(self.objects), **hpo_rules(default_models()), **ladder_rules()}
         return {**super().runners(), StepType.CODE: CodeSteps(rules)}
 
     def methods(self, *args: Any, **changes: Any) -> dict[str, Any]:
@@ -102,16 +103,36 @@ class CvBench(Bench):
         return methods(*args, vocab_dir=self.data / "words", models=self.models, **changes)
 
     def plan(
-        self, *, roles: tuple[str, ...] = ROLES, values: Mapping[str, Any] | None = None, **changes: Any
+        self,
+        *precisions: str,
+        roles: tuple[str, ...] = ROLES,
+        values: Mapping[str, Any] | None = None,
+        make: Callable[..., CvPlan] = cv_plan,
+        **changes: Any,
     ) -> CvPlan:
-        """An approved plan (``cv_plan``) on the data and the model of this site."""
+        """An approved plan on the data and the model of this site: ``cv_plan``, or ``copy_plan`` with its
+        ``precisions``."""
         folders = {role: str(self.data / role) for role in roles}
         given = {"data": folders, "start_checkpoint": self.start_model, **(values or {})}
         config = {"gap_options": {"vocab_dir": str(self.data / "words")}}
-        return cv_plan(roles=roles, values=given, config=config, **changes)
+        return make(*precisions, roles=roles, values=given, config=config, **changes)
 
-    def start(self, plan: CvPlan, document: Mapping[str, Any], *, limits: RunLimits | None = None) -> str:
-        """Compile ``document`` for ``plan`` and save its run; the run's id."""
+    def trained(self, **changes: Any) -> dict[str, Any]:
+        """What a Data Gear hands on: its best model, which was trained on 6 rows. ``changes``: what else the
+        model can do."""
+        weights = {**self.objects.read_json(self.start_model), "rows": 6, **changes}
+        return {"data": {"best": {"checkpoint": self.objects.put_json(weights, ArtifactSchema.CHECKPOINT)}}}
+
+    def start(
+        self,
+        plan: CvPlan,
+        document: Mapping[str, Any],
+        *,
+        limits: RunLimits | None = None,
+        handed: Mapping[str, Any] | None = None,
+    ) -> str:
+        """Compile ``document`` for ``plan`` and save its run; the run's id. ``handed``: what the gears before
+        it have handed on."""
         compiled = plan.compile(document)
         assert compiled.document["metadata"]["plan"] == PLAN_ID
         run = NewRun(
@@ -123,7 +144,7 @@ class CvBench(Bench):
             source=json.dumps(document),
             lock=compiled.document,
             limits=limits or RunLimits(),
-            handed={},
+            handed=handed or {},
         )
         self.engine.create(run)
         return run.run_id

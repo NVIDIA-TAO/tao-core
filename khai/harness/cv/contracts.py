@@ -17,6 +17,7 @@ from typing import Any
 from khai.core.cv.resolved import EMBEDDING_SPACE, POOL, SCORING, Uses
 from khai.core.cv.schema import ComponentSchemas, kind_schemas
 from khai.core.cv.schema.common import Ref
+from khai.core.cv.schema.components import EngineMeasureRequest
 from khai.core.cv.validation import canonical_json, json_schema
 from khai.core.cv.vocab import ComponentId, ComponentKind, Module, Operation, operation_component
 from khai.core.errors import ValidationError
@@ -162,7 +163,10 @@ def contract(operation: str, component: str | None, spec: ModelSpec | None = Non
         return SERVICES.get(operation)
     if component in JOB_COMPONENTS:
         kind, does, _, uses = JOB_COMPONENTS[component]
-        return Contract(*kind_schemas(kind), uses) if operation == does else None
+        request, result = kind_schemas(kind)
+        if component == ComponentId.DEPLOYMENT_CHECKER:  # its kind takes any request, but the worker does not
+            request = json_schema(EngineMeasureRequest)
+        return Contract(request, result, uses) if operation == does else None
     if spec is None:
         return None
     if operation == Operation.ANALYZE and component == spec.analyzer:
@@ -203,6 +207,21 @@ def operation_schemas(operation: str, spec: ModelSpec) -> ComponentSchemas:
     return ComponentSchemas(inputs, outputs)
 
 
+def without_empty(value: Any, schema: Mapping[str, Any]) -> Any:
+    """``value`` without the optional fields that are null. A program of the worker images may write null for
+    a field that has no value; by its contract the field is left out then."""
+    if isinstance(value, Mapping):
+        fields, needed = schema.get("properties") or {}, schema.get("required") or ()
+        return {
+            name: without_empty(one, fields.get(name) or {})
+            for name, one in value.items()
+            if one is not None or name not in fields or name in needed
+        }
+    if isinstance(value, (list, tuple)):
+        return [without_empty(one, schema.get("items") or {}) for one in value]
+    return value
+
+
 def check_json(value: Any, schema: Mapping[str, Any], name: str) -> None:
     """``value`` (as the JSON it travels as) against ``schema``. A ``ValidationError`` otherwise, which names
     ``name`` and the first place that is wrong.
@@ -227,4 +246,5 @@ __all__ = [
     "contract",
     "metric_schema",
     "operation_schemas",
+    "without_empty",
 ]

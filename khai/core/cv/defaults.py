@@ -21,7 +21,15 @@ from khai.core.cv.schema.common import Count, Document, Fraction, Positive, Posi
 from khai.core.cv.schema.methods import PARAMS, params_model
 from khai.core.cv.schema.packs import Requirements
 from khai.core.cv.schema.request import MAX_TRIALS
-from khai.core.cv.vocab import BudgetPart, Gear, HpoMethod, Module, Orientation, Role
+from khai.core.cv.vocab import (
+    BudgetPart,
+    Gear,
+    HpoMethod,
+    Module,
+    Orientation,
+    QuantizedPrecision,
+    Role,
+)
 
 # Read workflow identities only when validating a supplied configuration.
 WORKFLOWS = Path(__file__).resolve().parent / "workflows"
@@ -155,10 +163,20 @@ class HpoPlan(Document):
     sample_attempts: int = Field(20, ge=1, le=100)
 
 
+class ModelPlan(Document):
+    """The ``planner.gears.model`` section: the small copies of a plan that does not say their
+    ``precisions`` (``schema.request.ModelGear``)."""
+
+    precisions: list[QuantizedPrecision] = Field(
+        [QuantizedPrecision.FP16, QuantizedPrecision.INT8], min_length=1
+    )
+
+
 class ExtraGears(Document):
     """The ``planner.gears`` section: the gears that a plan may run after its Data Gear."""
 
     hpo: HpoPlan = HpoPlan()
+    model: ModelPlan = ModelPlan()
 
 
 class Planner(Document):
@@ -538,7 +556,8 @@ def default_values() -> dict[str, Any]:
                     "default_first": True,
                     "grid_points": 3,
                     "sample_attempts": 20,
-                }
+                },
+                "model": {"precisions": ["fp16", "int8"]},
             },
             "deployment": {
                 "budget_splits": {

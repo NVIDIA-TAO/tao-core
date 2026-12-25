@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The data of a plan: where it is, and which of it the plan reads."""
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -51,9 +51,10 @@ def staged_role(workflow: Workflow, role: str, dataset: Any) -> bool:
     return role in {*workflow.dataset_roles, *workflow.optional_roles} or held_out(role, dataset)
 
 
-def used_data(workflow: Workflow, data: Mapping[str, Any]) -> dict[str, Any]:
-    """The part of a request's data that a plan with this workflow uses."""
-    return {role: entry for role, entry in data.items() if staged_role(workflow, role, entry)}
+def used_data(workflow: Workflow, data: Mapping[str, Any], also: Collection[str] = ()) -> dict[str, Any]:
+    """The part of a request's data that a plan with this workflow uses. ``also``: the roles that a gear after
+    the workflow reads."""
+    return {role: entry for role, entry in data.items() if role in also or staged_role(workflow, role, entry)}
 
 
 def optional(entry: Any) -> bool:

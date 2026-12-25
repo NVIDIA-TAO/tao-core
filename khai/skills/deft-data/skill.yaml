@@ -20,7 +20,7 @@ steps:
     inputs:
       folder: {format: folder}
     params:
-      role: {type: string, enum: [proxy, mining_pool, training, benchmark]}
+      role: {type: string, enum: [proxy, mining_pool, training, calibration, benchmark]}
     outputs:
       dataset: {format: khai.dataset.v1, from: result.dataset}
     timeout: 2h
@@ -37,6 +37,7 @@ steps:
             proxy: ${inputs.proxy}
             mining_pool: ${inputs.mining_pool}
             training: ${inputs.training}
+            calibration: ${inputs.calibration}
             benchmark: ${inputs.benchmark}
           format: ${plan.data_format}
     requirements: {gpu: 0, network: none}
@@ -44,6 +45,7 @@ steps:
       proxy: {format: khai.dataset.v1}
       mining_pool: {format: khai.dataset.v1, required: false}
       training: {format: khai.dataset.v1, required: false}
+      calibration: {format: khai.dataset.v1, required: false}
       benchmark: {format: khai.dataset.v1, required: false}
     outputs:
       profile: {type: json, from: result}

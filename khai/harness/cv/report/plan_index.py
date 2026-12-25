@@ -55,7 +55,7 @@ from typing import Any, Protocol
 
 from khai.core.cv.schema import workflow_id
 from khai.core.errors import KhaiError, NotFoundError, ValidationError
-from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR
+from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, MODEL_GEAR
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.report import record as run_record
 from khai.harness.cv.report.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
@@ -64,7 +64,7 @@ from khai.harness.cv.targets import ACCURACY, targets
 from khai.harness.masking import masked_json
 from khai.harness.workflow.plans import trace as request_trace
 
-SCHEMA_VERSION = 3  # 2: plan_config and the CONFIG_COLUMNS; 3: trials
+SCHEMA_VERSION = 4  # 2: plan_config and the CONFIG_COLUMNS; 3: trials; 4: small copies
 TABLE = "plans"
 META_TABLE = "index_meta"  # the index's encoding and its generated columns' definitions
 # JSONB (SQLite 3.45+) is read without parsing text; an older SQLite keeps the JSON text.
@@ -223,7 +223,8 @@ COLUMNS = (
         "stop_case",
         "TEXT",
         "why it stopped: target_met, max_rounds, no_gain, no_failures, needs_review, no_data_left,"
-        " max_trials or no_settings_left (its search for better training settings ended), teachers_tried,"
+        " max_trials or no_settings_left (its search for better training settings ended), no_fit (no small"
+        " copy of its model met every target), accuracy_met (only its KPI was met), teachers_tried,"
         " budget, wall_time, user_stop, supervisor, worker_failed, not_repaired, step_failed, completed (a"
         " workflow that judges no candidate ran its steps) or running",
     ),
@@ -249,6 +250,12 @@ COLUMNS = (
         "trials",
         "INTEGER",
         "how many trainings it ran to search for better training settings (HPO); 0 without a search",
+    ),
+    Column("small_copies", "INTEGER", "how many small copies of its model it tried (the Model Gear)"),
+    Column(
+        "copy_precision",
+        "TEXT",
+        "the precision of the small copy that it delivered (fp16, int8); null when it delivered none",
     ),
 )
 NAMES = tuple(column.name for column in COLUMNS)
@@ -558,6 +565,8 @@ def index_row(facts: Mapping[str, Any], session_id: str) -> dict[str, Any]:
         "record_state": results["record_state"],
         "rounds": results["round_count"],
         "trials": results["trial_count"],
+        "small_copies": results["copy_count"],
+        "copy_precision": results["copy_precision"],
         "gpu_hours_used": results["gpu_hours_used"],
         "images_added": results["images_added"],
         "mined_samples": mined.get("count"),
@@ -922,8 +931,8 @@ def _kpi(gears: Mapping[str, Any], report: Mapping[str, Any], card: Mapping[str,
 
 def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, Any]:
     """What came of the plan, from its run record and its model card: why it stopped, its rounds (those of a
-    search for better training settings are its trials), the root causes its gap analyses found, its cost,
-    what a mining-only plan mined and a single workflow's outcome."""
+    search for better training settings are its trials, those of the Model Gear its small copies), the root
+    causes its gap analyses found, its cost, what a mining-only plan mined and a single workflow's outcome."""
     header = _mapping(report.get("header"))
     stop = _mapping(header.get("stop"))
     iterations = _mapping(report.get("iterations"))
@@ -939,6 +948,8 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
         "stop_rule": stop.get("rule"),
         "round_count": kinds.count(DATA_GEAR),
         "trial_count": kinds.count(HPO_GEAR),
+        "copy_count": kinds.count(MODEL_GEAR),
+        "copy_precision": _mapping(card.get("copy")).get("precision"),
         "training_settings": card.get("training_settings"),
         "rounds": [
             {
@@ -948,6 +959,7 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
                     for field in (
                         "aimed_at",
                         "settings",
+                        "copy",
                         "mined",
                         "generated",
                         "added",

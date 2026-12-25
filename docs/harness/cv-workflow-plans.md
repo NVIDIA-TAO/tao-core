@@ -4,10 +4,11 @@ The [plans on the workflow engine](workflow-plans.md) know nothing about models 
 does: `khai.harness.cv.plan` (`CvDomain`) and `khai.harness.cv.report` (the report and the delivery). The steps
 themselves have [their own page](cv-workflow-steps.md).
 
-Status: implemented for the Data Gear and for the search for better training settings (HPO). Whole plans run in the tests,
-from the first word of the user in the chat to the delivery, with the real worker program (`khai-op`) and a made-up model.
-No GPU Job has run through them yet. A site chooses whether its plans run this way; without that choice they run through the
-CV service (`harness/cv/loop/`).
+Status: implemented for the three kinds of gears: the Data Gear, the search for better training settings (HPO), and small
+copies of the best model (the Model Gear). Whole plans run in the tests, from the first word of the user in the chat to the
+delivery, with the real worker program (`khai-op`) and a made-up model. No GPU Job has run through them yet, so no real
+engine has been built or measured either. A site chooses whether its plans run this way; without that choice they run
+through the CV service (`harness/cv/loop/`).
 
 | Where | What |
 | --- | --- |
@@ -17,6 +18,7 @@ CV service (`harness/cv/loop/`).
 | `plan/changes.py` | A request with the user's change in it, and whether the user has to approve it again |
 | `plan/spec.py` (`PlannedWork`) | What a request asks for: its steps, rounds, targets and limits |
 | `plan/extra.py` (`ExtraGears`) | The block `gears` of a request: what the plan may do after its Data Gear |
+| `plan/copies.py` (`SmallCopies`) | The Model Gear in that block: when a plan has it, at which precisions, or why KHAI cannot do it here |
 | `plan/offers.py` (`Offers`) | Which gears may run next, on which model, and why |
 | `plan/choices.py` | Which ready workflow file a gear starts from, and what to change in it |
 | `plan/models.py` (`PlanModels`) | Which model each gear works on, and with which methods |
@@ -57,8 +59,8 @@ What to know before:
   not find them, and a failed one cannot be resumed. Nothing of them is deleted. They are there again when the site goes back.
 - **Workflows need workers.** With `KHAI_WORKER_LISTENER_ENABLED=false` the gateway does not start
   (`worker_listener_disabled`). What else a site must have is [below](#the-plans-of-a-gateway-plangatewaypy).
-- **The Model Gear does not run as a workflow yet.** A request for a smaller model is refused before anybody approves it.
-- **HPO is only there with `workflows`.** On the other sites a request with the block `gears` is refused.
+- **HPO and small copies of a model are only there with `workflows`.** On the other sites a request with the block `gears`
+  is refused. The Model Gear of the CV service cannot run to its end: its step `fit` is not built.
 
 ## The plans of a gateway (`plan/gateway.py`)
 
@@ -104,14 +106,16 @@ KHAI completes the request with the site's defaults and checks it, as it always 
 - **The servers are fixed in the proposal**: each server that the plan calls, with its model and its address. When one of
   them changes before the approval, the plan has to be proposed again.
 
-A limit that no step can measure, such as how fast the model is on its device, gives a warning (`guard_not_measured`). It
+Only an engine shows how fast a model is and how much memory it takes. So a limit on one of these gives the plan a
+[Model Gear](#small-copies-of-the-best-model). When KHAI cannot build an engine here, the proposal has a warning with the
+reasons (`guard_not_measured`). A limit on any other number that no step can measure gives the same warning. Such a limit
 counts as not met until somebody has measured it.
 
 **What the user reads about the limits** before the approval is one text made by code (`limits_text` in `plan/texts.py`): how
 many GPU-hours the plan may use and what counts, how much time it has, how many rounds at most and what ends them earlier, and
 how many GPU-hours the score of the test set may use on top of that (`execution_constraints.budget.test_set_gpu_hours`, from
-the site's `planner.plan.final_benchmark_gpu_hours`). It also says how many trials a search may have, and what they change.
-The plan is created with exactly these limits.
+the site's `planner.plan.final_benchmark_gpu_hours`). It also says how many trials a search may have and what they change,
+and which small copies KHAI may make, and for which GPU. The plan is created with exactly these limits.
 
 **What the agents know to write a request with** comes from the site: `catalog` gives the models and what a request can say
 (the kinds of work with their settings, the defaults, the values without a default), and `model` gives one model with all its
@@ -119,9 +123,17 @@ settings.
 
 ### More than the Data Gear: the block `gears`
 
-A plan always has a Data Gear. What it may do after that stands in the request, in the block `gears`. Today that is one gear,
-`hpo`: the search for better training settings. Each trial trains the start model once more on the same data, with other
-settings, and the best model of all trials is kept.
+A plan always has a Data Gear. What it may do after that stands in the request, in the block `gears`:
+
+| Gear | What it does |
+| --- | --- |
+| `hpo` | Searches for better training settings. Each trial trains the start model once more on the same data, with other settings, and the best model of all trials is kept |
+| `model` | Makes small copies of the best model, builds an engine of each one and measures it. The first copy that meets everything is the result |
+
+**The user sees all of it before the approval**, with every value filled in (`execution_constraints.gears`), and each gear
+runs with exactly that. `null` in place of the settings of a gear says that the user does not want it.
+
+#### The search for better training settings
 
 ```yaml
 gears:
@@ -144,19 +156,52 @@ gears:
 - **What is searched** is the model's own search space (the settings marked `Tunable` in its configuration), with the
   changes of the request. A setting that the user has given a value keeps it, unless the request names it under `space`.
   The agents' tool `model` shows which settings a model has for this (`searchable`).
-- **The user sees all of it before the approval**, with every value filled in (`execution_constraints.gears`), and the
-  search runs with exactly that.
 - **Refused at once:** a request that trains no model or wants no score, a setting that the model cannot search, more GPUs
   for a trial than a step of the plan gets, a number of epochs for a search that tries out the epochs itself.
 - **A grid with more points than trials** gives a warning (`grid_not_complete`): the trials try only the first ones.
+
+#### Small copies of the best model
+
+A copy at a lower precision is smaller and faster, and it loses some accuracy. KHAI makes the FP16 copy first and then the
+INT8 copy, because FP16 loses less. It builds a TensorRT engine of each copy on the GPU that the model will run on
+(`deployment.device`), and measures it there.
+
+```yaml
+deployment: {device: orin, runtime: trt}   # an engine needs both; `local` is the GPU of the plan itself
+kpi:
+  objectives: [{metric: retrieval_map, target: 0.85}]
+  guards: [{task: system, metric: latency_ms, max: 10}]
+gears:
+  model:                    # {} is enough
+    precisions: [fp16, int8]
+```
+
+- **A plan has the gear in two cases:** the request names it, or the user limits something that only an engine shows (the
+  latency, the throughput, the memory or the size of the engine). In the second case KHAI adds the gear and says so
+  (`defaults_applied`). `model: null` turns that off.
+- **The precisions** come from the first of these that says something: `precisions`, `deployment.precision`, the method under
+  `methods.quantize`, and then `planner.gears.model` of the [CV defaults](../core/cv-configuration.md).
+- **An INT8 copy is made with a look at some usual images.** They come from the data set `calibration`, else from the
+  `mining_pool`, else from the `training` set (`gears.model.calibration` in the limits says which). This is no training.
+  When the request has none of the three, KHAI makes only the FP16 copy.
+- **A plan can do this alone:** a request that only scores a model may have the gear too. Then it copies the user's own
+  model, and nothing is trained.
+- **When KHAI cannot do it here**, it says every reason: no connected worker has that GPU, the runtime is not TensorRT, the
+  engine does not take that batch size, the model cannot be exported, the request wants another method, or no score of the
+  model. A request that names the gear is refused with these reasons. A plan that has only the limit goes without the gear,
+  and the proposal has the reasons (`execution_constraints.deployment.why_not`).
+- **An approval comes too late** when the GPU has gone meanwhile (`gpu_type_unavailable`): the plan has to be proposed again.
 
 ## A change of a plan
 
 The user has to approve the changed plan when it can cost more or does something new: more GPU-hours (for the work or for the
 test set), time, rounds, models, epochs or GPUs, a harder target, other data, another model, method, workflow or server. So does
-a plan with a search that is new, has more trials, or tries out other settings. Everything that has no rule counts
-as new. Only a plan that gets smaller goes on at once: fewer rounds or trials, no search any more, a smaller budget, an
-easier target.
+a plan with a search that is new, has more trials, or tries out other settings, and one with small copies that are new,
+at one more precision, or made with other data. Everything that has no rule counts as new. Only a plan that gets smaller
+goes on at once: fewer rounds or trials, no search or no copies any more, a smaller budget, an easier target.
+
+When KHAI has added the Model Gear itself, it decides about it again for the changed request. So the gear goes together
+with the limit that it was there for.
 
 ## What a gear needs
 
@@ -174,16 +219,22 @@ file ends the plan as `failed`, and the user can resume it.
 ## Which gear runs next
 
 **KHAI offers, the plan supervisor decides.** The first gear is `data`, with the approved model. After that, `plan/offers.py`
-offers every gear that has something to work with. When the target is met, or when nothing is on offer any more, the plan
-ends. The skill `next-gear` says what is worth its GPU-hours.
+offers every gear that has something to work with. When nothing is on offer any more, the plan ends. The skill `next-gear`
+says what is worth its GPU-hours.
 
 | Gear | On offer when | What it works on |
 | --- | --- | --- |
 | `data-2`, `data-3`, … | The target is missed, and the plan may try another model that can do the work | The next model of the catalog |
 | `hpo`, `hpo-2`, … | The plan has the gear, the target is missed (or there is none), the best model comes from a Data Gear, and no search has run since then. After a loop, at least one round has got data | The best model so far, and the data that it was trained on |
+| `model`, `model-2`, … | The plan has the gear, and no Model Gear has worked on the best model yet. This holds for a model that meets its target too, because only an engine shows how fast it is | The best model so far |
 
-A search goes on from the best model of all gears, so it is not always the last one (`Offer.after`). It keeps that model
-until a trial is better.
+- **A search or a Model Gear goes on from the best model of all gears**, so that is not always the last one (`Offer.after`). A
+  search keeps that model until a trial is better.
+- **When every small copy misses something**, the gears that make a model better are on offer again, also when the model
+  itself had met its target. A copy loses some accuracy, so a better model may give a copy that fits. Such a gear gets the
+  target without its number (`Offers.beyond_target`): it looks for the best model that it can find, and does not stop at
+  the first good one. For the better model, a new Model Gear is on offer.
+- **When a copy meets everything**, nothing is on offer any more.
 
 | The request | Ready file of the skill `deft` |
 | --- | --- |
@@ -197,6 +248,8 @@ until a trial is better.
 | --- | --- |
 | was a DEFT loop | `workflow.yaml` |
 | trained on the user's own training set | `workflows/training-set.yaml` |
+
+A Model Gear starts from `workflow.yaml` of the skill `model-gear`.
 
 While a plan runs, its status shows each target with the best value so far (`value`) and whether that meets it (`met`), so
 that the user can always hear how good the model is.
@@ -212,13 +265,18 @@ they are enough to write a right file.
 | --- | --- |
 | `candidate_found` | The best model meets every target |
 | `exhausted` | It does not, and nothing more may run |
-| `completed` | The work is done, and nobody judges it: it only scores, looks for failures, mines or trains. A plan with a search is always judged |
+| `completed` | The work is done, and nobody judges it: it only scores, looks for failures, mines or trains. When the user has set a target, a plan with a search or with small copies is judged too |
 | `stopped` | The user stopped it, or a changed plan took its place |
 | `failed` | It cannot go on. The reason says what went wrong |
 
-The numbers of the evaluations decide this, never an agent. The best model is the best one of all rounds and all gears,
-not the last one. The test set is scored once, after that choice, and from GPU-hours of its own. It is not scored when the
-user stops the plan, when the time is up, or when the plan makes no model.
+The numbers of the evaluations and of the engines decide this, never an agent. The best model is the best one of all rounds
+and all gears, not the last one. A small copy that meets every target takes the place of the model that it was made from,
+although it is a little less accurate. When no copy does, the plan keeps the model, ends as `exhausted`, and its reason says
+what each copy misses.
+
+The test set is scored once, after that choice, and from GPU-hours of its own. For a small copy, the model that it was made
+from is scored there too. The test set is not scored when the user stops the plan, when the time is up, or when the plan
+makes no model.
 
 ## What the user gets
 
@@ -226,9 +284,13 @@ user stops the plan, when the time is up, or when the plan makes no model.
 
 | File | What |
 | --- | --- |
-| `report.md`, `report.json` | The report. It is new after each round while the plan runs. It says what each gear did (`gears`), what each round changed in the data, and which settings each trial had with its score |
-| `model_card.json` | The model, its targets, its score on the test set, and the names of the other files. When a trial of a search has made the model, also the settings that it had (`training_settings`) |
+| `report.md`, `report.json` | The report. It is new after each round while the plan runs. It says what each gear did (`gears`), what each round changed in the data, which settings each trial had with its score, and what each small copy lost, what was measured of it and which targets it misses |
+| `model_card.json` | The model, its targets, its score on the test set, and the names of the other files. When a trial of a search has made the model, also the settings that it had (`training_settings`). For a small copy also its precision, the model that it was made from, and what was measured on which GPU (`copy`) |
 | `<model>.model` | The best model, when the plan trains one |
+| `<model>.<precision>.model` | The small copy of that model, when one meets every target. This is the result then |
+| `onnx/` | The graphs of the copy (ONNX), and `export.json`, which says how to feed them |
+| `engines/<graph>/` | The TensorRT engine of each graph, and `engine.json`, which says what it was built on and for |
+| `measurement.json` | How fast these engines are, and how much memory they take |
 | `training/` | What the training of that model has logged |
 | `gap_report.json`, `root_cause_ledger.json`, `root_cause_report_round_<nn>.md` | The last gap analysis |
 | `mined_samples.jsonl`, `mined_selection.json` | The rows of a plan that mines and does not train |
@@ -238,8 +300,13 @@ Each file is written beside its place and then moved, and a copy is compared wit
 or not at all. A plan that has failed and goes on gets a new delivery at its end; files that no longer belong to it are
 taken away.
 
+**An engine runs only on the type of GPU, and with the version of TensorRT, that it was built with.** For another one, build
+new engines from the graphs. The score of a copy is the one of the copy as a PyTorch model: KHAI cannot score an engine yet,
+and its answers can differ a little. The report says so.
+
 When the target is missed, the report also says what the user could do next. For a plan without a search that has used all
-its rounds, one of these is to let KHAI search for better training settings.
+its rounds, one of these is to let KHAI search for better training settings. After copies that all miss something, it is to
+relax what they miss, or to allow another model.
 
 ## Past plans
 
@@ -255,11 +322,14 @@ The index has the same columns for both ways to run plans, but [each way has its
   They run on `CvPlans` with KHAI's own config file and a site file (`tests/harness/cv_gateway_support.py`).
 - `test_cv_plans_search.py`: whole plans with a search: a better trial, no better trial, trials that fail, a used-up budget,
   one training before it, and a search after the second of two models.
+- `test_cv_plans_copies.py`: whole plans with small copies: a copy that fits, no copy that fits, a better model after that,
+  an engine that cannot be built, and a plan that only copies a model that the user has.
 - `test_cv_plan_gateway.py`: the servers of a plan, the site's settings, and what is refused at the start.
 - `test_how_plans_run.py`: the choice of the site, and plans of the other way that have not ended.
 - `tests/apps/test_workflow_plans.py`: a whole gateway with its HTTP API. One plan runs from the first word of the user to
   its results; the language models and Docker are played.
 - `test_cv_past_plans.py`: the search over past plans, with the plans of two conversations.
-- `test_cv_plan_request.py`, `test_cv_plan_extra.py`, `test_cv_plan_changes.py`, `test_cv_plan_offers.py`,
-  `test_cv_plan_choices.py`, `test_cv_plan_values.py`, `test_cv_plan_models.py`, `test_cv_plan_prepare.py`,
-  `test_cv_plan_results.py`, `test_cv_plan_texts.py`, `test_cv_report_rounds.py`: every rule on this page.
+- `test_cv_plan_request.py`, `test_cv_plan_extra.py`, `test_cv_plan_copies.py`, `test_cv_plan_changes.py`,
+  `test_cv_plan_offers.py`, `test_cv_plan_choices.py`, `test_cv_plan_values.py`, `test_cv_plan_models.py`,
+  `test_cv_plan_prepare.py`, `test_cv_plan_results.py`, `test_cv_plan_texts.py`, `test_cv_report_rounds.py`: every rule on
+  this page.

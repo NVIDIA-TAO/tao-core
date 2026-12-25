@@ -15,6 +15,7 @@ from typing import Any
 from khai.core.cv.schema import workflow_id
 from khai.core.cv.vocab import Role, Slot
 from khai.core.workflow.names import PlanStatus
+from khai.harness.cv.plan.data import used_data
 from khai.harness.cv.registries.workflows import (
     CHECKPOINT,
     PlanProfile,
@@ -28,10 +29,13 @@ from khai.harness.cv.targets import targets
 # The gears of a plan, by the name of the first one of each kind; the next ones are ``data-2``, ``hpo-2``
 DATA_GEAR = "data"  # makes the model better with data. Every plan has it
 HPO_GEAR = "hpo"  # searches for better training settings
+MODEL_GEAR = "model"  # makes small, fast copies of the best model
 PATIENCE = "no_gain_patience"  # under ``decisions``: how many rounds in a row may bring no better model
 SERVERS = "servers"  # in the limits that the user sees: the servers that the work calls
 TEST_SET_HOURS = "test_set_gpu_hours"  # in their ``budget``: what the score of the test set has on top
 EXTRA_GEARS = "gears"  # in a request, and in the limits: what the plan may do after its Data Gear
+CALIBRATION = "calibration"  # in the limits of the Model Gear: the role of the data for its INT8 copy
+WHY_NOT = "why_not"  # in the limits, under ``deployment``: why KHAI cannot build an engine for it here
 NEXT_MODEL = "propose"  # the action that only the DEFT loop has, in a plan profile (``Workflow.profile``)
 
 
@@ -88,9 +92,14 @@ class PlannedWork:
 
     @property
     def is_judged(self) -> bool:
-        """Whether its result is judged against the target: by its own steps, or by a search after them. Any
+        """Whether its result is judged against the target: by its own steps, or by a gear after them. Any
         other work ends when its steps have run."""
-        return self.keeps_best or HPO_GEAR in self.extra_gears
+        return self.keeps_best or bool(self.extra_gears)
+
+    @property
+    def makes_copies(self) -> bool:
+        """Whether it may make small copies of its best model (the Model Gear)."""
+        return MODEL_GEAR in self.extra_gears
 
     @property
     def trains(self) -> bool:
@@ -113,9 +122,16 @@ class PlannedWork:
     @property
     def scores_test_set(self) -> bool:
         """Whether the model that it makes is scored on the test set, once and at the end."""
-        return self.trains and Role.BENCHMARK.value in self.task["data"]
+        return (self.trains or self.makes_copies) and Role.BENCHMARK.value in self.task["data"]
 
-    # ---- its settings --------------------------------------------------------------------------------------
+    # ---- its data and its settings -------------------------------------------------------------------------
+    @property
+    def data(self) -> dict[str, Any]:
+        """The data of the request that it uses, by role: what its steps read, the test set, and what an INT8
+        copy of the model is made with."""
+        role = (self.extra_gears.get(MODEL_GEAR) or {}).get(CALIBRATION)
+        return used_data(self.workflow, self.task["data"], also=() if role is None else (role,))
+
     @property
     def settings(self) -> Mapping[str, Any]:
         """The settings of its workflow that the request has."""
@@ -164,6 +180,11 @@ class PlannedWork:
         return targets(self.gears)
 
     @property
+    def has_target(self) -> bool:
+        """Whether the user has said what is good enough. Without that the plan only measures."""
+        return any(one["target"] is not None for one in self.targets.values())
+
+    @property
     def gpus(self) -> int:
         """How many GPUs each step that needs one gets, and that the budget counts."""
         return self.constraints["budget"].get("gpu_count") or 1
@@ -188,12 +209,15 @@ class PlannedWork:
 
 
 __all__ = [
+    "CALIBRATION",
     "DATA_GEAR",
     "EXTRA_GEARS",
     "HPO_GEAR",
+    "MODEL_GEAR",
     "PATIENCE",
     "PlannedWork",
     "SERVERS",
     "TEST_SET_HOURS",
+    "WHY_NOT",
     "kind_of",
 ]

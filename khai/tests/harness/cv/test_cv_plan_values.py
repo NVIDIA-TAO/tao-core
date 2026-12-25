@@ -7,7 +7,7 @@ from cv_plan_support import MODEL, START
 from cv_request_support import made
 from workflow_support import lock, step
 
-from khai.harness.cv.plan.choices import SEARCH_SKILLS
+from khai.harness.cv.plan.choices import MODEL_SKILLS, SEARCH_SKILLS
 from khai.harness.cv.plan.models import GEARS
 from khai.harness.cv.plan.prepare import MODELS, SKIPPED
 from khai.harness.cv.plan.spec import PlannedWork
@@ -28,7 +28,7 @@ class Handed:
                 "delivers": HANDED}  # fmt: skip
 
 
-def values(desk, *runs, settings=None, **request):
+def values(desk, *runs, settings=None, beyond_target=False, **request):
     """The values of the plan for a request, after these ``runs``. ``settings``: what the user has agreed to
     since the approval."""
     new = desk.plan(**request)
@@ -36,7 +36,7 @@ def values(desk, *runs, settings=None, **request):
     facts = desk.facts(new, *runs, prepared=prepared, settings=settings or {})
     work = PlannedWork.of_plan(new.spec, desk.context.workflows)
     model = desk.requests.models.model(work, MODEL)
-    return GearValues(desk.context, Handed(), facts, work), model
+    return GearValues(desk.context, Handed(), facts, work, beyond_target), model
 
 
 def search(desk, *, settings=None, after="data", **wanted):
@@ -54,7 +54,18 @@ def test_the_file_of_a_loop_can_read_all_gears_before_it(desk):
     approved, kit = given.data_gear("data-2", model)
     assert approved.gears == {"data": HANDED}  # not itself
     assert (approved.rounds, approved.values["rounds"], approved.gpus) == ("rounds", 2, 2)
-    assert "trials" not in approved.values and not kit.hands_on_rows
+    assert "trials" not in approved.values and not kit.read_later
+
+
+def test_a_gear_that_looks_beyond_the_target_never_ends_because_of_it(desk):
+    """It still knows which of two models is better."""
+    goals = []
+    for beyond_target in (False, True):
+        given, model = values(desk, beyond_target=beyond_target)
+        [goal] = given.data_gear("data-2", model)[0].values["target"]["objectives"]
+        goals.append(goal)
+    assert goals[0].pop("target") == 0.85
+    assert goals[0] == goals[1]
 
 
 @pytest.mark.parametrize(
@@ -75,7 +86,7 @@ def test_the_file_of_a_loop_can_read_all_gears_before_it(desk):
 )
 def test_a_loop_hands_on_its_rows_when_a_search_may_need_them(desk, request_, hands_on):
     given, model = values(desk, **request_)
-    assert given.data_gear("data", model)[1].hands_on_rows is hands_on
+    assert given.data_gear("data", model)[1].read_later == ({"rows"} if hands_on else set())
 
 
 # ---- the search for better training settings ---------------------------------------------------------------
@@ -117,3 +128,59 @@ def test_a_search_over_the_epochs_begins_with_those_of_the_plan(desk):
     approved, kit = search(desk, space={"params": {EPOCHS: {"low": 1, "high": 5}}})
     assert approved.values["epochs"] is None  # it would come before the number that a trial tries out
     assert kit.training[TRAIN] == {EPOCHS: 3}
+
+
+# ---- small copies of the best model ------------------------------------------------------------------------
+HERE = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
+LIMITS = [
+    {"task": "system", "metric": "latency_ms", "max": 5},
+    {"task": "system", "metric": "memory_mb", "max": 600},
+]
+FAST = {"kpi": {"objectives": [{"target": 0.85}], "guards": LIMITS}, "deployment": HERE}
+
+
+def copies(desk, after="data-2", **request):
+    """What the Model Gear of a plan is allowed, and the kit for its file."""
+    runs = [made(0.6, rows=True), made(0.9, "data-2", 2, rows=True)]
+    given, model = values(desk, *runs, **{**FAST, **request})
+    return given.copies("model", model, after)
+
+
+def test_the_model_gear_gets_what_the_user_has_seen_and_nothing_else(desk):
+    approved, kit = copies(desk)
+    named = approved.values
+    assert (approved.rounds, named["max_precisions"]) == ("max_precisions", 2)
+    assert named["precisions"] == ["fp16", "int8"]
+    assert named["deployment"] == {**HERE, "batch": None, "gpu_type": "rtx-pro-6000"}
+    assert [(one["metric"], one["max"]) for one in named["limits"]] == [("latency_ms", 5), ("memory_mb", 600)]
+    assert named["methods"] == {
+        "quantize": ["ptq_fp16", "ptq_int8"],
+        "compile": "tensorrt",
+        "measure": "trt_latency",
+    }
+    assert not {"rounds", "trials", "epochs", "patience", "search"} & named.keys()
+    assert approved.skills == MODEL_SKILLS
+    # the model has the settings of the whole plan, so that the scores can be compared with those before
+    assert (approved.gpus, kit.binding.config["train"]["num_gpus"]) == (2, 2)
+
+
+def test_the_model_gear_reads_only_the_gear_with_the_best_model(desk):
+    assert copies(desk)[0].gears == {"data-2": HANDED}
+
+
+def test_an_engine_for_the_gpus_of_the_plan_itself_asks_for_no_other_gpu(desk):
+    local = {"device": "local", "runtime": "trt", "batch": 4}
+    approved, _ = copies(desk, deployment=local, gears={"model": {}})
+    assert approved.values["deployment"] == {**local, "gpu_type": None}
+
+
+def test_the_methods_of_the_request_hold_for_the_copies(desk):
+    method = {"name": "ptq_int8", "params": {"calibration_samples": 64}}
+    approved, kit = copies(desk, methods={"quantize": method}, gears={"model": {"precisions": ["int8"]}})
+    assert approved.values["methods"]["quantize"] == ["ptq_int8"]
+    assert kit.methods["quantize"] == [method]
+
+
+def test_what_the_user_agreed_to_later_holds_for_the_copies(desk):
+    agreed = {"model-compile": {"runtime": 1}}
+    assert copies(desk, settings=agreed)[0].settings == agreed

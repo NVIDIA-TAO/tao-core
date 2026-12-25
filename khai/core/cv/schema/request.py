@@ -21,7 +21,8 @@ and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one
     budget: {gpu_hours: 20, wall_clock_s: 172800}
     gpu_devices: [0, 1]       # optional: the worker GPUs (host indexes) the gears use; all when left out
     # gpu_count: 2            # ... or how many GPUs of the worker they use (with gpu_devices: as many)
-    gears: {hpo: {trials: 8}} # optional: what the plan may do after its Data Gear (``ExtraGears``)
+    gears: {hpo: {trials: 8}, model: {precisions: [fp16]}}   # optional: what the plan may do after its Data
+                              # Gear (``ExtraGears``)
 
 Your own workflow: put its config (``khai.cv.workflow.v1``) under ``workflow:`` and its settings under a block
 named after its ``id``; it must not reuse a predefined id. Role names other documents use (``validation``,
@@ -58,6 +59,7 @@ from khai.core.cv.vocab import (
     Module,
     Orientation,
     PoolSource,
+    QuantizedPrecision,
     Role,
     TargetKind,
 )
@@ -202,11 +204,31 @@ class HpoGear(Document):
     epochs: Optional[Positive] = None  # left out: as many as in the Data Gear, unless the search has them
 
 
+class ModelGear(Document):
+    """Small copies of the best model (the Model Gear): one for each precision, from the most accurate one on.
+    Each copy is built as an engine for the request's ``deployment`` and measured on that GPU. The first copy
+    that meets the target and every limit is the result. What is left out is filled in from the site's
+    defaults (``planner.gears.model``)."""
+
+    precisions: Optional[Annotated[list[QuantizedPrecision], Field(min_length=1)]] = None
+
+    @model_validator(mode="after")
+    def _each_once(self):
+        """A precision is named once; ``ValueError`` otherwise."""
+        if self.precisions is not None and len(set(self.precisions)) != len(self.precisions):
+            raise ValueError("precisions must name each precision once")
+        return self
+
+
 class ExtraGears(Document):
     """What a plan may do after its Data Gear, each gear with its settings (``{}``: the defaults). The plan
-    supervisor looks at the results and decides whether a gear is worth it."""
+    supervisor looks at the results and decides whether a gear is worth it.
+
+    A plan with a limit on the speed or the memory of the model gets the Model Gear by itself, because only a
+    copy that is built for its GPU can be measured. ``model: null`` says that the user does not want it."""
 
     hpo: Optional[HpoGear] = None
+    model: Optional[ModelGear] = None
 
 
 class Requirements(Document):

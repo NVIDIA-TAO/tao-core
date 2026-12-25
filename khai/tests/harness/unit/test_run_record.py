@@ -718,6 +718,7 @@ def test_a_workflow_that_judges_no_candidate_delivers_its_trained_round_not_the_
     assert record["final"]["checkpoints"] == {
         "delivered": headline["end_is"],
         "selection_rule": run_record.KEEP_TRAINED_RULE,
+        "made_from": None,  # it is no small copy of another model
     }
     (round_,) = record["iterations"].values()
     assert round_["how"] == "trained on the user's training set"  # not a search of the data pool
@@ -1058,7 +1059,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.12"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.13"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report
@@ -1125,6 +1126,7 @@ def test_a_scored_benchmark_is_the_records_test_set_apart_from_the_tuning_kpi():
         "winner": 0.66,
         "baseline": 0.60,
         "change": pytest.approx(0.06),
+        "original": None,
         "of": 500,
         "checkpoint": {"attempt": 1, "stage": "data"},
         "gpu_hours": 0.05,
@@ -1348,3 +1350,154 @@ def test_the_report_names_what_the_user_has_agreed_to_on_the_way():
     line = "dataset.train.batch_size 16 (deft-train/train); count 40 (deft-generate)"
     assert f"- **Changed on the way, as you agreed:** {line}" in run_record.render(record).splitlines()
     assert "as you agreed" not in run_record.render(run_record.build(_searched(*TRIALS), run_record.FINAL))
+
+
+# ---- small copies of the best model ------------------------------------------------------------------------
+FIRST, SECOND, START_MODEL = "a" * 64, "b" * 64, "0" * 64  # the checkpoints of the two rounds, and the first
+GPU = "NVIDIA RTX PRO 6000"
+SLOW = {"latency_ms": 8.0, "memory_mb": 900.0}
+
+
+def _small(n, precision, after, misses, measured, *, before=0.64, made_from=SECOND, failed=None):
+    """A small copy of a model that scored ``before``. ``misses`` None: nobody has judged it."""
+    made = _of_workflow(_round(n, [], before, after or 0.0, kept=None), failed)
+    if after is None:
+        made["effect"].update(metric_after={}, map_change=None)
+    made["effect"]["kept"] = None if misses is None else not misses
+    made["root_causes"].update(failures=[], failed_queries=None, analyzed_queries=None, grouped_queries=0)
+    where = GPU if measured else None
+    copy = {"precision": precision, "made_from": made_from, "measured": measured, "measured_on": where}
+    return {**made, "action": {"settings": None, "trained_rows": None}, "copy": {**copy, "misses": misses}}
+
+
+def _with_copies(*copies, stop="target_met", **changes):
+    """A plan with two DEFT rounds, and then a Model Gear with these small copies. The last one is delivered
+    when it was taken, and else the model of the second round."""
+    plan, taken = _searched(delivered=1), copies[-1]["effect"]["kept"] is True
+    data = plan["attempts"][0]
+    for one, checkpoint in zip(data["rounds"], (FIRST, SECOND)):
+        one["effect"]["checkpoint"] = checkpoint
+    plan["attempts"] = [data, _gear(2, "model", list(copies), stop, 0.63 if taken else None)]
+    plan["delivered"]["from"] = {"attempt": 2 if taken else 1, "stage": "model" if taken else "data"}
+    plan["kpi"].update(target=0.62, value=0.63 if taken else 0.64, met=True)
+    speed = {"metric": "latency_ms", "target": 5, "direction": "minimize"}
+    value = copies[-1]["copy"]["measured"]["latency_ms"] if taken else None
+    plan["other_targets"] = [{**speed, "value": value, "met": taken}]
+    return {**plan, "status": "candidate_found" if taken else "exhausted", "stop": stop, **changes}
+
+
+FP16 = _small(1, "fp16", 0.639, ["latency_ms"], SLOW)
+INT8 = _small(2, "int8", 0.63, [], {"latency_ms": 4.0, "memory_mb": 500.0})
+
+
+def test_a_small_copy_is_no_round_and_no_trial():
+    record = run_record.build(_with_copies(FP16, INT8), run_record.FINAL)
+    assert list(record["iterations"]) == ["data.r1", "data.r2", "model.r1", "model.r2"]
+    assert [row["round"] for row in run_record.rounds(record)] == ["data.start", "data.r1", "data.r2"]
+    assert run_record.trials(record) == []
+    shown = ("copy", "precision", "made_from", "misses", "kept")
+    assert [[one[name] for name in shown] for one in run_record.copies(record)] == [
+        ["model.r1", "fp16", "data.r2", ["latency_ms"], False],
+        ["model.r2", "int8", "data.r2", [], True],
+    ]
+    checkpoints = record["final"]["checkpoints"]
+    assert (checkpoints["delivered"], checkpoints["made_from"]) == ("model.r2", "data.r2")
+    rules = f"{run_record.KEEP_BEST_RULE}; then {run_record.SMALL_COPY_RULE}"
+    assert checkpoints["selection_rule"] == rules
+    headline = record["header"]["headline"]
+    assert (headline["start"], headline["end"], headline["end_is"]) == (0.60, 0.63, "model.r2")
+
+    report = run_record.render(record).splitlines()
+    assert "| model | siglip2-pas | 2 small copies | target met | 0.630 | 0.200 |" in report
+    report = report[report.index("## Small copies") :]
+    assert f"measured of its TensorRT engines on {GPU}. The engines themselves were not" in report[2]
+    assert [line for line in report if line.startswith(("| Copy", "| model.r"))] == [
+        "| Copy | Precision | Made from | Tuning retrieval_map, its model → this copy | latency_ms"
+        " | memory_mb | GPU-hours | Taken | Misses |",
+        "| model.r1 | fp16 | data.r2 | 0.640 → 0.639 (-0.001 ± 0.010, 100 searches) | 8.000 | 900 | 0.100 |"
+        " no | latency_ms |",
+        "| model.r2 | int8 | data.r2 | 0.640 → 0.630 (-0.010 ± 0.010, 100 searches) | 4.000 | 500 | 0.100 |"
+        " yes | nothing |",
+    ]
+
+
+def test_a_report_never_hides_that_the_engines_were_not_scored():
+    record = run_record.build(_with_copies(FP16, INT8), run_record.FINAL)
+    assert record["header"]["main_caveat"].startswith(run_record.ENGINES_NOT_SCORED)
+    assert f"the accuracy of the engines: {run_record.ENGINES_NOT_SCORED}" in record["not_checked"]
+    # a plan that delivers no copy has no engine to speak of
+    record = run_record.build(_with_copies(FP16, stop="no_fit"), run_record.FINAL)
+    assert run_record.ENGINES_NOT_SCORED not in record["header"]["main_caveat"]
+    assert not any("engines" in one for one in record["not_checked"])
+
+
+@pytest.mark.parametrize(
+    ("made_from", "whose"),
+    [
+        (SECOND, "the model of data.r2"),
+        (FIRST, "the model of data.r1"),
+        (START_MODEL, "the start checkpoint"),
+    ],
+)
+def test_a_report_says_which_model_a_copy_was_made_from(made_from, whose):
+    fits = _small(1, "fp16", 0.63, [], {"latency_ms": 4.0}, made_from=made_from)
+    report = run_record.render(run_record.build(_with_copies(fits), run_record.FINAL))
+    [use] = [line for line in report.splitlines() if line.startswith("- **Model to use:**")]
+    assert f"(round model.r1, a small copy of {whose}, " in use
+
+
+def test_copies_that_all_miss_leave_the_trained_model():
+    last = _small(2, "int8", 0.6, ["retrieval_map"], {"latency_ms": 4.0, "memory_mb": 500.0})
+    record = run_record.build(_with_copies(FP16, last, stop="no_fit"), run_record.FINAL)
+    checkpoints = record["final"]["checkpoints"]
+    assert (checkpoints["delivered"], checkpoints["made_from"]) == ("data.r2", None)
+    assert record["header"]["stop"]["observed"].startswith("2 rounds and 2 small copies ran; ")
+    assert [one["what"] for one in record["next_actions"] if one["from_cause"] is None] == [
+        "relax what the small copies miss (latency_ms, retrieval_map), or allow another model",
+        MORE_ROUNDS,
+    ]
+    report = run_record.render(record).splitlines()
+    assert "- **latency_ms:** measured only of the small copies; target ≤ 5" in report
+
+
+def test_a_copy_that_has_failed_says_why():
+    failed = _small(1, "fp16", None, None, {}, failed="no such layer (op_failed)")
+    record = run_record.build(_with_copies(failed, stop="supervisor"), run_record.FINAL)
+    [only] = run_record.copies(record)
+    assert (only["kept"], only["misses"], only["failed"]) == (None, None, "no such layer (op_failed)")
+    report = run_record.render(record)
+    assert "| model.r1 | fp16 | data.r2 | 0.640 → n/a | 0.100 | failed | n/a |" in report
+    assert "- model.r1 failed: no such layer (op_failed)" in report
+    assert "were measured of its TensorRT engines" not in report  # nobody has measured one
+
+
+def test_a_model_that_is_only_accurate_enough_says_what_is_missing():
+    plan = _with_copies(FP16)
+    plan["attempts"].pop()
+    plan["other_targets"][0]["value"] = None
+    record = run_record.build({**plan, "stop": "accuracy_met"}, run_record.FINAL)
+    assert record["header"]["stop"]["observed"].startswith("2 rounds ran; ")
+    assert [one["what"] for one in record["next_actions"]] == [
+        MORE_ROUNDS,
+        "measure the other targets where the model will run, or let KHAI make small copies of it",
+    ]
+
+
+def test_a_record_from_before_there_were_small_copies_can_still_be_shown():
+    test = {"status": "scored", "metric": "retrieval_map", "winner": 0.6, "baseline": 0.5}
+    record = run_record.build(_searched(*TRIALS, test=test), run_record.FINAL)
+    older = json.loads(json.dumps(record))
+    older["schema"] = "khai.run-record.v0.12"
+    del older["final"]["checkpoints"]["made_from"], older["final"]["test"]["original"]
+    for one in older["iterations"].values():
+        del one["copy"]
+    run_record.check(older)
+    assert run_record.render(older) == run_record.render(record)
+    assert run_record.copies(older) == []
+
+
+def test_the_test_set_says_what_the_copy_has_lost():
+    test = {"status": "scored", "metric": "retrieval_map", "winner": 0.6, "baseline": 0.5, "original": 0.61}
+    record = run_record.build(_with_copies(FP16, INT8, test=test), run_record.FINAL)
+    assert record["final"]["test"]["original"] == 0.61
+    assert record["header"]["test_set"].endswith("; the model that this small copy was made from has 0.610")

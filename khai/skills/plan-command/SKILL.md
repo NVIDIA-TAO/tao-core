@@ -28,9 +28,12 @@ change: that is your own decision.)
    | 20 GPU-hours | `{"budget": {"gpu_hours": 20}}` |
    | another training setting | the whole `model` block of the request, with the setting under its `config` |
    | a search for better training settings | `{"gears": {"hpo": {}}}`, with `trials` or a `space` in it when the user said so; `{"gears": {"hpo": null}}` takes the search out |
+   | a limit on the speed | `{"kpi": {"guards": [{"task": "system", "metric": "latency_ms", "max": 5}]}}`. KHAI then adds small copies of the model by itself, when it can build an engine for the user's GPU |
+   | small copies of the model | `{"gears": {"model": {}}}`, with `precisions` in it when the user said so; `{"gears": {"model": null}}` takes them out |
 
-   A `data`, `model`, `task` or `workflow` in the change replaces that block whole, so write all of it.
-   Every other block keeps what you leave out. Never change a number that the user did not mention.
+   A `data`, `model`, `task` or `workflow` in the change replaces that block whole, so write all of it. So
+   does a list, such as `guards`. Every other block keeps what you leave out. Never change a number that the
+   user did not mention.
 3. **Call `replan`** with the `plan_id`, the `change`, the `reason` (what the user wants, in one
    sentence) and a new `idempotency_key`. It answers with one of these:
 

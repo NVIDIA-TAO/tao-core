@@ -18,9 +18,11 @@
   has), and one that disagrees with `gpu_devices`; a request with a count but no GPU type gets the type
   of the first worker with that many. A request that needs several instances (`train.num_nodes` > 1) is
   refused with the most GPUs one instance has.
-- `gears` (optional) is what the plan may do after its Data Gear: `{"hpo": {}}` adds the search for better training
-  settings, and the draft fills in its trials, method, seed and first trial from `planner.gears.hpo`. A site that does not
-  run its plans as workflows refuses the block. See
+- `gears` (optional) is what the plan may do after its Data Gear. `{"hpo": {}}` adds the search for better training
+  settings, and the draft fills in its trials, method, seed and first trial from `planner.gears.hpo`. `{"model": {}}` adds
+  small copies of the best model, and the draft fills in their precisions. The draft adds that gear by itself for a limit
+  that only an engine shows, such as `latency_ms`, unless the request has `{"model": null}`. A site that does not run its
+  plans as workflows refuses the block. See
   [the plans on the workflow engine](cv-workflow-plans.md#more-than-the-data-gear-the-block-gears).
 - The completed TaskSpec has the same fields whichever defaults the agent wrote out: `methods`
   (`{}` when the request chooses none), `decisions` and `target` are always given, so two models

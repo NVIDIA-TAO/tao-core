@@ -4,20 +4,22 @@ The [workflow engine](workflow-engine.md) knows no computer vision. This page is
 cards of the DEFT skills, what KHAI adds to them, and which data each step may read. How a request becomes a plan with
 such files, and what the user gets, is on [the page of the plans](cv-workflow-plans.md).
 
-Status: implemented for the Data Gear (score, gap analysis, mining, generation, training, keep the best model) and for the
-search for better training settings (HPO). The files run from start to end in the tests with the real worker program
-(`khai-op`) and a made-up model. No GPU Job has run through them yet. Plans use them on a site that has
-[chosen the workflow engine](cv-workflow-plans.md#how-a-site-chooses).
+Status: implemented for the Data Gear (score, gap analysis, mining, generation, training, keep the best model), for the
+search for better training settings (HPO), and for small copies of a model (Model Gear: quantize, export, compile, measure).
+The files run from start to end in the tests with the real worker program (`khai-op`) and a made-up model. No GPU Job has run
+through them yet. Plans use them on a site that has [chosen the workflow engine](cv-workflow-plans.md#how-a-site-chooses).
 
 | Where | What |
 | --- | --- |
-| `khai/skills/deft-*/skill.yaml`, `khai/skills/hpo-propose/skill.yaml` | The step cards |
-| `workflow.yaml` and `workflows/` in `khai/skills/deft/` and `khai/skills/hpo/` | Ready workflow files, to be copied |
+| `skill.yaml` in `khai/skills/deft-*/`, `hpo-propose/` and `model-*/` | The step cards |
+| `workflow.yaml` and `workflows/` in `khai/skills/deft/`, `hpo/` and `model-gear/` | Ready workflow files, to be copied |
 | `harness/cv/kit.py` (`CvKit`) | What KHAI adds to a file when it is compiled, and what it refuses |
+| `harness/cv/handed_on.py` | What a file has to hand on (`deliver:`) |
 | `harness/cv/roles.py` | Which data each step may read |
 | `harness/cv/jobs.py` (`JobTask`) | `job:` on a card: writes `job.json`, reads the Job's answer |
 | `harness/cv/deft/` | The fixed rules: routing, the rows of all rounds, the better model, the target |
 | `harness/cv/hpo/` | The fixed rules of a search: what is searched (`space.py`), the values of a trial (`sampler.py`), and both as a step (`propose.py`) |
+| `harness/cv/model/` | The fixed rules of the small copies: which precision is next and which copy is taken (`ladder.py`), and the data that an INT8 copy needs (`calibration.py`) |
 | `harness/cv/formats.py`, `contracts.py` | What is inside the values that steps hand on; the request and the answer of each Job |
 | `harness/cv/methods.py`, `mining.py` | The methods of a plan and the servers that they call |
 
@@ -38,6 +40,12 @@ search for better training settings (HPO). The files run from start to end in th
 | `deft-keep-best/check` | Does the start model reach the target already? (a fixed rule) | `target_met` |
 | `deft-keep-best/keep` | Keeps the better model (a fixed rule) | `target_met`, `no_gain` |
 | `hpo-propose` | Gives the training settings of one trial (a fixed rule) | `no_settings_left` |
+| `model-ladder/pick` | Gives the precision of the next small copy (a fixed rule) | |
+| `model-quantize` | Makes a copy of a model at that precision, FP16 or INT8 | |
+| `model-export` | Writes a model as ONNX graphs | |
+| `model-compile` | Builds a TensorRT engine from each graph, on the type of GPU that the model will run on | |
+| `model-measure` | Measures how fast the engines are and how much memory they take, on the same type of GPU | |
+| `model-ladder/judge` | Takes the copy, goes on to the next precision, or stops (a fixed rule) | `target_met`, `no_fit` |
 
 ## The ready files
 
@@ -64,6 +72,21 @@ the number of the trial alone, never from the score of another trial. So trials 
 fail (`allow_failed`), and the same plan always has the same trials. A trial with the same settings, rows, epochs and GPUs as
 a training of the Data Gear is not trained again.
 
+Of the skill `model-gear`, for small copies of the best model: `workflow.yaml`. `benchmark` and `final:` go when the plan has
+no test set.
+
+**One copy is one round.** `pick` gives the precision, `quantize` makes the copy, `evaluate` scores it on the proxy set, and
+beside that `export`, `compile` and `measure` build its engines and measure them. `judge` compares all of it with the target
+and the limits of the plan:
+
+| The copy | What happens |
+| --- | --- |
+| reaches the target and keeps every limit | It is taken, and the loop ends (`target_met`) |
+| is accurate enough, but misses a limit on speed or memory | The next precision has its turn. After the last one the loop ends (`no_fit`) |
+| is not accurate enough | The loop ends (`no_fit`): a lower precision would lose even more |
+
+A limit on a number that nobody has measured counts as missed.
+
 ## What KHAI adds when a file is compiled
 
 A card cannot know the approved model, the method's settings or the site. `CvKit` adds them, so the compiled file says
@@ -76,17 +99,27 @@ everything that a Job will be asked:
 - **What a trial is compared by**: the step that proposes settings gets the model with the settings that all trials share,
   so it never proposes a training that an earlier trial has had already.
 - **The method** of the plan with all its settings (`params_from` on the card), and every other value that the Job
-  decides with. The worker images decide nothing themselves.
+  decides with. The worker images decide nothing themselves. A module can have several approved methods: the ones that make
+  an FP16 and an INT8 copy. Then another step gives the setting that chooses one (`ptq_${with.precision}`). The compile step
+  allows only the values whose method the plan has, and the Job gets the settings of its own method alone.
+- **How to open the model that is copied**: the quantize program does this itself, so its request has the model with its
+  settings.
 - **The servers.** A Job reaches only the servers that its method calls, and gets only their keys.
 - **The test set** for the mining step, so no row that looks like a test image is picked.
 - **What the router must know**: the kinds of failure of the model, and whether the file has a step that generates.
 - **The last stage** (`final_benchmark`) for the scores under `final:`. Only these Jobs may open the test set.
 
-It refuses a step that the model cannot do, another method than the approved one, a method whose server is missing, a
-step that reads the failures of the other one, a file that trains but does not hand on its best model (`best`), a test
-set score of another model, and rows that are picked but neither trained on nor handed on. When a later gear of the plan
-trains on the rows of this one, the file has to hand them on (`rows`). And settings that a search proposes have to reach a
-training.
+It refuses:
+
+- a step that the model cannot do, another method than the approved one, a method whose server is missing;
+- a step that reads the failures of the other one, and settings that a search proposes but no training uses;
+- a small copy of another model than the best one of the plan, an INT8 copy without data for its calibration, and an FP16
+  copy with such data;
+- a file that trains or copies but does not hand on the model that it keeps (`best`), or that scores another model on the
+  test set;
+- rows that are picked but neither trained on nor handed on;
+- a file that does not hand on what a later gear of the plan reads: the rows for a search (`rows`), the score of the start
+  model for small copies of it (`baseline`).
 
 ## Which data a step may read
 
@@ -94,6 +127,7 @@ These rules hold whatever a workflow file or an outside skill says (`roles.py`):
 
 1. A folder of the plan enters through one `snapshot` step, which freezes it. So all steps read the same rows.
 2. Each step reads the data of its own role. Nothing trains on the proxy set, and no model is scored on training rows.
+   An INT8 copy is calibrated with the data set `calibration`, the mining pool or a training set, and with no other.
    What a step makes of a data set keeps the role of that data set.
 3. Before rows are picked or a model is trained, one `check_disjoint` step has compared all data sets of the file. A
    plan with a test set always has it in this check.
@@ -110,9 +144,10 @@ These rules hold whatever a workflow file or an outside skill says (`roles.py`):
    always gives the same key, so after a restart the worker finds the Job again.
 3. The model uses the GPUs that were booked for the step, numbered from 0. A method calls only the servers that the plan
    was approved with, also when the site has others now. A step that names any other server is refused.
-4. The answer is checked against the contract. Every file that the Job lists is checked and saved in the file store. A
-   data set is saved with the places of its files there, not with the places that the program saw. So the same rows are
-   the same data set in every plan, and a plan that takes the place of another one does not train again.
+4. The answer is checked against the contract. A program may write `null` for an optional field that has no value; KHAI
+   leaves such a field out. Every file that the Job lists is checked and saved in the file store. A data set is saved with
+   the places of its files there, not with the places that the program saw. So the same rows are the same data set in every
+   plan, and a plan that takes the place of another one does not train again.
 5. `job/` in the step's folder keeps `job.json`, `result.json` and `operation.log`.
 
 When a Job fails, its own error is shown. `vlm_rate_limited` counts as `rate_limited`, so the card's `retry` can repeat
@@ -131,6 +166,11 @@ the step; exit codes 2 and 3 are `bad_request`; anything else is `program_error`
 | `khai.selection` | Rows picked from the mining pool | `count`, `sample_ids` |
 | `khai.generated-rows` | Rows that a generator made | `count`, `dataset` |
 | `khai.training-rows` | All rows of all rounds | `selection`, `pool_used` |
+| `khai.export.v1` | The ONNX graphs of a model, with what says how to feed them | `graphs` |
+| `khai.engine-set` | The engine of each graph | `checkpoint` |
+| `khai.measurement` | How fast these engines are, and how much memory they take | `checkpoint`, `holds` |
+| `khai.deployable` | A small copy that meets everything, with all that belongs to it | `checkpoint`, `precision`, `evaluation` |
+| `khai.fit-rungs` | Every copy so far, with its numbers and with what it misses | |
 
 The first three are stored files. KHAI keeps the others as JSON, and checks them too when a program of another skill
 wrote them.
@@ -138,9 +178,13 @@ wrote them.
 ## How it is tested
 
 - `tests/harness/worker_image.py`: `khai-op` with a made-up model. It checks each request as strictly as the real one.
+  `worker_copies.py` has its programs for small copies: they build and measure no real engine.
 - `tests/harness/cv/test_cv_workflow_files.py`: every ready file from start to end, each way in which the loop stops, a
   worker without shared folders, two GPUs, and Jobs that fail.
-- `tests/harness/cv/test_cv_plans_search.py`: the ready files of a search from start to end, as part of whole plans.
+- `tests/harness/cv/test_cv_plans_search.py`, `test_cv_plans_copies.py`: the ready files of a search and of the Model Gear
+  from start to end, as part of whole plans.
+- `tests/harness/cv/test_cv_model_files.py`, `test_cv_model_ladder.py`: what the Model Gear asks its Jobs for, what is refused
+  in its file, and its two rules.
 - `tests/harness/cv/test_cv_jobs_as_today.py`: the DEFT loop asks the workers for the same Jobs as the CV service does
   today, and decides the same. It goes away together with the old way.
 - `test_cv_kit.py`, `test_cv_roles.py`, `test_cv_job_task.py`, `test_deft_steps.py`, `test_cv_hpo_space.py`,

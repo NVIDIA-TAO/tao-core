@@ -40,6 +40,21 @@ def test_none_in_a_search_space_stays_for_it_means_do_not_search_this():
     assert normalize(canonical) == canonical
 
 
+def test_the_model_gear_keeps_its_precisions():
+    assert with_gears({"model": {}})["gears"] == {"model": {}}
+    assert with_gears({"model": {"precisions": None}})["gears"] == {"model": {}}
+    canonical = with_gears({"model": {"precisions": ["int8"]}, "hpo": {}})
+    assert canonical["gears"] == {"model": {"precisions": ["int8"]}, "hpo": {}}
+    assert normalize(canonical) == canonical
+
+
+def test_a_user_can_say_that_no_model_gear_is_wanted():
+    """A plan with a limit on speed has it by itself, so to leave it out is not the same as to refuse it."""
+    canonical = with_gears({"model": None, "hpo": None})
+    assert canonical["gears"] == {"model": None}
+    assert normalize(canonical) == canonical
+
+
 @pytest.mark.parametrize("gears", [None, {}, {"hpo": None}])
 def test_a_request_without_an_extra_gear_has_no_such_block(gears):
     assert "gears" not in with_gears(gears) and "gears" not in normalize(REQUEST)
@@ -57,6 +72,10 @@ def test_a_request_without_an_extra_gear_has_no_such_block(gears):
         ({"hpo": {"space": {"params": {}}}}, "gears.hpo.space.params"),
         ({"hpo": {"space": {"params": {"train.optim.lr": {"low": 1e-5}}}}}, "low and high together"),
         ({"hpo": {"when": "always"}}, "gears.hpo.when"),
+        ({"model": {"precisions": []}}, "gears.model.precisions"),
+        ({"model": {"precisions": ["fp4"]}}, "gears.model.precisions"),
+        ({"model": {"precisions": ["fp32"]}}, "gears.model.precisions"),
+        ({"model": {"precisions": ["fp16", "fp16"]}}, "precisions must name each precision once"),
         ({"tuning": {}}, "gears.tuning"),
     ],
 )
@@ -65,14 +84,18 @@ def test_a_wrong_extra_gear_is_refused_with_its_place(gears, problem):
         with_gears(gears)
 
 
-def test_a_site_can_change_what_a_search_does_when_the_request_does_not_say_it():
+def test_a_site_can_change_what_an_extra_gear_does_when_the_request_does_not_say_it():
     shipped = load()["planner"]["gears"]
     values = {"trials": 8, "method": "random", "seed": 0, "default_first": True}
-    assert shipped == {"hpo": {**values, "grid_points": 3, "sample_attempts": 20}}
-    own = load({"planner": {"gears": {"hpo": {"trials": 3}}}})["planner"]["gears"]
-    assert own == {"hpo": {**shipped["hpo"], "trials": 3}}
+    assert shipped["hpo"] == {**values, "grid_points": 3, "sample_attempts": 20}
+    assert shipped["model"] == {"precisions": ["fp16", "int8"]}
+    own = {"hpo": {"trials": 3}, "model": {"precisions": ["fp16"]}}
+    changed = load({"planner": {"gears": own}})["planner"]["gears"]
+    assert changed == {"hpo": {**shipped["hpo"], "trials": 3}, "model": {"precisions": ["fp16"]}}
     with pytest.raises(ValueError, match="trials"):
         load({"planner": {"gears": {"hpo": {"trials": MAX_TRIALS + 1}}}})
+    with pytest.raises(ValueError, match="precisions"):
+        load({"planner": {"gears": {"model": {"precisions": []}}}})
 
 
 def test_the_defaults_that_an_older_plan_was_saved_with_are_still_valid():

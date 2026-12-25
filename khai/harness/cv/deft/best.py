@@ -30,12 +30,12 @@ def is_better(
             raise ValueError(f"Checkpoint comparison requires matching {key}")
     if previous["protocol"] != candidate["protocol"]:
         raise ValueError("Checkpoint comparison requires the same evaluation protocol")
-    return rules.better(_by_task(candidate, kpi), _by_task(previous, kpi), kpi)
+    return rules.better(by_task(candidate, kpi), by_task(previous, kpi), kpi)
 
 
 def meets_target(evaluation: Mapping[str, Any], kpi: Mapping[str, Any]) -> bool:
     """Whether the evaluation reaches every target of the KPI; False for a KPI without a target."""
-    return rules.meets(_by_task(evaluation, kpi), kpi)
+    return rules.meets(by_task(evaluation, kpi), kpi)
 
 
 def _identity(value: Any) -> Any:
@@ -43,9 +43,9 @@ def _identity(value: Any) -> Any:
     return value.get("sha256", value) if isinstance(value, Mapping) else value
 
 
-def _by_task(evaluation: Mapping[str, Any], kpi: Mapping[str, Any]) -> dict[str, Any]:
+def by_task(evaluation: Mapping[str, Any], kpi: Mapping[str, Any]) -> dict[str, Any]:
     """The metrics as a KPI names them: by the task that they belong to."""
     return {rules.objectives(kpi)[0].get("task"): evaluation["metrics"]}
 
 
-__all__ = ["is_better", "meets_target"]
+__all__ = ["by_task", "is_better", "meets_target"]

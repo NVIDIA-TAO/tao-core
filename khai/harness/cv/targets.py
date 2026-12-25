@@ -18,7 +18,8 @@ from enum import Enum
 from typing import Any
 
 from khai.core.cv import kpi as rules
-from khai.core.cv.kpi import Direction
+from khai.core.cv.kpi import SYSTEM_TASK, Direction
+from khai.core.cv.schema.deploy import Measurement
 from khai.harness.cv.registries.models import ModelBinding
 from khai.harness.cv.registries.tasks import default_tasks
 
@@ -42,6 +43,7 @@ PERFORMANCE = (LATENCY, MEMORY)
 
 LATENCY_METRIC = "latency_ms"
 MEMORY_METRIC = "memory_mb"
+MEASURED = tuple(Measurement.model_fields)  # what is measured of a model where it is deployed
 _GUARD_NAMES = {LATENCY_METRIC: LATENCY, MEMORY_METRIC: MEMORY}
 _SIDES = {"max": Direction.MINIMIZE.value, "min": Direction.MAXIMIZE.value}  # what a guard's limits mean
 
@@ -123,6 +125,16 @@ def resolve_kpi(binding: ModelBinding, kpi: Mapping[str, Any] | None = None) -> 
         raise ValueError("Each KPI metric may appear once")
     guards = deepcopy((kpi or {}).get("guards") or [])
     return {"objectives": resolved, **({"guards": guards} if guards else {})}
+
+
+def deployment_limits(kpi: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The guards of a KPI on what is measured where the model is deployed (``MEASURED``), such as how fast it
+    is. ``own_kpi`` is the other part."""
+    return [
+        {**guard, "task": SYSTEM_TASK}
+        for guard in kpi.get("guards") or ()
+        if guard["metric"] in MEASURED and guard.get("task") in (None, SYSTEM_TASK)
+    ]
 
 
 def own_kpi(binding: ModelBinding, kpi: Mapping[str, Any]) -> dict[str, Any]:

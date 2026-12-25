@@ -15,6 +15,8 @@ from khai.core.cv.schema.request import Request, canonical_role, workflow_id
 from khai.core.cv.vocab import Answerer, Role, TargetKind
 from khai.core.cv.workflows.definitions import workflow_names
 
+_MODEL_GEAR = "model"  # under ``gears``: small copies of the best model (``schema.request.ModelGear``)
+
 
 def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Validate a request and return it in canonical form (a copy).
@@ -28,7 +30,7 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
     out and requests that spell out their defaults have the same fields. The canonical form is itself a
     valid request, so normalizing it again changes nothing. ``max_candidates`` and ``orientation`` stay
     unset unless given, so the planner's defaults apply; a ``null`` model, KPI, deployment or extra gear
-    counts as omitted.
+    counts as omitted, but for ``gears.model``, where it says that the user wants no Model Gear.
     ``defaults`` are the caller's loaded khai.op defaults (the shipped ones when omitted). Raises
     ``ValueError`` naming the first invalid field.
     """
@@ -105,13 +107,17 @@ def _canonical_model(model: Mapping[str, Any], max_candidates: int) -> dict[str,
 
 
 def _canonical_gears(gears: Mapping[str, Any]) -> dict[str, Any]:
-    """The extra gears that the request asks for, each with the settings that it gives. (A ``null`` inside a
-    search space means something: this setting is not searched.)"""
-    return {
+    """The extra gears that the request names, each with the settings that it gives. (A ``null`` inside a
+    search space means something: this setting is not searched.) Only the Model Gear stays when it is
+    ``null``: a plan with a limit on speed or memory has it unless the user says so."""
+    given = {
         name: {key: value for key, value in settings.items() if value is not None}
         for name, settings in gears.items()
         if settings is not None
     }
+    if _MODEL_GEAR in gears and gears[_MODEL_GEAR] is None:
+        given[_MODEL_GEAR] = None
+    return given
 
 
 def _canonical_kpi(kpi: Mapping[str, Any], primary_task: str) -> dict[str, Any]:

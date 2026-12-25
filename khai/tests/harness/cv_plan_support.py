@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""An approved CV plan and a site, for the tests of the DEFT step cards and workflow files.
+"""An approved CV plan and a site, for the tests of the CV step cards and workflow files.
 
 The model, its methods, the CV defaults, the step cards and the images are the ones that KHAI ships. Only the
 folders, the start checkpoint and the addresses of the servers are made up.
@@ -16,13 +16,16 @@ import pytest
 from workflow_support import RTX, worker
 
 from khai.core.cv.defaults import load, with_methods
+from khai.core.cv.kpi import SYSTEM_TASK
 from khai.core.cv.vocab import ArtifactSchema, Method
 from khai.core.errors import ValidationError
 from khai.harness.cv.deft.steps import deft_rules
+from khai.harness.cv.formats import EVALUATION
 from khai.harness.cv.hpo.propose import hpo_rules
 from khai.harness.cv.jobs import pin_gpus
 from khai.harness.cv.kit import CvKit
 from khai.harness.cv.methods import IMAGE_CHECKER, IMAGE_GENERATOR, VISION_MODEL
+from khai.harness.cv.model.ladder import ladder_rules
 from khai.harness.cv.registries.models import BindingRequest, ModelBinding, ModelRegistry
 from khai.harness.cv.runner.compose import default_models
 from khai.harness.skills import SKILLS_ROOT
@@ -38,8 +41,8 @@ METRIC = "retrieval_map"
 SKILLS = SkillFolders(SKILLS_ROOT)
 CARDS = SKILLS.cards()
 DEFT_SKILLS = frozenset(card.skill for card in CARDS.values())
-# The ready files: ``deft`` and ``hpo`` are the ones at the top of these skills
-FILES = {skill: SKILLS_ROOT / skill / "workflow.yaml" for skill in ("deft", "hpo")}
+# The ready files: ``deft``, ``hpo`` and ``model-gear`` are the ones at the top of these skills
+FILES = {skill: SKILLS_ROOT / skill / "workflow.yaml" for skill in ("deft", "hpo", "model-gear")}
 FILES |= {path.stem: path for skill in FILES for path in SKILLS_ROOT.glob(f"{skill}/workflows/*.yaml")}
 SITE_CONFIG = Path(__file__).resolve().parents[2] / "apps" / "config" / "khai-cv.json"
 IMAGES = json.loads(SITE_CONFIG.read_text())["data_gear"]["execution"]["images"]
@@ -83,6 +86,16 @@ def methods(
         }
         chosen["synthetic"] = {"name": Method.ZIMAGE_T2I_V2.value, "params": params}
     return {**chosen, **changes}
+
+
+def copy_methods(*precisions: str, **changes: Any) -> dict[str, Any]:
+    """The methods of a Model Gear that may make a copy at each of these precisions."""
+    quantize = [{"name": f"ptq_{precision}", "params": {}} for precision in precisions]
+    measured = {
+        "compile": {"name": "tensorrt", "params": {}},
+        "measure": {"name": "trt_latency", "params": {}},
+    }
+    return {"quantize": quantize, **measured, **changes}
 
 
 @dataclass(frozen=True)
@@ -146,7 +159,10 @@ def cv_plan(
         "start_checkpoint": START,
         "data": {role: f"/data/{role}" for role in roles},
         "target": {"objectives": [objective]},
-        "methods": {module: one["name"] for module, one in chosen.items()},
+        "methods": {
+            module: one["name"] if isinstance(one, Mapping) else [each["name"] for each in one]
+            for module, one in chosen.items()
+        },
         "rounds": 2,
         "epochs": 1,
         "patience": 1,
@@ -165,7 +181,7 @@ def cv_plan(
         fingerprint=SKILLS.fingerprint,
         images=IMAGES,
         servers=frozenset(SERVERS),
-        rules=frozenset({**deft_rules(None), **hpo_rules(models)}),
+        rules=frozenset({**deft_rules(None), **hpo_rules(models), **ladder_rules()}),
         workers=(worker("w1", *[RTX] * gpus),),
     )
     return CvPlan(
@@ -177,6 +193,44 @@ def cv_plan(
         defaults,
         narrows or {},
     )
+
+
+def copy_plan(
+    *precisions: str,
+    limits: tuple[Mapping[str, Any], ...] = (),
+    deployment: Mapping[str, Any] | None = None,
+    chosen: Mapping[str, Any] | None = None,
+    values: Mapping[str, Any] | None = None,
+    **changes: Any,
+) -> CvPlan:
+    """The plan of a Model Gear that comes after the gear ``data`` (``cv_plan`` says what else can be
+    changed). ``limits``: what its engines have to keep, such as ``at_most("latency_ms", 5)``."""
+    precisions = precisions or ("fp16", "int8")
+    given = {
+        "precisions": list(precisions),
+        "max_precisions": len(precisions),
+        "limits": list(limits),
+        "deployment": {
+            "device": "rtx-pro-6000",
+            "runtime": "trt",
+            "batch": None,
+            "gpu_type": "RTX PRO 6000",
+            **(deployment or {}),
+        },
+    }
+    options = {
+        "gear": "model",
+        "rounds": "max_precisions",
+        "gears": {"data": {"best": EVALUATION}},
+        "narrows": {"copied": "${gears.data.best.checkpoint}"},
+        "chosen": copy_methods(*precisions) if chosen is None else chosen,
+    }
+    return cv_plan(values={**given, **(values or {})}, **{**options, **changes})
+
+
+def at_most(metric: str, limit: float) -> dict[str, Any]:
+    """A limit on something that is measured of an engine."""
+    return {"task": SYSTEM_TASK, "metric": metric, "max": limit}
 
 
 def workflow_file(name: str = "deft", *without: str) -> dict[str, Any]:
@@ -225,6 +279,9 @@ __all__ = [
     "SERVERS",
     "SKILLS",
     "START",
+    "at_most",
+    "copy_methods",
+    "copy_plan",
     "cv_plan",
     "drop",
     "endpoint",

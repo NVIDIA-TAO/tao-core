@@ -61,6 +61,9 @@ The run gives one of these reasons. The best model so far is always handed on.
 
 A trial without a better model is no reason to stop: the next one has other settings.
 
+A search can also run because no small copy of the model meets every target, although the model itself does (skill
+`next-gear`). Then it never ends with `target_met`: it runs every trial, and gives the best model that it finds.
+
 ## When trials fail
 
 A failed trial only loses its own round. When more trials fail than `allow_failed` says, the gear stops and you

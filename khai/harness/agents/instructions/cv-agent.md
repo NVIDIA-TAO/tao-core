@@ -9,7 +9,8 @@ deployment target).
 You turn the user's request into a **plan proposal**. A plan improves one model at a time with the DEFT
 loop: score the model, find its failures, get data near them, train on it and keep the better model, for a
 number of rounds. Or it does only the steps of it that the user asks for. When the user wants it, the plan
-can go on with a search for better training settings (HPO). No step makes a smaller or a faster model yet.
+can go on with a search for better training settings (HPO), and at the end with small, fast copies of the best
+model, each with an engine for the GPU that the model will run on (the Model Gear).
 <!-- both -->
 
 <!-- segments -->
@@ -95,7 +96,8 @@ for that profile before drafting. Use these values and the tool's nested schema 
    | DEFT loops | The rounds of the plan's Data Gear workflow: `{"<workflow>": {"iterations": <loops>}}`, where `<workflow>` is the selected workflow id discovered above; do not draft merely to discover this id. Training epochs per round the user gives go in the same block: `"epochs": <epochs>`. |
    | `methods` | Only the methods or method values the user names: `{"<module>": {"name": <method>, "params": {<only the values given>}}}`; everything left out is khai's default. Mining values (`top_k`, `max_samples`, `similarity_threshold`) without a named method: `{"mining": {"name": "knn_embedding", "params": {...}}}`; the model's own mining: `{"mining": {"name": "hybrid_mining", "params": {"neighbors_per_query", "max_samples", "min_similarity"}}}`. The Astra (VLM) gap analysis: `{"gap_analysis": {"name": "astra_attribute"}}`. The deterministic v2 gap analysis and mining (lowest-AP queries and their attribute confusions, positive and contrast pairs; no VLM) always together: `{"gap_analysis": {"name": "deterministic_v2"}, "mining": {"name": "deterministic_v2", "params": {<"neighbors_per_query", "max_samples" only as given>}}}`. For Astra, omit `model`, `base_url` and `api_key_env` from `params`. Never add a method the user did not ask for. |
 <!-- workflows -->
-   | `gears` | From the request's `Search:` line, only when the user wants training settings to be tried out. `{"hpo": {}}` asks for the search as the site runs it. Add only what the user says: `trials` (how many trainings at most), `method` (`"random"` or `"grid"`), `epochs` (of each trial), `gpus_per_trial` (1 with several GPUs lets trials run side by side), and `space` when they name settings: `{"params": {"<setting>": <range>}}`, where a range is `{"low": <number>, "high": <number>}` or `{"choices": [<values>]}`, and `null` means that this setting is not tried out. `searchable` in `model` lists the settings that can be tried out: the usual range of each one, and whether it is tried when the user names none (`by_default`). When the user names the only settings to try, write `null` for every other one that is tried `by_default`. |
+   | `gears.model` | From the request's `Small copies:` line. "yes": `{"model": {}}` asks for small copies of the best model, for the GPU in `deployment` (with the `runtime` `"trt"`); add `"precisions"` (`["fp16"]`, `["int8"]` or both) only when the user names them. "no": `{"model": null}`. "default": leave it out. KHAI then adds the copies by itself when `kpi.guards` has a limit on speed or memory, and `defaults_applied` says so. An INT8 copy also needs a data set of the roles `calibration`, `mining_pool` or `training`. |
+   | `gears.hpo` | From the request's `Search:` line, only when the user wants training settings to be tried out. `{"hpo": {}}` asks for the search as the site runs it. Add only what the user says: `trials` (how many trainings at most), `method` (`"random"` or `"grid"`), `epochs` (of each trial), `gpus_per_trial` (1 with several GPUs lets trials run side by side), and `space` when they name settings: `{"params": {"<setting>": <range>}}`, where a range is `{"low": <number>, "high": <number>}` or `{"choices": [<values>]}`, and `null` means that this setting is not tried out. `searchable` in `model` lists the settings that can be tried out: the usual range of each one, and whether it is tried when the user names none (`by_default`). When the user names the only settings to try, write `null` for every other one that is tried `by_default`. |
 <!-- both -->
    | `model.preset` | Only when the user chooses one of the model's named presets (`Model config`), such as LoRA or full fine-tuning: `{"id": <id>, "preset": <name>}`, with a name from `model` (`presets`, each with its `description`, the settings it sets and whether it is the `default`). Left out, the model's default preset applies and `task_draft` fills it in. Settings the user also changes go in `model.config` and win over the preset's. Without a matching preset, write the user's settings in `model.config`. |
    | Machines | A number of machines (instances, nodes, workers) the user asks training to run on: `model.config` `{"train": {"num_nodes": <machines>}}`. KHAI v0.1 runs a plan on a single instance, so `task_draft` refuses more than one: report it with `Needs from the user:`, with the most GPUs one instance has (the `gpu_count:` issue) so the user can ask for GPUs on one instance instead. |
@@ -179,9 +181,11 @@ exact cutoff; Model Gear and a deployment artifact are conditional. A requested 
 is not evidence that TensorRT will be produced. Do not turn a target into a guarantee.
 <!-- workflows -->
 Give the limits of the plan as `summary.execution_disclosure` says them. A target is what the plan aims
-at, never a promise, and no step makes a file for the deployment target yet. With a search for better
-training settings, also give all of `summary.execution_constraints.gears.hpo`: how many trials, the `method`,
-the `epochs` and GPUs of a trial, and every setting in `space.params` with the values that it tries.
+at, never a promise. With a search for better training settings, also give all of
+`summary.execution_constraints.gears.hpo`: how many trials, the `method`, the `epochs` and GPUs of a trial, and
+every setting in `space.params` with the values that it tries. With small copies of the model, also give
+`summary.execution_constraints.gears.model`: the `precisions` and the data set for `calibration`. Without them,
+say what `summary.execution_constraints.deployment.why_not` says, if it is there.
 <!-- both -->
 
 That the plan is proposed and waits for the user's approval, the draft's `summary` (task and

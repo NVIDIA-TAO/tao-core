@@ -283,6 +283,20 @@ def _change(document: dict[str, Any], sentence: str) -> None:
     ):
         document.update(json.loads(json.dumps(document).replace(match[3], match[2])))
         return
+    if match := re.fullmatch(r"Write (\$\{\S+\}) for every (\$\{\S+\})", sentence):
+        document.update(json.loads(json.dumps(document).replace(match[2], match[1])))
+        return
+    if match := re.fullmatch(
+        r"In the step (\w+), write (\$\{\S+\}) for (\$\{\S+\}), and role: (\w+)", sentence
+    ):
+        step = inner(document, match[1])
+        [name] = [name for name, value in step["inputs"].items() if value == match[3]]
+        step["inputs"][name], step["with"]["role"] = match[2], match[4]
+        return
+    if match := re.fullmatch(r"In the step (\w+), the name of the line (\w+) becomes (\w+)", sentence):
+        given = inner(document, match[1])["inputs"]
+        given[match[3]] = given.pop(match[2])
+        return
     said, reference = re.fullmatch(r"(.*?)(\$\{[^}]+\})", sentence).groups()
     if match := re.fullmatch(r"Under deliver, (\w+) is ", said):
         document["deliver"][match[1]] = reference

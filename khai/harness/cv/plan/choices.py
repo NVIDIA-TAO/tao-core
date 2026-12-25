@@ -3,10 +3,11 @@
 """Which ready workflow file each gear of a plan starts from, and what to change in it.
 
 The plan supervisor writes the workflow file of a gear, but not from nothing: the skill of the gear has a
-ready file for each kind of work, ``deft`` for the Data Gear and ``hpo`` for the search for better training
-settings. This module knows which file does what a request asks for, which of its steps the plan has no use
-for, and what else has to change in it. Work that no ready file does is refused before the user sees a
-proposal (``problems``), so nobody approves a plan that KHAI cannot run.
+ready file for each kind of work, ``deft`` for the Data Gear, ``hpo`` for the search for better training
+settings and ``model-gear`` for the small copies of the best model. This module knows which file does what a
+request asks for, which of its steps the plan has no use for, and what else has to change in it. Work that no
+ready file does is refused before the user sees a proposal (``problems``), so nobody approves a plan that KHAI
+cannot run.
 """
 
 from collections import Counter
@@ -17,13 +18,27 @@ from typing import Any
 from khai.core.cv.vocab import Role, Slot
 from khai.core.cv.workflows.steps import options
 from khai.core.workflow.names import READY_FILE
-from khai.harness.cv.kit import BEST
-from khai.harness.cv.plan.spec import DATA_GEAR, PlannedWork
+from khai.harness.cv.handed_on import BASELINE, BEST, COLLECTED
+from khai.harness.cv.plan.spec import CALIBRATION, DATA_GEAR, HPO_GEAR, MODEL_GEAR, PlannedWork
 
-SKILL, SEARCH_SKILL = "deft", "hpo"  # the skills with the ready files, of the Data Gear and of the search
+# The skills with the ready files: of the Data Gear, of the search and of the Model Gear
+SKILL, SEARCH_SKILL, MODEL_SKILL = "deft", "hpo", "model-gear"
+# The skills whose steps the last two may use
 SEARCH_SKILLS = frozenset({"deft-data", "deft-train", "deft-evaluate", "deft-keep-best", "hpo-propose"})
+MODEL_SKILLS = frozenset(
+    {
+        "deft-data",
+        "deft-evaluate",
+        "model-ladder",
+        "model-quantize",
+        "model-export",
+        "model-compile",
+        "model-measure",
+    }
+)
 _TEST_SET = ("benchmark", "best-on-benchmark", "start-on-benchmark")  # the steps that need a test set
 _TRAINED = "${steps.train.outputs.checkpoint}"
+_COPIED = f"${{gears.{DATA_GEAR}.{BEST}.checkpoint}}"  # what the ready file of the Model Gear makes copies of
 
 
 @dataclass(frozen=True)
@@ -160,6 +175,43 @@ def search_file(work: PlannedWork, *, test_set: bool, after: str) -> dict[str, A
     }
 
 
+def copies_file(work: PlannedWork, *, test_set: bool, after: str) -> dict[str, Any]:
+    """The same for the Model Gear, which makes small copies of the best model of the gear ``after``."""
+    leave_out, change, source = [], [], copied(work, after)
+    if source != _COPIED:
+        change.append(f"Write {source} for every {_COPIED}")
+    data, usual = work.extra_gears[MODEL_GEAR][CALIBRATION], Role.MINING_POOL.value
+    if data is None:
+        leave_out.append("pool")
+    elif data != usual:
+        change += [
+            f"In the step pool, write ${{plan.data.{data}}} for ${{plan.data.{usual}}}, and role: {data}",
+            f"In the step disjoint, the name of the line {usual} becomes {data}",
+        ]
+    if not test_set:
+        leave_out += ("benchmark", "small-on-benchmark", "trained-on-benchmark", "start-on-benchmark")
+    elif not work.trains:
+        leave_out.append("trained-on-benchmark")  # the start model is the one that is copied
+    return {"start_from": READY_FILE, "leave_out": tuple(leave_out), "change": tuple(change)}
+
+
+def copied(work: PlannedWork, after: str) -> str:
+    """The model that small copies are made of, as a workflow file names it: the best one of the gear
+    ``after``, or the start model when the plan trains nothing."""
+    return f"${{gears.{after}.{BEST if work.trains else BASELINE}.checkpoint}}"
+
+
+def read_later(work: PlannedWork) -> frozenset[str]:
+    """What a later gear of the plan reads of its Data Gear, by its name under ``deliver``, besides the best
+    model."""
+    names = set()
+    if work.is_loop and HPO_GEAR in work.extra_gears:
+        names.add(COLLECTED)
+    if work.makes_copies and not work.trains:
+        names.add(BASELINE)
+    return frozenset(names)
+
+
 def allowed_skills(work: PlannedWork, *, test_set: bool, generates: bool) -> frozenset[str]:
     """The skills whose steps a Data Gear may use: those of the work that the user has approved."""
     skills = {
@@ -176,11 +228,16 @@ def allowed_skills(work: PlannedWork, *, test_set: bool, generates: bool) -> fro
 
 
 __all__ = [
+    "MODEL_SKILL",
+    "MODEL_SKILLS",
     "SEARCH_SKILL",
     "SEARCH_SKILLS",
     "SKILL",
     "allowed_skills",
+    "copied",
+    "copies_file",
     "problems",
+    "read_later",
     "ready_file",
     "search_file",
 ]

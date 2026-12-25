@@ -16,7 +16,8 @@ A model is a JSON file here: what it scores, and where it fails.
 failures, each with the action that the gap analysis advises from the second round on (in the first one it
 always advises to mine). ``mines``: how many rows a mining run picks. ``ledger``: what the gap analysis
 writes in the place of its ledger. ``likes``: how much better it gets with other training settings,
-``{setting: {value: more}}``, such as ``{"train.optim.scheduler": {"linear": 0.1}}``.
+``{setting: {value: more}}``, such as ``{"train.optim.scheduler": {"linear": 0.1}}``. ``copies``: what a small
+copy of it loses and brings (``worker_copies``).
 
 A Job is a process of its own, with its own environment, as in a container: ``starter().start`` starts one
 quickly, and ``python worker_image.py run --job …`` does the same.
@@ -36,6 +37,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+from worker_copies import Copies, loss
 
 from khai.core.cv.config.models import loader
 from khai.core.cv.config.tuning import check_overrides
@@ -102,14 +105,23 @@ def check_disjoint(options: Mapping[str, Any], artifacts: Any) -> dict[str, Any]
 
 
 # ---- the model ---------------------------------------------------------------------------------------------
-class Work:
+# The components that are not of one model, by their operation
+OF_NO_MODEL = {
+    Operation.GENERATE: ComponentId.GENERATOR,
+    Operation.QUANTIZE: ComponentId.QUANTIZER,
+    Operation.COMPILE: ComponentId.COMPILER,
+    Operation.MEASURE: ComponentId.DEPLOYMENT_CHECKER,
+}
+
+
+class Work(Copies):
     """One Job of a component: ``invoke_with_context`` does what its operation says."""
 
     def __init__(self, job: Mapping[str, Any]) -> None:
         self.job, self.operation = job, Operation(job["operation"])
         profiles = job["options"].get("task_profiles") or [""]
-        if self.operation is Operation.GENERATE:
-            name = ComponentId.GENERATOR.value
+        if self.operation in OF_NO_MODEL:
+            name = OF_NO_MODEL[self.operation].value
         elif self.operation is Operation.ANALYZE:
             name = analyzer_component(job["model"], profiles[0].split(".")[1])
         else:
@@ -136,7 +148,7 @@ class Work:
         if role == Role.BENCHMARK and not self.job.get("sealed_grant"):
             raise ValueError("Only the final score may read the test set")
         data, rows, _ = dataset_rows(self.artifacts, request["dataset"], role)
-        score = weights["base"] + weights["gain"] * weights["rows"] + weights.get("tuned", 0)
+        score = weights["base"] + weights["gain"] * weights["rows"] + weights.get("tuned", 0) - loss(weights)
         score = round(min(1.0, score), 6)
         failed = {query for group in weights["groups"] for query in group["queries"]}
         queries = [
@@ -377,7 +389,14 @@ def setting(config: Mapping[str, Any], name: str) -> Any:
 
 # ---- the program -------------------------------------------------------------------------------------------
 SERVICES = {Operation.SNAPSHOT: snapshot, Operation.CHECK_DISJOINT: check_disjoint}
-WORK = (Operation.EVALUATE, Operation.ANALYZE, Operation.MINE, Operation.GENERATE, Operation.TRAIN)
+WORK = (
+    Operation.EVALUATE,
+    Operation.ANALYZE,
+    Operation.MINE,
+    Operation.TRAIN,
+    Operation.EXPORT,
+    *OF_NO_MODEL,
+)
 
 
 def failing(work: Any) -> Any:

@@ -31,6 +31,12 @@ ROUTING = "khai.routing"  # which of these failures go to mining, and which to g
 SELECTION = "khai.selection"  # rows picked from the mining pool
 GENERATED = "khai.generated-rows"  # rows that a generator made
 ROWS = "khai.training-rows"  # all rows of all rounds: picked ones and made ones
+# ... of the small copies of a model
+GRAPHS = "khai.export.v1"  # its graphs (ONNX), with what says how to feed them
+ENGINES = "khai.engine-set"  # the engines that were built from the graphs, one for each
+MEASUREMENT = "khai.measurement"  # how fast these engines are, and how much memory they take
+COPY = "khai.deployable"  # a copy that meets everything, with all of the above
+TRIED = "khai.fit-rungs"  # every copy that was tried, with its numbers and with what it misses
 
 _REF = json_schema(Ref)
 
@@ -62,6 +68,24 @@ def formats() -> Mapping[str, Format]:
             "pool_used": {"type": "number", "minimum": 0, "maximum": 1},
         },
     }
+    graphs, engines = _result(ComponentKind.EXPORTER), _result(ComponentKind.COMPILER)
+    measurement = _result(ComponentKind.DEPLOYMENT_CHECKER)
+    copy = _all_of(
+        precision=_TEXT,
+        checkpoint=_REF,
+        evaluation=evaluation,
+        graphs=graphs,
+        engine=engines,
+        measurement=measurement,
+    )
+    numbers = {"type": "object", "additionalProperties": {"type": "number"}}
+    tried = _all_of(
+        precision=_TEXT,
+        checkpoint=_REF,
+        metrics=numbers,
+        measured=numbers,
+        misses={"type": "array", "items": _TEXT},
+    )
     files = {CHECKPOINT: Format(), FOLDER_FORMAT: Format(), LEDGER: Format()}
     files[DATASET] = Format({"role": "string"})
     return {
@@ -77,6 +101,18 @@ def formats() -> Mapping[str, Format]:
         SELECTION: _json(selection, pool=DATASET, training_manifest=ArtifactSchema.TRAINING_SAMPLES.value),
         GENERATED: _json(_result(ComponentKind.GENERATOR), dataset=DATASET),
         ROWS: _json(rows, selection=SELECTION),
+        GRAPHS: _json(graphs),
+        ENGINES: _json(engines, checkpoint=CHECKPOINT),
+        MEASUREMENT: _json(measurement, checkpoint=CHECKPOINT),
+        COPY: _json(
+            copy,
+            checkpoint=CHECKPOINT,
+            evaluation=EVALUATION,
+            graphs=GRAPHS,
+            engine=ENGINES,
+            measurement=MEASUREMENT,
+        ),
+        TRIED: _json(_all_of(copies={"type": "array", "items": tried})),
     }
 
 
@@ -91,6 +127,17 @@ def json_formats() -> dict[str, Callable[[Any], None]]:
 
 
 _EMPTY = {"type": "null"}
+_TEXT = {"type": "string", "minLength": 1}
+
+
+def _all_of(**properties: Mapping[str, Any]) -> dict[str, Any]:
+    """The form of an object that has each of these properties, and no other one."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(properties),
+        "properties": properties,
+    }
 
 
 def _result(kind: ComponentKind) -> dict[str, Any]:
@@ -113,15 +160,20 @@ def _type(schema: Mapping[str, Any]) -> str | None:
 
 __all__ = [
     "CHECKPOINT",
+    "COPY",
     "DATASET",
+    "ENGINES",
     "EVALUATION",
     "Format",
     "GAPS",
     "GENERATED",
+    "GRAPHS",
     "LEDGER",
+    "MEASUREMENT",
     "ROUTING",
     "ROWS",
     "SELECTION",
+    "TRIED",
     "formats",
     "json_formats",
 ]

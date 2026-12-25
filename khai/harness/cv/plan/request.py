@@ -14,6 +14,8 @@ the complete request with its limits, and approves exactly that:
 """
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import replace
+from functools import partial
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -27,21 +29,30 @@ from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.methods import called_servers
 from khai.harness.cv.plan.changes import changed_task, costs_more, server_text
 from khai.harness.cv.plan.choices import problems
-from khai.harness.cv.plan.data import folder, held_out, used_data
+from khai.harness.cv.plan.copies import ADDED
+from khai.harness.cv.plan.data import folder, held_out
 from khai.harness.cv.plan.extra import ExtraGears, grid_warnings
 from khai.harness.cv.plan.models import GearModel, PlanModels
 from khai.harness.cv.plan.prepare import CHECKPOINT_CHANGED
-from khai.harness.cv.plan.spec import EXTRA_GEARS, PATIENCE, SERVERS, TEST_SET_HOURS, PlannedWork
+from khai.harness.cv.plan.spec import (
+    EXTRA_GEARS,
+    PATIENCE,
+    SERVERS,
+    TEST_SET_HOURS,
+    WHY_NOT,
+    PlannedWork,
+)
 from khai.harness.cv.plan.texts import limits_text
 from khai.harness.cv.plan.values import bind_model
-from khai.harness.cv.targets import own_kpi, wanted
+from khai.harness.cv.targets import MEASURED, own_kpi, wanted
 from khai.harness.cv.task import PlanCompiler, PlanHeader, Replan
 from khai.harness.workflow.plans.domain import Header, NewPlan
 from khai.harness.workflow.plans.records import SECONDS_PER_HOUR, PlanLimits, Proposal
 
 # Why a proposal cannot be approved any more
 DEFT_PROFILE_CHANGED, SERVERS_CHANGED = "deft_profile_changed", "servers_changed"
-GPUS_GONE = "gpu_count_unavailable"
+GPUS_GONE, DEPLOYMENT_GPU_GONE = "gpu_count_unavailable", "gpu_type_unavailable"
+NO_MODEL_GEAR = "not_in_this_plan"  # what the limits say of the deployment when the plan makes no file for it
 _DEFAULT_RUNTIME = "budget.wall_clock_s = "  # how the line begins that says that KHAI has added the run time
 _AGAIN = "Propose the plan again, and show the new proposal before the approval."
 
@@ -58,29 +69,39 @@ class Requests:
         vlm_check: Callable[[str, str], None] | None = None,
     ) -> None:
         self.context, self.workers, self.models = context, workers, PlanModels(context, defaults)
-        self.extra = ExtraGears(context)
-        self.compiler = PlanCompiler(
-            context, defaults, vlm_check, workers, fixed_gpus=True, extra_gears=self.extra.complete
-        )
+        self.extra = ExtraGears(context, workers)
+        compiler = partial(PlanCompiler, context, defaults, vlm_check, workers, fixed_gpus=True)
+        self.compiler = compiler(extra_gears=self.extra.complete)
+        self._as_shown = compiler(extra_gears=partial(self.extra.complete, as_shown=True))
 
     # ---- the proposal ------------------------------------------------------------------------------------
     def draft(self, task: Any) -> dict[str, Any]:
         """The request, complete and checked (``PlanDomain.draft``)."""
         draft = self.compiler.draft(task)
         work = PlannedWork.of_draft(draft, self.context.workflows)
-        found = problems(work) or list(self._refusals(work))
+        found, summary = problems(work), draft["summary"]
+        if not found:
+            model = self.models.model(work, self.models.first(work))
+            gears = self.extra.shown(work, model.host)
+            limits = {**work.constraints, **({EXTRA_GEARS: gears} if gears else {})}
+            work = replace(work, constraints=limits)
+            found = list(self._refusals(work, model))
         if found:
             details = {"issues": found, "defaults_applied": draft["defaults_applied"]}
             raise ValidationError("invalid_task", "The task cannot be planned", details)
-        summary, model = draft["summary"], self.models.model(work, self.models.first(work))
-        constraints = {**summary["execution_constraints"], SERVERS: self._servers(work, model)}
+        constraints = {**work.constraints, SERVERS: self._servers(work, model)}
         if work.scores_test_set:
             hours = self.context.defaults["planner"]["plan"]["final_benchmark_gpu_hours"]
             constraints["budget"] = {**constraints["budget"], TEST_SET_HOURS: hours}
-        gears = self.extra.shown(work, model.host)
-        if gears:
-            constraints[EXTRA_GEARS] = gears
-        warnings = [*(summary.get("warnings") or ()), *_unmeasured(work, model), *grid_warnings(gears)]
+        why_not = self.extra.copies.why_not(work, model.host)
+        if (deployment := constraints.get("deployment")) and not work.makes_copies:
+            reasons = {WHY_NOT: why_not} if why_not else {}
+            constraints["deployment"] = {**deployment, "model_gear": NO_MODEL_GEAR, **reasons}
+        warnings = [
+            *(summary.get("warnings") or ()),
+            *_unmeasured(work, model, why_not),
+            *grid_warnings(gears),
+        ]
         shown = {
             **summary,
             "execution_constraints": constraints,
@@ -89,18 +110,17 @@ class Requests:
         }
         return {**draft, "summary": shown}
 
-    def _refusals(self, work: PlannedWork) -> Iterator[str]:
+    def _refusals(self, work: PlannedWork, model: GearModel) -> Iterator[str]:
         """What the workflow engine cannot do of a request that is fine otherwise."""
         for role, entry in work.task["data"].items():
             if held_out(role, entry) and role != Role.BENCHMARK.value:
                 yield f"data/{role}: only the benchmark can be sealed"
-        for role, entry in used_data(work.workflow, work.task["data"]).items():
+        for role, entry in work.data.items():
             path = folder(entry)
             if "://" in path or not PurePosixPath(path).is_absolute():
                 yield f"data/{role}: KHAI needs a folder on the gateway's machine (its full path), not {path}"
         if type(work.patience) is not int or work.patience < 1:
             yield f"decisions/{PATIENCE}: must be a whole number of rounds, 1 or more; it is {work.patience}"
-        model = self.models.model(work, self.models.first(work))
         spec = model.host.binding.spec
         if work.epochs is not None and not spec.manifest.get("supports_epochs"):
             yield f"{workflow_id(work.task)}/epochs: {model.host.id} does not take a number of epochs"
@@ -128,12 +148,12 @@ class Requests:
     # ---- the approval ------------------------------------------------------------------------------------
     def stale(self, draft: Mapping[str, Any]) -> dict[str, Any] | None:
         """Why a draft cannot be approved any more (``PlanDomain.stale``): a server that the plan calls is
-        another one now, or no worker has its GPUs."""
+        another one now, or no worker has its GPUs or the one that its engines are built for."""
         change = deft_change(self.context, draft["summary"])
         if change is not None:
             return {"code": DEFT_PROFILE_CHANGED, "message": deft_change_text(change), "details": change}
         work = PlannedWork.of_draft(draft, self.context.workflows)
-        return self._changed_servers(work) or self._gpus_gone(work)
+        return self._changed_servers(work) or self._gpus_gone(work) or self._deployment_gpu_gone(work)
 
     def _changed_servers(self, work: PlannedWork) -> dict[str, Any] | None:
         shown = work.constraints.get(SERVERS) or {}
@@ -160,16 +180,32 @@ class Requests:
             "details": {"gpu_count": work.gpus, "gpu_type": kind},
         }
 
+    def _deployment_gpu_gone(self, work: PlannedWork) -> dict[str, Any] | None:
+        lost = self.extra.copies.lost_worker(work)
+        if lost is None:
+            return None
+        return {
+            "code": DEPLOYMENT_GPU_GONE,
+            "message": f"This plan may make small copies of its model, but {lost}. {_AGAIN}",
+            "details": {"gpu_type": work.task["deployment"]["device"]},
+        }
+
     def create(self, proposal: Proposal, header: Header) -> NewPlan:
         """The plan of a proposal, exactly as it was shown (``PlanDomain.create``)."""
-        replaces = header.replaces and Replan(header.replaces["plan_id"], header.replaces["reason"])
-        spec = self.compiler.compile(
-            with_proposed_gpu(proposal.task, proposal.draft),
+        replaces, draft = header.replaces, proposal.draft
+        spec = self._as_shown.compile(
+            _as_proposed(proposal.task, draft),
             proposal.digest,
-            PlanHeader(header.plan_id, header.created_at, replaces or None, header.trace),
+            PlanHeader(
+                header.plan_id,
+                header.created_at,
+                Replan(replaces["plan_id"], replaces["reason"]) if replaces else None,
+                header.trace,
+            ),
         )
-        refuse_changed_checkpoint(proposal.draft, spec)
-        spec["execution_constraints"] = proposal.draft["summary"]["execution_constraints"]
+        refuse_changed_checkpoint(draft, spec)
+        spec["execution_constraints"] = draft["summary"]["execution_constraints"]
+        spec["defaults_applied"] = list(draft["defaults_applied"])
         budget, context = spec["budget"], self.context
         work = PlannedWork.of_plan(spec, context.workflows)
         limits = PlanLimits(
@@ -189,8 +225,13 @@ class Requests:
     # ---- a changed plan ----------------------------------------------------------------------------------
     def changed(self, draft: Mapping[str, Any], change: Any) -> dict[str, Any]:
         """The request of ``draft`` with the user's change in it (``PlanDomain.changed``)."""
-        added = any(line.startswith(_DEFAULT_RUNTIME) for line in draft["defaults_applied"])
-        return changed_task(draft["task"], change, added)
+        added = draft["defaults_applied"]
+        return changed_task(
+            draft["task"],
+            change,
+            default_runtime=any(line.startswith(_DEFAULT_RUNTIME) for line in added),
+            default_copies=any(line.startswith(ADDED) for line in added),
+        )
 
     def costs_more(self, spec: Mapping[str, Any], draft: Mapping[str, Any]) -> list[str]:
         """Why the user has to approve a changed plan (``PlanDomain.costs_more``)."""
@@ -229,6 +270,13 @@ def with_proposed_gpu(task: Any, draft: Mapping[str, Any]) -> Any:
     return task
 
 
+def _as_proposed(task: Any, draft: Mapping[str, Any]) -> Any:
+    """The request as it was written, with everything that its ``draft`` got from the workers and the defaults
+    of that moment: the GPU type, and the gears after the Data Gear."""
+    task = with_proposed_gpu(task, draft)
+    return {**task, EXTRA_GEARS: draft["task"][EXTRA_GEARS]} if EXTRA_GEARS in draft["task"] else task
+
+
 def refuse_changed_checkpoint(draft: Mapping[str, Any], spec: Mapping[str, Any]) -> None:
     """Refuse a plan whose own checkpoint file (``summary.start_checkpoint``) is not the one any more that its
     proposal showed."""
@@ -244,18 +292,22 @@ def refuse_changed_checkpoint(draft: Mapping[str, Any], spec: Mapping[str, Any])
         )
 
 
-def _unmeasured(work: PlannedWork, model: GearModel) -> Iterator[dict[str, Any]]:
-    """The limits of the user that no step of this plan can measure: how fast the model is, or how much memory
-    it takes, shows only where it is deployed."""
-    own = model.host.binding.spec.metrics
+def _unmeasured(work: PlannedWork, model: GearModel, why_not: Sequence[str]) -> Iterator[dict[str, Any]]:
+    """The limits of the user that no step of this plan can measure. How fast the model is, or how much memory
+    it takes, shows only an engine of the Model Gear. ``why_not``: why the plan cannot have that gear."""
+    known = {*model.host.binding.spec.metrics, *(MEASURED if work.makes_copies else ())}
     for target in work.targets.values():
-        if target["target"] is not None and target["metric"] not in own:
-            yield {
-                "code": "guard_not_measured",
-                "message": f"No step of this plan measures {target['metric']}, so the plan cannot say whether"
-                f" it is {wanted(target)}. This target counts as not met until somebody has measured it.",
-                "details": {"metric": target["metric"]},
-            }
+        metric = target["metric"]
+        if target["target"] is None or metric in known:
+            continue
+        reasons = [*why_not] if metric in MEASURED else []
+        because = f" KHAI cannot build an engine to measure it: {'; '.join(reasons)}." if reasons else ""
+        yield {
+            "code": "guard_not_measured",
+            "message": f"No step of this plan measures {metric}, so the plan cannot say whether it is"
+            f" {wanted(target)}. This target counts as not met until somebody has measured it.{because}",
+            "details": {"metric": metric, **({"reasons": reasons} if reasons else {})},
+        }
 
 
 def _url(address: Any) -> str:
@@ -264,6 +316,7 @@ def _url(address: Any) -> str:
 
 __all__ = [
     "DEFT_PROFILE_CHANGED",
+    "DEPLOYMENT_GPU_GONE",
     "GPUS_GONE",
     "Requests",
     "SERVERS_CHANGED",

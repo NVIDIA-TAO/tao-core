@@ -57,6 +57,7 @@ from khai.integrations.compute.workers.transfers import WorkerTransfers
 IMAGE = "registry.example/tools@sha256:" + "a" * 64
 STORAGE_URL = "s3://khai-test/engine/"
 PATHS = "KHAI_TEST_PATHS"  # in a program's environment: container path -> path on this machine, as JSON
+GPUS = "KHAI_TEST_GPUS"  # ... and the names of the GPUs that the container sees, as JSON
 PROBLEM_SECONDS = 20.0  # how long a call of a test may take before it is a fault
 TIMINGS = ComputeTimings(
     poll_seconds=0.01,
@@ -132,6 +133,7 @@ class LocalDocker:
         self.may_pull = threading.Event()
         self.may_pull.set()
         self.busy_gpus: set[str] = set()
+        self.gpus: tuple[str, ...] = ()  # the names of the machine's GPUs
         self.profiles: dict[str, ContainerSpec] = {}  # every container ever made, by its Docker name
         self.containers: dict[str, dict[str, Any]] = {}
         self.programs: dict[str, dict[str, Any]] = {}
@@ -224,12 +226,14 @@ class LocalDocker:
 
     def start_exec(self, exec_id: str) -> Iterator[bytes]:
         program = self.programs[exec_id]
-        mounts = self.containers[program["container"]]["profile"].mounts
-        paths = sorted(((mount.target, mount.source) for mount in mounts), key=lambda pair: -len(pair[0]))
+        profile = self.containers[program["container"]]["profile"]
+        paths = [(mount.target, mount.source) for mount in profile.mounts]
+        paths.sort(key=lambda pair: -len(pair[0]))
         spec = program["spec"]
         environment = {
             "PATH": os.environ["PATH"],
             PATHS: json.dumps(paths),
+            GPUS: json.dumps([self.gpus[int(index)] for index in profile.resources.gpu_devices]),
             **{name: _real(value, paths) for name, value in spec.environment.items()},
             **program["secrets"],
         }
@@ -401,6 +405,7 @@ class Machine:
         self.bench, self.folder = bench, bench.folder / self.worker_id
         (self.folder / "data").mkdir(parents=True)
         self.docker = self.runtime(self.folder)
+        self.docker.gpus = self.gpus
         self.start()
 
     def start(self) -> None:

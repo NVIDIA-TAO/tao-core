@@ -6,16 +6,20 @@ from dataclasses import replace
 
 import pytest
 from cv_plan_support import MODEL
-from cv_request_support import NoSteps, made, ran, scored, weights
+from cv_request_support import NoSteps, copied, made, ran, scored, small, weights
 
 from khai.core.workflow.names import PlanStatus, RunState
 from khai.harness.cv.deft.best import is_better
 from khai.harness.cv.plan.results import (
     best_result,
+    copies_run,
     gear_result,
     judged_targets,
     missed,
+    misses_text,
+    number_text,
     target_text,
+    tried_copies,
     verdict,
 )
 from khai.harness.cv.targets import own_kpi, targets
@@ -162,6 +166,112 @@ def test_work_that_nobody_judges_is_done_when_its_steps_have_run(desk, reason, s
     run = ran(state=state, reason=reason, delivered={"best": scored(0.4)})
     found = verdict(work, [run], gear_result(NoSteps(), run))
     assert (found.status, found.reason) == (status, why)
+
+
+# ---- small copies of the best model ------------------------------------------------------------------------
+HERE = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
+FAST = {
+    "kpi": {"guards": [{"task": "system", "metric": "latency_ms", "max": 5}]},
+    "deployment": HERE,
+}
+SLOW = small("fp16", 0.89, "latency_ms", latency_ms=8.0, memory_mb=900.0)
+FITS = small("int8", 0.87, latency_ms=4.0, memory_mb=500.0)
+
+
+def test_a_small_copy_that_fits_takes_the_place_of_a_more_accurate_model():
+    runs = [made(0.9), copied(SLOW, FITS)]
+    best = best_result(NoSteps(), runs, KPI)
+    assert (best.run.gear, best.model, best.copy["precision"]) == ("model", weights("8"), "int8")
+    assert best.metrics == {"retrieval_map": 0.87, "recall_at_1": 0.87, "latency_ms": 4.0, "memory_mb": 500.0}
+    # and keeps it: nobody has measured how fast a later model is
+    assert best_result(NoSteps(), [*runs, made(0.99, "data-2", 3)], KPI) == best
+
+
+def test_a_model_gear_without_a_copy_that_fits_has_made_nothing():
+    assert gear_result(NoSteps(), copied(SLOW)) is None
+    assert best_result(NoSteps(), [made(0.9), copied(SLOW)], KPI).model == weights("a")
+
+
+def test_the_copies_of_the_best_model_are_those_that_came_after_it():
+    first, copies = made(0.6), copied(SLOW)
+    better, more = made(0.9, "data-2", 3, model="b"), copied(SLOW, FITS, gear="model-2", number=4)
+
+    def found(*runs):
+        return copies_run(runs, best_result(NoSteps(), runs, KPI))
+
+    assert found(first) is None and found() is None
+    assert found(first, copies) == copies
+    assert found(first, copies, better) is None  # they are copies of an earlier model
+    assert found(first, copies, better, more) == more
+    assert tried_copies(None) == tried_copies(ran("model", 2)) == []
+    assert tried_copies(more) == [SLOW, FITS]
+
+
+def test_a_plan_whose_copy_fits_has_met_every_target(desk):
+    runs = [made(0.9), copied(SLOW, FITS)]
+    found = verdict(desk.work(**FAST), runs, best_result(NoSteps(), runs, KPI))
+    assert (found.status, found.run_id) == (PlanStatus.CANDIDATE_FOUND, runs[1].run_id)
+    assert found.reason == (
+        "retrieval_map is 0.870, and the target is 0.85 or more; latency_ms is 4.000, and the target is 5 or"
+        " less"
+    )
+    assert (found.result["precision"], found.result["model"]) == ("int8", weights("8"))
+
+
+def test_a_plan_whose_copies_all_miss_says_what_each_one_misses(desk):
+    inaccurate = small("int8", 0.8, "retrieval_map", latency_ms=4.0)
+    two_misses = small("int8", 0.8, "retrieval_map", "latency_ms", latency_ms=6.0)
+    why = "no small copy meets every target: at fp16, latency_ms is 8.000 (target: 5 or less)"
+    for last, said in (
+        (inaccurate, "at int8, retrieval_map is 0.800 (target: 0.85 or more)"),
+        (
+            two_misses,
+            "at int8, retrieval_map is 0.800 (target: 0.85 or more) and latency_ms is 6.000 (target: 5 or"
+            " less)",
+        ),
+    ):
+        runs = [made(0.9), copied(SLOW, last)]
+        found = verdict(desk.work(**FAST), runs, best_result(NoSteps(), runs, KPI))
+        assert (found.status, found.reason) == (PlanStatus.EXHAUSTED, f"{why}; {said}")
+        assert "precision" not in found.result and found.result["model"] == weights("a")
+
+    # when the model itself misses its target too, that comes first
+    runs = [made(0.7), copied(small("fp16", 0.69, "retrieval_map", "latency_ms", latency_ms=8.0))]
+    reason = verdict(desk.work(**FAST), runs, best_result(NoSteps(), runs, KPI)).reason
+    assert reason.startswith("retrieval_map is 0.700, and the target is 0.85 or more; no small copy meets")
+
+
+def test_a_limit_that_nobody_could_measure_is_missed_too():
+    unknown = small("fp16", 0.9, "latency_ms")
+    assert (
+        misses_text(unknown, {**GOAL, **SPEED}) == "at fp16, latency_ms was not measured (target: 40 or less)"
+    )
+
+
+def test_a_plan_without_a_target_still_owes_the_user_the_small_copy(desk):
+    work = desk.work(
+        workflow={"intent": {"train": "training", "evaluate_after_train": True}},
+        roles=("proxy", "training"),
+        kpi={"objectives": [{"metric": "retrieval_map"}]},
+        gears={"model": {}},
+        deployment=HERE,
+    )
+    runs = [made(0.6), ran("model", 2, reason="no_fit")]
+    found = verdict(work, runs, best_result(NoSteps(), runs, KPI))
+    assert (found.status, found.reason) == (PlanStatus.EXHAUSTED, "no small copy of the model was made")
+
+    runs = [made(0.6), copied(small("fp16", 0.599, latency_ms=8.0), reason="target_met")]
+    found = verdict(work, runs, best_result(NoSteps(), runs, KPI))
+    assert (found.status, found.reason) == (PlanStatus.COMPLETED, "every step has run")
+    assert found.result["precision"] == "fp16"
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [(0.5314, "0.531"), (8, "8.000"), (99.9994, "99.999"), (1240.4, "1,240"), (-250, "-250")],
+)
+def test_a_large_number_needs_no_decimals(value, text):
+    assert number_text(value) == text
 
 
 # ---- the targets themselves --------------------------------------------------------------------------------
