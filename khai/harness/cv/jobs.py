@@ -28,11 +28,13 @@ from typing import Any
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.cv.config.tuning import as_config
 from khai.core.cv.container import (
+    CANCEL_FILE,
     ENTRYPOINT,
     IMAGE_DIGEST_ENV,
     JOB_FILE,
     LOG_FILE,
     MANIFEST_FILE,
+    PROGRESS_FILE,
     RESULT_FILE,
     Exit,
     JobRequest,
@@ -112,7 +114,13 @@ class JobTask:
         job = files.document(JOB_FILE, document)
         argv = (ENTRYPOINT, WorkerVerb.RUN.value, "--job", job)
         argv += ("--inputs", str(files.folder / INPUTS), "--outputs", files.outputs)
-        return Program(argv, {IMAGE_DIGEST_ENV: call.step.task["image"].rsplit("@", 1)[1]}, keys)
+        return Program(
+            argv,
+            {IMAGE_DIGEST_ENV: call.step.task["image"].rsplit("@", 1)[1]},
+            keys,
+            progress=str(files.folder / PROGRESS_FILE),
+            cancel=str(files.folder / CANCEL_FILE),
+        )
 
     def _request(self, call: StepCall) -> dict[str, Any]:
         """What the Job is asked: the card's lines with their values, on top of the ready request that the

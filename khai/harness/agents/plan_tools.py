@@ -328,7 +328,7 @@ def _reading_tools() -> tuple[PlanTool, ...]:
         ),
         PlanTool(
             "step_logs",
-            "The end of the log of a step, with its error.",
+            "The end of the log of a step, with its error. A step that still runs has a log too.",
             lambda call: call.view.step_logs(
                 call.plan, call.arguments["step"], **call.given("round", "gear", "lines")
             ),

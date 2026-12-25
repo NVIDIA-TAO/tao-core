@@ -7,8 +7,10 @@ from compile_support import inner, workflow
 from plan_support import ANNA, BEN, PlanBench, score, scores, trains
 from workflow_support import fails, runs
 
+from khai.core.cv.validation import atomic_json
 from khai.core.errors import ConflictError, NotFoundError
 from khai.core.workflow.names import CommandKind
+from khai.harness.workflow.steps import PROGRESS_FILE
 
 
 @pytest.fixture
@@ -28,6 +30,13 @@ def gateway(tmp_path):
 def step_result(bench, plan_id, step, **options):
     """What the view tells of a step."""
     return bench.backend.view.step_result(bench.store.plan(plan_id), step, **options)
+
+
+def says(bench, plan_id, step, progress):
+    """What the program of a running step told last, as its runner saves it."""
+    folder = bench.parts.folder(plan_id) / "1-data" / "steps" / step
+    folder.mkdir(parents=True, exist_ok=True)
+    atomic_json(folder / PROGRESS_FILE, progress)
 
 
 # ---- the status ------------------------------------------------------------------------------------------
@@ -98,6 +107,13 @@ def test_the_live_view_shows_the_round_and_the_step_that_run_now(gateway):
             "rounds.evaluate",
             "rounds.keep",
         ]
+        assert not any("progress" in step for step in progress["steps"])  # the program says nothing
+        far = {"phase": "train", "epoch": 2, "step": 120, "of": 800, "metrics": {"loss": 0.31}}
+        says(bench, plan_id, "rounds.train/r2", far)
+        steps = bench.view(plan_id)["active"]["progress"]["steps"]
+        assert {step["step"]: step["progress"] for step in steps if "progress" in step} == {
+            "rounds.train": far
+        }
         trains(program)
     assert bench.view(plan_id)["active"] is None
 
@@ -182,6 +198,13 @@ def test_nobody_sees_the_score_of_the_test_set_before_the_plan_has_ended(gateway
         active = bench.view(plan_id)["active"]
         assert (active["stage"], active["progress"]["running"]) == ("benchmark", ["best_on_test"])
         plan = bench.store.plan(plan_id)
+        far = {"phase": "evaluate", "step": 3, "of": 9}
+        says(bench, plan_id, "best_on_test", {**far, "metrics": {"map": 0.8}, "message": "the map is 0.8"})
+        for steps in (
+            bench.view(plan_id)["active"]["progress"]["steps"],
+            bench.backend.view.workflow(plan)["steps"],
+        ):
+            assert [step["progress"] for step in steps if "progress" in step] == [far]
         for look in (bench.backend.view.step_result, bench.backend.view.step_logs):
             with pytest.raises(ConflictError) as refused:
                 look(plan, "best_on_test")

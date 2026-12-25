@@ -9,11 +9,13 @@ from compile_support import inner, workflow
 from plan_support import ANNA, BEN, PlanBench, scores, trains
 from workflow_support import fails, runs, until
 
+from khai.core.cv.validation import atomic_json
 from khai.core.errors import ConflictError, KhaiError, NotFoundError
 from khai.core.workflow.names import Cause, CommandKind
 from khai.harness.readers import LogReader
 from khai.harness.workflow.plans.evidence import PlanEvidence
 from khai.harness.workflow.plans.store import KEPT_REFUSALS
+from khai.harness.workflow.steps import PROGRESS_FILE
 
 KEY = "nvapi-abcdefghijklmnopqrstuvwxyz123456"
 
@@ -150,6 +152,8 @@ def test_a_failed_step_comes_with_why_it_failed_where_and_the_end_of_its_log(gat
     folder = bench.parts.folder(plan_id) / "1-data" / "steps" / "rounds.train" / "r1"
     (folder / "job").mkdir()
     (folder / "job" / "operation.log").write_text("".join(f"epoch {number}\n" for number in range(100)))
+    assert "progress" not in of_plan(bench, plan_id)["failures"][0]
+    atomic_json(folder / PROGRESS_FILE, {"phase": "train", "epoch": 99})
 
     found = of_plan(bench, plan_id)
     assert (found["status"], found["next"]) == ("awaiting_decision", "decide")
@@ -162,6 +166,7 @@ def test_a_failed_step_comes_with_why_it_failed_where_and_the_end_of_its_log(gat
         1,
     )
     assert (failure["cause"], failure["message"]) == ("program_error", "out of memory token=[redacted]")
+    assert failure["progress"] == {"phase": "train", "epoch": 99}  # how far it had come
     assert (failure["now"], failure["worker"] in ("w1", "w2")) == ("failed", True)
     assert failure["started_at"] and failure["ended_at"]
     assert failure["folder"] == str(folder)

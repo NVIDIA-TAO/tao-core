@@ -24,7 +24,7 @@ from khai.core.workflow.files import LockedStep, parse_lock
 from khai.core.workflow.names import Reason, RunState, StepState, StepType
 from khai.harness.workflow.documents import write_yaml
 from khai.harness.workflow.driver import Driver, DriverOptions, DriverParts
-from khai.harness.workflow.steps import StepRunner
+from khai.harness.workflow.steps import StepRunner, progress_of
 from khai.harness.workflow.store import (
     FINAL,
     MAIN,
@@ -42,6 +42,7 @@ MAX_REPAIRS = 2  # how often the plan supervisor may repair the same step of the
 WORKFLOW_FILE, LOCK_FILE, VERSIONS_DIR = "workflow.yaml", "workflow.lock.yaml", "versions"
 _LOCK_COMMENT = "Written by KHAI's compile step. The engine runs this file; do not edit it."
 _RESTING = (RunState.ENDED, RunState.CANCELLED, RunState.ATTENTION)  # nothing happens by itself
+_MEASURED = ("metrics", "message")  # of what a program says while it runs: what may tell a score
 
 
 class WorkflowEngine:
@@ -230,20 +231,21 @@ class WorkflowEngine:
         return Driver(self._parts, run, parse_lock(self.store.lock_document(run_id))).results()
 
     def status(self, run_id: str) -> dict[str, Any]:
-        """The run and its steps, for people and agents: each step's state, worker, round and GPU time, what a
-        waiting step waits for, and what failed."""
+        """The run and its steps, for people and agents: each step's state, worker, round and GPU time, how
+        far a running step is, what a waiting step waits for, and what failed."""
         run = self.store.run(run_id)
         workflow = parse_lock(self.store.lock_document(run_id))
         newest = {(record.key.step, record.key.round): record for record in self.store.tries(run_id)}
         rounds = self.store.rounds(run_id)
-        steps = [_step_view(step, 0, newest.get((step.name, 0))) for step in workflow.before_loop]
+
+        def view(step: LockedStep, round: int = 0) -> dict[str, Any]:
+            return _step_view(step, round, newest.get((step.name, round)), run.folder)
+
+        steps = [view(step) for step in workflow.before_loop]
         for record in rounds:
-            steps += [
-                _step_view(step, record.round, newest.get((step.name, record.round)))
-                for step in workflow.loop.steps
-            ]
+            steps += [view(step, record.round) for step in workflow.loop.steps]
         if run.part == FINAL:
-            steps += [_step_view(step, 0, newest.get((step.name, 0))) for step in workflow.final]
+            steps += [view(step) for step in workflow.final]
         return {
             "run_id": run_id,
             "gear": run.gear,
@@ -276,7 +278,7 @@ class WorkflowEngine:
             driver.detach()
 
 
-def _step_view(step: LockedStep, round: int, record: TryRecord | None) -> dict[str, Any]:
+def _step_view(step: LockedStep, round: int, record: TryRecord | None, run_folder: Path) -> dict[str, Any]:
     view: dict[str, Any] = {"step": step.name, "uses": step.uses, **({"round": round} if round else {})}
     if record is None:
         return {**view, "state": StepState.WAITING.value}
@@ -290,6 +292,10 @@ def _step_view(step: LockedStep, round: int, record: TryRecord | None) -> dict[s
         view["gpu_hours"] = round_hours(record.gpu_seconds)
     if record.waiting_for:  # also a running step: its worker still pulls the image, or gets the files
         view["waiting_for"] = record.waiting_for
+    if record.state is StepState.RUNNING and (progress := progress_of(record.key.folder(run_folder))):
+        if record.part == FINAL:  # nobody sees what is measured on the test set
+            progress = {name: value for name, value in progress.items() if name not in _MEASURED}
+        view["progress"] = progress
     if record.reused_from:
         view["taken_from"] = dict(record.reused_from)
     if record.error:

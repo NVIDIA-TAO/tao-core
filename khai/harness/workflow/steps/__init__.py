@@ -9,8 +9,12 @@ retries, what is saved).
 - ``docker``: a program in a container on a worker (``steps.docker``)
 - ``code``: a fixed rule inside KHAI (``steps.code``)
 - ``agent``: a small agent loop (``steps.agent``)
+
+While a program runs, its runner keeps two files in the try's folder up to date, for whoever wants to know how
+it goes: its log, and how far it is (``progress_of``).
 """
 
+import json
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -21,6 +25,17 @@ from khai.core.workflow.files import LockedStep
 from khai.core.workflow.names import Cause, StepState
 from khai.harness.workflow.store import StepKey
 from khai.harness.workflow.workers import Placement
+
+LOG_FILE = "log.txt"  # in a try's folder: what its program printed
+PROGRESS_FILE = "progress.json"  # and what it said last about how far it is
+
+
+def progress_of(folder: Path) -> dict[str, Any] | None:
+    """What the program of the try with this ``folder`` said last about how far it is; None when it said
+    nothing. It is in a ``phase``, at ``step`` of ``of`` there, in an ``epoch``, with ``metrics``, or it has a
+    ``message``: each one only when the program gave it. ``t``: when it said so."""
+    file = folder / PROGRESS_FILE
+    return json.loads(file.read_text()) if file.is_file() else None
 
 
 @dataclass(frozen=True)
@@ -110,4 +125,13 @@ class StepRunner(Protocol):
         ...
 
 
-__all__ = ["StepCall", "StepDeferred", "StepFailed", "StepRunner", "StepStatus"]
+__all__ = [
+    "LOG_FILE",
+    "PROGRESS_FILE",
+    "StepCall",
+    "StepDeferred",
+    "StepFailed",
+    "StepRunner",
+    "StepStatus",
+    "progress_of",
+]

@@ -95,6 +95,8 @@ def test_compute_port_roundtrip_actions(spec):
             result["result"] = JobResult(handle=handle, state=JobState.SUCCEEDED, exit_code=0)
         elif request.action is WorkerAction.LOGS:
             result["logs"] = JobLogs(handle=handle, text="line", incomplete=True)
+        elif request.action is WorkerAction.PROGRESS:
+            result["progress"] = '{"step": 3}'
         return WorkerReply(**result)
 
     transport = ScriptedTransport(respond)
@@ -108,6 +110,7 @@ def test_compute_port_roundtrip_actions(spec):
         assert (await plugin.cancel(handle)).state is JobState.RUNNING
         assert (await plugin.result(handle)).state is JobState.SUCCEEDED
         assert (await plugin.logs(handle, tail=2, max_bytes=10)).incomplete
+        assert await plugin.progress(handle) == '{"step": 3}'
 
     asyncio.run(run())
     assert [r.action for r in transport.requests] == [
@@ -117,11 +120,12 @@ def test_compute_port_roundtrip_actions(spec):
         WorkerAction.CANCEL,
         WorkerAction.RESULT,
         WorkerAction.LOGS,
+        WorkerAction.PROGRESS,
     ]
-    assert len({r.request_id for r in transport.requests}) == 6
+    assert len({r.request_id for r in transport.requests}) == 7
 
 
-@pytest.mark.parametrize("action", ["submit", "lookup", "get", "result", "cancel", "logs"])
+@pytest.mark.parametrize("action", ["submit", "lookup", "get", "result", "cancel", "logs", "progress"])
 @pytest.mark.parametrize("binding", ["scope", "target"])
 def test_foreign_binding_rejected_before_transport(spec, action, binding):
     transport = ScriptedTransport(lambda _: pytest.fail("Must not access remote target"))
@@ -186,13 +190,14 @@ def test_worker_error_keeps_type_and_is_not_retried(spec):
     assert len(transport.requests) == 1
 
 
-def test_absent_lookup_and_pending_result_are_not_transport_errors(spec):
+def test_absent_lookup_pending_result_and_no_progress_are_not_transport_errors(spec):
     transport = ScriptedTransport(
         lambda request: WorkerReply(request_id=request.request_id, action=request.action)
     )
     plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
     assert asyncio.run(plugin.lookup(spec.key, spec.submission_key)) is None
     assert asyncio.run(plugin.result(job_handle(spec))) is None
+    assert asyncio.run(plugin.progress(job_handle(spec))) is None
 
 
 def test_project_lifecycle_plugin_methods_preserve_identity(spec):

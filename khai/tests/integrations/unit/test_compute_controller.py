@@ -10,6 +10,7 @@ import pytest
 
 from khai.core.contracts.callbacks import ExecutionRef
 from khai.core.contracts.jobs import (
+    BindMount,
     ContainerSpec,
     JobAdmission,
     JobAdmissionState,
@@ -57,6 +58,8 @@ class FakePlugin:
         self.launches = 0
         self.lookup_error = None
         self.failure_after_accept = None
+        self.cancel_error = None
+        self.line = None  # what the operation says about how far it is
 
     async def prepare_project(self, spec):
         raise NotImplementedError("Not exercised by controller Job tests")
@@ -117,11 +120,24 @@ class FakePlugin:
         return self.results.get(handle.submission_key)
 
     async def cancel(self, handle):
-        raise AssertionError("Project-only cancellation must not call plugin.cancel")
+        self.calls.append("cancel")
+        entry = self.journal.load(handle)
+        assert entry.cancel_intent, "The intent is saved before the worker is asked"
+        assert entry.spec.container.cancel_file is not None, "A Job that cannot end by itself is refused"
+        if self.cancel_error is not None:
+            raise self.cancel_error
+        now = self.snapshots[handle.submission_key]
+        asked = replace(now, version=now.version + 1, cancel_requested=True)
+        self.snapshots[handle.submission_key] = asked
+        return asked
 
     async def logs(self, handle, *, tail=100, max_bytes=65536):
         self.calls.append("logs")
         return JobLogs(handle=handle, text="")
+
+    async def progress(self, handle):
+        self.calls.append("progress")
+        return self.line
 
 
 @pytest.fixture
@@ -217,6 +233,7 @@ def test_scope_target_and_invalid_types_fail_before_local_or_remote_io(setup, sp
             controller.result(handle),
             controller.cancel(handle),
             controller.logs(handle),
+            controller.progress(handle),
         )
         for call in calls:
             with pytest.raises(ValidationError):
@@ -232,7 +249,64 @@ def test_scope_target_and_invalid_types_fail_before_local_or_remote_io(setup, sp
     assert plugin.calls == []
 
 
-def test_job_cancel_is_explicitly_unsupported_without_any_state_or_remote_change(setup, spec):
+def stoppable(spec):
+    """The Job, with an operation that ends by itself once the file ``cancel`` is there."""
+    work = BindMount(source="/srv/one", target="/work", read_only=False)
+    return replace(spec, container=replace(spec.container, mounts=(work,), cancel_file="/work/cancel"))
+
+
+def test_a_job_is_asked_to_end_once_the_intent_is_saved_and_ends_later(setup, spec):
+    controller, plugin, journal = setup
+
+    async def scenario():
+        handle = await controller.submit(stoppable(spec))
+        asked = await controller.cancel(handle)
+        assert (asked.state, asked.cancel_requested) == (JobState.RUNNING, True)
+        assert journal.load(handle).snapshot == asked
+        key = handle.submission_key
+        over = replace(asked, state=JobState.CANCELLED, exit_code=10, version=asked.version + 1)
+        plugin.snapshots[key] = over
+        ended = await controller.get(handle)
+        assert (ended.state, ended.exit_code) == (JobState.CANCELLED, 10)
+        calls = list(plugin.calls)
+        assert await controller.cancel(handle) == ended  # there is nothing to end any more
+        assert plugin.calls == calls
+
+    asyncio.run(scenario())
+
+
+def test_the_intent_to_end_a_job_stays_when_the_worker_does_not_answer(setup, spec):
+    controller, plugin, journal = setup
+    handle = asyncio.run(controller.submit(stoppable(spec)))
+    plugin.cancel_error = ProviderError("target_unavailable", "Target unavailable", retryable=True)
+    with pytest.raises(ProviderError):
+        asyncio.run(controller.cancel(handle))
+    entry = journal.load(handle)
+    assert entry.cancel_intent and entry.snapshot.state is JobState.SUBMITTED
+    plugin.cancel_error = None
+    assert asyncio.run(controller.cancel(handle)).cancel_requested
+
+
+@pytest.mark.parametrize("line", [None, '{"step": 3}'])
+def test_progress_is_asked_of_the_worker_each_time_and_not_saved(setup, spec, line):
+    controller, plugin, journal = setup
+    handle = asyncio.run(controller.submit(spec))
+    entry, plugin.line = journal.load(handle), line
+    assert [asyncio.run(controller.progress(handle)) for _ in range(2)] == [line, line]
+    assert plugin.calls[-2:] == ["progress", "progress"]
+    assert journal.load(handle) == entry
+
+
+def test_progress_that_is_not_text_is_refused(setup, spec):
+    controller, plugin, _ = setup
+    handle = asyncio.run(controller.submit(spec))
+    plugin.line = {"step": 3}
+    with pytest.raises(ProviderError) as failure:
+        asyncio.run(controller.progress(handle))
+    assert failure.value.code == "invalid_worker_progress"
+
+
+def test_a_job_that_cannot_end_by_itself_is_refused_without_any_state_or_remote_change(setup, spec):
     controller, plugin, journal = setup
     handle = asyncio.run(controller.submit(spec))
     original = journal.load(handle)

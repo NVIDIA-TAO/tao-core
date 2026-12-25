@@ -9,8 +9,9 @@ worker before and after it, or transfers alone. Providers resolve targets,
 enforce resource support, operate the container runtime and interpret object
 URLs. All records use schema version one; ``JobSpec.pre_transfers``,
 ``JobSpec.post_transfers``, ``JobSpec.links``, ``ContainerSpec.data_dir_mount``,
-``ContainerSpec.data_mounts``, ``ContainerSpec.data_scratch`` and
-``ContainerSpec.credentials`` are compatible additions whose empty values leave Job
+``ContainerSpec.data_mounts``, ``ContainerSpec.data_scratch``,
+``ContainerSpec.credentials``, ``ContainerSpec.progress_file`` and
+``ContainerSpec.cancel_file`` are compatible additions whose empty values leave Job
 and Project identities unchanged.
 """
 
@@ -45,6 +46,8 @@ _OPTIONAL_CONTAINER_FIELDS = {
     "data_mounts": [],
     "data_scratch": None,
     "credentials": [],
+    "progress_file": None,
+    "cancel_file": None,
 }
 
 
@@ -220,6 +223,13 @@ class ContainerSpec(WireRecord):
     part of this record, its request digest or a journal. A Project's startup
     container declares none.
 
+    ``progress_file`` is a file to which the operation adds a line now and then to say how
+    far it is; the provider hands out the newest one (``ComputePort.progress``).
+    ``cancel_file`` is one that the operation looks for: once it is there, the operation
+    ends at its next safe point, and the provider creates it to ask for that
+    (``ComputePort.cancel``). Both are container paths, directly in a folder that the
+    container mounts to write to. They belong to the operation, as ``argv`` does.
+
     Every container the worker creates with a network resolves ``HOST_GATEWAY_ALIAS`` to the
     worker's own machine (Docker's ``host-gateway``), so an operation reaches a server on that
     machine that listens on its network interfaces.
@@ -236,6 +246,8 @@ class ContainerSpec(WireRecord):
     workdir: str | None = None
     docker_options: Mapping[str, Any] = field(default_factory=dict, repr=False)
     credentials: tuple[str, ...] = ()
+    progress_file: str | None = None
+    cancel_file: str | None = None
 
     def _validate(self) -> None:
         if _PINNED_IMAGE.fullmatch(self.image) is None:
@@ -283,6 +295,20 @@ class ContainerSpec(WireRecord):
             raise ValidationError("duplicate_mount_target", "Container mount destinations must be unique")
         if self.workdir is not None:
             _absolute_path("workdir", self.workdir)
+        writable = {
+            PurePosixPath(mount.target) for mount in (*self.mounts, *self.data_mounts) if not mount.read_only
+        }
+        for name in ("progress_file", "cancel_file"):
+            file = getattr(self, name)
+            if file is None:
+                continue
+            _absolute_path(name, file)
+            if not PurePosixPath(file).name or PurePosixPath(file).parent not in writable:
+                raise ValidationError(
+                    "invalid_job_path",
+                    "Expected a file directly in a folder that the container mounts to write to",
+                    {"field": name},
+                )
         for name in self.docker_options:
             _text("docker_options key", name)
 
@@ -555,9 +581,10 @@ def job_spec_digest(spec: JobSpec) -> str:
     Object keys are sorted and non-ASCII characters are JSON-escaped. Equivalent
     mapping insertion orders produce the same digest; sequence order remains
     significant. The digest binds all version envelopes and execution settings.
-    Empty ``pre_transfers`` and ``post_transfers`` lists, unset ``links``, ``data_dir_mount``
-    and ``data_scratch``, and empty ``data_mounts`` and ``credentials`` are left out, so Jobs
-    keep the digests they had before those fields existed, and stored identities stay valid.
+    Empty ``pre_transfers`` and ``post_transfers`` lists, unset ``links``, ``data_dir_mount``,
+    ``data_scratch``, ``progress_file`` and ``cancel_file``, and empty ``data_mounts`` and
+    ``credentials`` are left out, so Jobs keep the digests they had before those fields existed,
+    and stored identities stay valid.
     """
     if not isinstance(spec, JobSpec):
         raise ValidationError("invalid_job_spec", "Expected a validated JobSpec")

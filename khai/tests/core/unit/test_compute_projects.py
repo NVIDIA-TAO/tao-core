@@ -180,6 +180,7 @@ def test_project_digest_is_canonical_and_preserves_startup_settings(spec):
     del payload["container"]["data_mounts"]  # Left out while empty.
     del payload["container"]["data_scratch"]  # Left out while unset.
     del payload["container"]["credentials"]  # Left out while empty.
+    del payload["container"]["progress_file"], payload["container"]["cancel_file"]  # Left out while unset.
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     assert handle.request_digest == hashlib.sha256(encoded).hexdigest()
     assert handle.key == first.key

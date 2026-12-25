@@ -100,8 +100,11 @@ work has nothing to say (an empty `progress_text`) gives no message.
 `PlanView.whole` is the plan's status. `next` says who has to act: `queued`, `command`, `decide`, `wait` or `done`. While
 the supervisor has to decide, it also shows how the results stand (`standing`), which gears may run (`next_gears`, each with
 its skill, the ready file to start from, what to change in it, and why it is on offer) and, for each of these gears, the
-values that its file can use (`plan_values`). After a failure that is only the gear with the failed step. `workflow`,
-`step_result` and `step_logs` look into a gear.
+values that its file can use (`plan_values`). After a failure that is only the gear with the failed step.
+
+While a gear runs, `active.progress` has its round and its steps. Each step has its `status`, what it waits for
+(`waiting_for`) and, while it runs, how far it is (`progress`: for example the epoch, the step of how many and the newest
+loss). `workflow`, `step_result` and `step_logs` look into a gear. The log of a step can be read while the step runs.
 
 ## What explains a failure (`evidence.py`)
 
@@ -110,7 +113,7 @@ and no server.
 
 | Method | What it gives |
 | --- | --- |
-| `of_plan` | The newest failed tries of steps (at most 5) with their error, their files, the end of their log and the state of the step now; the wrong workflow files with their problems; the refused calls about the plan |
+| `of_plan` | The newest failed tries of steps (at most 5) with their error, how far they had come, their files, the end of their log and the state of the step now; the wrong workflow files with their problems; the refused calls about the plan |
 | `of_conversation` | The last 5 refused calls of the conversation, the proposal that waits, and the plans |
 | `history` | Everything that has happened to the plan, oldest first: files, rounds, steps, repairs, commands, questions, the end |
 | `read_file` | A page of a text file in the folder of a plan of this conversation, or in the site's model store |

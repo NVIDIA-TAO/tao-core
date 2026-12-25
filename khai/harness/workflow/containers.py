@@ -139,9 +139,10 @@ class Container:
         return JobKey(scope=project.scope, target_id=project.target_id, execution=execution)
 
     def _project(self, controller: Any, profile: ContainerSpec) -> ProjectSpec:
+        idle = replace(profile, argv=KEEP_OPEN, credentials=(), progress_file=None, cancel_file=None)
         return ProjectSpec(
             key=self._key(controller),
-            container=replace(profile, argv=KEEP_OPEN, credentials=()),
+            container=idle,
             execution_budget_seconds=self.call.limit_seconds,
             exclusive_gpus=bool(profile.resources.gpu_devices),
         )
@@ -203,6 +204,16 @@ class Container:
             return (await controller.logs(handle, tail=LOG_LINES, max_bytes=LOG_BYTES)).text
 
         return mask_secrets(self._ask(ask))
+
+    def progress(self) -> str | None:
+        """What the program says about how far it is: the newest line of its progress file, as it wrote it.
+        None while it says nothing."""
+
+        async def ask(controller: Any) -> str | None:
+            handle = await self._program(controller)
+            return None if handle is None else await controller.progress(handle)
+
+        return self._ask(ask)
 
     # ---- opening it and running things in it -------------------------------------------------------------
     def open(self, profile: ContainerSpec) -> None:
@@ -280,6 +291,24 @@ class Container:
             self._stop_if_asked()
 
     # ---- ending it ---------------------------------------------------------------------------------------
+    def ask_to_end(self) -> bool:
+        """Ask the program to end by itself, at the next point where it can. False when it does not know how
+        to, or is not there."""
+
+        async def ask(controller: Any) -> bool:
+            handle = await self._program(controller)
+            if handle is None:
+                return False
+            await controller.cancel(handle)
+            return True
+
+        try:
+            return self._ask(ask)
+        except KhaiError as error:
+            if error.code in NO_ANSWER:
+                raise
+            return False
+
     def stop(self) -> None:
         """Stop the container with all that runs in it, and wait until the worker confirms it."""
         self._end(lambda controller: controller.cancel_generations(self._key(controller)))

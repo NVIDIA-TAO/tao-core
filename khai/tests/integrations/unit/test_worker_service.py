@@ -162,6 +162,11 @@ class FakeWorker:
         self.calls.append(("logs", tail, max_bytes))
         return JobLogs(handle=handle, text="operation output")
 
+    async def progress(self, handle):
+        self._check(handle.key)
+        self.calls.append("progress")
+        return '{"step": 3}'
+
     async def check_mounts(self, spec):
         self._check(spec.key)
         self.calls.append("check_mounts")
@@ -194,6 +199,7 @@ def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
         assert (await plugin.get(handle)).state is JobState.SUCCEEDED
         assert (await plugin.result(handle)).exit_code == 0
         assert (await plugin.logs(handle, tail=3, max_bytes=100)).text == "operation output"
+        assert await plugin.progress(handle) == '{"step": 3}'
         with pytest.raises(CapabilityError):
             await plugin.cancel(handle)
         assert (await plugin.close_project(project)).state is ProjectState.CLOSED
@@ -221,6 +227,7 @@ def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
         "get",
         "result",
         ("logs", 3, 100),
+        "progress",
         "cancel",
         "close_project",
         "cancel_project",

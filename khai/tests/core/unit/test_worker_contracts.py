@@ -31,6 +31,7 @@ from khai.core.contracts.jobs import (
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import (
     MAX_MOUNT_TOKEN_CHARS,
+    MAX_PROGRESS_CHARS,
     MAX_READINESS_ERROR_CHARS,
     READINESS_GPU,
     READINESS_IMAGE,
@@ -123,6 +124,7 @@ def _reply(spec, action):
             "result": JobResult(handle=snapshot.handle, state=JobState.SUCCEEDED, exit_code=0)
         },
         WorkerAction.LOGS: {"logs": JobLogs(handle=snapshot.handle, text="output")},
+        WorkerAction.PROGRESS: {"progress": '{"phase": "train", "step": 3}'},
         WorkerAction.CHECK_MOUNTS: {
             "mount_tokens": {JOBS_MOUNT.source: "a" * 64},
             "mount_errors": {DATA_MOUNT.source: "mount_source_not_allowed"},
@@ -136,13 +138,13 @@ def _reply(spec, action):
 
 
 @pytest.mark.parametrize("action", list(WorkerAction))
-def test_all_actions_round_trip_in_schema_six(spec, action):
+def test_all_actions_round_trip_in_schema_seven(spec, action):
     for record in (_request(spec, action), _reply(spec, action)):
         payload = record.to_dict()
-        assert payload["schema_version"] == 6
+        assert payload["schema_version"] == 7
         assert type(record).from_dict(payload) == record
-        # An older peer (version 5 has no GPUs of a Project's own) and a future version are both refused.
-        for version in (5, 7):
+        # An older peer (version 6 cannot say how far a Job is) and a future version are both refused.
+        for version in (6, 8):
             with pytest.raises(SchemaVersionError):
                 type(record).from_dict({**payload, "schema_version": version})
         with pytest.raises(ValidationError):
@@ -204,24 +206,23 @@ def test_reply_errors_are_exclusive_and_preserve_typed_failure(spec, action):
         replace(_reply(spec, action), error=error)
 
 
-@pytest.mark.parametrize(
-    "action", [WorkerAction.LOOKUP, WorkerAction.RESULT, WorkerAction.LOOKUP_PROJECT, WorkerAction.ADMISSION]
+MAY_BE_NULL = (  # what a worker is asked for may not exist, or not yet
+    WorkerAction.LOOKUP,
+    WorkerAction.RESULT,
+    WorkerAction.LOOKUP_PROJECT,
+    WorkerAction.ADMISSION,
+    WorkerAction.PROGRESS,
 )
-def test_only_lookup_and_result_allow_successful_null_reply(action):
+
+
+@pytest.mark.parametrize("action", MAY_BE_NULL)
+def test_only_lookup_result_and_progress_allow_successful_null_reply(action):
     reply = WorkerReply(request_id="request", action=action)
     assert reply.error is None
     assert WorkerReply.from_dict(reply.to_dict()) == reply
 
 
-@pytest.mark.parametrize(
-    "action",
-    [
-        action
-        for action in WorkerAction
-        if action
-        not in (WorkerAction.LOOKUP, WorkerAction.RESULT, WorkerAction.LOOKUP_PROJECT, WorkerAction.ADMISSION)
-    ],
-)
+@pytest.mark.parametrize("action", [action for action in WorkerAction if action not in MAY_BE_NULL])
 def test_other_actions_require_their_evidence_record(action):
     with pytest.raises(ValidationError):
         WorkerReply(request_id="request", action=action)
@@ -359,6 +360,22 @@ def test_a_readiness_reply_with_every_check_passed_has_no_reasons_but_the_free_b
 def test_a_readiness_reply_answers_known_checks_with_bounded_reasons_and_the_free_space(spec, answers):
     with pytest.raises(ValidationError):
         replace(_reply(spec, WorkerAction.CHECK_READINESS), **answers)
+
+
+@pytest.mark.parametrize("line", ["a", "é" * MAX_PROGRESS_CHARS, '{"phase": "train\\nand save"}'])
+def test_a_progress_reply_is_one_line_of_text(spec, line):
+    reply = replace(_reply(spec, WorkerAction.PROGRESS), progress=line)
+    assert WorkerReply.from_dict(reply.to_dict()) == reply
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["", "  ", "x" * (MAX_PROGRESS_CHARS + 1), "a\x00b", "one\ntwo", 5, {"phase": "train"}],
+    ids=["empty", "blank", "long", "nul", "two-lines", "number", "object"],
+)
+def test_a_progress_reply_with_anything_else_is_refused(spec, line):
+    with pytest.raises(ValidationError):
+        replace(_reply(spec, WorkerAction.PROGRESS), progress=line)
 
 
 def test_storage_payloads_are_gone_from_worker_commands(spec):

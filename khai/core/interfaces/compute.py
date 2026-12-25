@@ -113,8 +113,10 @@ class ComputePort(Protocol):
         An acknowledgement may remain nonterminal. Only target confirmation
         permits CANCELLED; a competing completed outcome remains immutable.
         Preserve the stop intent across interrupted submission and reconnection.
-        A provider that only supports Project cancellation raises CapabilityError
-        without mutation; it must not stop the shared container to cancel one Job.
+        The provider asks the operation to end at its next safe point: it creates
+        ``ContainerSpec.cancel_file``. For a Job whose container names none it raises
+        CapabilityError without mutation; it must not stop the shared container to
+        cancel one Job.
         """
         ...
 
@@ -125,5 +127,13 @@ class ComputePort(Protocol):
         Report truncation when the requested bound drops available output and
         incompleteness when output was lost, such as after a service restart.
         Configured log redaction remains the provider's duty.
+        """
+        ...
+
+    async def progress(self, handle: JobHandle) -> str | None:
+        """Read the newest whole line of the Job's ``ContainerSpec.progress_file``.
+
+        Return None when its container names no such file, or while there is no line. The
+        line is what the operation says about itself, never evidence of its state.
         """
         ...

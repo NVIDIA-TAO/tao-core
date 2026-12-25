@@ -145,6 +145,7 @@ A failure has a cause, and the card says with which causes a step is tried again
 | `worker_lost` | The worker does not answer any more, or it cannot say what came of the program |
 | `worker_not_ready` | The worker cannot run steps now: its disk is full, it does not have the files, no GPU works |
 | `image_pull_failed` | The worker cannot pull the image |
+| `cancelled` | KHAI had asked the program to end. It is a failure only when the gateway does not know of that stop any more |
 
 ## Container steps (`steps/docker.py`)
 
@@ -161,6 +162,25 @@ Every try has a container of its own on the worker that the engine chose. It goe
 
 A program goes on when the gateway or the worker's service starts again; both find it afterwards. When the worker
 cannot reach the gateway for 15 minutes, it stops the container by itself.
+
+**While it runs,** the engine looks after two things every 15 seconds (`ContainerSite.news_seconds`). It saves the end
+of what the program has printed as `log.txt`. And it saves how far the program is as `progress.json`, which the step's
+status shows. For that, a program adds a line of JSON to a file in its own folder now and then, with some of `phase`,
+`step`, `of`, `epoch`, `metrics`, `message` and `t` (when). Only the newest whole line counts. Values that look like keys
+are masked. What a program measures on the test set is not shown.
+
+**When it has to stop,** because the user, the budget, the time or another round says so, the worker first asks the
+program to end by itself: it creates a file in the program's folder that the program looks for. The program has 30
+seconds for that (`ContainerSite.ending_seconds`), and the time limit of its container still counts. Then the container
+is stopped, whether the program has ended or not. The files of a stopped step are not used. A program that still ends
+well in this time has succeeded, and its files are used when the worker has the gateway's folders.
+
+`job:` steps know both files: `khai-op` writes `progress.jsonl` and looks for `cancel`, beside its `job.json`. The
+program of a `command:` step knows neither. Its log is saved all the same, and its container is stopped at once.
+
+All of this goes through the worker (`ComputePort.logs`, `progress` and `cancel`), so it is the same for both ways that
+files take. The worker follows no link when it opens one of the two files, so a program cannot make it read or write
+anything else.
 
 **What the container may do.** It gets the booked GPUs only, no network unless the card names a server, few rights
 (`KEPT_CAPABILITIES`), `memory` and `cpus` as the card says, and as `shm` the larger of what the card asks for and
@@ -222,8 +242,9 @@ have changed since then, the step is refused, and the workflow has to be compile
 
 ### What is kept, and what is deleted
 
-- With the plan, in `<run folder>/steps/<step>/`: the request, the result or the error, and `log.txt` with the last
-  lines the program printed. Values that look like keys are masked.
+- With the plan, in `<run folder>/steps/<step>/`: the request, the result or the error, `log.txt` with the last
+  lines the program printed, and `progress.json` with what it said last about how far it is. Values that look like
+  keys are masked.
 - In the file store: every output file, by its SHA-256.
 - The step's own folder: its inputs are deleted when the step ends, and its outputs too once they are saved. A try that
   failed keeps its outputs folder for a look at it.

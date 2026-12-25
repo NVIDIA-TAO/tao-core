@@ -476,7 +476,7 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
    | wants a plan that waits (`tries_again_at`) to try again now | `plan_resume` without a `text` |
 
    Then tell them in one or two short sentences what happens now:
-   - a **stop**: KHAI ends the plan as soon as its running steps have ended, and delivers the best model so far;
+   - a **stop**: KHAI stops the running steps, which can take a minute, and delivers the best model so far;
    - a **change**: the plan supervisor makes the changed plan. If that one only does less, it takes the place of
      the old one at once. If not, it is a proposal that the user has to approve, and nothing changes before they
      do. You will hear which one it is (step 7);
@@ -496,7 +496,7 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
 
    | The question | What `status` says |
    | --- | --- |
-   | How is it going? | `status` and `reason`. While it runs, `active.progress`: the `round`, the steps that are `running`, and `steps_done` of `steps_total` |
+   | How is it going? | `status` and `reason`. While it runs, `active.progress`: the `round`, the steps that are `running`, how far each of them is (its `progress` in `steps`: the `epoch`, the `step` `of` how many, the newest `metrics`), and `steps_done` of `steps_total` |
    | How good is the model now? | `targets`: each target with the `value` of the best model so far and whether it is `met` |
    | What has it used? | `budget`: `gpu_hours_used` of `gpu_hours`, and `seconds_left` |
    | Why does it wait? | `reason`; `tries_again_at` when KHAI tries again by itself; `question` when it waits for the user's answer |

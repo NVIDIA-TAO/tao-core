@@ -100,6 +100,7 @@ def test_container_jobs_keep_the_digest_they_had_before_transfers():
     stored = spec.to_dict()
     del stored["pre_transfers"], stored["post_transfers"]  # A record journaled before transfers.
     del stored["links"], stored["container"]["data_mounts"]  # Nor had it links or single folders.
+    del stored["container"]["progress_file"], stored["container"]["cancel_file"]
     assert job_spec_digest(JobSpec.from_dict(stored)) == DIGEST_BEFORE_TRANSFERS
 
 

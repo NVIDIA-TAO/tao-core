@@ -113,6 +113,9 @@ class ProjectPlugin:
     async def logs(self, handle, *, tail=100, max_bytes=65536):
         raise AssertionError("Not used by Project controller tests")
 
+    async def progress(self, handle):
+        raise AssertionError("Not used by Project controller tests")
+
 
 @pytest.fixture
 def setup(tmp_path):

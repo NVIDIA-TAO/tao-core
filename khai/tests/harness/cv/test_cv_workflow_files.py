@@ -8,10 +8,12 @@ program in the container (``khai-op``). Only the model is made up (``worker_imag
 """
 
 import pytest
+from container_support import both_ways
 from cv_bench_support import HATS, machine
 from cv_plan_support import at_most, copy_plan, workflow_file
-from workflow_support import A100, RTX
+from workflow_support import A100, RTX, until
 
+from khai.core.cv.container import Exit
 from khai.core.workflow.names import RunState
 from khai.harness.cv.formats import COPY, TRIED, json_formats
 
@@ -109,6 +111,27 @@ def test_score_only(cv_site):
     assert run.state is RunState.ENDED, failures(site)
     assert set(run.delivered) == {"baseline"}
     assert score(run.delivered["baseline"]) == 0.5
+
+
+@both_ways
+def test_a_running_job_says_how_far_it_is_and_ends_when_it_is_asked_to(cv_site, storage):
+    site = cv_site(machine(shared=not storage), storage=storage, site={"news_seconds": 0.05})
+    site.docker().failures["baseline.r0"] = [{"goes_on": True}]
+    site.start(site.plan(roles=("proxy",)), workflow_file("score-only"))
+
+    def progress():
+        steps = {one["step"]: one for one in site.engine.status("run-1")["steps"]}
+        return steps["baseline"].get("progress")
+
+    with site.background() as ended:
+        until(progress, "the Job says how far it is")
+        seen = progress()
+        site.engine.stop("run-1")
+    assert (seen["phase"], seen["of"], seen["metrics"]) == ("work", 1_000_000, {"loss": 0.5})
+    assert ended[0].state is RunState.CANCELLED and site.states()["baseline"] == "cancelled"
+    programs = list(site.docker().programs.values())
+    assert programs[-1]["process"].wait(20) == Exit.CANCELLED
+    assert (site.step_folder("baseline") / "log.txt").read_text().endswith("exit 10\n")
 
 
 def test_gap_only(cv_site):

@@ -24,6 +24,7 @@ quickly, and ``python worker_image.py run --job …`` does the same.
 """
 
 import functools
+import itertools
 import json
 import os
 import select
@@ -32,6 +33,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import traceback
 from collections.abc import Mapping
 from pathlib import Path
@@ -54,12 +56,14 @@ from khai.core.cv.vocab import (
     operation_component,
 )
 from khai.core.errors import KhaiError, ValidationError
-from khai.op import cli, container, plugins
+from khai.op import cli, container, plugins, progress
 from khai.op.components.data import read_jsonl, write_jsonl
 from khai.op.datasets import DatasetOverlap, dataset_index, dataset_rows, get_format, require_disjoint
 
 PATHS = "KHAI_TEST_PATHS"  # container path -> path on this machine, as JSON (container_support.PATHS)
-FAILURE = "KHAI_TEST_FAILURE"  # the error that this Job ends with, as JSON; ``killed``: as if out of memory
+# The error that this Job ends with, as JSON. ``killed``: as if out of memory. ``goes_on``: none, it works on
+# until it is asked to end, and says how far it is.
+FAILURE = "KHAI_TEST_FAILURE"
 PROTOCOL = "khai-retrieval-cosine-map.v2"
 OPEN_SERVER = "http://open.example/v1"  # a server that takes no key
 MANIFEST, VOCABULARY = "annotations.jsonl", "attribute_vocab.json"
@@ -408,6 +412,9 @@ def failing(work: Any) -> Any:
             return work(*args)
         if wanted.get("killed"):
             os.kill(os.getpid(), signal.SIGKILL)
+        for step in itertools.count() if wanted.get("goes_on") else ():
+            progress.current().tick(progress.Update("work", step=step, of=10**6, metrics={"loss": 0.5}))
+            time.sleep(0.01)
         raise KhaiError(wanted["code"], wanted["message"], wanted.get("details") or {})
 
     return run

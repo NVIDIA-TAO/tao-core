@@ -639,7 +639,10 @@ class ComputeController:
                         "job_submission_unknown", "Worker admission has not been confirmed"
                     ).info,
                 )
-        observed = await plugin.get(handle)
+        return await self._observed(handle, await plugin.get(handle))
+
+    async def _observed(self, handle: JobHandle, observed: JobSnapshot) -> JobSnapshot:
+        """Save what the worker saw of a Job; the snapshot that counts now."""
         if not isinstance(observed, JobSnapshot):
             raise ProviderError("invalid_worker_snapshot", "Worker did not return a valid JobSnapshot")
         self._identity(handle, observed.handle)
@@ -679,16 +682,24 @@ class ComputeController:
 
     @observed("controller.job.cancel", component="compute_controller")
     async def cancel(self, handle: JobHandle) -> JobSnapshot:
-        """Reject job-only cancellation without changing shared Project execution.
+        """Ask a Job's operation to end at its next safe point (``ContainerSpec.cancel_file``), after the
+        intent is saved. The snapshot may still say that it runs.
 
-        The persistent container belongs to its Project. Stopping it to cancel
-        an individual Job would also affect the Project's other operations.
+        A Job whose container names no such file is refused, and nothing changes: the persistent
+        container belongs to its Project, and stopping it would also affect the Project's other
+        operations.
         """
-        self._handle_plugin(handle)
-        await asyncio.to_thread(self.journal.load, handle)
-        raise CapabilityError(
-            "job_cancel_unsupported", "Cancel the Project; job-only cancellation is unsupported"
-        )
+        plugin = self._handle_plugin(handle)
+        entry = await asyncio.to_thread(self.journal.load, handle)
+        container = entry.spec.container if entry.spec is not None else None
+        if container is None or container.cancel_file is None:
+            raise CapabilityError(
+                "job_cancel_unsupported", "The Job's operation cannot be asked to end; cancel the Project"
+            )
+        if entry.snapshot.state.terminal:
+            return entry.snapshot
+        await asyncio.to_thread(self.journal.request_cancel, handle)
+        return await self._observed(handle, await plugin.cancel(handle))
 
     async def logs(self, handle: JobHandle, *, tail: int = 100, max_bytes: int = 65536) -> JobLogs:
         plugin = self._handle_plugin(handle)
@@ -713,6 +724,14 @@ class ComputeController:
         if size > max_bytes or len(logs.text.splitlines()) > tail:
             raise ProviderError("worker_log_limit", "Worker exceeded the requested log limit")
         return logs
+
+    async def progress(self, handle: JobHandle) -> str | None:
+        """What a Job's operation says about how far it is (``ContainerSpec.progress_file``); None while it
+        says nothing. It is asked of the worker each time and not saved."""
+        line = await self._handle_plugin(handle).progress(handle)
+        if line is not None and not isinstance(line, str):
+            raise ProviderError("invalid_worker_progress", "Worker did not return a line of text")
+        return line
 
 
 def _generation(key: ProjectKey, number: int) -> ProjectKey:

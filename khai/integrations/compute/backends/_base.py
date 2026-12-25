@@ -223,6 +223,14 @@ class TransportComputePlugin:
             raise ProviderError("worker_logs_too_large", "Worker logs exceed the requested byte limit")
         return reply.logs
 
+    async def progress(self, handle: JobHandle) -> str | None:
+        """What the job's operation says about how far it is; None while it says nothing."""
+        self._check_key(handle.key)
+        reply = await self._call(
+            WorkerRequest(request_id=uuid4().hex, action=WorkerAction.PROGRESS, handle=handle)
+        )
+        return reply.progress
+
     async def check_mounts(self, spec: ProjectSpec) -> tuple[Mapping[str, str], Mapping[str, str]]:
         """What the worker reads in the check file of each mount source ``spec`` names, and the error
         code of every source it cannot mount or read, both by source; the Project is not prepared."""

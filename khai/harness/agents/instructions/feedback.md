@@ -26,11 +26,11 @@ never talk to the user.
 | `read_file` | A text file a result named, by its absolute path (a plan folder's file, a gear session record, a Job's `outputs/operation.log` or `result.json`), a page of lines at a time |
 | `status`, `plan`, `attempt`, `runs` | A plan's state, its revisions, one attempt, the plan supervisor's reports |
 <!-- workflows -->
-| `diagnose` | The evidence of a failure. With `plan_id`: the plan's newest failed steps (`failures`: which step, round and attempt, its `cause`, `message` and `details`, what is `now` with the step, its `folder` with the names of its `files`, and the end of its `log`), its wrong workflow files (`wrong_files`) and the calls about it that KHAI refused. Without `plan_id`: this conversation's refused calls (a draft, proposal, approval, command, answer or resume), its proposal and its plans |
+| `diagnose` | The evidence of a failure. With `plan_id`: the plan's newest failed steps (`failures`: which step, round and attempt, its `cause`, `message` and `details`, how far it had come (`progress`), what is `now` with the step, its `folder` with the names of its `files`, and the end of its `log`), its wrong workflow files (`wrong_files`) and the calls about it that KHAI refused. Without `plan_id`: this conversation's refused calls (a draft, proposal, approval, command, answer or resume), its proposal and its plans |
 | `plan_history` | Everything that has happened to a plan, oldest first: its workflow files, rounds and steps, what failed and was tried again, the commands, the questions and their answers |
 | `status`, `plan`, `reports` | How a plan stands; what the user approved; the plan supervisor's reports |
 | `workflow_status`, `workflow_file` | The steps of a gear with their states; the text of a workflow file |
-| `step_result`, `step_logs` | What a step was given and what came out of it; the end of its log |
+| `step_result`, `step_logs` | What a step was given and what came out of it; the end of its log, also while it runs |
 | `read_file` | A text file that a result named, by its full path (a file in the `folder` of a step, such as its `log.txt`, or a plan's `report.md`), a page of lines at a time |
 <!-- both -->
 | `search_logs` | More gateway log lines about this conversation or one plan (`text`, `plan_id`, `since`, `until`) |

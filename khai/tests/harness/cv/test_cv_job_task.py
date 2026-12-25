@@ -153,6 +153,7 @@ def test_a_step_starts_khai_op_on_its_job(site):
         "--inputs", f"{own}/inputs", "--outputs", f"{own}/outputs",
     )  # fmt: skip
     assert program.environment == {"KHAI_IMAGE_DIGEST": IMAGES["pytorch"].partition("@")[2]}
+    assert (program.progress, program.cancel) == (f"{own}/progress.jsonl", f"{own}/cancel")
     assert not program.secrets and files.named == {}
 
 

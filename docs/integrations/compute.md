@@ -236,7 +236,8 @@ If the host application runs inside a sandbox, configure an address reachable fr
 - `submit(JobSpec)` executes the selected command inside that container. The immutable image/mount/resource/Docker-option profile must match the Project.
 - One Job is active per Project. During execution the Project is `RUNNING`; after confirmed completion it returns to `READY` if the container remains usable. Later Jobs and Runs reuse that container.
 - `close_project` stops an idle Project. Active or uncertain execution blocks graceful close.
-- `cancel_project` persists stop intent, rejects new Jobs and stops the whole container. Terminal confirmation follows Docker observation. `cancel(job)` reports `job_cancel_unsupported`.
+- `cancel_project` persists stop intent, rejects new Jobs and stops the whole container. Terminal confirmation follows Docker observation.
+- `cancel(job)` asks one Job's operation to end, with the file it looks for (`ContainerSpec.cancel_file`); the container stays. A Job that names no such file is refused with `job_cancel_unsupported`. `progress(job)` is the newest line that the operation wrote about how far it is (`ContainerSpec.progress_file`).
 - Terminal Projects do not reopen implicitly. Preparation failures before container-create intent remain `PULLING` with a safe cause code; transient failures are retryable, while deterministic image/configuration failures require remediation. An explicit identical `prepare_project` retries preparation. Recovery must reconcile accepted execution rather than automatically repeating it.
 - Cancelling preparation or stopping WorkerService stops waiting for image download promptly. Docker SDK download I/O may finish populating the local image cache in the background; its completion cannot create or start a cancelled Project. Image-download concurrency is bounded.
 

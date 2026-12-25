@@ -7,7 +7,9 @@ Every try has a container of its own, so it sees its own files and the GPUs book
 1. ``start`` asks the worker whether it is ready: the image, the GPUs, the space on its disk.
 2. It opens the container, in which nothing runs yet, and gives the worker the files that it lacks.
 3. It starts the program in the container.
-4. ``poll`` looks how far the program is. ``outputs`` brings back what it made and closes the container.
+4. ``poll`` looks whether the program still runs, and now and then saves its log and how far it is.
+   ``outputs`` brings back what it made and closes the container.
+5. ``cancel`` asks a program that knows how to end by itself, and stops the container.
 
 A program that a worker may have started is never started a second time in the same try.
 
@@ -35,7 +37,7 @@ from khai.core.errors import KhaiError
 from khai.core.workflow.cards import NO_NETWORK
 from khai.core.workflow.names import Cause, StepState
 from khai.harness.logs import log_event
-from khai.harness.masking import masked_tail
+from khai.harness.masking import loggable, masked_tail
 from khai.harness.workflow.containers import (
     CALL_SECONDS,
     MOVE_SECONDS,
@@ -63,7 +65,14 @@ from khai.harness.workflow.files import (
     unshared_reasons,
     written_token,
 )
-from khai.harness.workflow.steps import StepCall, StepDeferred, StepFailed, StepStatus
+from khai.harness.workflow.steps import (
+    LOG_FILE,
+    PROGRESS_FILE,
+    StepCall,
+    StepDeferred,
+    StepFailed,
+    StepStatus,
+)
 from khai.harness.workflow.store import StepKey
 from khai.harness.workflow.values import check_outputs
 
@@ -76,7 +85,7 @@ MAX_PROCESSES = 16384
 RECORD_VERSION = 1  # the schema of the first two
 CONTAINER_FILE = "container.json"  # the container's name, and how its files reach the worker
 COLLECTED_FILE = "collected.json"  # the outputs, once they are saved here
-LOG_FILE = "log.txt"  # what the program printed
+PROGRESS_FIELDS = ("t", "phase", "step", "of", "epoch", "metrics", "message")  # what a program may tell
 UNCONFIRMED_SECONDS = 30.0  # how long a connected worker may leave open whether it got the program
 FETCH_PAUSES = (10.0, 60.0, 300.0)  # seconds between tries to bring the outputs back
 KILLED = 137  # the exit code of a program that was killed
@@ -93,7 +102,9 @@ class ContainerSite:
     folders that steps may read. ``storage_url``: the object URL prefix through which a worker without these
     folders gets its files (None: such a worker cannot run steps). ``user``: the account that programs run
     as (None: the image's). ``shm``: the shared memory that each of them gets; one whose card asks for more
-    gets that. ``min_free_bytes``: a worker with less free disk space starts no step."""
+    gets that. ``min_free_bytes``: a worker with less free disk space starts no step. ``news_seconds``: how
+    often the log of a running program is saved, and how far it is. ``ending_seconds``: how long a program may
+    take to end by itself when it is asked to, before its container is stopped."""
 
     jobs: Path
     folders: tuple[SiteFolder, ...] = ()
@@ -102,16 +113,24 @@ class ContainerSite:
     user: str | None = None
     shm: str | None = None
     min_free_bytes: float = 0.0
+    news_seconds: float = 15.0
+    ending_seconds: float = 30.0
 
 
 @dataclass(frozen=True)
 class Program:
     """What runs in the container: its command, its environment variables (no secret among them), and the
-    names of the ``secrets`` that the worker asks the gateway for when the program starts."""
+    names of the ``secrets`` that the worker asks the gateway for when the program starts.
+
+    ``progress``: the file in the step's own folder to which the program adds a line of JSON now and then,
+    with some of ``PROGRESS_FIELDS``. ``cancel``: the file there that it looks for, and ends by itself once it
+    is there. None: it does not know such a file."""
 
     argv: tuple[str, ...]
     environment: Mapping[str, str] = field(default_factory=dict)
     secrets: tuple[str, ...] = ()
+    progress: str | None = None
+    cancel: str | None = None
 
 
 class Task(Protocol):
@@ -145,6 +164,7 @@ class DockerSteps:
         self._ways: dict[tuple[str, str], str] = {}  # (worker, its start) -> how files reach it
         self._checking = threading.Lock()  # one check of the folders at a time: they hold one token each
         self._unconfirmed: dict[StepKey, float] = {}  # since when it is open whether a program was started
+        self._news: dict[StepKey, float] = {}  # when a running program told how it goes
         self._lost: set[StepKey] = set()  # tries whose worker was given up
 
     # ---- what the engine calls ---------------------------------------------------------------------------
@@ -170,7 +190,9 @@ class DockerSteps:
             if seen is None:
                 return StepStatus(StepState.WAITING)
             if not seen.over:
+                self._save_news(call, container)
                 return _status(call, seen, StepState.RUNNING)
+            self._news.pop(call.key, None)
             if seen.job.state is JobState.SUCCEEDED:
                 return _status(call, seen, StepState.SUCCEEDED)
             error = self._why(call, container, seen)
@@ -179,8 +201,10 @@ class DockerSteps:
         return _status(call, seen, StepState.FAILED, error)
 
     def cancel(self, call: StepCall) -> StepStatus:
-        """Stop the container. A program that had ended well before the stop has succeeded."""
+        """Stop the container, after its program has had a short time to end by itself. One that has ended
+        well before the stop has succeeded."""
         container = self._container(call)
+        self._news.pop(call.key, None)
         if call.key in self._lost and not self._connected(container.worker_id):
             raise StepFailed(
                 Cause.WORKER_LOST,
@@ -188,6 +212,7 @@ class DockerSteps:
                 {"worker_id": container.worker_id},
             )
         with self._told(call):
+            self._let_end(call, container)
             container.stop()
             try:
                 seen = container.look()
@@ -301,6 +326,8 @@ class DockerSteps:
                 gpu_devices=tuple(str(index) for index in gpus),
             ),
             docker_options=options,
+            progress_file=program.progress,
+            cancel_file=program.cancel,
             **way.mounts(files),
         )
 
@@ -416,7 +443,9 @@ class DockerSteps:
                 f"The worker {worker_id} killed the program, most likely because its memory was full{said}",
                 details,
             )
-        if stopped is not None or job.state in (JobState.UNKNOWN, JobState.CANCELLED):
+        if stopped is None and job.state is JobState.CANCELLED:  # and then the gateway started again
+            return StepFailed(Cause.CANCELLED, "The program ended because KHAI had asked it to", details)
+        if stopped is not None or job.state is JobState.UNKNOWN:
             reason = stopped or (job.error.code if job.error else "its container was stopped")
             return StepFailed(
                 Cause.WORKER_LOST,
@@ -469,18 +498,47 @@ class DockerSteps:
             {"worker_id": container.worker_id, "reason": reason},
         )
 
+    def _let_end(self, call: StepCall, container: Container) -> None:
+        """Give a program that knows how a short time to end by itself. Its log then says where it was."""
+        try:
+            if not container.ask_to_end():
+                return
+            deadline = time.monotonic() + self.site.ending_seconds
+            while not ((seen := container.look()) and seen.over) and time.monotonic() < deadline:
+                time.sleep(container.poll_seconds)
+        except NotConfirmed:
+            return
+
+    def _save_news(self, call: StepCall, container: Container) -> None:
+        """Save now and then how far a running program is, and its log. What cannot be read costs nothing."""
+        now = time.monotonic()
+        if now - self._news.setdefault(call.key, now) < self.site.news_seconds:
+            return
+        self._news[call.key] = now
+        try:
+            progress = _progress(container.progress())
+        except KhaiError as error:
+            _LOGGER.info("How far the step %s is cannot be read: %s", call.key, error.code)
+            if error.code in NO_ANSWER:
+                return  # the next look tells what has become of the worker
+            progress = None
+        if progress:
+            atomic_json(call.folder / PROGRESS_FILE, progress)
+        self._save_log(call, container)
+
     def _save_log(self, call: StepCall, container: Container) -> str:
-        """Save what the program printed with the plan; its text. A log that cannot be read costs nothing."""
+        """Save what the program has printed so far with the plan; its text. A log that cannot be read costs
+        nothing: the one that was saved before stays."""
         path = call.folder / LOG_FILE
-        if path.is_file():
-            return path.read_text()
         try:
             text = container.log()
         except KhaiError as error:
             _LOGGER.info("The log of the step %s cannot be read: %s", call.key, error.code)
-            return ""
+            return path.read_text() if path.is_file() else ""
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        newer = path.with_name(f".{path.name}.part")  # somebody may read the log now
+        newer.write_text(text)
+        newer.replace(path)
         return text
 
     def _let_go(self, call: StepCall, container: Container) -> None:
@@ -543,6 +601,18 @@ def _status(call: StepCall, seen: Seen, state: StepState, error: StepFailed | No
         ended = datetime.fromisoformat(seen.job.updated_at) if state.ended else datetime.now(started.tzinfo)
         seconds = max((ended - started).total_seconds(), 0.0)
     return StepStatus(state, seconds, seen.project.accounting_uncertain, error)
+
+
+def _progress(line: str | None) -> dict[str, Any]:
+    """What a program told in a ``line`` of its progress file, as people and agents see it: bounded, and its
+    secrets masked. Empty when the line is not in the right form."""
+    try:
+        told = json.loads(line or "null", parse_constant=lambda number: None)
+    except ValueError:
+        return {}
+    if not isinstance(told, dict):
+        return {}
+    return loggable({name: told[name] for name in PROGRESS_FIELDS if told.get(name) is not None})
 
 
 def _record(path: Path) -> dict[str, Any]:

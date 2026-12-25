@@ -4382,3 +4382,136 @@ def test_finished_plans_are_kept_from_an_hour_to_ten_years(tmp_path, project, re
     with pytest.raises(ValidationError) as error:
         worker(tmp_path, project, FakeRuntime(), finished_plan_retention_seconds=retention)
     assert error.value.code == "invalid_journal_retention"
+
+
+WORK = "/khai/jobs/one"
+
+
+def talking(project, tmp_path):
+    """The Project with a folder that its operations write to; a Job whose operation says there how far it is
+    and looks there for the file that asks it to end; and the folder."""
+    folder = tmp_path / "one"
+    folder.mkdir()
+    mounts = (BindMount(source=str(folder), target=WORK, read_only=False),)
+    project = replace(project, container=replace(project.container, mounts=mounts))
+    spec, files = job(project), {"progress_file": f"{WORK}/progress.jsonl", "cancel_file": f"{WORK}/cancel"}
+    return project, replace(spec, container=replace(spec.container, **files)), folder
+
+
+def test_a_job_says_how_far_it_is(tmp_path, project):
+    runtime = FakeRuntime()
+    project, spec, folder = talking(project, tmp_path)
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime)
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            handle = await executor.submit(spec)
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            assert await executor.progress(handle) is None
+            (folder / "progress.jsonl").write_text('{"step": 1}\n{"step": 2}\n{"st')
+            before = executor.journal.load(handle)
+            assert await executor.progress(handle) == '{"step": 2}'
+            assert executor.journal.load(handle) == before
+            runtime.finish("exec-1")
+            await terminal(executor, handle)
+            assert await executor.progress(handle) == '{"step": 2}'  # its last word
+            silent = await executor.submit(job(project, "silent"))
+            assert await executor.progress(silent) is None
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("exit_code, state", [(10, JobState.CANCELLED), (0, JobState.SUCCEEDED)])
+def test_a_job_that_is_asked_to_end_ends_by_itself_and_its_project_goes_on(
+    tmp_path, project, exit_code, state
+):
+    runtime = FakeRuntime()
+    project, spec, folder = talking(project, tmp_path)
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime)
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            handle = await executor.submit(spec)
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            asked = await executor.cancel(handle)
+            assert (asked.state, asked.cancel_requested) == (JobState.RUNNING, True)
+            assert (folder / "cancel").read_bytes() == b""
+            assert await executor.cancel(handle) == asked  # asked twice is asked once
+            assert await executor.result(handle) is None
+            runtime.finish("exec-1", exit_code)
+            ended = await terminal(executor, handle)
+            assert (ended.state, ended.exit_code, ended.error) == (state, exit_code, None)
+            assert (await executor.result(handle)).state is state
+            assert await executor.cancel(handle) == ended
+            assert count(runtime, "stop_container") == 0
+            await wait_for(lambda: not executor._tasks)
+            assert (await executor.get_project(owner)).state is ProjectState.READY
+            following = await executor.submit(job(project, "next"))
+            await wait_for(lambda: "exec-2" in runtime.outputs)
+            runtime.finish("exec-2")
+            assert (await terminal(executor, following)).state is JobState.SUCCEEDED
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_the_wish_to_end_a_job_is_saved_before_the_operation_can_see_it(tmp_path, project):
+    """The file could not be made, and the worker starts again: the wish is not forgotten, and an operation
+    that ends by itself after it has been cancelled, not failed."""
+    runtime = FakeRuntime()
+    project, spec, folder = talking(project, tmp_path)
+    refused = ProviderError("job_file_unavailable", "Cannot create a file for the operation")
+
+    async def scenario():
+        first = worker(tmp_path, project, runtime)
+        await first.start()
+        await first.prepare_project(project)
+        handle = await first.submit(spec)
+        await wait_for(lambda: "exec-1" in runtime.outputs)
+        with mock.patch.object(LaunchPolicy, "create_file", side_effect=refused):
+            with pytest.raises(ProviderError) as error:
+                await first.cancel(handle)
+        assert error.value.code == "job_file_unavailable"
+        assert first.journal.load(handle).cancel_intent
+        await first.shutdown()
+        second = worker(tmp_path, project, runtime)
+        await second.start()
+        try:
+            assert (await second.get(handle)).state is JobState.RUNNING
+            assert (await second.cancel(handle)).cancel_requested
+            assert (folder / "cancel").is_file()
+            runtime.finish("exec-1", 10)
+            assert (await terminal(second, handle)).state is JobState.CANCELLED
+        finally:
+            await second.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_the_files_of_a_job_belong_to_the_scope_of_its_worker(tmp_path, project):
+    runtime = FakeRuntime()
+    project, spec, folder = talking(project, tmp_path)
+    foreign = job_handle(replace(spec, key=replace(spec.key, target_id="other")))
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime)
+        await executor.start()
+        try:
+            for call in (executor.progress, executor.cancel):
+                with pytest.raises(ValidationError):
+                    await call(foreign)
+                with pytest.raises(KhaiError) as error:
+                    await call(job_handle(spec))  # nobody has sent this one
+                assert error.value.code == "job_not_found"
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+    assert list(folder.iterdir()) == []

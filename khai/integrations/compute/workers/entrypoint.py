@@ -48,6 +48,7 @@ from khai.core.contracts.jobs import (
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import (
     MAX_MOUNT_TOKEN_CHARS,
+    MAX_PROGRESS_CHARS,
     MAX_READINESS_ERROR_CHARS,
     MOUNT_CHECK_FILE,
     READINESS_GPU,
@@ -332,7 +333,8 @@ class ExecutionWorker:
 
     One Job executes at a time in a Project container. Closing an idle Project
     or cancelling the Project stops its container; a Job never restarts/stops
-    it. Job-only cancellation is explicitly unsupported. WorkerService exposes
+    it. Cancelling one Job only asks its operation to end, with the file that the
+    operation looks for (``ContainerSpec.cancel_file``). WorkerService exposes
     these methods through the configured local or remote worker channel.
 
     A Job runs up to three phases in order: its pre transfers, its container
@@ -2389,20 +2391,54 @@ class ExecutionWorker:
             artifacts=entry.artifacts,
         )
 
+    @_accepted
+    @observed("worker.job.cancel", component="execution_worker")
     async def cancel(self, handle: JobHandle) -> JobSnapshot:
-        """Reject unsupported Job-only cancellation without stopping its Project."""
+        """Ask the Job's operation to end at its next safe point (``ContainerSpec.cancel_file``).
+
+        The snapshot confirms no end: the operation goes on until it sees the file. A Job whose container
+        names no such file is refused, without stopping its Project.
+        """
         self._scope(getattr(handle, "key", None))
         self._ready()
-        await asyncio.to_thread(self.journal.load, handle)
-        raise CapabilityError(
-            "job_cancel_unsupported", "Cancel the Project; job-only cancellation is unsupported"
-        )
+        async with self._lock:
+            self._ready()
+            entry = await asyncio.to_thread(self.journal.load, handle)
+            container = entry.spec.container if entry.spec is not None else None
+            if container is None or container.cancel_file is None:
+                raise CapabilityError(
+                    "job_cancel_unsupported",
+                    "The Job's operation cannot be asked to end; cancel the Project",
+                )
+            snapshot = await self._get_job(handle)
+            if snapshot.state.terminal:
+                return snapshot
+            # Saved first: from now on an exit code other than 0 means that the Job was cancelled.
+            await asyncio.to_thread(self.journal.request_cancel, handle)
+            await asyncio.to_thread(self.launch_policy.create_file, container, container.cancel_file)
+            asked = await self._job_update(
+                handle, snapshot.state, error=snapshot.error, cancel_requested=True
+            )
+            return asked.snapshot
 
     async def logs(self, handle: JobHandle, *, tail: int = 100, max_bytes: int = 65536) -> JobLogs:
         """Read bounded protected Job output from the worker journal."""
         self._scope(getattr(handle, "key", None))
         self._ready()
         return await asyncio.to_thread(self.journal.logs, handle, tail=tail, max_bytes=max_bytes)
+
+    async def progress(self, handle: JobHandle) -> str | None:
+        """The newest line that the Job's operation wrote about how far it is
+        (``ContainerSpec.progress_file``)."""
+        self._scope(getattr(handle, "key", None))
+        self._ready()
+        entry = await asyncio.to_thread(self.journal.load, handle)
+        container = entry.spec.container if entry.spec is not None else None
+        if container is None or container.progress_file is None:
+            return None
+        return await asyncio.to_thread(
+            self.launch_policy.last_line, container, container.progress_file, MAX_PROGRESS_CHARS
+        )
 
     def _close_runtime(self) -> None:
         """Defer SDK close until image-only I/O stops using its client."""

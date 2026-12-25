@@ -88,9 +88,7 @@ class TryThread(threading.Thread):
             return Ended(self.call.key, StepState.WAITING, self._status, waiting_for=deferred.waiting_for)
         except StepFailed as error:
             self._release()
-            stopped = self.call.stopping.is_set() and error.cause is Cause.CANCELLED
-            state = StepState.CANCELLED if stopped else StepState.FAILED
-            return Ended(self.call.key, state, self._status, error=error)
+            return Ended(self.call.key, self._state_after(error), self._status, error=error)
         except Exception as error:  # a fault of KHAI itself must end the step, not leave it running for ever
             _LOGGER.exception("The step %s failed inside KHAI", self.call.key)
             self._release()
@@ -135,7 +133,12 @@ class TryThread(threading.Thread):
             return Ended(call.key, StepState.CANCELLED, status, error=status.error)
         self._release()
         error = status.error or StepFailed(Cause.PROGRAM_ERROR, "The step failed and gave no reason")
-        return Ended(call.key, StepState.FAILED, status, error=error)
+        return Ended(call.key, self._state_after(error), status, error=error)
+
+    def _state_after(self, error: StepFailed) -> StepState:
+        """How a try with this ``error`` has ended: it has not failed when it ended because it had to stop."""
+        stopped = self.call.stopping.is_set() and error.cause is Cause.CANCELLED
+        return StepState.CANCELLED if stopped else StepState.FAILED
 
     def _release(self) -> None:
         """Let go of what the try holds. A worker that does not answer closes it by itself later."""

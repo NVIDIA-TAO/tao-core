@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from khai.core.contracts.jobs import BindMount, ContainerSpec, DataMount
-from khai.core.errors import CapabilityError, ValidationError
+from khai.core.errors import CapabilityError, ProviderError, ValidationError
 from khai.integrations.compute.workers.policy import LaunchPolicy
 
 IMAGE = "registry.invalid/cv@sha256:" + "a" * 64
@@ -410,3 +410,121 @@ def test_check_source_refuses_what_validate_refuses_with_the_same_code(policy, t
         with pytest.raises(ValidationError) as error:
             check()
         assert error.value.code == code
+
+
+WORK = "/khai/jobs/one"
+
+
+@pytest.fixture
+def folder(policy):
+    """The folder on the worker that the operation of ``operation(folder)`` writes to."""
+    folder = policy.allowed_mount_roots[0] / "one"
+    folder.mkdir()
+    return folder
+
+
+def operation(folder):
+    return replace(container(), mounts=(BindMount(source=str(folder), target=WORK, read_only=False),))
+
+
+@pytest.mark.parametrize(
+    "text, line",
+    [
+        (b"", None),
+        (b"one", None),  # still being written
+        (b"one\n", "one"),
+        (b"one\ntwo\n", "two"),
+        (b"one\ntwo\nthr", "two"),
+        (b"one\n \n", None),
+        (b"1234567890\n", "1234567890"),
+        (b"12345678901\n", None),  # longer than 10 bytes
+        (b"one\n1234567890\n", "1234567890"),
+        (b"one\n12345678901\n", None),
+        (b"one\n12345678901\n2", None),
+        (b"a\x00b\xff\n", "ab\ufffd"),
+    ],
+)
+def test_the_newest_whole_line_of_an_operations_file(policy, folder, text, line):
+    (folder / "progress").write_bytes(text)
+    assert policy.last_line(operation(folder), f"{WORK}/progress", 10) == line
+
+
+def test_a_file_that_is_not_there_yet_has_no_line(policy, folder):
+    assert policy.last_line(operation(folder), f"{WORK}/progress", 10) is None
+
+
+def test_a_file_for_an_operation_is_empty_and_made_once(policy, folder):
+    for _ in range(2):
+        policy.create_file(operation(folder), f"{WORK}/cancel")
+        assert (folder / "cancel").read_bytes() == b""
+    (folder / "taken").write_text("by the operation")
+    policy.create_file(operation(folder), f"{WORK}/taken")
+    assert (folder / "taken").read_text() == "by the operation"
+
+
+@pytest.mark.parametrize("name", ["link", "loose", "folder", "fifo"])
+def test_what_an_operation_puts_in_the_place_of_its_files_leads_nowhere(policy, folder, tmp_path, name):
+    """An operation can replace its files with anything: the worker follows no link, waits for no pipe and
+    keeps no handle open."""
+    outside = tmp_path / "outside"
+    outside.write_text("private\n")
+    (folder / "link").symlink_to(outside)
+    (folder / "loose").symlink_to(tmp_path / "missing")
+    (folder / "folder").mkdir()
+    os.mkfifo(folder / "fifo")
+    handles = len(os.listdir("/proc/self/fd"))
+    for _ in range(3):
+        if name in ("link", "loose"):
+            with pytest.raises(ProviderError) as error:
+                policy.last_line(operation(folder), f"{WORK}/{name}", 100)
+            assert error.value.code == "job_file_unavailable"
+        else:
+            assert policy.last_line(operation(folder), f"{WORK}/{name}", 100) is None
+        policy.create_file(operation(folder), f"{WORK}/{name}")
+    assert len(os.listdir("/proc/self/fd")) == handles
+    assert not (tmp_path / "missing").exists()
+    assert outside.read_text() == "private\n"
+
+
+def test_the_folder_of_an_operations_files_is_checked_again(policy, folder, tmp_path):
+    """The folder was allowed when the container was made; now its name leads out of the roots."""
+    requested = operation(folder)
+    policy.validate(requested)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "progress").write_text("private\n")
+    folder.rmdir()
+    folder.symlink_to(outside)
+    for access in (
+        lambda: policy.last_line(requested, f"{WORK}/progress", 100),
+        lambda: policy.create_file(requested, f"{WORK}/cancel"),
+    ):
+        with pytest.raises(ValidationError) as error:
+            access()
+        assert error.value.code == "mount_source_not_allowed"
+    assert [one.name for one in outside.iterdir()] == ["progress"]
+
+
+def test_a_file_that_the_worker_cannot_make_is_an_error(policy, folder):
+    if os.geteuid() == 0:
+        pytest.skip("root may write everywhere")
+    folder.chmod(0o500)
+    try:
+        with pytest.raises(ProviderError) as error:
+            policy.create_file(operation(folder), f"{WORK}/cancel")
+    finally:
+        folder.chmod(0o700)
+    assert error.value.code == "job_file_unavailable"
+
+
+def test_an_operations_files_in_a_folder_of_the_data_directory(policy):
+    data_dir = policy.allowed_mount_roots[0] / "work"
+    data_dir.mkdir()
+    configured = replace(policy, data_dir=data_dir)
+    folder = DataMount(folder="steps/a/job", target=WORK, read_only=False)
+    requested = replace(container(), data_mounts=(folder,))
+    configured.make_folders(requested)
+    (data_dir / "steps/a/job/progress").write_text("one\n")
+    assert configured.last_line(requested, f"{WORK}/progress", 100) == "one"
+    configured.create_file(requested, f"{WORK}/cancel")
+    assert (data_dir / "steps/a/job/cancel").is_file()

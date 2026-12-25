@@ -11,7 +11,7 @@ worker. Both messages use schema version 2.
 ``worker.resolve_credential``: when it starts a Job's operation, a worker asks its host for the
 value of each of the Job's credentials (``ContainerSpec.credentials``), and gets the value (hidden
 from ``repr``, never to be logged or persisted) or a typed refusal. Both messages use the worker
-channel's schema version (``WORKER_MESSAGE_VERSION``, 5), which added credentials.
+channel's schema version (``WORKER_MESSAGE_VERSION``); version 5 added credentials.
 """
 
 import re

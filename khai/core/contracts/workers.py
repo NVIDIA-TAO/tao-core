@@ -17,7 +17,9 @@ holding its state. Schema version 5 added a Job's credentials (``ContainerSpec.c
 worker asks its host for their values when it starts the Job's operation. Schema version 6 added
 what a container for one workflow step needs: GPUs of its own (``ProjectSpec.exclusive_gpus`` and
 the readiness check ``READINESS_GPU_FREE``), and over object storage only its own files
-(``ContainerSpec.data_mounts`` and ``JobSpec.links``). Every field is always serialized, so peers of
+(``ContainerSpec.data_mounts`` and ``JobSpec.links``). Schema version 7 added a running Job's progress
+(``PROGRESS``, ``ContainerSpec.progress_file``) and a way to ask one Job to end
+(``ContainerSpec.cancel_file``, which ``CANCEL`` creates). Every field is always serialized, so peers of
 different versions reject each other's messages; upgrade the host and its workers together.
 """
 
@@ -40,7 +42,7 @@ from khai.core.contracts.jobs import (
 from khai.core.errors import ErrorInfo, ValidationError
 from khai.core.validation import require_non_empty
 
-WORKER_MESSAGE_VERSION = 6
+WORKER_MESSAGE_VERSION = 7
 MAX_REQUEST_ID_CHARS = 256
 # The mount check: the host writes a random token into this file of each folder it would mount, and
 # the worker returns what it reads there (at most MAX_MOUNT_TOKEN_CHARS characters).
@@ -56,6 +58,7 @@ READINESS_GPU = "gpu"
 READINESS_GPU_FREE = "gpu_free"
 READINESS_CHECKS = (READINESS_IMAGE, READINESS_GPU, READINESS_GPU_FREE)
 MAX_READINESS_ERROR_CHARS = 2048
+MAX_PROGRESS_CHARS = 8192  # one line of a Job's progress file; a longer one is not handed out
 
 
 def require_request_id(value: str, code: str) -> None:
@@ -80,6 +83,7 @@ class WorkerAction(str, Enum):
     RESULT = "result"
     CANCEL = "cancel"
     LOGS = "logs"
+    PROGRESS = "progress"
     CHECK_MOUNTS = "check_mounts"
     CHECK_READINESS = "check_readiness"
 
@@ -164,9 +168,9 @@ class WorkerReply(WireRecord):
     """Correlated command outcome, with safe errors distinct from missing records.
 
     A successful LOOKUP or LOOKUP_PROJECT may have no handle; a successful RESULT
-    may have no terminal result yet; ADMISSION may have no recorded receipt.
-    Transport errors must never become those null successes. Other successful
-    actions require their explicit response record.
+    may have no terminal result yet; ADMISSION may have no recorded receipt; PROGRESS
+    may have no line yet. Transport errors must never become those null successes.
+    Other successful actions require their explicit response record.
 
     A successful CHECK_MOUNTS answers each mount source in exactly one of ``mount_tokens`` (the
     text of its ``MOUNT_CHECK_FILE``) and ``mount_errors`` (why it cannot be mounted or read: an
@@ -186,6 +190,7 @@ class WorkerReply(WireRecord):
     snapshot: JobSnapshot | None = None
     result: JobResult | None = None
     logs: JobLogs | None = None
+    progress: str | None = None
     error: ErrorInfo | None = None
     project_handle: ProjectHandle | None = None
     project_snapshot: ProjectSnapshot | None = None
@@ -204,6 +209,7 @@ class WorkerReply(WireRecord):
                 "snapshot",
                 "result",
                 "logs",
+                "progress",
                 "project_handle",
                 "project_snapshot",
                 "mount_tokens",
@@ -232,11 +238,14 @@ class WorkerReply(WireRecord):
             WorkerAction.RESULT: {"result"},
             WorkerAction.CANCEL: {"snapshot"},
             WorkerAction.LOGS: {"logs"},
+            WorkerAction.PROGRESS: {"progress"},
             WorkerAction.CHECK_MOUNTS: {"mount_tokens", "mount_errors"},
             WorkerAction.CHECK_READINESS: {"readiness_errors", "free_bytes"},
         }[self.action]
         if supplied == expected:
-            if self.action is WorkerAction.CHECK_MOUNTS:
+            if self.action is WorkerAction.PROGRESS:
+                self._validate_progress()
+            elif self.action is WorkerAction.CHECK_MOUNTS:
                 self._validate_mount_check()
             elif self.action is WorkerAction.CHECK_READINESS:
                 self._validate_readiness_check()
@@ -246,9 +255,20 @@ class WorkerReply(WireRecord):
             WorkerAction.RESULT,
             WorkerAction.ADMISSION,
             WorkerAction.LOOKUP_PROJECT,
+            WorkerAction.PROGRESS,
         ):
             return
         raise ValidationError("invalid_worker_reply", "Worker action has missing or unrelated reply payload")
+
+    def _validate_progress(self) -> None:
+        """One line of text, bounded."""
+        if (
+            not self.progress.strip()
+            or len(self.progress) > MAX_PROGRESS_CHARS
+            or "\x00" in self.progress
+            or "\n" in self.progress
+        ):
+            raise ValidationError("invalid_worker_reply", "A Job's progress is one bounded line of text")
 
     def _validate_mount_check(self) -> None:
         """Each source answered once, with bounded text."""

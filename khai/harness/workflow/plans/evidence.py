@@ -23,6 +23,7 @@ from khai.harness.readers import LogReader, read_page, read_tail
 from khai.harness.workflow.plans.parts import PlanParts
 from khai.harness.workflow.plans.records import Plan, Refusal, WrittenFile, timestamp
 from khai.harness.workflow.plans.view import PlanView, log_of
+from khai.harness.workflow.steps import progress_of
 from khai.harness.workflow.store import FINAL, RunRecord, TryRecord
 
 SHOWN_REFUSALS, SHOWN_FAILURES, SHOWN_FILES = 5, 5, 3  # of each, the newest
@@ -92,10 +93,10 @@ class PlanEvidence:
 
     @staticmethod
     def _failure(run: RunRecord, record: TryRecord, now: StepState) -> dict[str, Any]:
-        """A failed try: what failed and why (``cause``, ``message``, ``details``), what is ``now`` with the
-        step, and where its files are."""
+        """A failed try: what failed and why (``cause``, ``message``, ``details``), how far it had come
+        (``progress``), what is ``now`` with the step, and where its files are."""
         folder, key = record.key.folder(run.folder), record.key
-        log = log_of(folder)
+        log, progress = log_of(folder), progress_of(folder)
         files = sorted(str(one.relative_to(folder)) for one in folder.rglob("*") if one.is_file())
         return {
             "gear": run.gear,
@@ -106,6 +107,7 @@ class PlanEvidence:
             "started_at": _time(record.started_at),
             "ended_at": _time(record.ended_at),
             **(record.error or {}),
+            **({"progress": progress} if progress else {}),
             "now": now.value,
             "folder": str(folder),
             "files": files[:STEP_FILES],

@@ -1,18 +1,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit target-side authorization for generic container images and mounts."""
+"""Explicit target-side authorization for generic container images and mounts, and safe access to the files
+that an operation shares with the worker."""
 
+import os
 import shutil
 import stat
 import uuid
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from khai.core.contracts.jobs import BindMount, ContainerSpec
-from khai.core.errors import CapabilityError, ValidationError
+from khai.core.errors import CapabilityError, ProviderError, ValidationError
 
 SET_ASIDE_FOLDER = ".khai-deleted"  # in the data directory: folders on their way to deletion
+# How the worker opens a file that an operation can replace with anything: no link is followed, and a
+# special file does not hold it up.
+_SAFELY = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_SHARED_FILE_MODE = 0o644
 
 
 def _valid_path(path: Path) -> bool:
@@ -137,6 +143,53 @@ class LaunchPolicy:
             return
         for one in folders:
             shutil.rmtree(one, ignore_errors=True)
+
+    def last_line(self, container: ContainerSpec, path: str, max_bytes: int) -> str | None:
+        """The newest whole line of the file ``path`` that the operation in ``container`` writes; None while
+        there is none, and for one that is longer than ``max_bytes``."""
+        length = max_bytes + 2  # the line, its end and the end of the line before
+        try:
+            file = self._open(container, path, os.O_RDONLY)
+            try:
+                found = os.fstat(file)
+                start = max(0, found.st_size - length)
+                text = os.pread(file, length, start) if stat.S_ISREG(found.st_mode) else b""
+            finally:
+                os.close(file)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise ProviderError("job_file_unavailable", "Cannot read a file of the operation") from None
+        whole, ended, _ = text.rpartition(b"\n")
+        _, before, line = whole.rpartition(b"\n")
+        if not ended or (start and not before) or len(line) > max_bytes:
+            return None
+        return line.decode("utf-8", errors="replace").replace("\x00", "").strip() or None
+
+    def create_file(self, container: ContainerSpec, path: str) -> None:
+        """Create the empty file ``path`` that the operation in ``container`` looks for, unless something
+        has this name already."""
+        try:
+            os.close(self._open(container, path, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
+        except FileExistsError:
+            return
+        except OSError:
+            raise ProviderError("job_file_unavailable", "Cannot create a file for the operation") from None
+
+    def _open(self, container: ContainerSpec, path: str, flags: int) -> int:
+        """Open ``path``, a file directly in a folder that ``container`` mounts to write to. The folder passes
+        the checks of a mount source again."""
+        file = PurePosixPath(path)
+        source = next(
+            mount.source
+            for mount in self.mounted(container).mounts
+            if PurePosixPath(mount.target) == file.parent
+        )
+        folder = os.open(self.check_source(Path(source)), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            return os.open(file.name, flags | _SAFELY, _SHARED_FILE_MODE, dir_fd=folder)
+        finally:
+            os.close(folder)
 
     def _data_dir(self) -> Path:
         if self.data_dir is None:

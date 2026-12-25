@@ -211,6 +211,29 @@ class LiveStatusTests(unittest.TestCase):
             ],
         )
 
+    def test_a_running_step_shows_how_far_it_is(self):
+        def lines(*steps, **plan):
+            running = [step["step"] for step in steps]
+            plan = {"plan_id": "plan-1", "status": "running", "stage": "data", "steps_done": 3, **plan}
+            plan |= {"steps_total": 9, "steps": list(steps), "running": running}
+            return live_lines([plan], frame="*", dot="-")[1]
+
+        metrics = {"loss": 0.31234, "lr": 0.0001, "grad": 2.5}
+        train = {"phase": "train", "epoch": 2, "step": 120, "of": 800, "metrics": metrics}
+        self.assertEqual(
+            lines({"step": "rounds.train", "progress": train}, round=1),
+            "  Data Gear - step 4/9 rounds.train (train, epoch 2, 120 of 800, loss 0.312, lr 0.0001) - round 1",
+        )
+        self.assertEqual(
+            lines({"step": "mine", "progress": {"phase": "embed", "step": 0}}, {"step": "generate"}),
+            "  Data Gear - step 4/9 mine (embed, 0), generate",
+        )
+        self.assertEqual(
+            lines({"step": "train", "progress": {"message": "Loading", "metrics": {"loss": None}}}),
+            "  Data Gear - step 4/9 train (Loading)",
+        )
+        self.assertEqual(lines({"step": "train", "progress": {"t": "now"}}), "  Data Gear - step 4/9 train")
+
     def renderer(self):
         renderer = Renderer(Terminal(), io.StringIO(), color=True)
         renderer.prompt_open = True

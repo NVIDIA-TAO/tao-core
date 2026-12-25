@@ -26,10 +26,11 @@ from khai.harness.workflow.plans.records import (
     WrittenFile,
     timestamp,
 )
+from khai.harness.workflow.steps import LOG_FILE
 from khai.harness.workflow.store import FINAL, OPEN, RunRecord, TryRecord
 
 LOG_LINES, MAX_LOG_LINES = 60, 400  # of a step's log, from its end
-LOGS = ("job/operation.log", "log.txt")  # in a try's folder: what the Job wrote, and what its container did
+LOGS = ("job/operation.log", LOG_FILE)  # in a try's folder: what the Job wrote, and what its container did
 TEST_SET = "benchmark"  # the stage that is shown while the test set is scored
 
 
@@ -244,7 +245,8 @@ class PlanView:
         gear: str | None = None,
         lines: int = LOG_LINES,
     ) -> dict[str, Any]:
-        """The end of a step's log (``log_of``), from its newest try."""
+        """The end of a step's log (``log_of``), from its newest try. While the step runs, it is what the
+        program had printed a few seconds ago."""
         run, record = self._try(plan, step, round, gear)
         log = log_of(record.key.folder(run.folder))
         return {
@@ -338,7 +340,7 @@ def _progress(step: Mapping[str, Any]) -> dict[str, Any]:
         "step": step["step"],
         "status": step["state"],
         "attempt": step.get("attempt", 1),
-        **({"waiting_for": step["waiting_for"]} if "waiting_for" in step else {}),
+        **{name: step[name] for name in ("waiting_for", "progress") if name in step},
     }
 
 

@@ -183,6 +183,8 @@ class WorkerService:
                 response["logs"] = await self.worker.logs(
                     request.handle, tail=request.tail, max_bytes=request.max_bytes
                 )
+            elif action is WorkerAction.PROGRESS:
+                response["progress"] = await self.worker.progress(request.handle)
             elif action is WorkerAction.CHECK_MOUNTS:
                 tokens, errors = await self.worker.check_mounts(request.project_spec)
                 response.update(mount_tokens=tokens, mount_errors=errors)
