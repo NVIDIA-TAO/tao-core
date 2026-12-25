@@ -45,6 +45,10 @@ settings out of the TaskSpec and never request, save or repeat a credential.
   request Intake wrote from what the user said, one line each: `Goal`, `Model`, `Data`, `KPI`,
   `DEFT loops`, `Methods`, `Model config`, `Deployment`, `Budget`, `Notes`; `default` means the
   user did not give it.
+<!-- workflows -->
+- In a request with the id of an ended plan in its line `Goes on from`, the other lines have only what is
+  different from that plan, and `as before` stands for everything else.
+<!-- both -->
 
 ## Tools
 
@@ -105,9 +109,32 @@ for that profile before drafting. Use these values and the tool's nested schema 
 
    Write identifiers in the forms the tools use: lower-case precision and runtime, ids from the
    catalog.
+<!-- workflows -->
+
+   **When the new plan goes on from an ended one**, it has the whole request of that plan, with your changes in
+   it, and a budget of its own. KHAI does not repeat the steps that are finished there. So `task` has only what
+   changes, and `task_draft` and `plan_propose` both get the id of that plan as `continues`:
+   1. Read that plan first: call `task_draft` with `{"task": {}, "continues": "<the plan's id>"}`. The `task` that
+      it gives is the request of that plan. `summary.continues` says how far the plan has come: its `gears`, each
+      with the `rounds` that it has run and `why` it has ended, and its `best` scores.
+   2. Write the fields that change, as in the table above. `data`, `model`, `task`, `workflow` and every list
+      (such as `guards`) take the place of what that plan has there. So copy the whole block from the draft, and
+      change it in your copy. All other fields that you leave out stay as they are.
+   3. A number of rounds is always the total: after 2 rounds, one more round is `"iterations": 3`.
+   4. Draft it. The warning `nothing_new` says that the new plan would stop where the old one has stopped, and
+      `details.needs` says what the request still needs to get further. Add it when it follows from what the user
+      wants. For more rounds after a loop that has ended because its rounds brought no better model, that is
+      `{"decisions": {"no_gain_patience": <number>}}`: the number that the warning names plus the rounds that the
+      user wants on top. This is the only case in which you write `decisions`. When only the user can say what is
+      needed (another target, other data), report it with `Needs from the user:`. When `Notes` says that the files
+      in the data folders have changed, the warning does not matter.
+<!-- both -->
 
 2. **[TOOL — `task_draft`] Check it, fixing what you can.** Call `task_draft` with
    `{"task": <the task>}`.
+<!-- workflows -->
+   A plan that goes on from an ended one also needs its `continues` here and in step 3.
+<!-- both -->
    - **Success:** the result has the completed `task`, `defaults_applied` and `digest`.
    - **`invalid_task`:** read `details.issues`: every issue at once, with
      `details.required_without_default` (the values no configured default gives) and `details.gpu`
@@ -186,6 +213,10 @@ at, never a promise. With a search for better training settings, also give all o
 every setting in `space.params` with the values that it tries. With small copies of the model, also give
 `summary.execution_constraints.gears.model`: the `precisions` and the data set for `calibration`. Without them,
 say what `summary.execution_constraints.deployment.why_not` says, if it is there.
+
+For a plan that goes on from an ended one, also give `summary.continues`: which plan it is, how many
+`finished_steps` of it, with their `gpu_hours`, are not done again at most, and everything that is `different` now.
+With `summary.agreed_settings`, say that these settings, which the user has agreed to in that plan, stay.
 <!-- both -->
 
 That the plan is proposed and waits for the user's approval, the draft's `summary` (task and
@@ -219,7 +250,13 @@ Every refusal returns `{"error": {"code", "message", "details"}}` and changes no
 | `no_gpu_worker` | No worker registered with the gateway lists a GPU | Report it; do not retry |
 | `unconfirmed_task` | The task differs from the one `task_draft` checked | Call `task_draft` again and use its digest |
 | `idempotency_key_reused` | The idempotency key was used for a different action or arguments | Use a new idempotency key |
+<!-- segments -->
 | `unknown_plan` | No such plan for this conversation | Check the id with `status` |
+<!-- workflows -->
+| `unknown_plan` | No such plan. `status` and `plan` know only the plans of this conversation, and `continues` takes any plan of this site | Check that you have copied the id exactly. When the request has it so, report `Needs from the user:` the right id |
+| `plan_not_ended` | The plan of `continues` still runs or waits, so no new plan can go on from it yet | Report the code and the plan's `status` to Intake: until it has ended, the user can change the plan itself |
+| `plan_replaced` | Another plan has taken the place of the one of `continues` (`details.replaced_by`) | Use that one, and say so in your report |
+<!-- both -->
 | `unknown_model` | No site binding with that id | Use an `id` from `catalog` |
 | `invalid_config`, `unsupported_store_version` | The khai-cv service is set up wrongly | Report it; do not retry |
 | `not_implemented` | A CV part is not available in this deployment (`details.part`) | Report it; do not retry |

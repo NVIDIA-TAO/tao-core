@@ -15,7 +15,8 @@ from khai.core.errors import ConflictError, NotFoundError
 from khai.core.workflow.names import PlanStatus, RunState, StepState
 from khai.harness.readers import read_tail
 from khai.harness.workflow.engine import round_hours
-from khai.harness.workflow.plans.domain import PlanFacts
+from khai.harness.workflow.plans.domain import GearChoice, PlanFacts
+from khai.harness.workflow.plans.earlier import earlier_file, taken_from, taken_over
 from khai.harness.workflow.plans.parts import PlanParts
 from khai.harness.workflow.plans.records import (
     SECONDS_PER_HOUR,
@@ -27,7 +28,7 @@ from khai.harness.workflow.plans.records import (
     timestamp,
 )
 from khai.harness.workflow.steps import LOG_FILE
-from khai.harness.workflow.store import FINAL, OPEN, RunRecord, TryRecord
+from khai.harness.workflow.store import FINAL, OPEN, RunRecord, StepKey, TryRecord
 
 LOG_LINES, MAX_LOG_LINES = 60, 400  # of a step's log, from its end
 LOGS = ("job/operation.log", LOG_FILE)  # in a try's folder: what the Job wrote, and what its container did
@@ -60,15 +61,19 @@ class PlanView:
             "status": plan.status.value,
             "next": "command" if self.store.commands(plan.plan_id, pending=True) else _next(plan),
             **({"parent_plan_id": plan.parent_plan_id} if plan.parent_plan_id else {}),
+            **({"continues": plan.continues} if plan.continues else {}),
             **({"replaced_by": replaced_by} if replaced_by else {}),
         }
 
     def whole(self, plan: Plan) -> dict[str, Any]:
-        """All there is to know about a plan. While it waits for the supervisor, also how the results stand
-        (``standing``), which gears may run next (``next_gears``) and, for each gear that it can write a file
-        for, what that file can use of the plan (``plan_values``)."""
+        """All there is to know about a plan. ``taken_over``: what it did not have to do again. While it waits
+        for the supervisor, also how the results stand (``standing``), which gears may run next
+        (``next_gears``) and, for each gear that it can write a file for, what that file can use of the plan
+        (``plan_values``). ``earlier_file``: an earlier plan has run the same gear, and its file is the better
+        start (``workflow_file`` gives it)."""
         facts, domain = self.parts.facts(plan), self.parts.domain(plan.plan_id)
         questions = self.store.questions(plan.plan_id)
+        taken = taken_over(self.engine.store, plan.plan_id)
         return {
             **self.brief(plan),
             "reason": plan.reason,
@@ -83,6 +88,7 @@ class PlanView:
             **({"tries_again_at": timestamp(plan.retry_at)} if plan.retry_at is not None else {}),
             **({"question": _question(questions[-1])} if questions else {}),
             **({"settings": plan.settings} if plan.settings else {}),
+            **({"taken_over": taken} if taken else {}),
             **({"delivery": plan.delivery} if plan.delivery else {}),
             **domain.terms(plan.spec),
             **domain.view(facts),
@@ -90,10 +96,11 @@ class PlanView:
         }
 
     def approved(self, plan: Plan) -> dict[str, Any]:
-        """What the plan was approved to do (``spec``), the ``settings`` that the user has agreed to since,
-        and the workflow ``files`` that were written for it."""
+        """What the plan was approved to do (``spec``), on top of which plan (``continues``), the ``settings``
+        of single steps that the user has agreed to, and the workflow ``files`` that were written for it."""
         return {
             "plan_id": plan.plan_id,
+            **({"continues": plan.continues} if plan.continues else {}),
             "created_at": timestamp(plan.created_at),
             "spec": plan.spec,
             "settings": plan.settings,
@@ -118,9 +125,20 @@ class PlanView:
                 "because": verdict.reason,
                 "result": dict(verdict.result),
             },
-            "next_gears": [asdict(choice) for choice in choices],
+            "next_gears": [self._next_gear(facts, choice) for choice in choices],
             "plan_values": {gear: dict(domain.approved(facts, gear)[0].values) for gear in gears},
+            **({"earlier_plan": self._earlier_plan(facts.plan.continues)} if facts.plan.continues else {}),
         }
+
+    def _next_gear(self, facts: PlanFacts, choice: GearChoice) -> dict[str, Any]:
+        file = earlier_file(self.parts, facts, choice)
+        named = {} if file is None else {"earlier_file": {"plan_id": file.plan_id, "version": file.version}}
+        return {**asdict(choice), **named}
+
+    def _earlier_plan(self, plan_id: str) -> dict[str, Any]:
+        """The ended plan that this one goes on from: how it ended, and why."""
+        plan = self.store.plan(plan_id)
+        return {"plan_id": plan_id, "status": plan.status.value, "reason": plan.reason}
 
     def _budget(self, plan: Plan) -> dict[str, Any]:
         limits, deadline = plan.limits, plan.deadline
@@ -133,16 +151,22 @@ class PlanView:
         }
 
     def _gear(self, run: RunRecord) -> dict[str, Any]:
-        """One gear that has a workflow: where it stands, what it used, and the names of what it hands on."""
-        rounds = self.engine.store.rounds(run.run_id)
-        used = sum(one.gpu_seconds for one in self.engine.store.tries(run.run_id) if one.part != FINAL)
+        """One gear that has a workflow: where it stands, what it used, and the names of what it hands on.
+        ``rounds_taken_over``: how many of its ``rounds`` an earlier plan has done. They used nothing here."""
+        store = self.engine.store
+        rounds = [one.round for one in store.rounds(run.run_id) if one.state != OPEN]
+        tries = store.tries(run.run_id)
+        used = sum(one.gpu_seconds for one in tries if one.part != FINAL)
+        steps = ([one for one in tries if one.key.round == number] for number in rounds)
+        taken = sum(bool(taken_from(store, run.plan_id, some)) for some in steps)
         return {
             "gear": run.gear,
             "number": run.number,
             "state": run.state.value,
             "reason": run.reason,
             "version": run.version,
-            "rounds": sum(one.state != OPEN for one in rounds),
+            "rounds": len(rounds),
+            **({"rounds_taken_over": taken} if taken else {}),
             "gpu_hours": round_hours(used),
             "hands_on": sorted(run.delivered or {}),
             "folder": str(run.folder),
@@ -181,11 +205,15 @@ class PlanView:
         self, plan: Plan, gear: str | None = None, version: int | None = None
     ) -> dict[str, Any]:
         """The text of the newest workflow file of a plan (or of a ``gear``, or with a ``version``). It may be
-        a wrong one: then its ``problems`` say why. A ``version`` is the right file if there is one."""
+        a wrong one: then its ``problems`` say why. A ``version`` is the right file if there is one. For a
+        gear that comes next and has no file yet, it is the one of an earlier plan (``earlier_file``), with
+        this plan's id in it; ``state`` and ``from_plan`` say so."""
         files = self.store.files(plan.plan_id)
         found = [one for one in files if gear in (None, one.gear) and version in (None, one.version)]
         if version is not None:
             found = [one for one in found if one.lock is not None] or found
+        elif not found and (earlier := self._earlier_file(plan, gear)) is not None:
+            return earlier
         if not found:
             raise NotFoundError(
                 "unknown_file",
@@ -199,6 +227,24 @@ class PlanView:
             **({"problems": list(file.problems)} if file.problems else {}),
             **({"notes": list(file.notes)} if file.notes else {}),
             "workflow": file.source,
+        }
+
+    def _earlier_file(self, plan: Plan, gear: str | None) -> dict[str, Any] | None:
+        """The file to start from for the gear that comes next (or for the first one that has such a file)."""
+        if plan.status is not PlanStatus.AWAITING_DECISION:
+            return None
+        facts = self.parts.facts(plan)
+        choices = [one for one in self.parts.choices(facts) if gear in (None, one.gear)]
+        file = next(filter(None, (earlier_file(self.parts, facts, one) for one in choices)), None)
+        if file is None:
+            return None
+        return {
+            "plan_id": plan.plan_id,
+            "gear": file.gear,
+            "state": "of an earlier plan",
+            "from_plan": file.plan_id,
+            "from_version": file.version,
+            "workflow": file.source.replace(file.plan_id, plan.plan_id),
         }
 
     def _file(self, file: WrittenFile) -> dict[str, Any]:
@@ -225,7 +271,8 @@ class PlanView:
     def step_result(
         self, plan: Plan, step: str, round: int | None = None, gear: str | None = None
     ) -> dict[str, Any]:
-        """What a step was given and what came out of it, in its newest try."""
+        """What a step was given and what came out of it, in its newest try. ``taken_from``: the try, perhaps
+        of another plan, that has done the work."""
         run, record = self._try(plan, step, round, gear)
         return {
             **_try_view(plan, run, record),
@@ -245,10 +292,14 @@ class PlanView:
         gear: str | None = None,
         lines: int = LOG_LINES,
     ) -> dict[str, Any]:
-        """The end of a step's log (``log_of``), from its newest try. While the step runs, it is what the
-        program had printed a few seconds ago."""
+        """The end of a step's log (``log_of``), from its newest try, or from the one that has done the work.
+        While the step runs, it is what the program had printed a few seconds ago."""
         run, record = self._try(plan, step, round, gear)
-        log = log_of(record.key.folder(run.folder))
+        done_by, done_in = record.key, run
+        if record.reused_from is not None:
+            done_by = StepKey(**record.reused_from)
+            done_in = self.engine.store.run(done_by.run_id)
+        log = log_of(done_by.folder(done_in.folder))
         return {
             **_try_view(plan, run, record),
             "log": str(log) if log else None,

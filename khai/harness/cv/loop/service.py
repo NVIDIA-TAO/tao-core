@@ -1724,6 +1724,8 @@ class CvService:
                 f"Plan {old.plan_id} was already replaced by {replaced_by}",
                 {"replaced_by": replaced_by},
             )
+        if change == {}:
+            raise ValidationError("invalid_change", "The change says nothing", {"issues": ["it is empty"]})
         # a default maximum runtime stays a default: the new plan gets the one configured now
         task = changed_task(old.spec["source_task"], change, _default_runtime(old))
         created = self._create_plan(task, None, Replan(old.plan_id, reason))

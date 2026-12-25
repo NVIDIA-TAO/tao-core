@@ -10,6 +10,7 @@ from workflow_support import lock, step
 
 from khai.core.errors import NotFoundError, SchemaVersionError
 from khai.core.workflow.names import RunState, StepState
+from khai.harness.workflow.schema import SCHEMA_VERSION, STATEMENTS
 from khai.harness.workflow.store import (
     DONE,
     NewRun,
@@ -136,6 +137,46 @@ def test_events_keep_their_order_and_data(store):
     assert [event["kind"] for event in store.events("run-1")] == ["a", "b"]
     assert store.events("run-1")[0]["reason"] == "x"
     assert store.events("run-1", after=second) == []
+
+
+def test_a_database_of_an_older_khai_keeps_its_content(store):
+    """Version 1 did not know yet which plan a plan goes on from."""
+    store.add_event("run-1", "kept")
+    path, columns = store.path, ("plans", "proposals")
+    store.close()
+    with sqlite3.connect(path) as raw:
+        for table in columns:
+            raw.execute(f"ALTER TABLE {table} DROP COLUMN continues")
+        raw.execute("PRAGMA user_version = 1")
+    for _ in range(2):  # the second time there is nothing to do
+        opened = WorkflowStore(path)
+        assert opened.run("run-1").plan_id == "plan-1"
+        assert [event["kind"] for event in opened.events("run-1")] == ["kept"]
+        with opened.reading() as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+            for table in columns:
+                assert db.execute(f"SELECT continues FROM {table}").fetchall() == []
+        opened.close()
+
+
+def test_a_database_that_was_brought_up_to_date_has_the_tables_of_a_new_one(tmp_path):
+    def columns(path):
+        opened = WorkflowStore(path)
+        with opened.reading() as db:
+            names = [row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+            found = {
+                name: {row["name"]: row["type"] for row in db.execute(f"PRAGMA table_info({name})")}
+                for name in names
+            }
+        opened.close()
+        return found
+
+    new = columns(tmp_path / "new.sqlite")
+    with sqlite3.connect(tmp_path / "old.sqlite") as raw:
+        for statement in STATEMENTS:
+            raw.execute(statement.replace(" continues TEXT,", ""))
+        raw.execute("PRAGMA user_version = 1")
+    assert columns(tmp_path / "old.sqlite") == new
 
 
 def test_a_database_of_a_newer_khai_is_refused(store):

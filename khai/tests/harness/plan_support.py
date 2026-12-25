@@ -26,7 +26,7 @@ from khai.harness.workflow.engine import WorkflowEngine
 from khai.harness.workflow.plans.backend import WorkflowPlanBackend
 from khai.harness.workflow.plans.domain import GearChoice, Header, NewPlan, PlanFacts, Verdict
 from khai.harness.workflow.plans.parts import PlanOptions, PlanParts
-from khai.harness.workflow.plans.records import PlanLimits, Proposal
+from khai.harness.workflow.plans.records import Plan, PlanLimits, Proposal
 from khai.harness.workflow.plans.service import PlanService
 from khai.harness.workflow.plans.store import PlanStore
 from khai.harness.workflow.plans.work import PlanWork
@@ -149,6 +149,18 @@ class ToyDomain:
             if new[name] > old[name]
         ]
         return why + [f"the gear {gear} is new" for gear in new["gears"] if gear not in old["gears"]]
+
+    def continued(self, before: PlanFacts, draft: Mapping[str, Any]) -> tuple[dict[str, Any], list[Any]]:
+        """The best score so far, and what is different; nothing: the new plan would stop at once."""
+        old, new = self._task(before), draft["task"]
+        different = [f"{name} goes from {old[name]} to {new[name]}" for name in new if new[name] != old[name]]
+        warning = {"code": "nothing_new", "message": "the new plan asks for nothing new", "details": {}}
+        return {"best": self._best(before)[1], "different": different}, [] if different else [warning]
+
+    def kept_settings(self, before: Plan, draft: Mapping[str, Any]) -> Mapping[str, Mapping[str, Any]]:
+        """All of them, as long as the target is the same."""
+        same = before.spec["source_task"]["target"] == draft["task"]["target"]
+        return before.settings if same else {}
 
     def terms(self, spec: Mapping[str, Any]) -> dict[str, Any]:
         """How plans run here."""
@@ -283,7 +295,7 @@ class PlanBench:
             self.workers,
             options=FAST,
             clock=self.clock,
-            earlier_plans=self.store.replaces,
+            earlier_plans=self.store.earlier,
         )
         self.domain = ToyDomain(self.engine, self.site)
         self.parts = PlanParts(
@@ -312,14 +324,14 @@ class PlanBench:
         self.calls += 1
         return f"call-{self.calls}"
 
-    def approve(self, owner: str = ANNA, **task: Any) -> str:
+    def approve(self, owner: str = ANNA, continues: str | None = None, **task: Any) -> str:
         """Propose a request and approve it; the plan's id."""
-        self.service.propose(owner, self.key(), task)
+        self.service.propose(owner, self.key(), task, continues=continues)
         return self.service.approve(owner, self.key())["plan_id"]
 
-    def start(self, owner: str = ANNA, **task: Any) -> str:
+    def start(self, owner: str = ANNA, continues: str | None = None, **task: Any) -> str:
         """An approved plan that has started, and waits for its first file."""
-        plan_id = self.approve(owner, **task)
+        plan_id = self.approve(owner, continues, **task)
         self.service.start(owner, plan_id, "executor-1")
         if not self.driven:
             self.carry_on(plan_id)

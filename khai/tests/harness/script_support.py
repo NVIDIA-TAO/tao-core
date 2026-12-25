@@ -51,16 +51,22 @@ def call(tool: str, **arguments: Any) -> Generator[tuple[str, dict[str, Any]], T
 
 def writes_the_next_file(plan_id: str) -> Script:
     """The plan supervisor's way of the skills ``next-gear`` and ``workflow-yaml``: read how the plan stands,
-    load the skills and the ready file, change it as the status says, check it and start it."""
+    load the skills and the ready file, change it as the status says, check it and start it. When an earlier
+    plan has run the gear, its file is the one to start, as it is."""
     status = yield from call("status", plan_id=plan_id)
     [choice] = status["next_gears"]
     loaded = yield from call("skill_load", names=["next-gear", "workflow-yaml", choice["skill"]])
     assert [one["skill"] for one in loaded["skills"]] == ["next-gear", "workflow-yaml", "deft"]
-    ready = yield from call("skill_load", name=choice["skill"], file=choice["start_from"])
-    document = read_yaml(ready["content"], choice["start_from"])
-    document["steps"] = [step for step in document["steps"] if step.get("id") not in choice["leave_out"]]
-    document["metadata"] |= {"plan": plan_id, "gear": choice["gear"], "skill": choice["skill"]}
-    text = write_yaml(document)
+    if "earlier_file" in choice:
+        earlier = yield from call("workflow_file", plan_id=plan_id, gear=choice["gear"])
+        assert earlier["from_plan"] == choice["earlier_file"]["plan_id"]
+        text = earlier["workflow"]
+    else:
+        ready = yield from call("skill_load", name=choice["skill"], file=choice["start_from"])
+        document = read_yaml(ready["content"], choice["start_from"])
+        document["steps"] = [step for step in document["steps"] if step.get("id") not in choice["leave_out"]]
+        document["metadata"] |= {"plan": plan_id, "gear": choice["gear"], "skill": choice["skill"]}
+        text = write_yaml(document)
     checked = yield from call(
         "workflow_compile", plan_id=plan_id, gear=choice["gear"], workflow=text, idempotency_key="check-1"
     )

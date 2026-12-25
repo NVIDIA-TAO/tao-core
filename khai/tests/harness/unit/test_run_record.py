@@ -488,7 +488,7 @@ def test_a_plan_that_could_not_be_repaired_can_be_resumed():
     assert [one["what"] for one in record["next_actions"]] == [
         "fix what the error names, then ask KHAI to resume the plan"
     ]
-    assert record["resume"] == {"possible": True, "how": "ask KHAI to resume plan-1"}
+    assert record["resume"] == {"possible": True, "how": "ask KHAI to resume plan-1", "new_plan": None}
     assert record["header"]["stop"]["problem"] == problem
     assert f"- **What went wrong:** {problem}" in run_record.render(record).splitlines()
 
@@ -1059,7 +1059,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.13"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.14"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report
@@ -1130,6 +1130,8 @@ def test_a_scored_benchmark_is_the_records_test_set_apart_from_the_tuning_kpi():
         "of": 500,
         "checkpoint": {"attempt": 1, "stage": "data"},
         "gpu_hours": 0.05,
+        "times_used": None,  # nobody counts it in a plan that runs no workflow files
+        "taken_from": [],
     }
     header = record["header"]
     assert header["headline"]["end"] == 0.62 and header["headline"]["data_role"] == run_record.TUNING
@@ -1350,6 +1352,135 @@ def test_the_report_names_what_the_user_has_agreed_to_on_the_way():
     line = "dataset.train.batch_size 16 (deft-train/train); count 40 (deft-generate)"
     assert f"- **Changed on the way, as you agreed:** {line}" in run_record.render(record).splitlines()
     assert "as you agreed" not in run_record.render(run_record.build(_searched(*TRIALS), run_record.FINAL))
+
+
+# ---- a plan that builds on another one ---------------------------------------------------------------------
+def _goes_on(**changes):
+    """A plan that goes on from ``plan-0``: its first round was done there."""
+    first = {**_of_workflow(_round(1, [], 0.60, 0.62)), "taken_from": ["plan-0"], "cost": {"gpu_hours": 0.0}}
+    second = _of_workflow(_round(2, [_group(*GREY, 10, 0.2, 0.22)], 0.62, 0.64))
+    plan = _plan([], value=0.64)
+    plan["attempts"] = [_gear(1, "data", [first, second], "max_rounds", 0.64)]
+    taken = [{"plan_id": "plan-0", "steps": 9, "gpu_hours": 1.5}]
+    more = {"stop": "max_rounds", "continues": "plan-0", "taken_over": taken, "can_continue": True}
+    return {**plan, **more, **changes}
+
+
+def test_a_plan_that_goes_on_says_what_an_earlier_plan_had_done():
+    record = run_record.build(_goes_on(), run_record.FINAL)
+    header = record["header"]
+    assert (header["continues"], header["parent_plan_id"], header["replaced_by"]) == ("plan-0", None, None)
+    assert record["taken_over"] == [{"plan_id": "plan-0", "steps": 9, "gpu_hours": 1.5}]
+    assert [one["taken_from"] for one in record["iterations"].values()] == [["plan-0"], []]
+    assert [row.get("taken_from") for row in run_record.rounds(record)] == [None, ["plan-0"], None]
+    observed = "2 rounds ran, 1 of them in an earlier plan; 1.20 of 2 GPU-hours used"
+    assert header["stop"]["observed"] == observed
+    [another] = [one for one in record["next_actions"] if one["who"] == "KHAI"]
+    assert another["gpu_hours"] == 0.1  # as the round that this plan has done itself
+
+    report = run_record.render(record).splitlines()
+    assert report[4:6] == [
+        "- **Goes on from:** plan-0",
+        "- **Not done again:** 9 finished steps of plan-0 (1.500 GPU-hours)",
+    ]
+    assert "- r1: done in plan-0, not again here" in report
+
+
+def test_a_plan_that_took_the_place_of_another_one_says_so():
+    taken = [
+        {"plan_id": "plan-0", "steps": 1, "gpu_hours": 0.5},
+        {"plan_id": "plan-9", "steps": 2, "gpu_hours": 1},
+    ]
+    changed = _goes_on(continues=None, parent_plan_id="plan-0", taken_over=taken)
+    report = run_record.render(run_record.build(changed, run_record.RUNNING)).splitlines()
+    assert report[4:6] == [
+        "- **Takes the place of:** plan-0",
+        "- **Not done again:** 1 finished step of plan-0 (0.500 GPU-hours), 2 finished steps of plan-9"
+        " (1 GPU-hours)",
+    ]
+
+
+def test_a_plan_that_begins_from_nothing_names_no_other_plan():
+    record = run_record.build(_searched(*TRIALS), run_record.FINAL)
+    assert (record["taken_over"], record["header"]["continues"]) == ([], None)
+    report = run_record.render(record)
+    assert "Goes on from" not in report and "Not done again" not in report and "not again here" not in report
+
+
+@pytest.mark.parametrize(
+    ("changes", "said"),
+    [
+        (
+            {},
+            "This plan has ended. To go on, ask KHAI for a new plan that goes on from plan-1. It does not"
+            " repeat the finished steps.",
+        ),
+        (
+            {"status": "failed", "resumable": True, "stop": "not_repaired"},
+            "ask KHAI to resume plan-1, or ask KHAI for a new plan that goes on from plan-1",
+        ),
+        (
+            {"status": "stopped", "stop": "user_stop", "can_continue": False, "replaced_by": "plan-2"},
+            "Plan plan-2 has taken the place of this one.",
+        ),
+        (
+            {"status": "running", "stop": "running", "can_continue": False, "delivered": None},
+            "This plan is still running.",
+        ),
+        ({"can_continue": False}, "This plan has ended; start a new plan to continue."),
+    ],
+    ids=["ended", "failed", "replaced", "running", "before-workflows"],
+)
+def test_a_report_says_how_to_go_on(changes, said):
+    report = run_record.render(run_record.build(_goes_on(**changes), run_record.FINAL)).splitlines()
+    assert report[report.index("## Resume") + 2] == said
+
+
+@pytest.mark.parametrize(
+    ("changes", "said"),
+    [
+        (
+            {"times_used": 1},
+            "independent of tuning (scored once, after the final checkpoint was chosen); baseline 0.600,"
+            " change +0.060",
+        ),
+        (
+            {"times_used": 3},
+            "independent of tuning (scored after the final checkpoint was chosen); baseline 0.600, change"
+            " +0.060; 3 plans have used this test set, so its score is a weaker proof than at first",
+        ),
+        (
+            {"times_used": 1, "taken_from": ["plan-0"]},
+            "independent of tuning (the score is the one of plan-0, for the same checkpoint); baseline 0.600,"
+            " change +0.060",
+        ),
+    ],
+    ids=["first", "third", "taken over"],
+)
+def test_a_report_says_how_often_the_test_set_was_used(changes, said):
+    record = run_record.build(_goes_on(test={**SCORED, **changes}), run_record.FINAL)
+    found = record["final"]["test"]
+    assert (found["times_used"], found["taken_from"]) == (
+        changes["times_used"],
+        changes.get("taken_from", []),
+    )
+    assert record["header"]["test_set"].endswith(said)
+
+
+def test_a_record_from_before_plans_could_go_on_can_still_be_shown():
+    record = run_record.build(_searched(*TRIALS, test=SCORED), run_record.FINAL)
+    older = json.loads(json.dumps(record))
+    older["header"]["schema_version"] = "khai.run-record.v0.13"
+    del older["taken_over"], older["resume"]["new_plan"]
+    for name in ("parent_plan_id", "continues", "replaced_by"):
+        del older["header"][name]
+    for name in ("times_used", "taken_from"):
+        del older["final"]["test"][name]
+    for one in older["iterations"].values():
+        del one["taken_from"]
+    run_record.check(older)
+    assert run_record.render(older) == run_record.render(record)
+    assert run_record.trials(older) == run_record.trials(record)
 
 
 # ---- small copies of the best model ------------------------------------------------------------------------

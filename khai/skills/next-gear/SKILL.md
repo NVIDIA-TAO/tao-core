@@ -24,13 +24,14 @@ that nobody has approved, and you need not check for it.
 |---|---|
 | `next_gears` | The gears that may run now, and `why` each one is offered |
 | `standing` | How the plan would end now (`would_end_as`, `because`). Its `result.targets` has each target with its `value` and whether it is `met`. A target without a `value` was not measured, and counts as missed |
-| `gears` | What has run: the `reason` why each gear has ended, its `rounds` (for `hpo` the trials, for `model` the small copies) and `gpu_hours` |
+| `gears` | What has run: the `reason` why each gear has ended, its `rounds` (for `hpo` the trials, for `model` the small copies) and `gpu_hours`. `rounds_taken_over`, if it is there: how many of these rounds an earlier plan had done. They used none of these GPU-hours |
 | `budget` | `gpu_hours`, `gpu_hours_used` and `seconds_left`, for all gears together |
 
 ## How to decide
 
 1. **Nothing has run yet: run the Data Gear** (`data`). It makes the model better at its task, and every later
-   gear works on the best model that it gives.
+   gear works on the best model that it gives. This also holds for a plan that goes on from an ended one
+   (`earlier_plan`): KHAI does not repeat what was finished there, so the gear soon comes to what is new.
 2. **A gear has ended. Look at the targets first.**
    - Every target is met: nothing has to be better. End the plan with `finish`. (One exception: the plan
      has no limit on speed or memory, but `next_gears` has `model`. Then the user has asked for the small
@@ -56,9 +57,9 @@ that nobody has approved, and you need not check for it.
      find, so its `target` in `plan_values` has no number. After it, `model-2` makes copies of the new model.
 4. **Then ask whether it is worth it.** Do not run a gear when:
    - it has run already on the same best model, and there is nothing new for it to work with
-   - what is left is clearly too little. Going by `gears`, divide the GPU-hours of the last gear by its rounds.
-     When less than one such round is left, no new model comes out of it. A trial of `hpo` costs about as much
-     as one round. A small copy costs less, because nothing is trained for it
+   - what is left is clearly too little. Going by `gears`, divide the GPU-hours of the last gear by its rounds,
+     without those that were taken over. When less than one such round is left, no new model comes out of it. A
+     trial of `hpo` costs about as much as one round. A small copy costs less, because nothing is trained for it
 5. **In doubt, run it.** The user approved the budget for all the gears of the plan, and KHAI keeps to it.
 
 ## Then

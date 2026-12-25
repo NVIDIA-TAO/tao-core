@@ -6,7 +6,9 @@ results, the model of the plan supervisor, and when such a gateway does not star
 import asyncio
 import json
 import logging
+import re
 import sqlite3
+from dataclasses import replace
 
 import pytest
 from container_support import fast_folder
@@ -33,6 +35,7 @@ from khai.harness.cv.plan.gateway import CvPlans
 from khai.harness.planning.manager import AUTOMATIC_PREFIX
 
 QUESTION, YES, PAST = "Where does my model fail?", "Yes, run it.", "What did my plans reach so far?"
+HOW_GOOD, MORE = "How good is my model?", "Go on from {} and find out where the model fails."
 SCORE = {"workflow": {"intent": {"evaluate": True}}}  # the quickest plan: it only scores the start model
 
 
@@ -67,7 +70,7 @@ def cv_agent(request):
     """The CV agent proposes this request, or says why it cannot."""
 
     def script(text):
-        assert json.loads(text)["intent"] == QUESTION
+        assert json.loads(text)["intent"] in (QUESTION, HOW_GOOD)
         draft = yield from call("task_draft", task=request)
         given = yield (
             "plan_propose",
@@ -76,6 +79,17 @@ def cv_agent(request):
         return "It scores your model." if given.ok else given.failure.details["error"]["code"]
 
     return script
+
+
+def analyses_too(text):
+    """The CV agent reads the ended plan that the request names, and proposes one that goes on from it."""
+    before = re.search("plan-[0-9a-f]{12}", json.loads(text)["intent"]).group()
+    read = yield from call("task_draft", task={}, continues=before)
+    assert read["summary"]["continues"]["finished_steps"] == 1
+    draft = yield from call("task_draft", task=ANALYSIS, continues=before)
+    arguments = {"task": ANALYSIS, "continues": before, "digest": draft["digest"]}
+    yield from call("plan_propose", **arguments, idempotency_key="propose-1")
+    return "It also finds out where your model fails."
 
 
 def supervisor(text):
@@ -145,6 +159,36 @@ def test_a_plan_from_the_first_word_of_the_user_to_its_results(work):
         "feedback": chat,
         "supervisor": "Bearer vision-key",
     }
+
+
+def test_a_new_plan_goes_on_from_one_that_another_conversation_has_made(work):
+    """The user knows the ended plan by its id. The new one does not score the model a second time."""
+
+    def ended(gateway):
+        """What the user hears when the plan of a conversation has ended."""
+        return until(lambda: len(gateway.told()) == 2 and gateway.told(), "the plan has ended")[1]
+
+    servers = models(cv_request(work / "data", roles=("proxy",), kpi=None, deployment=None, **SCORE))
+    with serve(work, servers) as gateway:
+        gateway.say(HOW_GOOD)
+        first = re.search("plan-[0-9a-f]{12}", gateway.say(YES)).group()
+        assert ended(gateway).startswith(f"Plan {first} has ended, because every step has run.")
+
+        servers.scripts["cv_agent"] = analyses_too
+        other = replace(gateway)
+        shown = other.say(MORE.format(first))
+        assert f"This new plan goes on from plan {first}, which has ended: " in shown
+        assert "- Not done again: up to 1 finished step (" in shown
+        assert "- Different from that plan: " in shown
+        second = re.search("plan-[0-9a-f]{12}", other.say(YES)).group()
+        told = ended(other)
+        assert f"Finished steps that were not done again: 1 of {first} (" in told
+        assert "The gap analysis found 2 groups of failures." in told
+        assert gateway.progress() == other.progress() == []
+        jobs = [one["spec"].argv[3] for one in gateway.worker.docker.programs.values()]
+        ran = re.findall(r"/(plan-[0-9a-f]{12})-1-data\.(\w+)\.", " ".join(jobs))
+        # the images are read again, because the user may have changed them
+        assert ran == [(first, "proxy"), (first, "baseline"), (second, "proxy"), (second, "gap")]
 
 
 def test_the_user_sets_the_model_of_the_plan_supervisor_while_the_gateway_runs(work):

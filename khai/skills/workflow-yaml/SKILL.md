@@ -12,8 +12,8 @@ One gear of a plan is one YAML file. You write it, `workflow_compile` checks and
 `workflow_run` starts it. KHAI then runs it from the first step to the last, every round included. You never
 run a step yourself.
 
-You start from a ready file, so most of your work is to leave things out. When a step has failed, go to
-"When a step has failed".
+You start from a ready file, so most of your work is to leave things out. When an earlier plan has run this
+gear, you start from its file, and have even less to do. When a step has failed, go to "When a step has failed".
 
 ## Write the file of the next gear
 
@@ -25,6 +25,7 @@ You start from a ready file, so most of your work is to leave things out. When a
    | `skill`, `start_from` | The skill with the ready files, and the one to copy: `deft`, `workflow.yaml` |
    | `leave_out` | The steps that this plan has no use for |
    | `change` | What else is different in this plan, one sentence for each change |
+   | `earlier_file` | Only when an earlier plan has run this gear in the same way: which plan, and which version of its file. Go to "Start from the file of an earlier plan" |
 
 2. **Load the ready file**: `skill_load` with the `name` of that skill and `start_from` as the `file`. Copy the
    whole file, with the ids and the order of its steps.
@@ -39,6 +40,21 @@ You start from a ready file, so most of your work is to leave things out. When a
    row the plan has failed, so never send the same mistake twice.
 7. **Start it** with `workflow_run` and that `version`. Then write your report and end. KHAI wakes you when the
    gear has ended or a step has failed.
+
+## Start from the file of an earlier plan
+
+A plan can build on an earlier one: it has taken its place, or it goes on from it. With an `earlier_file`, the
+steps are the same in both plans, so do not load the ready file.
+
+1. **Get the file**: `workflow_file` with the `gear`. Its text has the id of your plan in it already, and
+   everything that was repaired in the earlier plan.
+2. **Check it and start it as it is** (steps 6 and 7 above). What the user has changed comes in through the
+   references: `${plan.rounds}` gives the new number of rounds.
+
+KHAI does not run a finished step again when it would do the same work: it takes the saved result, also from the
+earlier plan. A step with another input or setting has to run again, and so has every step that reads what it
+makes. So change nothing in the file without a reason. When the earlier plan has failed, the step that failed
+there has its turn again now. If it fails again, repair it as below.
 
 ## How the steps are connected
 

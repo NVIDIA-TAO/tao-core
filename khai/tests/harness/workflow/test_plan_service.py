@@ -482,17 +482,24 @@ def test_a_value_that_khai_had_added_is_still_not_the_users_after_a_change(bench
     assert shown["defaults_applied"] == ["gears", "hours"]
 
 
-def test_a_change_of_a_plan_that_has_ended_is_a_new_plan_to_approve(bench):
+def test_a_change_of_a_plan_that_has_ended_meanwhile_is_a_new_plan_to_approve(bench):
     plan_id = bench.start()
     bench.run(plan_id)
+    bench.service.post_command(ANNA, bench.key(), plan_id, CommandKind.CHANGE, "once more")
     bench.work.carry_on(plan_id)
     assert bench.status(plan_id) == "exhausted"
-    shown = bench.change(plan_id, {"rounds": 1}, "once more")
+    shown = bench.service.replan(ANNA, bench.key(), plan_id, {"rounds": 1}, "once more")
     assert "has ended" in shown["approval_needed"][0]
     bench.say(plan_id)
     created = bench.service.approve(ANNA, bench.key())
     assert (created["parent_plan_id"], created["parent_status"]) == (plan_id, "exhausted")
     assert bench.status(plan_id) == "exhausted"  # what it reached stays
+
+
+def test_a_change_that_says_nothing_is_refused(bench):
+    plan_id = bench.start()
+    refused("invalid_change", bench.change, plan_id, {})
+    assert bench.status(plan_id) == "awaiting_decision"
 
 
 def test_a_change_that_leaves_nothing_of_the_limits_is_refused(bench):

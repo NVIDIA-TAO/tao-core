@@ -55,6 +55,7 @@ class PlanEvidence:
             "digest": waits.digest,
             "proposed_at": timestamp(waits.created_at),
             **({"replaces": waits.replaces} if waits.replaces else {}),
+            **({"continues": waits.continues} if waits.continues else {}),
         }
         refusals = [_refusal(one) for one in self.store.refusals(owner, SHOWN_REFUSALS)]
         return masked_json({"refusals": refusals, "proposal": proposal, **self.view.listed(owner)})
@@ -132,7 +133,8 @@ class PlanEvidence:
 
     def _of_the_plan(self, plan: Plan) -> Iterator[Event]:
         """What the user, the agents and KHAI did about the plan."""
-        yield plan.created_at, "created", {"replaces": plan.parent_plan_id} if plan.parent_plan_id else {}
+        builds_on = {"replaces": plan.parent_plan_id, "continues": plan.continues}
+        yield plan.created_at, "created", {name: one for name, one in builds_on.items() if one}
         if plan.started_at is not None:
             yield plan.started_at, "started", {}
         for file in self.store.files(plan.plan_id):

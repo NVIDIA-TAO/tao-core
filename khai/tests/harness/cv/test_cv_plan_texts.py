@@ -93,6 +93,7 @@ def delivery(**changes):
         "gpu_hours": {"used": 3.456, "budget": 5, "test_set": 0.25},
         "outcome": None,
         "next": ["allow more rounds"],
+        "can_continue": True,
         "rounds": [
             {"round": "start"},
             {"round": "r1", "choice": ["mine"], "kept": True},
@@ -361,7 +362,40 @@ def test_a_plan_that_missed_its_target_says_what_it_has_and_what_can_be_done(des
     )
     assert rest == (
         "It used 3.46 of 5 GPU-hours, plus 0.25 for the test set. The model (1.2 GB), the report and the"
-        " other files are in the folder /work/plan-1/delivery. What you can do next: allow more rounds."
+        " other files are in the folder /work/plan-1/delivery. What you can do next: allow more rounds. A new"
+        " plan can go on from this one. It does not repeat the finished steps."
+    )
+
+
+GO_ON = "A new plan can go on from this one. It does not repeat the finished steps."
+
+
+@pytest.mark.parametrize(
+    ("status", "changes", "said"),
+    [
+        (PlanStatus.STOPPED, {"stop": "user_stop", "next": []}, True),
+        (PlanStatus.STOPPED, {"stop": "user_stop", "next": [], "can_continue": False}, False),
+        (PlanStatus.CANDIDATE_FOUND, {"stop": "target_met", "next": []}, False),
+        (PlanStatus.FAILED, {"stop": "not_repaired", "next": ["fix what the error names"]}, False),
+    ],
+    ids=["stopped", "replaced", "target met", "failed"],
+)
+def test_the_end_of_a_plan_says_when_a_new_one_can_go_on(desk, status, changes, said):
+    """A plan that has met its target needs none, and one that has failed can be resumed itself."""
+    assert (GO_ON in ended(desk, status=status, **changes)[1]) is said
+
+
+def test_the_test_set_says_how_often_it_was_used(desk):
+    def told(**changes):
+        test = {"test_set": "0.600 on the benchmark", "score": {**SCORED, **changes}}
+        return ended(desk, test=test)[0].partition("the start model 0.490.")[2]
+
+    assert told(times_used=1, taken_from=[]) == told() == ""  # an older plan does not say it
+    assert told(times_used=2, taken_from=[]) == (
+        " 2 plans have used this test set by now, which makes its score a weaker proof."
+    )
+    assert told(times_used=1, taken_from=["plan-1"]) == (
+        " The score is the one of plan-1, because the model is the same."
     )
 
 

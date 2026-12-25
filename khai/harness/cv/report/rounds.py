@@ -17,7 +17,7 @@ fixed seed, so the same round always gives the same range.
 import random
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from khai.core.cv.vocab import ComponentId, Disposition, Operation, RoutingStatus
@@ -30,6 +30,7 @@ from khai.harness.cv.jobs import method_of
 from khai.harness.cv.model.ladder import JUDGE_PRECISION, NEXT_PRECISION, engine_numbers
 from khai.harness.cv.report.steps import Tries, run_steps, settings_of, work_of
 from khai.harness.workflow.objects import ObjectStore, bare
+from khai.harness.workflow.plans.earlier import taken_from
 from khai.harness.workflow.plans.records import SECONDS_PER_HOUR
 from khai.harness.workflow.store import (
     FAILED_ROUND,
@@ -63,6 +64,7 @@ class RoundParts:
     ``measured`` of its engine and on which GPU (``measured_on``), and the targets that it ``misses``.
     ``kept``: whether its model is the best one so far. ``failed``: why it failed, when the work went on
     without it. ``check``: why the rounds ended with it (``cause``, ``reasons``). ``cost``: what it used.
+    ``taken_from``: the earlier plans that had done all of its work, so that this plan did not do it again.
     ``decisions``: those that an agent took in it.
     """
 
@@ -85,13 +87,14 @@ class RoundParts:
     failed: str | None = None
     check: Mapping[str, Any] = field(default_factory=dict)
     cost: Mapping[str, Any] = field(default_factory=dict)
+    taken_from: Sequence[str] = ()
     decisions: Sequence[Mapping[str, Any]] = ()
 
 
 # ---- one round ---------------------------------------------------------------------------------------------
 def round_record(parts: RoundParts, read_json: ReadJson) -> dict[str, Any]:
-    """The record of one round: ``root_causes``, ``action``, ``effect``, ``cost`` and ``decisions``.
-    ``read_json`` reads a stored file, such as the results for each query."""
+    """The record of one round: ``root_causes``, ``action``, ``effect``, ``cost``, ``taken_from`` and
+    ``decisions``. ``read_json`` reads a stored file, such as the results for each query."""
     before, after = _queries(parts.before, read_json), _queries(parts.after, read_json)
     failures = parts.gaps.get("failures", [])
     analysis = parts.gaps.get("gap_report") or {}
@@ -150,6 +153,7 @@ def round_record(parts: RoundParts, read_json: ReadJson) -> dict[str, Any]:
         },
         "copy": None if parts.copy is None else dict(parts.copy),  # only of a small copy
         "cost": dict(parts.cost),
+        "taken_from": list(parts.taken_from),
         "decisions": [dict(decision) for decision in parts.decisions],
     }
 
@@ -313,7 +317,7 @@ class RunRounds:
         if not rounds:
             whole = _Round(1, tries, steps, handed=run.handed)
             worked = any(map(whole.last, (Operation.MINE, Operation.TRAIN, Operation.QUANTIZE)))
-            return [self._record(whole)] if worked else []
+            return [self._record(run, whole)] if worked else []
         records, searches = [], any(work_of(step) == PROPOSE for step in steps.values())
         for saved in rounds:
             its_tries = [one for one in tries if one.key.round == saved.round]
@@ -323,10 +327,10 @@ class RunRounds:
             if saved.state != OPEN:
                 key = (run.run_id, saved.round)
                 if key not in self._made:
-                    self._made[key] = self._record(found)
+                    self._made[key] = self._record(run, found)
                 records.append(self._made[key])
             elif not goes_on and any(one.outputs for one in its_tries):
-                records.append(self._record(found))
+                records.append(self._record(run, found))
         return records
 
     def methods(self, run: RunRecord) -> dict[str, dict[str, Any]]:
@@ -346,8 +350,10 @@ class RunRounds:
         """Every try but those of the test set."""
         return [one for one in self.store.tries(run.run_id) if one.part != FINAL]
 
-    def _record(self, found: "_Round") -> dict[str, Any]:
-        return round_record(found.parts(self.objects), lambda one: self.objects.read_json(bare(one)))
+    def _record(self, run: RunRecord, found: "_Round") -> dict[str, Any]:
+        before = taken_from(self.store, run.plan_id, found.tries)
+        parts = replace(found.parts(self.objects), taken_from=before)
+        return round_record(parts, lambda one: self.objects.read_json(bare(one)))
 
 
 class _Round(Tries):

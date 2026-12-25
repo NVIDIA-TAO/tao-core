@@ -128,6 +128,24 @@ def test_the_supervisor_writes_the_file_of_a_gear_and_starts_it(cv_gateway):
     assert written["steps"] == ready["steps"]
 
 
+def test_the_supervisor_starts_the_file_of_the_plan_that_its_own_goes_on_from(cv_gateway):
+    """The earlier plan has run it with another number of loader processes."""
+    gateway = cv_gateway()
+    first = gateway.start(**QUICK)
+    file, loaders = gateway.write(first), {"dataset.train.num_workers": 2}
+    inner(file, "baseline")["with"] = {"runtime": loaders}
+    gateway.run(first, document=file)
+    gateway.carry_on(first)
+
+    second = gateway.start(continues=first)
+    run = wake(gateway, writes_the_next_file(second), second)
+    assert run.report == "Nothing had run yet, so I started the Data Gear."
+    gateway.carry_on(second)
+    view = gateway.view(second)
+    assert (view["status"], view["taken_over"][0]["plan_id"]) == ("completed", first)
+    assert inner(gateway.written(second), "baseline")["with"] == {"runtime": loaders}
+
+
 def test_the_supervisor_lets_a_step_run_again(cv_gateway):
     gateway = cv_gateway()
     lost = {"code": "job_failed", "message": "DataLoader worker (pid 7) is killed by signal: Bus error."}

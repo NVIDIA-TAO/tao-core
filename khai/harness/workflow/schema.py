@@ -5,9 +5,12 @@
 ``runs`` and the tables below it belong to the engine (``khai.harness.workflow.store``). ``plans`` and the
 tables below it belong to the plans (``khai.harness.workflow.plans.store``). They share one file, so a change
 of a plan and what the engine is told to do about it are saved together or not at all.
+
+``STATEMENTS`` make a new database. ``MIGRATIONS`` bring one of an older version to the next: a change here
+needs a higher ``SCHEMA_VERSION`` and its step there.
 """
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _RUNS = """
 CREATE TABLE runs (
@@ -44,8 +47,8 @@ _PLANS = """
 CREATE TABLE plans (
     plan_id TEXT PRIMARY KEY, owner TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL,
     spec TEXT NOT NULL, limits TEXT NOT NULL, servers TEXT NOT NULL, settings TEXT NOT NULL,
-    prepared TEXT NOT NULL, parent_plan_id TEXT, decision TEXT, delivery TEXT, executor_id TEXT,
-    lease_until REAL, retry_at REAL, since REAL NOT NULL, lost_seconds REAL NOT NULL,
+    prepared TEXT NOT NULL, parent_plan_id TEXT, continues TEXT, decision TEXT, delivery TEXT,
+    executor_id TEXT, lease_until REAL, retry_at REAL, since REAL NOT NULL, lost_seconds REAL NOT NULL,
     created_at REAL NOT NULL, started_at REAL, ended_at REAL);
 CREATE INDEX plans_owner ON plans(owner, created_at);
 CREATE UNIQUE INDEX plans_replaced_once ON plans(parent_plan_id) WHERE parent_plan_id IS NOT NULL;
@@ -56,7 +59,7 @@ CREATE TABLE files (
 CREATE INDEX files_plan ON files(plan_id, seq);
 CREATE TABLE proposals (
     owner TEXT PRIMARY KEY, task TEXT NOT NULL, digest TEXT NOT NULL, draft TEXT NOT NULL, origin TEXT,
-    replaces TEXT, created_at REAL NOT NULL);
+    replaces TEXT, continues TEXT, created_at REAL NOT NULL);
 CREATE TABLE commands (
     command_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(plan_id), kind TEXT NOT NULL,
     text TEXT NOT NULL, origin TEXT, created_at REAL NOT NULL, handled_at REAL, report TEXT);
@@ -84,4 +87,8 @@ CREATE TABLE responses (
 
 STATEMENTS = tuple(statement.strip() for statement in f"{_RUNS}{_PLANS}".split(";\n") if statement.strip())
 
-__all__ = ["SCHEMA_VERSION", "STATEMENTS"]
+MIGRATIONS = {
+    1: ("ALTER TABLE plans ADD COLUMN continues TEXT", "ALTER TABLE proposals ADD COLUMN continues TEXT"),
+}
+
+__all__ = ["MIGRATIONS", "SCHEMA_VERSION", "STATEMENTS"]

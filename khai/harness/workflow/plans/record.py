@@ -56,6 +56,7 @@ def write_record(folder: Path, plan: Plan, new: NewPlan, source: Source) -> Path
         proposal=source.proposal,
         approval=source.approval,
         commands=source.commands,
+        continues=plan.continues,
     )
     approved = source.proposal and {
         "proposed_at": timestamp(source.proposal.created_at),
@@ -68,6 +69,7 @@ def write_record(folder: Path, plan: Plan, new: NewPlan, source: Source) -> Path
         "owner": plan.owner,
         "created_at": created_at,
         "origin": origin,
+        "continues": plan.continues,
         "approved": approved,
         "user_prompts": [dict(prompt) for prompt in source.prompts],
         "plan": plan.spec,

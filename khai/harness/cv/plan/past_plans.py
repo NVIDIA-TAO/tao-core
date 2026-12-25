@@ -32,6 +32,7 @@ class WorkflowPlans:
             created_at=plan.created_at,
             started_at=plan.started_at,
             ended_at=plan.ended_at,
+            continues=plan.continues,
         )
 
 

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from compile_support import inner, workflow
-from plan_support import ANNA, BEN, PlanBench, score
+from plan_support import ANNA, BEN, PlanBench, score, scores
 from workflow_support import fails
 
 from khai.core.contracts.tools import ToolCall, ToolFailureKind
@@ -233,6 +233,35 @@ def test_a_model_of_the_catalog_shows_its_settings(cv_gateway):
     assert talk.intake("catalog", task_profile="embedding.retrieval.v1")["planning"]["defaults"]
     assert talk.intake("catalog", task_profile="cooking") == "unknown_task"
     assert "embedding.retrieval.v1" in talk.last.failure.message
+
+
+def test_a_new_plan_goes_on_from_one_that_has_ended(tmp_path):
+    """Another conversation knows the plan by its id, and asks for one more round."""
+    bench = PlanBench(tmp_path, **scores(0.5, 0.6, 0.7, 0.8))
+    talk = Talk(SimpleNamespace(service=bench.service, backend=bench.backend), BEN)
+    first = bench.start(ANNA)
+    talk.says(f"one more round on top of {first}")
+    more = {"task": {"rounds": 3}, "continues": first}
+    assert talk.cv_agent("task_draft", **more) == "plan_not_ended"
+    assert "once it has ended" in talk.last.failure.message
+    bench.run(first)
+    bench.carry_on(first)
+
+    draft = talk.cv_agent("task_draft", **more)
+    assert (draft["task"]["rounds"], draft["summary"]["continues"]["finished_steps"]) == (3, 11)
+    given = {**more, "digest": draft["digest"]}
+    assert talk.cv_agent("plan_propose", task=more["task"], digest=draft["digest"]) == "unconfirmed_task"
+    assert talk.cv_agent("plan_propose", **given)["proposed"] is True
+    assert talk.turn.reply_notices["proposal_continues"].startswith(
+        f"This new plan goes on from plan {first}, which has ended:"
+    )
+    talk.says("yes")
+    second = talk.intake("plan_approve")["plan_id"]
+    assert (bench.store.plan(second).continues, bench.store.plan(second).owner) == (first, BEN)
+    assert talk.intake("plan", plan_id=second)["continues"] == first
+    talk.says(f"rather change {second}")
+    assert talk.cv_agent("task_draft", task={"rounds": 4}, continues=second) == "plan_not_ended"
+    bench.engine.close()
 
 
 # ---- the turn of a call ------------------------------------------------------------------------------------

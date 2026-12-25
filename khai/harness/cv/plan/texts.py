@@ -229,8 +229,11 @@ def ended_text(plan: Plan, work: PlannedWork) -> str:
     found = plan.delivery
     result = [_how_it_ended(plan, work), *_result(work, found), _test_set(work, found)]
     rest = [_cost(found["gpu_hours"]), _files(found)]
-    if found["next"] and plan.status is not PlanStatus.FAILED:
-        rest.append(f"What you can do next: {'; '.join(found['next'])}.")
+    if plan.status is not PlanStatus.FAILED:
+        if found["next"]:
+            rest.append(f"What you can do next: {'; '.join(found['next'])}.")
+        if found.get("can_continue") and (found["next"] or plan.status is PlanStatus.STOPPED):
+            rest.append("A new plan can go on from this one. It does not repeat the finished steps.")
     return "\n\n".join(" ".join(filter(None, block)) for block in (result, rest))
 
 
@@ -361,7 +364,12 @@ def _test_set(work: PlannedWork, found: Mapping[str, Any]) -> str:
         f"{model} has {score['metric']} {score['winner']:.3f}",
         *(f"{name} {value:.3f}" for name, value in others.items() if value is not None),
     ]
-    return f"On the test set, which has decided nothing, {_listed(told)}."
+    text = f"On the test set, which has decided nothing, {_listed(told)}."
+    if before := score.get("taken_from"):
+        text += f" The score is the one of {_and(before)}, because the model is the same."
+    if (used := score.get("times_used") or 1) > 1:
+        text += f" {used} plans have used this test set by now, which makes its score a weaker proof."
+    return text
 
 
 def _cost(hours: Mapping[str, float]) -> str:

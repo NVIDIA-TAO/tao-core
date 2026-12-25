@@ -118,12 +118,15 @@ A run is `ready`, `running`, `attention` (it stands still until someone decides)
   step without a GPU costs nothing. No round starts that would not fit, going by the last one.
 - **The same work is done once** (`fingerprints.py`): a saved result is taken when nothing that made it has
   changed. Files count by their content, not by their address; a file that lists other files, such as a data set, is
-  stored with KHAI's own addresses in it for that (`ObjectStore.located`). A card can limit this to the same plan or
-  switch it off (`reuse`).
+  stored with KHAI's own addresses in it for that (`ObjectStore.located`). The result may also come from a plan that
+  this one builds on (`DriverParts.earlier_plans`): the one whose place it took, or the ended one that it goes on from.
+  `TryRecord.reused_from` names the try that has done the work. A card can limit this to the same plan or switch it
+  off (`reuse`): a step that reads a folder of the user is limited to the same plan.
 - **One driver for each run**, by a file lock.
 
-The database (`store.py` and `schema.py`, SQLite, schema version 1) has the runs, the versions of their files, every try
-of every step, the rounds, the booked GPUs, the events and the plans. A database of a newer KHAI is refused.
+The database (`store.py` and `schema.py`, SQLite, schema version 2) has the runs, the versions of their files, every try
+of every step, the rounds, the booked GPUs, the events and the plans. When KHAI opens a database of an older version, it
+brings it to the newest one (`MIGRATIONS`). A database of a newer KHAI is refused.
 
 ## Step types
 

@@ -39,7 +39,7 @@ change: that is your own decision.)
 
    | The answer has | It means |
    |---|---|
-   | a new `plan_id` | The changed plan has taken the place of the old one, which is stopped and keeps its history |
+   | a new `plan_id` | The changed plan has taken the place of the old one, which is stopped and keeps its history. It does not repeat a finished step that the change has nothing to do with |
    | `approval_needed` | The changed plan is a proposal now, because it can cost more or does something new. KHAI shows it to the user. The old plan goes on until they approve it. Do not call `replan` again |
 
 4. **When it is refused**, nothing has changed:

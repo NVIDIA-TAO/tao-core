@@ -14,7 +14,7 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +22,7 @@ from typing import Any
 
 from khai.core.errors import ConflictError, NotFoundError, SchemaVersionError
 from khai.core.workflow.names import Cause, RunState, StepState
-from khai.harness.workflow.schema import SCHEMA_VERSION, STATEMENTS
+from khai.harness.workflow.schema import MIGRATIONS, SCHEMA_VERSION, STATEMENTS
 
 LOCKS_DIR = "locks"
 # How a transaction begins, is undone and is saved: on its own, and inside another one
@@ -98,8 +98,9 @@ class StepKey:
 @dataclass(frozen=True)
 class TryRecord:
     """One try of one step, as it is saved. ``request``: its inputs and settings. ``error``: ``cause``,
-    ``message`` and ``details``. ``reused_from``: the try whose result it took over. ``uncertain``: the GPU
-    time is a lower bound, because the worker lost track of a part of it."""
+    ``message`` and ``details``. ``reused_from``: the try whose result it took over (the fields of its
+    ``StepKey``); that one ran the program itself. ``uncertain``: the GPU time is a lower bound, because the
+    worker lost track of a part of it."""
 
     key: StepKey
     part: str
@@ -354,6 +355,38 @@ class WorkflowStore:
             ).fetchone()
             return _try(row) if row else None
 
+    def finished(self, plan_ids: Collection[str]) -> list[TryRecord]:
+        """The finished tries of these plans whose results any other plan can take, each work once."""
+        with self.reading() as db:
+            rows = db.execute(
+                "SELECT t.* FROM step_tries t JOIN runs r USING (run_id)"
+                f" WHERE r.plan_id IN ({', '.join('?' * len(plan_ids))}) AND t.state = 'succeeded'"
+                " AND t.reuse = 'always' AND t.reused_from IS NULL GROUP BY t.fingerprint",
+                tuple(plan_ids),
+            )
+            return [_try(row) for row in rows]
+
+    def taken_over(self, plan_id: str) -> dict[str, list[TryRecord]]:
+        """The tries of other plans whose results this plan has taken, by plan. Each of them ran its program
+        itself."""
+        found: dict[str, list[TryRecord]] = {}
+        with self.reading() as db:
+            sources = db.execute(
+                "SELECT t.reused_from FROM step_tries t JOIN runs r USING (run_id) WHERE r.plan_id = ?"
+                " AND t.reused_from IS NOT NULL GROUP BY t.reused_from ORDER BY MIN(t.rowid)",
+                (plan_id,),
+            ).fetchall()
+            for source in sources:
+                key = StepKey(**load(source["reused_from"]))
+                row = db.execute(
+                    "SELECT t.*, r.plan_id FROM step_tries t JOIN runs r USING (run_id)"
+                    " WHERE t.run_id = ? AND t.step = ? AND t.round = ? AND t.attempt = ?",
+                    (key.run_id, key.step, key.round, key.attempt),
+                ).fetchone()
+                if row["plan_id"] != plan_id:
+                    found.setdefault(row["plan_id"], []).append(_try(row))
+        return found
+
     # ---- rounds ------------------------------------------------------------------------------------------
     def rounds(self, run_id: str) -> list[RoundRecord]:
         """Every round that has started, in order."""
@@ -486,10 +519,15 @@ class WorkflowStore:
                     f"{self.path} was written by a newer KHAI (version {version}, this one reads"
                     f" {SCHEMA_VERSION})",
                 )
+            if version == SCHEMA_VERSION:
+                return
             if version == 0:
-                for statement in STATEMENTS:
-                    db.execute(statement)
-                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                statements = STATEMENTS
+            else:
+                statements = [one for old in range(version, SCHEMA_VERSION) for one in MIGRATIONS[old]]
+            for statement in statements:
+                db.execute(statement)
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

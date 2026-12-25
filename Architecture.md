@@ -197,6 +197,16 @@ as decided anyway. A plan given no benchmark, or an `if_present` one that was no
 `not scored (no benchmark was given)`. The benchmark scores only a Data Gear checkpoint, so a plan
 that delivers a Model Gear student or no model gives the reason it was not scored.
 
+## Go on from a plan that has ended
+
+On a site whose plans [run as workflows](docs/harness/cv-workflow-plans.md#how-a-site-chooses), a new plan can go on from any
+plan that has ended, also from one of another conversation. Say which plan, and what should be different: "One more round on
+top of plan-3f2a9c81d04e", or "Go on from that plan with small copies of its model". The new plan has the whole request of the
+old one, with your change in it, and limits of its own. KHAI does not repeat the finished steps of the old plan. The proposal
+says how many they are, what is different, and when the new plan would bring nothing new.
+
+A plan that has failed can also be resumed as it is: the same plan goes on at the step that failed, without a new approval.
+
 ## Ask about past plans
 
 Ask about the plans KHAI ran, in any conversation, in plain words: for example "compare the mAP of

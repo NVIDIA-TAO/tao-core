@@ -11,6 +11,7 @@ intent Intake wrote for the agent that proposed the plan:
   (``approval``), and every user request since the owner's plan before (``requests``);
 - a replan: the plan it replaces and the user's change commands that plan had pending, each with the
   request it was posted in (``replan``);
+- a plan that goes on from one that has ended: the id of that plan (``continues``);
 - a plan created directly: the user requests since the owner's plan before.
 
 The PlanSpec keeps the request ids (``spec_trace``: its ``trace``), so the plan names them wherever it is
@@ -93,6 +94,7 @@ def build(
     proposal: Proposal | None = None,
     approval: Mapping[str, Any] | None = None,
     commands: Sequence[PlanCommand] = (),
+    continues: str | None = None,
 ) -> dict[str, Any]:
     """The whole request trace of a new plan (``spec``: its PlanSpec, with its ``trace``): the confirmed
     TaskSpec (``task``, its ``task_digest`` and ``defaults_applied``), how the plan came to be
@@ -101,8 +103,9 @@ def build(
     was proposed, its digest, the request of the turn that proposed it, the intent the CV agent was
     handed, the TaskSpec the agent wrote, ``task_as_written``, and the warnings shown) and its
     ``approval`` (the request of the turn that approved it); for a replan, the plan it replaces and the
-    change ``commands`` it came from, each with when it was posted and its request. ``timestamp`` writes
-    a time (seconds since the epoch) the way the plan's records do."""
+    change ``commands`` it came from, each with when it was posted and its request. ``continues``: the
+    ended plan that it goes on from. ``timestamp`` writes a time (seconds since the epoch) the way the
+    plan's records do."""
     proposal_origin = (proposal.origin if proposal else None) or {}
     return {
         "schema_version": SCHEMA_VERSION,
@@ -114,6 +117,7 @@ def build(
         "task_digest": spec["task_digest"],
         "task": spec["source_task"],
         "defaults_applied": list(spec["defaults_applied"]),
+        "continues": continues,
         "requests": [request(prompt) for prompt in prompts],
         "proposal": None
         if proposal is None

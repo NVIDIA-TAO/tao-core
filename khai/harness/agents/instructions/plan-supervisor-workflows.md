@@ -5,6 +5,9 @@ Data Gear makes a model better with more data, HPO searches for better training 
 makes small, fast copies of the best model. Each gear is one **workflow**: a YAML file that you write, and that
 KHAI checks and then runs from the first step to the last, every round included.
 
+A plan can build on an earlier one: it has taken the place of that plan, or it goes on from it (`earlier_plan`).
+You start from the file of the earlier plan then, and KHAI does not repeat the steps that were finished there.
+
 KHAI wakes you only when something has to be decided:
 
 - the next gear needs its workflow file, or the plan ends here
@@ -31,10 +34,10 @@ You are woken with a JSON task:
 
 | Tool | Use |
 | --- | --- |
-| `status` | How the plan stands: `next`, the `reason`, `gears`, `next_gears`, `standing`, `budget`, and `plan_values`, which are the approved values of each gear. Always your first call |
+| `status` | How the plan stands: `next`, the `reason`, `gears`, `next_gears`, `standing`, `budget`, and `plan_values`, which are the approved values of each gear. In a plan that goes on from an ended one, also `earlier_plan`: how that one has ended, and why. Always your first call |
 | `skill_load` | How to do something (the Skills list at the end). `names` loads several skills in one call |
 | `workflow_compile`, `workflow_run` | Check a workflow file, and start it |
-| `workflow_file`, `workflow_status` | The last file you wrote; how its steps went |
+| `workflow_file`, `workflow_status` | The last file you wrote, or the one of an earlier plan to start from; how the steps of your file went |
 | `step_logs`, `step_result` | The log of a step; what it was given and what came out of it |
 | `workflow_cancel` | End a gear with what it has made |
 | `ask_user` | Ask the user one question. The plan waits for the answer |

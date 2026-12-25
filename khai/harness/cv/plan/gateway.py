@@ -134,13 +134,13 @@ class CvPlans:
             computes,
             options=driver,
             clock=clock,
-            earlier_plans=self.store.replaces,
+            earlier_plans=self.store.earlier,
             holds=self.objects.holds,
         )
         self._site = CvSite(
             self.engine_store,
             self.objects,
-            PlanReports(self.engine_store, self.objects, usage, clock),
+            PlanReports(self.store, self.engine_store, self.objects, usage, clock),
             model_store(self.stores.models, self.stores.sources) if model_store else None,
             computes.workers,
         )

@@ -107,14 +107,15 @@ class PlanStore:
         rows = self._rows("SELECT plan_id FROM plans WHERE parent_plan_id = ?", plan_id)
         return rows[0]["plan_id"] if rows else None
 
-    def replaces(self, plan_id: str) -> list[str]:
-        """The plans whose place this one took, the nearest first. What they have done need not be done again
+    def earlier(self, plan_id: str) -> list[str]:
+        """The plans that this one builds on, the nearest first: the one whose place it took, the one that it
+        goes on from, and those that these build on. What they have done need not be done again
         (``WorkflowEngine``'s ``earlier_plans``)."""
-        found: list[str] = []
-        while (before := self.plan(plan_id).parent_plan_id) is not None:
-            found.append(before)
-            plan_id = before
-        return found
+        found = [plan_id]
+        for one in found:  # it grows while it is read
+            for row in self._rows("SELECT parent_plan_id, continues FROM plans WHERE plan_id = ?", one):
+                found += [other for other in dict.fromkeys(row) if other is not None and other not in found]
+        return found[1:]
 
     # ---- proposals ---------------------------------------------------------------------------------------
     def put_proposal(self, proposal: Proposal) -> None:

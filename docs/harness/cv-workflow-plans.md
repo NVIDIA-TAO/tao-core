@@ -16,6 +16,7 @@ through the CV service (`harness/cv/loop/`).
 | `plan/domain.py` (`CvDomain`, `CvSite`) | The answers to all questions of the plan layer |
 | `plan/request.py` (`Requests`) | From a request to the proposal, and from the proposal to the plan |
 | `plan/changes.py` | A request with the user's change in it, and whether the user has to approve it again |
+| `plan/continued.py` (`Continuation`) | A new plan that goes on from an ended one: how far that one has come, and whether the new one gets further |
 | `plan/spec.py` (`PlannedWork`) | What a request asks for: its steps, rounds, targets and limits |
 | `plan/extra.py` (`ExtraGears`) | The block `gears` of a request: what the plan may do after its Data Gear |
 | `plan/copies.py` (`SmallCopies`) | The Model Gear in that block: when a plan has it, at which precisions, or why KHAI cannot do it here |
@@ -203,6 +204,36 @@ goes on at once: fewer rounds or trials, no search or no copies any more, a smal
 When KHAI has added the Model Gear itself, it decides about it again for the changed request. So the gear goes together
 with the limit that it was there for.
 
+A setting that the user has agreed to while the plan ran also holds in the changed plan, as long as the request says the same
+about the model, the methods and the deployment that the setting is for (`kept_settings` in `plan/continued.py`).
+
+## Going on from an ended plan
+
+A new plan can go on from any plan that has ended ([how](workflow-plans.md#what-can-be-done-with-a-plan-servicepy)): one more
+round, a harder target, a search, small copies of the best model. Also after a plan that has failed or that the user has
+stopped. The proposal says what the user has to know:
+
+| In `summary.continues` | What it says |
+| --- | --- |
+| `plan_id`, `status`, `reason`, `ended_at` | Which plan, and how it has ended |
+| `gears` | Each gear with the `rounds` that have run to their end, and `why` it has ended |
+| `best` | The best scores so far on the proxy set |
+| `different` | What the new request changes, one sentence each |
+| `finished_steps`, `gpu_hours` | What does not have to be done again, at most |
+| `steps_in_old_images` | How many finished steps have to run again all the same, because the site has newer images now |
+
+Two warnings can come with it:
+
+- **`nothing_new`**: the new plan would stop where the old one has stopped. For example, the loop has ended because a round
+  brought no better model (`no_gain`). Then more rounds alone do not help: the new plan takes over the same rounds, and stops
+  after the same one. `details.needs` says what the request still needs, here a higher `decisions.no_gain_patience`. The
+  warning does not count when the user has changed the files in a data folder.
+- **`gpu_count_changed`**: the steps get another number of GPUs than before. Then every step on a GPU has other work to do,
+  so nothing of it can be taken over. The warning names the number that the old plan had.
+
+The test set is not scored again while the best model is still the same one. When there is a better one, the report and the chat
+say how many plans have used this test set by then: each further look at it makes the score a weaker proof.
+
 ## What a gear needs
 
 KHAI gets this after the approval, for every gear that may run next, and keeps it with the plan (`Plan.prepared`). Each
@@ -276,7 +307,7 @@ what each copy misses.
 
 The test set is scored once, after that choice, and from GPU-hours of its own. For a small copy, the model that it was made
 from is scored there too. The test set is not scored when the user stops the plan, when the time is up, or when the plan
-makes no model.
+makes no model. A plan that goes on from another one and finds no better model takes over the score of that plan.
 
 ## What the user gets
 
@@ -306,7 +337,10 @@ and its answers can differ a little. The report says so.
 
 When the target is missed, the report also says what the user could do next. For a plan without a search that has used all
 its rounds, one of these is to let KHAI search for better training settings. After copies that all miss something, it is to
-relax what they miss, or to allow another model.
+relax what they miss, or to allow another model. A new plan that goes on from this one can do any of that.
+
+The report of a plan that builds on another one names that plan, and says how much was not done again (`taken_over`) and which
+rounds the other plan had done (`taken_from`). The GPU-hours are those of this plan alone.
 
 ## Past plans
 
@@ -314,7 +348,8 @@ The Feedback agent answers questions such as "which gap analysis method gives th
 SQL query (`plan_search`) and has a model describe each one (`plan_observations`). Both see the plans of every
 conversation, also those that still run: their numbers are those of the last report, which is new after each round.
 
-The index has the same columns for both ways to run plans, but [each way has its own plans](#how-a-site-chooses).
+The index has the same columns for both ways to run plans, but [each way has its own plans](#how-a-site-chooses). In the
+column `continues` is the ended plan that a plan goes on from, so a query can follow such a line of plans.
 
 ## How it is tested
 
@@ -324,12 +359,14 @@ The index has the same columns for both ways to run plans, but [each way has its
   one training before it, and a search after the second of two models.
 - `test_cv_plans_copies.py`: whole plans with small copies: a copy that fits, no copy that fits, a better model after that,
   an engine that cannot be built, and a plan that only copies a model that the user has.
+- `test_cv_plans_continue.py`: whole plans that go on from an ended one: one more round, small copies of its best model, no
+  better model for the test set, a plan that had failed, and settings that the user has agreed to.
 - `test_cv_plan_gateway.py`: the servers of a plan, the site's settings, and what is refused at the start.
 - `test_how_plans_run.py`: the choice of the site, and plans of the other way that have not ended.
 - `tests/apps/test_workflow_plans.py`: a whole gateway with its HTTP API. One plan runs from the first word of the user to
-  its results; the language models and Docker are played.
+  its results, and another conversation goes on from an ended plan; the language models and Docker are played.
 - `test_cv_past_plans.py`: the search over past plans, with the plans of two conversations.
 - `test_cv_plan_request.py`, `test_cv_plan_extra.py`, `test_cv_plan_copies.py`, `test_cv_plan_changes.py`,
-  `test_cv_plan_offers.py`, `test_cv_plan_choices.py`, `test_cv_plan_values.py`, `test_cv_plan_models.py`,
+  `test_cv_plan_continued.py`, `test_cv_plan_offers.py`, `test_cv_plan_choices.py`, `test_cv_plan_values.py`, `test_cv_plan_models.py`,
   `test_cv_plan_prepare.py`, `test_cv_plan_results.py`, `test_cv_plan_texts.py`, `test_cv_report_rounds.py`: every rule on
   this page.

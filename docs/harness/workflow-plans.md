@@ -32,7 +32,7 @@ is to end.
 
 | Call | Who | What it does |
 | --- | --- | --- |
-| `draft` | CV agent | Completes and checks a request. Nothing is kept |
+| `draft` | CV agent | Completes and checks a request. Nothing is kept. With `continues`: a request for a new plan that goes on from an ended one, see below |
 | `propose`, `proposal`, `approve` | CV agent, Intake | From a request to a queued plan |
 | `compile` | Supervisor | Checks a workflow file for the next gear, or for the one whose step failed. Gives a version number, or every problem. Three wrong files in a row end the plan |
 | `run` | Supervisor | Starts the checked version. After a failure: the failed step again, or the new version from that step on |
@@ -48,6 +48,30 @@ handled yet. When the new plan only does less, it starts at once and gets what i
 cost more or does something new, it is a proposal that the user has to approve (`summary.replaces` says which plan it
 changes, and why it needs the approval), and the old plan goes on until then. A second change builds on the proposal that
 still waits. Steps that the old plan has finished are not repeated.
+
+**Going on from an ended plan** (`draft` and `propose` with `continues`). A plan that has ended stays as it is: it cannot be
+changed (`plan_ended`), and only a failed one can be resumed (`plan_not_failed`). For anything more there is a new plan that
+goes on from it. For example, a plan has run two rounds, and the user wants a third one:
+
+1. The request says only what is different: three rounds. Everything else comes from the request of the ended plan.
+2. The proposal says how that plan has ended, how many of its finished steps can be used, and what is different now
+   (`summary.continues`). KHAI shows this to the user itself. It also warns when the new plan would stop where the old one has
+   stopped (`PlanDomain.continued`).
+3. After the approval it is a plan like any other, with limits of its own. They count only the new work.
+4. The supervisor starts from the workflow file that the ended plan ran last (`earlier_file`), with what was repaired there.
+5. The engine takes the saved result of every step that would do the same work again, so only the third round runs.
+
+| Rule | Why |
+| --- | --- |
+| The ended plan may be one of any conversation of this gateway | Its id is all that the user needs. The plan itself stays closed for the others |
+| It must have ended (`plan_not_ended`) | Until then, the user can change the plan itself |
+| No other plan may have taken its place (`plan_replaced`) | The newer one has what the user wants now |
+| The digest of the draft also stands for the ended plan | An agent that forgets to name it again would have all the work done once more. So the proposal is refused (`unconfirmed_task`) |
+| What the user has agreed to in the old plan goes along, as far as it still fits (`summary.agreed_settings`, `PlanDomain.kept_settings`) | The user has said yes to it already. This also holds for a changed plan |
+| Folders that the user may change, such as the data, are read again (`reuse: same_plan` on the step card) | When a file in them has changed, the steps that use it have other work to do, so they run again |
+
+**Three ways to go on**, then: the user *changes* a plan that has not ended, *resumes* the same plan when it has failed, and has
+a *new plan go on* from any plan that has ended.
 
 **Repairs.** The supervisor may repair a step twice in one round (`MAX_REPAIRS`). When the user answers a question or
 resumes the plan, it may do so twice again, because the user may have solved the problem.
@@ -93,7 +117,7 @@ a thread of its own.
 
 Each thing once, also over a restart: `submitted`, `progress` (each round and each gear), `waiting`, `question`,
 `decision_overdue` (after ten minutes), `handled` (what was done about a wish) and `ended`. A round about which the field of
-work has nothing to say (an empty `progress_text`) gives no message.
+work has nothing to say (an empty `progress_text`) gives no message. Neither does a round that an earlier plan has done.
 
 ## What people and agents see (`view.py`)
 
@@ -101,6 +125,12 @@ work has nothing to say (an empty `progress_text`) gives no message.
 the supervisor has to decide, it also shows how the results stand (`standing`), which gears may run (`next_gears`, each with
 its skill, the ready file to start from, what to change in it, and why it is on offer) and, for each of these gears, the
 values that its file can use (`plan_values`). After a failure that is only the gear with the failed step.
+
+A plan that builds on another one shows that too: `parent_plan_id` (it has taken the place of that plan) or `continues` (it
+goes on from it), and `taken_over`: how many finished steps of which plan it did not have to do again. `rounds_taken_over`
+says the same for the rounds of a gear. For the supervisor there is also `earlier_plan` (how the ended plan has ended, and why)
+and, for a gear that an earlier plan has run in the same way, `earlier_file`. `workflow_file` then gives the text of that
+file, with the id of the new plan in it (`plans/earlier.py`).
 
 While a gear runs, `active.progress` has its round and its steps. Each step has its `status`, what it waits for
 (`waiting_for`) and, while it runs, how far it is (`progress`: for example the epoch, the step of how many and the newest
@@ -164,6 +194,7 @@ computer-vision plans, the second one with the real supervisor agent and a scrip
 | Method of `PlanDomain` | What it answers |
 | --- | --- |
 | `draft`, `stale`, `create`, `changed`, `costs_more`, `terms` | What a request is, and how it becomes a plan |
+| `continued`, `kept_settings` | What the user should know about a new plan that goes on from an ended one; which settings that they agreed to before still hold |
 | `choices` | Which gears may run next, and why: the skill, the ready file, the steps to leave out and what else to change in it |
 | `prepare` | Gets what each of these gears needs, and says what the user can read meanwhile |
 | `approved` | What a gear's file may use, for the compile step |

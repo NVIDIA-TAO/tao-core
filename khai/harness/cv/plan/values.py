@@ -43,7 +43,7 @@ from khai.harness.workflow.store import WorkflowStore
 # The plan value that limits the loop of a gear: of a Data Gear, of a search and of the Model Gear
 ROUNDS, TRIALS, MAX_PRECISIONS = "rounds", "trials", "max_precisions"
 START = "start_checkpoint"
-_TRAINING = ("deft-train/train", "deft-train/train_on_set")  # the steps that train a model
+TRAINING_STEPS = ("deft-train/train", "deft-train/train_on_set")  # the step cards that train a model
 
 
 def bind_model(context: CvContext, host: HostBinding, changes: Mapping[str, Any], gpus: int) -> ModelBinding:
@@ -147,7 +147,7 @@ class GearValues:
         )
         # a search over the number of epochs begins with the one of the plan
         own = {searched: work.epochs} if searched and work.epochs else {}
-        training = {card: {**own, **agreed.get(card, {})} for card in _TRAINING}
+        training = {card: {**own, **agreed.get(card, {})} for card in TRAINING_STEPS}
         return approved, CvKit(self.context.defaults, binding, {}, training=training)
 
     def copies(self, gear: str, model: GearModel, after: str) -> tuple[Approved, CvKit]:
@@ -266,6 +266,7 @@ __all__ = [
     "MAX_PRECISIONS",
     "ROUNDS",
     "START",
+    "TRAINING_STEPS",
     "TRIALS",
     "bind_model",
     "given_data",

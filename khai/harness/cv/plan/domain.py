@@ -6,6 +6,7 @@ The plan layer knows how a plan is proposed, approved, run and ended, but nothin
 that it asks this class. Most answers are in the modules beside this one:
 
 - ``request``: from what the user asks for to the approved plan, and what a change of a plan costs
+- ``continued``: what the user should know of a new plan that goes on from an ended one
 - ``offers``, ``models``, ``choices``: which gears may run next, on which model, and from which ready file
 - ``prepare``, ``values``: what a gear needs on this site, and what its workflow file may use
 - ``results``, ``texts``: how the results stand, and how the user hears of them
@@ -30,6 +31,7 @@ from khai.harness.cv.plan.choices import (
     ready_file,
     search_file,
 )
+from khai.harness.cv.plan.continued import Continuation, kept_settings
 from khai.harness.cv.plan.copies import COPY_MODULES, PRECISIONS, copy_methods
 from khai.harness.cv.plan.models import GearModel
 from khai.harness.cv.plan.offers import Offer, Offers
@@ -42,7 +44,7 @@ from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.report.delivery import PlanReports, stop_name
 from khai.harness.workflow.compile import Approved
 from khai.harness.workflow.plans.domain import GearChoice, Header, NewPlan, PlanFacts, Verdict
-from khai.harness.workflow.plans.records import Proposal
+from khai.harness.workflow.plans.records import Plan, Proposal
 from khai.harness.workflow.store import RoundRecord, RunRecord, WorkflowStore
 
 
@@ -106,6 +108,21 @@ class CvDomain:
     def costs_more(self, spec: Mapping[str, Any], draft: Mapping[str, Any]) -> list[str]:
         """Why the user has to approve a changed plan."""
         return self.requests.costs_more(spec, draft)
+
+    def continued(
+        self, before: PlanFacts, draft: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """How far an ended plan has come, what a new plan that goes on from it does in another way, and
+        whether the new one would get any further."""
+        new = PlannedWork.of_draft(draft, self.context.workflows)
+        found = Continuation(self.offers, before, self._work(before), new)
+        return found.facts(), list(found.warnings())
+
+    def kept_settings(self, before: Plan, draft: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        """What the user has agreed to in the plan before, as far as it fits the new request."""
+        workflows = self.context.workflows
+        old, new = PlannedWork.of_plan(before.spec, workflows), PlannedWork.of_draft(draft, workflows)
+        return kept_settings(before.settings, old, new)
 
     def terms(self, spec: Mapping[str, Any]) -> dict[str, Any]:
         """The limits of a plan, and in words what they mean."""

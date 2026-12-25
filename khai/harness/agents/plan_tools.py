@@ -289,8 +289,9 @@ def _reading_tools() -> tuple[PlanTool, ...]:
         ),
         PlanTool(
             "plan",
-            "What the user approved: the complete request (spec.source_task) and the values that KHAI added."
-            " Also the settings that the user agreed to since, and the workflow files of the plan.",
+            "What the user approved: the complete request (spec.source_task), the values that KHAI added, and"
+            " the plan that it goes on from (continues), if any. Also the settings that the user agreed to"
+            " since, and the workflow files of the plan.",
             lambda call: call.view.approved(call.plan),
             {"plan_id": _PLAN},
         ),
@@ -312,7 +313,8 @@ def _reading_tools() -> tuple[PlanTool, ...]:
         PlanTool(
             "workflow_file",
             "The text of the newest workflow file of a plan, right or wrong. A wrong one comes with its"
-            " problems.",
+            " problems. For a gear that has no file yet, it is the one that an earlier plan has run"
+            " (earlier_file in the status), with the id of this plan in it.",
             lambda call: call.view.workflow_file(call.plan, **call.given("gear", "version")),
             {"plan_id": _PLAN, "gear": _GEAR, "version": _count("The version. Without it: the newest file")},
             optional=("gear", "version"),
@@ -433,27 +435,40 @@ def _request_tools() -> tuple[PlanTool, ...]:
         PlanTool(
             "task_draft",
             "Complete a request with the defaults and check it. Gives the complete request, a summary and a"
-            " digest. Nothing is kept.",
-            lambda call: call.plans.service.draft(call.owner, call.arguments["task"]),
+            " digest. Nothing is kept. With continues, the new plan goes on from one that has ended: it does"
+            " not repeat the finished steps, and the summary says what it can take over (continues).",
+            lambda call: call.plans.service.draft(
+                call.owner, call.arguments["task"], call.arguments.get("continues")
+            ),
             {
                 "task": {
                     **draft_input_schema(),
                     "description": "The request. Leave out what the user has not said; catalog.planning has"
-                    " the defaults",
-                }
+                    " the defaults. With continues: only what is different from the request of that plan",
+                },
+                "continues": _text(
+                    "The id of an ended plan, of any conversation, for the new one to go on from"
+                ),
             },
+            optional=("continues",),
         ),
         PlanTool(
             "plan_propose",
             "Keep a request as the plan that the user is asked to approve, in the place of the proposal"
             " before. This creates no plan.",
             lambda call: call.plans.service.propose(
-                *call.ids, call.arguments["task"], call.arguments["digest"], origin(call.context)
+                *call.ids,
+                call.arguments["task"],
+                call.arguments["digest"],
+                origin(call.context),
+                call.arguments.get("continues"),
             ),
             {
                 "task": {"type": "object", "description": "The same request that task_draft has accepted"},
                 "digest": _text("The digest that task_draft gave for it"),
+                "continues": _text("The same plan as for task_draft, if the new plan goes on from one"),
             },
+            optional=("continues",),
             writes=True,
             plans_only=True,
             after=show_proposal,

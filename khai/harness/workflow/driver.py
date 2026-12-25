@@ -24,7 +24,7 @@ import logging
 import queue
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -589,12 +589,7 @@ class Driver:
         if saved is None or not self.parts.holds(saved.outputs):
             return False
         now = self.parts.clock()
-        source = {
-            "run_id": saved.key.run_id,
-            "step": saved.key.step,
-            "round": saved.key.round,
-            "attempt": saved.key.attempt,
-        }
+        source = saved.reused_from or asdict(saved.key)  # the try whose program really made it
         self._save(
             replace(
                 record,

@@ -30,7 +30,7 @@ from khai.core.cv.schema import workflow_id
 from khai.core.cv.schema.deploy import parse_engine_metadata
 from khai.core.cv.schema.export import parse_export_metadata
 from khai.core.cv.validation import file_sha256
-from khai.core.cv.vocab import Operation
+from khai.core.cv.vocab import Operation, Role
 from khai.core.workflow.names import PlanStatus, Reason
 from khai.harness.cv.deft.steps import ROUTE
 from khai.harness.cv.handed_on import BEST, COLLECTED
@@ -49,8 +49,10 @@ from khai.harness.cv.targets import ACCURACY, MEASURED
 from khai.harness.logs import log_event
 from khai.harness.workflow.objects import bare, is_artifact
 from khai.harness.workflow.plans.domain import PlanFacts, Verdict
+from khai.harness.workflow.plans.earlier import taken_from, taken_over
 from khai.harness.workflow.plans.parts import used_gpu_seconds
-from khai.harness.workflow.plans.records import SECONDS_PER_HOUR, timestamp
+from khai.harness.workflow.plans.records import SECONDS_PER_HOUR, Plan, timestamp
+from khai.harness.workflow.plans.store import PlanStore
 from khai.harness.workflow.plans.work import failures_text
 from khai.harness.workflow.store import FINAL, RunRecord, TryRecord, WorkflowStore
 
@@ -85,17 +87,19 @@ Usage = Callable[[str], Mapping[str, int] | None]
 
 
 class PlanReports:
-    """The reports and deliveries of the plans of a site. ``usage``: what a plan has used of the planning
-    model; None when nobody counts that."""
+    """The reports and deliveries of the plans of a site. ``plans`` and ``store``: the plans, and what the
+    engine has saved of their runs. ``usage``: what a plan has used of the planning model; None when nobody
+    counts that."""
 
     def __init__(
         self,
+        plans: PlanStore,
         store: WorkflowStore,
         objects: ObjectStore,
         usage: Usage | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        self.store, self.objects, self.usage, self.clock = store, objects, usage, clock
+        self.plans, self.store, self.objects, self.usage, self.clock = plans, store, objects, usage, clock
         self.rounds = RunRounds(store, objects)
 
     def write(self, facts: PlanFacts, work: PlannedWork, verdict: Verdict) -> None:
@@ -168,6 +172,7 @@ class _Delivery:
             },
             "outcome": made["outcome"],
             "next": [one["what"] for one in made["next_actions"] if one["who"] == "you"],
+            "can_continue": made["resume"]["new_plan"] is not None,
             **({"rounds": rounds} if rounds else {}),
             **({"trials": trials} if trials else {}),
             **({"copies": copies} if copies else {}),
@@ -187,10 +192,15 @@ class _Delivery:
         plan, work = self.plan, self.work
         attempts = [self._attempt(run) for run in self.facts.runs]
         until = plan.ended_at if plan.ended_at is not None else self.site.clock()
-        failed = plan.status is PlanStatus.FAILED
+        failed, replaced_by = plan.status is PlanStatus.FAILED, self.site.plans.replaced_by(plan.plan_id)
         return {
             "plan_id": plan.plan_id,
             "status": plan.status.value,
+            "parent_plan_id": plan.parent_plan_id,
+            "continues": plan.continues,
+            "taken_over": taken_over(self.site.store, plan.plan_id),
+            "replaced_by": replaced_by,
+            "can_continue": plan.status.ended and replaced_by is None,
             "resumable": failed,
             "problem": plan.reason if failed else None,
             "reason": (plan.decision.note if plan.decision else "") or None,
@@ -290,11 +300,12 @@ class _Delivery:
         ends = {PlanStatus.STOPPED: "was stopped", PlanStatus.FAILED: "failed"}
         if self.run.part != FINAL and self.plan.status in ends:
             return _unscored(f"the plan {ends[self.plan.status]} before its model was scored")
-        scores = {
-            one.outputs["evaluation"]["checkpoint"]["sha256"]: one.outputs["evaluation"]
+        tries = {
+            one.outputs["evaluation"]["checkpoint"]["sha256"]: one
             for one in self.final.all(Operation.EVALUATE)
             if one.outputs
         }
+        scores = {model: one.outputs["evaluation"] for model, one in tries.items()}
         best = scores.get(self.model["sha256"])
         if best is None:
             ended = self.run.detail.get("final") or {}
@@ -313,7 +324,25 @@ class _Delivery:
             "of": best["provenance"].get("sample_count"),
             "checkpoint": bare(self.model),
             "gpu_hours": self._test_hours(),
+            "times_used": self._times_used(),
+            "taken_from": taken_from(self.site.store, self.plan.plan_id, [tries[self.model["sha256"]]]),
         }
+
+    def _times_used(self) -> int:
+        """How many plans have scored a model on this test set: this one, unless it took the score over, and
+        those that it builds on. A test set in another folder is another one."""
+        plans = map(self.site.plans.plan, self.site.plans.earlier(self.plan.plan_id))
+        folder = _test_folder(self.plan)
+        return sum(
+            any(map(self._has_scored, self.site.store.runs(plan.plan_id)))
+            for plan in (self.plan, *plans)
+            if _test_folder(plan) == folder
+        )
+
+    def _has_scored(self, run: RunRecord) -> bool:
+        """Whether a gear has scored a model on the test set itself."""
+        scored = self._tries(run, final=True).all(Operation.EVALUATE)
+        return any(one.outputs and not one.reused_from for one in scored)
 
     def _test_hours(self) -> float:
         return self.site.store.gpu_seconds(self.plan.plan_id, part=FINAL) / SECONDS_PER_HOUR
@@ -506,6 +535,11 @@ def _agreed(settings: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, An
         own = {name: value for name, value in given.items() if name != HYPERPARAMETERS}
         found[card] = {**own, **(given.get(HYPERPARAMETERS) or {})}
     return {card: one for card, one in found.items() if one}
+
+
+def _test_folder(plan: Plan) -> str | None:
+    """Where the test set of a plan is; None without one."""
+    return (plan.spec["source_task"]["data"].get(Role.BENCHMARK.value) or {}).get("uri")
 
 
 def _unscored(reason: str) -> dict[str, Any]:

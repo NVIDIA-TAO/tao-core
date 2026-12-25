@@ -119,6 +119,21 @@ class PlanDomain(Protocol):
         approved one does not. Empty: it only does less."""
         ...
 
+    def continued(
+        self, before: PlanFacts, draft: Mapping[str, Any]
+    ) -> tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]:
+        """What the user has to know about a new plan ``draft`` that goes on from ``before``, which has ended:
+        how far that one came and what is different now, and the warnings (``code``, ``message``,
+        ``details``), such as that the new plan would stop at the same place. Never the score of the test
+        set."""
+        ...
+
+    def kept_settings(self, before: Plan, draft: Mapping[str, Any]) -> Mapping[str, Mapping[str, Any]]:
+        """The settings of single steps that the user has agreed to in the plan ``before`` and that also hold
+        for the new plan ``draft``, which takes its place or goes on from it. What the new request says itself
+        comes first."""
+        ...
+
     def terms(self, spec: Mapping[str, Any]) -> dict[str, Any]:
         """What the user has to know about how the plan is run, wherever the plan is shown."""
         ...

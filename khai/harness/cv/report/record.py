@@ -43,8 +43,11 @@ from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, MODEL_GEAR, kind_of
 # older record), the ``gear`` of each iteration, the training ``settings`` that a trial of a search tried, and
 # whether a round has ``failed``; v0.13 the small ``copy`` of the model that a round made (None in any other
 # round), the round whose model a delivered copy was made from (``final.checkpoints.made_from``) with that
-# model's score on the test set (``final.test.original``), and the stop cases ``no_fit`` and ``accuracy_met``
-SCHEMA_VERSION = "khai.run-record.v0.13"
+# model's score on the test set (``final.test.original``), and the stop cases ``no_fit`` and ``accuracy_met``;
+# v0.14 the plans that this one builds on (``header.parent_plan_id`` and ``continues``) and what it has taken
+# over from them (``taken_over``, an iteration's ``taken_from``), how often the test set was used
+# (``final.test.times_used``), and how to go on after the plan (``resume.new_plan``, ``header.replaced_by``)
+SCHEMA_VERSION = "khai.run-record.v0.14"
 # the steps a round's router sends failures to
 MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
@@ -166,6 +169,14 @@ VOCABULARY = {
     "test_change": "the winner's test-set score minus the baseline's (the start checkpoint's), scored once "
     "on the held-out benchmark after the final checkpoint was chosen; independent of tuning: it chose "
     "nothing. original is the score of the model that a delivered small copy was made from",
+    "times_used": "how many plans have scored a model on this test set: this plan, unless it took the score "
+    "over (taken_from), and the plans that it builds on. Whoever knows an earlier score can be guided by it, "
+    "so a test set that is used many times is a weaker proof",
+    "taken_over": "what the plan did not have to do again: finished steps of the plans that it builds on, "
+    "with the GPU-hours that they took there, which this plan's own GPU-hours do not count. The plan builds "
+    "on the one whose place it took (parent_plan_id), or on the ended one that it goes on from (continues), "
+    "and on those before them. A round whose work was all done before names the plans that did it "
+    "(taken_from)",
     "group_map": "mean average precision over measured query IDs supplied for the group",
     "gain_over_failed": "the group's mAP change minus the change over measured mining seed queries",
     "change": "the delivered round's mean AP change over the searches scored both before and after that "
@@ -245,11 +256,14 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``; of a plan that runs
     workflow files also the name of its ``gear``, why it has ended, ``stop``, None while it runs, its
     ``gpu_hours`` and the ``score`` of the best model that it had), ``agreed`` (the settings that the user
-    has agreed to while the plan ran, by step card), ``can_search`` (it has no search for better training
-    settings and could have one, so the report may suggest that; False when not given), ``stop`` (the stop
-    case, such as a name in ``STOP_RULES``, when the one who ran the plan knows it; else ``stop_case`` finds
-    it from the status and the budget), ``delivered``
-    (the model card, or None while the plan runs), ``unjudged`` (the workflow judges no candidate: it
+    has agreed to while the plan ran, by step card), the plan whose place it took (``parent_plan_id``) or that
+    it goes on from (``continues``), what it did not have to do again (``taken_over``: for each earlier plan
+    its ``plan_id``, how many ``steps`` and their ``gpu_hours``), ``replaced_by`` (the plan that took its
+    place), ``can_continue`` (a new plan can go on from it; False when not given), ``can_search`` (it has no
+    search for better training settings and could have one, so the report may suggest that; False when not
+    given), ``stop`` (the stop case, such as a name in ``STOP_RULES``, when the one who ran the plan knows it;
+    else ``stop_case`` finds it from the status and the budget), ``delivered`` (the model card, or None while
+    the plan runs), ``unjudged`` (the workflow judges no candidate: it
     keeps what it trained, ``Workflow.profile``), ``trains`` (the workflow has a training step; True
     when not given), ``planning_model`` (its ``calls`` and tokens tagged
     with the plan, or None when the telemetry cannot total them), ``progress`` (the running stage's,
@@ -259,7 +273,8 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     result, or None); None or absent for the DEFT loop. ``test`` is the benchmark scoring (absent or None:
     none recorded): its ``status`` (``scored``, with the ``metric``, the ``winner``'s and the
     ``baseline``'s score, how many queries it averages, ``of``, the scored ``checkpoint`` and its
-    ``gpu_hours``; ``failed`` or ``not_scored`` with a ``reason``; ``scoring`` while it runs).
+    ``gpu_hours``, how many plans have used the test set, ``times_used``, and those that have scored the same
+    model before, ``taken_from``; ``failed`` or ``not_scored`` with a ``reason``; ``scoring`` while it runs).
     """
     rounds = [
         {
@@ -308,6 +323,9 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             "record_state": state,
             "generated_at": plan["generated_at"],
             "status": plan["status"],
+            "parent_plan_id": plan.get("parent_plan_id"),
+            "continues": plan.get("continues"),
+            "replaced_by": plan.get("replaced_by"),
             "stop": {
                 "case": case,
                 "rule": STOP_RULES.get(case, STEP_STOPS),
@@ -359,6 +377,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             _outcome(outcome, kpi, delivered_round, plan.get("delivered"), rounds) if outcome else None
         ),
         "gears": _gears(plan["attempts"], unjudged),
+        "taken_over": [dict(one) for one in plan.get("taken_over") or ()],
         "agreed_settings": {card: dict(settings) for card, settings in (plan.get("agreed") or {}).items()},
         "failure_base": base,
         "root_causes": causes,
@@ -407,6 +426,11 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
         "resume": {
             "possible": plan["resumable"],
             "how": f"ask KHAI to resume {plan['plan_id']}" if plan["resumable"] else None,
+            "new_plan": (
+                f"ask KHAI for a new plan that goes on from {plan['plan_id']}"
+                if plan.get("can_continue")
+                else None
+            ),
         },
         "provenance": {
             "teachers": list(dict.fromkeys(attempt["teacher"] for attempt in plan["attempts"])),
@@ -494,8 +518,8 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     many of those are ``synthetic``, for a round
     that generated its ``verifier_pass_rate`` (of the ``verifier_judged`` images) and how long its
     generation took (``generation_minutes``), its tuning-set ``scores`` after training and whether it was
-    ``kept`` (``failed``: why it failed instead). The trials of a search are not among them (``trials``).
-    Empty for a plan that ran no round."""
+    ``kept`` (``failed``: why it failed instead; ``taken_from``: the earlier plans that had already done it).
+    The trials of a search are not among them (``trials``). Empty for a plan that ran no round."""
     table: list[dict[str, Any]] = []
     attempt = None
     for key, it in _of_gear(record, DATA_GEAR).items():
@@ -518,7 +542,7 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "generation_minutes": _minutes(it.get("generation_seconds")),
                 "scores": it.get("scores") or {},
                 "kept": it.get("kept"),
-                **({"failed": it["failed"]} if it.get("failed") else {}),
+                **_only_if_any(it, "failed", "taken_from"),
             }
         )
     return table
@@ -527,8 +551,8 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
 def trials(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The trials of the searches for better training settings, from the record's ``iterations``: the
     ``settings`` that each one tried (empty for those of the plan), the rows that it trained on
-    (``training_set``), its tuning-set ``scores`` and whether it was ``kept`` (``failed``: why it failed
-    instead)."""
+    (``training_set``), its tuning-set ``scores`` and whether it was ``kept`` (``failed`` and ``taken_from``
+    as in ``rounds``)."""
     return [
         {
             "trial": key,
@@ -536,7 +560,7 @@ def trials(record: Mapping[str, Any]) -> list[dict[str, Any]]:
             "training_set": it["training_set"],
             "scores": it["scores"],
             "kept": it["kept"],
-            **({"failed": it["failed"]} if it["failed"] else {}),
+            **_only_if_any(it, "failed", "taken_from"),
         }
         for key, it in _of_gear(record, HPO_GEAR).items()
     ]
@@ -546,17 +570,22 @@ def copies(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The small copies of the best model, from the record's ``iterations``: the ``precision`` of each one,
     the round whose model it was ``made_from``, its tuning-set ``scores``, what was ``measured`` of its engine
     and on which GPU (``measured_on``), the targets that it ``misses`` (None: it was not judged) and whether
-    it was taken (``kept``; ``failed``: why it failed instead)."""
+    it was taken (``kept``; ``failed`` and ``taken_from`` as in ``rounds``)."""
     return [
         {
             "copy": key,
             **it["copy"],
             "scores": it["scores"],
             "kept": it["kept"],
-            **({"failed": it["failed"]} if it["failed"] else {}),
+            **_only_if_any(it, "failed", "taken_from"),
         }
         for key, it in _of_gear(record, MODEL_GEAR).items()
     ]
+
+
+def _only_if_any(iteration: Mapping[str, Any], *names: str) -> dict[str, Any]:
+    """The fields of an iteration that say something about it; most have none of them."""
+    return {name: iteration[name] for name in names if iteration.get(name)}
 
 
 def settings_text(settings: Mapping[str, Any]) -> str:
@@ -581,6 +610,7 @@ def render(record: Mapping[str, Any]) -> str:
         "",
         f"_Record {header['record_state']}, {header['generated_at']}._",
         "",
+        *_earlier_lines(record),
         f"- **Why it stopped:** {stop['case'].replace('_', ' ')} ({stop['rule']}; {stop['observed']})",
         *([f"- **What went wrong:** {_nested(stop['problem'])}"] if stop.get("problem") else []),
         f"- **{headline['metric']} on the tuning set:** {_fmt(headline['start'])} → {_fmt(headline['end'])}"
@@ -665,7 +695,7 @@ def render(record: Mapping[str, Any]) -> str:
             f"| {_change_pair(it) if it.get('absolute_change') is not None else 'n/a'} "
             f"| {_fmt(it['gpu_hours'])} | {_kept(it)} |"
         )
-    lines += _failure_lines(_of_gear(record, DATA_GEAR))
+    lines += _note_lines(_of_gear(record, DATA_GEAR))
     chosen = {key: it["choice"] for key, it in record["iterations"].items() if it.get("choice")}
     if chosen:
         lines += [
@@ -742,7 +772,7 @@ def render(record: Mapping[str, Any]) -> str:
         "",
         "## Resume",
         "",
-        record["resume"]["how"] or "This plan has ended; start a new plan to continue.",
+        _resume_text(record),
         "",
     ]
     return "\n".join(lines)
@@ -947,6 +977,7 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
         "gpu_hours": _hours(record),
         "kept": effect.get("kept"),
         "failed": effect.get("failed"),
+        "taken_from": list(record.get("taken_from") or ()),
     }
 
 
@@ -1258,8 +1289,10 @@ def _test(test: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """``final.test``: a scored benchmark's ``metric`` with the ``winner``'s and the ``baseline``'s score
     on it (None: that one was not scored), their ``change`` (winner minus baseline), the score of the
     ``original`` that a small copy was made from (None: the winner is no copy, or one of the baseline), how
-    many queries it averages (``of``), the scored ``checkpoint`` and its ``gpu_hours``, as the test role
-    (``data_role``); a failed one's ``reason``; None when it was not scored (``header.test_set`` says why)."""
+    many queries it averages (``of``), the scored ``checkpoint`` and its ``gpu_hours``, how many plans have
+    used the test set (``times_used``; None in a plan that ran no workflow files) and the earlier ones that
+    this score comes from (``taken_from``), as the test role (``data_role``); a failed one's ``reason``; None
+    when it was not scored (``header.test_set`` says why)."""
     if test is None or test.get("status") not in (SCORED, FAILED):
         return None
     if test["status"] == FAILED:
@@ -1276,6 +1309,8 @@ def _test(test: Mapping[str, Any] | None) -> dict[str, Any] | None:
         "of": test.get("of"),
         "checkpoint": test.get("checkpoint"),
         "gpu_hours": test.get("gpu_hours"),
+        "times_used": test.get("times_used"),
+        "taken_from": list(test.get("taken_from") or ()),
     }
 
 
@@ -1291,9 +1326,15 @@ def test_set(test: Mapping[str, Any] | None) -> str:
             start = f"baseline {_fmt(float(baseline))}, change {_signed(winner - baseline)}"
         if test.get("original") is not None:
             start += f"; the model that this small copy was made from has {_fmt(float(test['original']))}"
+        used, before = test.get("times_used") or 1, test.get("taken_from")
+        when = f"scored{' once,' if used == 1 else ''} after the final checkpoint was chosen"
+        if before:
+            when = f"the score is the one of {' and '.join(before)}, for the same checkpoint"
+        if used > 1:
+            start += f"; {used} plans have used this test set, so its score is a weaker proof than at first"
         return (
             f"{test['metric']} {_fmt(float(winner))} on the held-out benchmark{queries}, independent of"
-            f" tuning (scored once, after the final checkpoint was chosen); {start}"
+            f" tuning ({when}); {start}"
         )
     if status == FAILED:
         return f"failed: {test.get('reason') or 'no reason recorded'}"
@@ -1321,7 +1362,9 @@ def _observed(case: str, budget: Mapping[str, Any], rounds: Sequence[Mapping[str
     if case in ROUNDS_ENDED or case == "accuracy_met":
         ran = {name: sum(r["gear"] == gear for r in rounds) for gear, name in _RUNS.items()}
         said = [_count(number, name) for name, number in ran.items() if number or name == _RUNS[DATA_GEAR]]
-        return "; ".join([*_review(case, rounds), f"{' and '.join(said)} ran", used])
+        before = sum(bool(r.get("taken_from")) for r in rounds)
+        ran_before = f", {before} of them in an earlier plan" if before else ""
+        return "; ".join([*_review(case, rounds), f"{' and '.join(said)} ran{ran_before}", used])
     return used
 
 
@@ -1360,7 +1403,7 @@ def _next_actions(
                 "from_cause": None,
             }
         ]
-    hours = [h for h in (_hours(r) for r in rounds) if h is not None]
+    hours = [h for h in (_hours(r) for r in rounds if not r.get("taken_from")) if h is not None]
     per_round = sum(hours) / len(hours) if hours else None
     actions = []
     data_end = ends.get(DATA_GEAR, case)
@@ -1521,6 +1564,33 @@ def _steps_line(steps: Sequence[Mapping[str, Any]]) -> str:
     return ", ".join([*shown, *([f"{pending} pending"] if pending else [])]) or "none started"
 
 
+def _earlier_lines(record: Mapping[str, Any]) -> list[str]:
+    """The plans that this one builds on, and what it did not have to do again."""
+    header = record["header"]
+    others = {"Takes the place of": header.get("parent_plan_id"), "Goes on from": header.get("continues")}
+    lines = [f"- **{what}:** {plan_id}" for what, plan_id in others.items() if plan_id]
+    taken = ", ".join(
+        f"{_count(one['steps'], 'finished step')} of {one['plan_id']} ({_fmt(one['gpu_hours'])} GPU-hours)"
+        for one in record.get("taken_over") or ()
+    )
+    return [*lines, f"- **Not done again:** {taken}"] if taken else lines
+
+
+def _resume_text(record: Mapping[str, Any]) -> str:
+    """How the work can go on after the plan."""
+    header, resume = record["header"], record["resume"]
+    new_plan = resume.get("new_plan")  # none in a record older than v0.14
+    if header.get("replaced_by"):
+        return f"Plan {header['replaced_by']} has taken the place of this one."
+    if resume["how"]:
+        return f"{resume['how']}, or {new_plan}" if new_plan else resume["how"]
+    if header["stop"]["case"] == "running":
+        return "This plan is still running."
+    if new_plan:
+        return f"This plan has ended. To go on, {new_plan}. It does not repeat the finished steps."
+    return "This plan has ended; start a new plan to continue."
+
+
 def _settings_lines(record: Mapping[str, Any]) -> list[str]:
     """The training settings of the delivered model, when a search has found them."""
     checkpoints = (record["final"] or {}).get("checkpoints") or {}
@@ -1589,7 +1659,7 @@ def _trial_lines(record: Mapping[str, Any]) -> list[str]:
             f"| {_fmt(before)} → {_fmt(after)}{_change_text(it['change'])} | {others}"
             f"{_fmt(it['gpu_hours'])} | {_kept(it)} |"
         )
-    return lines + _failure_lines(found)
+    return lines + _note_lines(found)
 
 
 def _copy_lines(record: Mapping[str, Any]) -> list[str]:
@@ -1623,13 +1693,19 @@ def _copy_lines(record: Mapping[str, Any]) -> list[str]:
             f"| {_fmt(before)} → {_fmt(after)}{_change_text(it['change'])} | {numbers}"
             f"{_fmt(it['gpu_hours'])} | {_kept(it)} | {misses} |"
         )
-    return lines + _failure_lines(found)
+    return lines + _note_lines(found)
 
 
-def _failure_lines(iterations: Mapping[str, Mapping[str, Any]]) -> list[str]:
-    """Why some rounds or trials have failed, below their table."""
-    failed = {key: it["failed"] for key, it in iterations.items() if it.get("failed")}
-    return ["", *(f"- {key} failed: {_nested(why)}" for key, why in failed.items())] if failed else []
+def _note_lines(iterations: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Below a table of rounds, trials or small copies: why some have failed, and which of them an earlier
+    plan has done."""
+    lines = [f"- {key} failed: {_nested(it['failed'])}" for key, it in iterations.items() if it.get("failed")]
+    done_in: dict[str, list[str]] = {}
+    for key, it in iterations.items():
+        if it.get("taken_from"):
+            done_in.setdefault(" and ".join(it["taken_from"]), []).append(key)
+    lines += [f"- {', '.join(keys)}: done in {plans}, not again here" for plans, keys in done_in.items()]
+    return ["", *lines] if lines else []
 
 
 def _outcome_lines(record: Mapping[str, Any]) -> list[str]:

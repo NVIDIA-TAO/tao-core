@@ -9,6 +9,8 @@ from cv_request_support import cv_request
 
 from khai.core.errors import ValidationError
 from khai.harness.cv.methods import IMAGE_CHECKER, IMAGE_GENERATOR
+from khai.harness.cv.plan.changes import differences, same_steps
+from khai.harness.cv.plan.spec import PlannedWork
 
 SECOND = {"id": "siglip2-pas-b", "model": MODEL}
 LATENCY = {"task": "system", "metric": "latency_ms", "max": 40}
@@ -24,6 +26,12 @@ def changed(desk, change, **before):
 def reasons(desk, change, **before):
     """Why the user has to approve a change."""
     return desk.requests.costs_more(*changed(desk, change, **before))
+
+
+def both(desk, change, **before):
+    """The work of the approved plan, and that of the changed one."""
+    (spec, draft), workflows = changed(desk, change, **before), desk.context.workflows
+    return PlannedWork.of_plan(spec, workflows), PlannedWork.of_draft(draft, workflows)
 
 
 # ---- the new request ---------------------------------------------------------------------------------------
@@ -57,8 +65,16 @@ def test_a_run_time_that_khai_had_added_is_not_taken_for_the_users(desk):
     assert given["budget"]["wall_clock_s"] == 3600
 
 
-@pytest.mark.parametrize("change", [{}, "one round", None])
-def test_a_change_that_says_nothing_is_refused(desk, change):
+def test_an_empty_change_gives_the_same_request(desk):
+    """Such as for a plan that goes on from one that was stopped."""
+    draft = desk.draft(budget={"gpu_hours": 3})
+    same = desk.requests.changed(draft, {})
+    assert "wall_clock_s" not in same["budget"]  # KHAI had added it, so it is KHAI's to add again
+    assert desk.requests.draft(same)["digest"] == draft["digest"]
+
+
+@pytest.mark.parametrize("change", ["one round", None, ["rounds"]])
+def test_a_change_that_is_no_request_is_refused(desk, change):
     with pytest.raises(ValidationError) as refused:
         desk.requests.changed(desk.draft(), change)
     assert refused.value.code == "invalid_change"
@@ -112,6 +128,73 @@ def test_a_change_that_can_cost_more_or_does_something_new_says_what_it_is(desk,
     before = {"budget": {"wall_clock_s": 7200}, "deft_mining": {"epochs": 2}, "gpu_count": 1}
     found = reasons(desk, change, **before)
     assert found and found[0].startswith(why), found
+
+
+# ---- everything that is different --------------------------------------------------------------------------
+SPEED = {"kpi": {"guards": [LATENCY]}}
+HPO = {"gears": {"hpo": {"trials": 6}}}
+COPY = {"gears": {"model": {}}, "deployment": {"device": "rtx-pro-6000", "runtime": "trt"}}
+
+
+@pytest.mark.parametrize(
+    ("before", "change", "what"),
+    [
+        ({}, {"budget": {"gpu_hours": 3}}, "the GPU budget goes from 5 to 3 GPU-hours"),
+        ({}, {"budget": {"wall_clock_s": 3600}}, "the longest run time goes from 100 hours to 1 hour"),
+        ({}, {"deft_mining": {"iterations": 1}}, "the number of rounds goes from 2 to 1"),
+        ({"gpu_count": 2}, {"gpu_count": 1}, "the number of GPUs for each step goes from 2 to 1"),
+        (
+            {"deft_mining": {"epochs": 3}},
+            {"deft_mining": {"epochs": 2}},
+            "the number of epochs of each training goes from 3 to 2",
+        ),
+        (
+            {},
+            {"kpi": {"objectives": [{"target": 0.8}]}},
+            "the target for retrieval_map goes from 0.85 to 0.8",
+        ),
+        (SPEED, {"kpi": {"guards": []}}, "latency_ms has no target any more"),
+        (HPO, {"gears": {"hpo": {"trials": 4}}}, "the number of trials of the search goes from 6 to 4"),
+        (HPO, {"gears": {"hpo": None}}, "there is no search for better training settings any more"),
+        (COPY, {"gears": {"model": None}}, "there are no small copies of the best model any more"),
+        (
+            COPY,
+            {"gears": {"model": {"precisions": ["fp16"]}}},
+            "there is no small copy at int8 any more",
+        ),
+    ],
+)
+def test_what_only_makes_a_plan_smaller_is_a_difference_too(desk, before, change, what):
+    """The user does not have to approve it for a running plan, but sees it for one that goes on."""
+    old, new = both(desk, change, **before)
+    assert differences(old, new) == [what]
+    assert reasons(desk, change, **before) == []
+
+
+def test_what_can_cost_more_is_among_the_differences(desk):
+    change = {"deft_mining": {"iterations": 4}, "budget": {"gpu_hours": 3}}
+    assert differences(*both(desk, change)) == [
+        "the GPU budget goes from 5 to 3 GPU-hours",
+        "the number of rounds goes from 2 to 4",
+    ]
+    assert reasons(desk, change) == ["the number of rounds goes from 2 to 4"]
+    assert differences(*both(desk, {})) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "same"),
+    [
+        ({"deft_mining": {"iterations": 4}, "budget": {"gpu_hours": 3}}, True),
+        ({"kpi": {"objectives": [{"target": 0.9}]}}, True),
+        (HPO, True),
+        ({"deft_mining": {"epochs": 1}}, False),
+        ({"gpu_count": 1}, False),
+        ({"methods": {"gap_analysis": {"name": "task_metrics"}}}, False),
+    ],
+    ids=["limits", "target", "search", "epochs", "GPUs", "method"],
+)
+def test_the_steps_are_the_same_as_long_as_they_would_give_the_same(desk, change, same):
+    assert same_steps(*both(desk, change)) is same
 
 
 # ---- the search for better training settings ---------------------------------------------------------------

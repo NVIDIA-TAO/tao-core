@@ -2080,6 +2080,8 @@ def test_the_benchmark_scores_the_chosen_checkpoint_once_after_the_finish(tmp_pa
         "of": 120,
         "checkpoint": {"attempt": 1, "stage": "data"},
         "gpu_hours": GPU_HOURS_PER_JOB,
+        "times_used": None,  # only plans that run as workflows can build on each other
+        "taken_from": [],
     }
     assert record["header"]["headline"]["end"] == 0.95  # the tuning-set KPI is not the test set's
     test_line = next(line for line in report.splitlines() if line.startswith("- **Test set:**"))

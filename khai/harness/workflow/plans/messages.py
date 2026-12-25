@@ -12,6 +12,7 @@ from typing import Any
 
 from khai.core.workflow.names import PlanStatus, RunState, StepState
 from khai.harness.workflow.plans.domain import PlanFacts
+from khai.harness.workflow.plans.earlier import taken_from, taken_over
 from khai.harness.workflow.plans.parts import RUN_OVER, PlanParts
 from khai.harness.workflow.plans.records import Plan, PlanCommand, timestamp
 from khai.harness.workflow.store import OPEN, RunRecord
@@ -47,6 +48,11 @@ class Messages:
             f"Plan {plan.plan_id} was submitted for execution. You will hear how it goes on, when it needs"
             " you, and when it has ended."
         )
+        if plan.continues:
+            started += (
+                f" It goes on from the plan {plan.continues}, whose finished steps are not done again. You"
+                " only hear of the rounds that bring something new."
+            )
         more = self.parts.domain(plan.plan_id).started_text(facts)
         yield _item(plan, "submitted", "", _joined(started, more))
         for run in facts.runs:
@@ -72,17 +78,24 @@ class Messages:
         self, facts: PlanFacts, run: RunRecord, told: Collection[tuple[str, str]]
     ) -> Iterator[dict[str, Any]]:
         """What each round of a gear has brought, and then the gear itself, once it is clear that the plan
-        goes on after it. If not, the end of the plan says the same."""
-        plan, rounds = facts.plan, self.parts.engine.store.rounds(run.run_id)
-        news = {f"{run.number}/r{round.round}": round for round in rounds if round.state != OPEN}
+        goes on after it. If not, the end of the plan says the same. A round that an earlier plan has already
+        done says nothing new."""
+        plan, store = facts.plan, self.parts.engine.store
+        news = {
+            f"{run.number}/r{round.round}": round for round in store.rounds(run.run_id) if round.state != OPEN
+        }
         goes_on = run is not facts.runs[-1] or plan.status in _ASKS
         if run.state in RUN_OVER and goes_on:
             news[f"{run.number}"] = None
+        news = {ref: round for ref, round in news.items() if ("progress", ref) not in told}
+        tries = store.tries(run.run_id) if news else []
         for ref, round in news.items():
-            if ("progress", ref) not in told:
-                text = self.parts.domain(plan.plan_id).progress_text(facts, run, round)
-                if text:
-                    yield _item(plan, "progress", ref, f"Progress on plan {plan.plan_id}: {text}.")
+            its_own = [one for one in tries if round is not None and one.key.round == round.round]
+            if taken_from(store, plan.plan_id, its_own):
+                continue
+            text = self.parts.domain(plan.plan_id).progress_text(facts, run, round)
+            if text:
+                yield _item(plan, "progress", ref, f"Progress on plan {plan.plan_id}: {text}.")
 
     def _waiting(self, facts: PlanFacts) -> dict[str, Any]:
         """The plan waits until a problem is solved. The user hears it once for each step that failed."""
@@ -176,7 +189,16 @@ class Messages:
             )
             return _item(plan, "ended", "", _joined(failed, text), raw_error=plan.reason)
         note = plan.decision.note if plan.decision else ""
-        return _item(plan, "ended", "", _joined(text, f"The plan supervisor adds: {note}" if note else ""))
+        said = f"The plan supervisor adds: {note}" if note else ""
+        return _item(plan, "ended", "", _joined(text, self._taken_over(plan), said))
+
+    def _taken_over(self, plan: Plan) -> str:
+        """What the plan did not have to do again."""
+        found = [
+            f"{one['steps']} of {one['plan_id']} ({one['gpu_hours']:g} GPU-hours)"
+            for one in taken_over(self.parts.engine.store, plan.plan_id)
+        ]
+        return f"Finished steps that were not done again: {', '.join(found)}." if found else ""
 
 
 def _item(plan: Plan, event: str, ref: str, text: str, **more: Any) -> dict[str, Any]:

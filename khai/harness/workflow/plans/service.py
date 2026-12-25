@@ -14,6 +14,10 @@ A plan goes this way:
    the user (``ask``).
 4. When nothing is left to run, KHAI scores the test set, delivers the best result and writes the report.
 
+The user can change a plan that runs (``post_command``, ``replan``). A plan that has failed can be resumed
+(``resume``). A new plan can go on from any plan that has ended (``propose`` with ``continues``). In each case
+finished steps are not done again.
+
 What is guaranteed is enforced here, whatever an agent does: a plan runs only as it was approved, each
 request id counts once, only one decision at a time is taken, and a plan that has ended stays as it is.
 """
@@ -35,6 +39,7 @@ from khai.harness.workflow.compile import compile_workflow, joined_settings, set
 from khai.harness.workflow.documents import read_yaml
 from khai.harness.workflow.engine import WORKFLOW_FILE
 from khai.harness.workflow.plans.domain import Header, NewPlan, PlanFacts
+from khai.harness.workflow.plans.earlier import finished_work
 from khai.harness.workflow.plans.parts import PREPARING, RUN_OVER, PlanParts
 from khai.harness.workflow.plans.record import Source, new_prompts, write_record
 from khai.harness.workflow.plans.records import (
@@ -57,6 +62,8 @@ from khai.harness.workflow.store import NewRun, RunRecord
 
 _LOGGER = logging.getLogger(__name__)
 QUEUED_REASON = "waiting for its turn"
+AGREED = "agreed_settings"  # in a summary: the settings that the user has agreed to in the plan before
+_GO_ON_FROM_IT = "A new plan can go on from it: propose one that continues it"
 
 
 class _Call:
@@ -95,11 +102,46 @@ class PlanService:
         self._locks: dict[str, threading.RLock] = {}
 
     # ---- a plan before it exists -------------------------------------------------------------------------
-    def draft(self, owner: str, task: Any) -> dict[str, Any]:
+    def draft(self, owner: str, task: Any, continues: str | None = None) -> dict[str, Any]:
         """Complete and check a request, without keeping anything of it. The ``digest`` names exactly this
-        draft (``propose``)."""
-        with self._refusals_kept(owner, "draft", {"task": task}):
-            return self.parts.domain(None).draft(task)
+        draft, also the plan that it goes on from (``propose``)."""
+        with self._refusals_kept(owner, "draft", {"task": task, **_given(continues=continues)}):
+            draft = self._drafted(task, continues)[1]
+            return {**draft, "digest": _digest_of(draft, continues)}
+
+    def _drafted(self, task: Any, continues: str | None) -> tuple[Any, dict[str, Any]]:
+        """The whole request, and the same complete and checked. With ``continues``, ``task`` says only what
+        is different from the request of that plan, and the summary says what the new plan can take over and
+        whether it would get further."""
+        domain = self.parts.domain(None)
+        if continues is None:
+            return task, domain.draft(task)
+        before = self.store.plan(continues)
+        self._refuse_replaced(before)
+        if not before.status.ended:
+            raise ConflictError(
+                "plan_not_ended",
+                f"The plan {continues} is {before.status}. A new plan can go on from it once it has ended."
+                " Until then, the user can change the plan itself",
+                {"status": before.status.value},
+            )
+        task = domain.changed(_as_draft(before.spec), task)
+        draft = domain.draft(task)
+        facts, warnings = domain.continued(self.parts.facts(before), draft)
+        about = {
+            "plan_id": continues,
+            "status": before.status.value,
+            "reason": before.reason,
+            "ended_at": timestamp(before.ended_at),
+            **finished_work(self.parts, before),
+            **facts,
+        }
+        return task, _summary_with(
+            draft,
+            continues=about,
+            **{AGREED: domain.kept_settings(before, draft)},
+            warnings=[*(draft["summary"].get("warnings") or ()), *warnings],
+        )
 
     def propose(
         self,
@@ -108,25 +150,30 @@ class PlanService:
         task: Any,
         expected_digest: str | None = None,
         origin: Mapping[str, Any] | None = None,
+        continues: str | None = None,
     ) -> dict[str, Any]:
         """Complete and check a request, and keep it as the conversation's proposal, in the place of the one
         before. With ``expected_digest``, only the exact request of that draft is taken. ``origin``: the
-        user's request and the intent that it came from (``trace.ORIGIN_SCHEMA``)."""
-        arguments = {"task": task, "digest": expected_digest}
+        user's request and the intent that it came from (``trace.ORIGIN_SCHEMA``). ``continues``: a plan that
+        has ended, in any conversation of this site. The new plan goes on from it, with limits of its own;
+        ``task`` then says only what is different."""
+        arguments = {"task": task, "digest": expected_digest, **_given(continues=continues)}
         with self._call(owner, request_id, "propose", arguments) as call:
             if call.answered:
                 return call.response
-            draft = self.parts.domain(None).draft(task)
-            if expected_digest is not None and draft["digest"] != expected_digest:
+            task, draft = self._drafted(task, continues)
+            shown = {**draft, "digest": _digest_of(draft, continues)}
+            if expected_digest is not None and shown["digest"] != expected_digest:
                 raise ValidationError(
                     "unconfirmed_task",
-                    "The task differs from the draft with that digest",
-                    {"expected_digest": draft["digest"]},
+                    "The task, or the plan that it goes on from, differs from the draft with that digest",
+                    {"expected_digest": shown["digest"]},
                 )
-            proposal = Proposal(owner, task, draft["digest"], draft, self.store.clock(), origin or None)
+            now, about = self.store.clock(), {"origin": origin or None, "continues": continues}
+            proposal = Proposal(owner, task, draft["digest"], shown, now, **about)
             with self.store.transaction():
                 self.store.put_proposal(proposal)
-                return call.answer({**draft, "proposed": True})
+                return call.answer({**shown, "proposed": True})
 
     def proposal(self, owner: str) -> dict[str, Any]:
         """What waits for the user's approval, with a warning when the site has changed so that it cannot be
@@ -197,23 +244,28 @@ class PlanService:
                     " setting that the plan does not have, ask them (ask_user)",
                     {},
                 )
+            if not change:
+                raise ValidationError(
+                    "invalid_change", "The change says nothing. Give the fields that are different now", {}
+                )
             domain, waiting = self.parts.domain(None), self.store.proposal(owner)
             on_top = waiting is not None and (waiting.replaces or {}).get("plan_id") == plan_id
             task = domain.changed(waiting.draft if on_top else _as_draft(plan.spec), change)
             draft = domain.draft(task)
+            draft = _summary_with(draft, **{AGREED: domain.kept_settings(plan, draft)})
             why = list(domain.costs_more(plan.spec, draft))
             if plan.status.ended:
                 why.insert(0, f"{plan_id} has ended, so this is a new plan with a budget of its own")
             replaces = {"plan_id": plan_id, "reason": reason, "command_id": in_hand.command_id}
-            shown = {**draft["summary"], "replaces": {**replaces, "approval_needed": why}}
             proposal = Proposal(
                 owner,
                 task,
                 draft["digest"],
-                {**draft, "summary": shown},
+                _summary_with(draft, replaces={**replaces, "approval_needed": why}),
                 self.store.clock(),
                 origin=in_hand.origin,
                 replaces=replaces,
+                continues=plan.continues,
             )
             if why:
                 with self.store.transaction():
@@ -236,7 +288,7 @@ class PlanService:
         origin: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Take in what the user wants of a plan. KHAI stops a plan at once; for a change it wakes the
-        supervisor."""
+        supervisor. A plan that has ended stays as it is: a new one can go on from it (``propose``)."""
         arguments = {"plan_id": plan_id, "kind": kind.value, "text": text}
         with self._call(owner, request_id, "command", arguments) as call:
             if call.answered:
@@ -244,10 +296,11 @@ class PlanService:
             with self.store.transaction():
                 plan = self.owned(owner, plan_id)
                 self._refuse_replaced(plan)
-                if kind is CommandKind.STOP and plan.status.ended:
+                if plan.status.ended:
+                    hint = "" if kind is CommandKind.STOP else f". {_GO_ON_FROM_IT}"
                     raise ConflictError(
                         "plan_ended",
-                        f"The plan {plan_id} has ended already: {plan.status}",
+                        f"The plan {plan_id} has ended already: {plan.status}{hint}",
                         {"status": plan.status.value},
                     )
                 command = PlanCommand(
@@ -323,9 +376,10 @@ class PlanService:
                 self._refuse_replaced(plan)
                 waits = plan.status is PlanStatus.RUNNING and plan.retry_at is not None
                 if not waits and plan.status is not PlanStatus.FAILED:
+                    hint = f". {_GO_ON_FROM_IT}" if plan.status.ended else ""
                     raise ConflictError(
                         "plan_not_failed",
-                        f"The plan {plan_id} is {plan.status}, so there is nothing to resume",
+                        f"The plan {plan_id} is {plan.status}, so there is nothing to resume{hint}",
                         {"status": plan.status.value},
                     )
                 status = self._go_on(plan, text)
@@ -682,7 +736,9 @@ class PlanService:
             created_at=now,
             since=now,
             servers=new.servers,
+            settings=proposal.draft["summary"].get(AGREED) or {},
             parent_plan_id=(proposal.replaces or {}).get("plan_id"),
+            continues=proposal.continues,
         )
         return plan, new
 
@@ -707,6 +763,7 @@ class PlanService:
             "task": plan.spec["source_task"],
             "defaults_applied": plan.spec["defaults_applied"],
             "request_trace": {**source.ids(), "file": str(trace_file)},
+            **_given(continues=plan.continues),
             **self.parts.domain(None).terms(plan.spec),
         }
         if before is None:
@@ -817,6 +874,22 @@ class PlanService:
 def _as_draft(spec: Mapping[str, Any]) -> dict[str, Any]:
     """The request that a plan came from, as its draft had it."""
     return {"task": spec["source_task"], "defaults_applied": spec["defaults_applied"]}
+
+
+def _summary_with(draft: Mapping[str, Any], **more: Any) -> dict[str, Any]:
+    """The draft, with ``more`` that the user is shown, as far as there is anything to show."""
+    return {**draft, "summary": {**draft["summary"], **_given(**more)}}
+
+
+def _digest_of(draft: Mapping[str, Any], continues: str | None) -> str:
+    """What names a draft: its request, and the plan that it goes on from. Without that plan the same request
+    would do all of the work again, so it is another draft."""
+    return digest({"request": draft["digest"], "continues": continues}) if continues else draft["digest"]
+
+
+def _given(**values: Any) -> dict[str, Any]:
+    """Only the values that are not empty."""
+    return {name: value for name, value in values.items() if value}
 
 
 def _new_id() -> str:

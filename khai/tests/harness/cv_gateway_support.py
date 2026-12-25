@@ -181,9 +181,10 @@ class CvGateway(PlanBench):
         """A request (``cv_request``) on the data of this site."""
         return cv_request(self.site.data, **changes)
 
-    def approve(self, owner: str = ANNA, **changes: Any) -> str:
-        """Propose a request (``task``) and approve it; the plan's id."""
-        return super().approve(owner, **self.task(**changes))
+    def approve(self, owner: str = ANNA, continues: str | None = None, **changes: Any) -> str:
+        """Propose a request and approve it; the plan's id. ``changes``: of the site's request (``task``), or
+        of the request of the plan ``continues`` that the new one goes on from."""
+        return super().approve(owner, continues, **(changes if continues else self.task(**changes)))
 
     def refused(self, owner: str = ANNA, **changes: Any) -> KhaiError:
         """Why a request cannot become a plan."""

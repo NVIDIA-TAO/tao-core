@@ -64,7 +64,7 @@ from khai.harness.cv.targets import ACCURACY, targets
 from khai.harness.masking import masked_json
 from khai.harness.workflow.plans import trace as request_trace
 
-SCHEMA_VERSION = 4  # 2: plan_config and the CONFIG_COLUMNS; 3: trials; 4: small copies
+SCHEMA_VERSION = 5  # 2: plan_config and the CONFIG_COLUMNS; 3: trials; 4: small copies; 5: continues
 TABLE = "plans"
 META_TABLE = "index_meta"  # the index's encoding and its generated columns' definitions
 # JSONB (SQLite 3.45+) is read without parsing text; an older SQLite keeps the JSON text.
@@ -257,6 +257,12 @@ COLUMNS = (
         "TEXT",
         "the precision of the small copy that it delivered (fp16, int8); null when it delivered none",
     ),
+    Column(
+        "continues",
+        "TEXT",
+        "the ended plan that it goes on from (it does not repeat the finished steps of that plan, and its"
+        " GPU-hours are for its own work only); null when it began from nothing",
+    ),
 )
 NAMES = tuple(column.name for column in COLUMNS)
 CONFIG = Column(
@@ -324,7 +330,8 @@ QUERY_COLUMNS = (*COLUMNS, *CONFIG_COLUMNS, CONFIG, THIS_CONVERSATION)
 @dataclass(frozen=True)
 class PastPlan:
     """What a plan store says of a plan; everything else comes from the plan's folder. ``started_at`` and
-    ``ended_at`` are None while the plan has not started, or not ended."""
+    ``ended_at`` are None while the plan has not started, or not ended. ``continues``: the ended plan that it
+    goes on from."""
 
     plan_id: str
     owner: str
@@ -335,6 +342,7 @@ class PastPlan:
     created_at: float
     started_at: float | None
     ended_at: float | None
+    continues: str | None = None
 
 
 class PlanSource(Protocol):
@@ -485,6 +493,7 @@ def plan_facts(plan: PastPlan, documents: PlanDocuments) -> dict[str, Any]:
         "reason": (plan.reason or "")[:REASON_CHARS],
         "revision": spec.get("revision"),
         "parent_plan_id": plan.parent_plan_id,
+        "continues": plan.continues,
         "created_at": sql_time(plan.created_at),
         "started_at": sql_time(plan.started_at),
         "ended_at": _ended_at(plan, header),
@@ -531,6 +540,7 @@ def index_row(facts: Mapping[str, Any], session_id: str) -> dict[str, Any]:
         "plan_id": facts["plan_id"],
         "session_id": session_id,
         "parent_plan_id": facts["parent_plan_id"],
+        "continues": facts["continues"],
         "status": facts["status"],
         "reason": facts["reason"],
         "revision": facts["revision"],

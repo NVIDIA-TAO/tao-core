@@ -61,10 +61,14 @@ class Plan:
 
     ``spec``: what was approved, as its domain writes it. ``servers``: the site's servers that it was approved
     with, also as its domain writes them; its steps call these, whatever the site has now. ``settings``: the
-    settings of single steps that the user agreed to since, by step card. ``prepared``: what KHAI got for the
-    gears that may run next, such as where the files of a model are. ``since``: when it got its status.
-    ``retry_at``: when KHAI tries again what failed for a reason outside KHAI. ``lost_seconds``: how long the
-    plan stood still as a failed one, which its time limit does not count.
+    settings of single steps that the user agreed to, by step card, in this plan or in one that it builds on.
+    ``prepared``: what KHAI got for the gears that may run next, such as where the files of a model are.
+    ``since``: when it got its status. ``retry_at``: when KHAI tries again what failed for a reason outside
+    KHAI. ``lost_seconds``: how long the plan stood still as a failed one, which its time limit does not
+    count.
+
+    A plan can build on two others, and what they have finished is not done again: ``parent_plan_id`` is the
+    plan whose place it took, and ``continues`` the ended one that it goes on from.
     """
 
     plan_id: str
@@ -79,6 +83,7 @@ class Plan:
     settings: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     prepared: Mapping[str, Any] = field(default_factory=dict)
     parent_plan_id: str | None = None
+    continues: str | None = None
     decision: Decision | None = None
     delivery: Mapping[str, Any] | None = None
     executor_id: str | None = None
@@ -102,9 +107,9 @@ class Proposal:
     """What waits for the user's approval; each conversation has one at most.
 
     ``task``: the request as the agent wrote it. ``draft``: the same, complete and checked, with what the user
-    is shown (``summary``). ``digest`` names exactly this draft. ``origin``: the user's request and the intent
-    that it came from. ``replaces``: for a change of a plan, its ``plan_id``, the ``reason`` and the
-    ``command_id`` of the user's wish.
+    is shown (``summary``). ``digest``: the one of the request itself. ``origin``: the user's request and the
+    intent that it came from. ``replaces``: for a change of a plan, its ``plan_id``, the ``reason`` and the
+    ``command_id`` of the user's wish. ``continues``: the ended plan that the new one goes on from.
     """
 
     owner: str
@@ -114,6 +119,7 @@ class Proposal:
     created_at: float
     origin: Mapping[str, Any] | None = None
     replaces: Mapping[str, str] | None = None
+    continues: str | None = None
 
 
 @dataclass(frozen=True)
