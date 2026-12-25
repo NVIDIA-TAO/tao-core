@@ -50,7 +50,7 @@ Three KHAI programs:
    on the harness endpoint, and runs the supervisor on the DEFT endpoint.
    It hosts the plan scheduler and executor threads, which drive each plan's gear sessions on the host. It downloads
    the teacher's files into the models store and sends every Job to a worker through its compute
-   controller and its worker listener (WebSocket, `0.0.0.0:2333`, open enrollment).
+   controller and its worker listener (WebSocket, `0.0.0.0:2333`; workers log in with the site's token).
 3. **The GPU worker service** (`khai-worker-<username>.service`, one per Linux account on a GPU machine, installed natively with
    `khai[compute]`) dials the gateway's worker listener and registers. It runs each Job in a container
    of a gear image through Docker, keeps its own journals, and enforces its safeguards (execution
@@ -243,6 +243,7 @@ The khai-cv config is built in: [`khai/apps/config/khai-cv.json`](khai/apps/conf
 | `state/` | The database of the plans (`loop.sqlite`, or `plans.sqlite` when they run as workflows) and a folder for each plan (`work/<plan>`). |
 | `gears/` | What the gears make. Segments: Job folders and journals (`gears/compute`), the runner workspace and its checkpoint store (`gears/runner`). Workflows: the folders of the running steps (`gears/steps`), what the steps have made (`gears/objects`) and the workers' journals (`gears/compute`). |
 | `logs/gateway/` | The OpenShell or Docker gateway's output, one log per start named by its start time in UTC. |
+| `worker-token` | The token that this site's workers log in with. The gateway makes it at its first start; only its account can read it, and `khai worker token` prints it. |
 
 `site.json`'s optional `data_gear` section holds what differs per machine: `gpus` (how many GPUs the Jobs may use) and, under `execution`, `worker_id`, `container_user` (onboarding writes `<your uid>:<your group>`: the gateway's user, so the containers can write the Job folders the gateway creates and the gateway and you can change what they write), `shm_size` (the built-in config says `8g`), `transfers_url` (only for a worker that shares no folder with the gateway) and `min_free_gb`. The images and their routing cannot be changed there.
 

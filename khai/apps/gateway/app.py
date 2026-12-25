@@ -183,7 +183,7 @@ def create_app(
                 await worker_listener.start()
                 cleanup.push_async_callback(worker_listener.close)
                 _LOGGER.info(
-                    "Worker listener accepting any worker on %s:%s",
+                    "Worker listener on %s:%s",
                     worker_listener.bind_host,
                     worker_listener.bound_port,
                 )

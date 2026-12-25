@@ -30,8 +30,12 @@ from khai.apps.gateway.service import SessionService
 from apps_support import TemporaryDirectoryMixin, make_config
 
 AGENT = {}
-LOOPBACK_ANY_PORT = WorkerListenerConfig(host="127.0.0.1", port=0)
-WILDCARD_ANY_PORT = WorkerListenerConfig(host="0.0.0.0", port=0)
+TOKEN_FILE = Path("/unused/worker-token")
+
+
+def listener_config(folder: Path, host: str = "127.0.0.1", port: int = 0) -> WorkerListenerConfig:
+    """A listener whose login token is in ``folder``."""
+    return WorkerListenerConfig(token_file=folder / "worker-token", host=host, port=port)
 
 
 def routable_ipv4_address() -> str | None:
@@ -53,8 +57,26 @@ def routable_ipv4_address() -> str | None:
 
 class WorkerListenerConfigTests(unittest.TestCase):
     def test_defaults_listen_on_every_interface_at_port_2333(self):
-        self.assertEqual(WorkerListenerConfig(), WorkerListenerConfig(host="0.0.0.0", port=2333))
-        self.assertEqual(WorkerListenerConfig.from_environment({}), WorkerListenerConfig())
+        config = WorkerListenerConfig(token_file=TOKEN_FILE)
+        self.assertEqual((config.host, config.port), ("0.0.0.0", 2333))
+        self.assertEqual(WorkerListenerConfig.from_environment({"KHAI_WORK_DIR": "/unused"}), config)
+
+    def test_the_login_token_is_in_the_working_folder(self):
+        for environment, folder in (
+            ({"KHAI_WORK_DIR": "/srv/khai", "HOME": "/home/me"}, "/srv/khai"),
+            ({"HOME": "/home/me"}, "/home/me/.khai/working_directory"),
+            ({"KHAI_WORK_DIR": "", "HOME": "/home/me"}, "/home/me/.khai/working_directory"),
+        ):
+            with self.subTest(environment=environment):
+                config = WorkerListenerConfig.from_environment(environment)
+                self.assertEqual(config.token_file, Path(folder) / "worker-token")
+
+    def test_a_listener_without_a_login_token_cannot_be_configured(self):
+        with self.assertRaises(TypeError):
+            WorkerListenerConfig()
+        for value in (None, "/srv/khai/worker-token"):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                WorkerListenerConfig(token_file=value)
 
     def test_environment_overrides_address_and_port(self):
         config = WorkerListenerConfig.from_environment(
@@ -93,7 +115,8 @@ class WorkerListenerConfigTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "invalid_config")
 
     def test_app_config_enables_the_listener_only_through_the_environment(self):
-        self.assertEqual(AppConfig.from_environment(AGENT).worker_listener, WorkerListenerConfig())
+        enabled = AppConfig.from_environment({**AGENT, "KHAI_WORK_DIR": "/unused"}).worker_listener
+        self.assertEqual(enabled, WorkerListenerConfig(token_file=TOKEN_FILE))
         disabled = {**AGENT, "KHAI_WORKER_LISTENER_ENABLED": "false"}
         self.assertIsNone(AppConfig.from_environment(disabled).worker_listener)
         self.assertIsNone(make_config(Path("/unused")).worker_listener)
@@ -105,12 +128,29 @@ class WorkerListenerConfigTests(unittest.TestCase):
 
 
 class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase):
-    def compose(self, listener_config):
-        config = dataclasses.replace(make_config(self.directory), worker_listener=listener_config)
+    def compose(self, config):
+        config = dataclasses.replace(make_config(self.directory), worker_listener=config)
         return asyncio.run(ApplicationFactory(config).open())
 
+    def test_the_first_start_makes_the_login_token_and_later_ones_keep_it(self):
+        settings = listener_config(self.directory / "work")
+        self.compose(settings)
+        token = settings.token_file.read_text()
+        self.assertGreaterEqual(len(token.strip()), 32)
+        self.assertEqual(settings.token_file.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(self.compose(settings).worker_listener.logins.accepts(token.strip()))
+        self.assertEqual(settings.token_file.read_text(), token)
+
+    def test_a_damaged_login_token_stops_the_start(self):
+        settings = listener_config(self.directory)
+        settings.token_file.write_text("no token")
+        with self.assertRaises(ValidationError) as caught:
+            self.compose(settings)
+        self.assertEqual(caught.exception.code, "invalid_worker_token")
+        self.assertIn(str(settings.token_file), caught.exception.info.message)
+
     def test_the_listener_is_built_with_open_enrollment_but_not_started(self):
-        listener = self.compose(WorkerListenerConfig(host="0.0.0.0", port=2333)).worker_listener
+        listener = self.compose(listener_config(self.directory, "0.0.0.0", 2333)).worker_listener
         self.assertIsInstance(listener, HostWorkerListener)
         self.assertTrue(listener.open_enrollment)
         self.assertEqual((listener.bind_host, listener.port), ("0.0.0.0", 2333))
@@ -121,7 +161,7 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
         self.assertIsNone(self.compose(None).worker_listener)
 
     def test_without_an_llm_the_listener_gives_workers_no_credential(self):
-        listener = self.compose(WorkerListenerConfig(host="127.0.0.1", port=2333)).worker_listener
+        listener = self.compose(listener_config(self.directory)).worker_listener
         self.assertEqual(listener.credentials, frozenset())
 
     def test_without_cv_tools_the_listener_gives_workers_no_credential_even_with_an_llm(self):
@@ -134,7 +174,7 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
         )
         config = dataclasses.replace(
             make_config(self.directory),
-            worker_listener=WorkerListenerConfig(host="127.0.0.1", port=2333),
+            worker_listener=listener_config(self.directory),
             llm=llm,
         )
         application = asyncio.run(ApplicationFactory(config).open())
@@ -150,7 +190,7 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
         )
         config = dataclasses.replace(
             make_config(self.directory),
-            worker_listener=WorkerListenerConfig(host="127.0.0.1", port=2333),
+            worker_listener=listener_config(self.directory),
             llm=llm,
             cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=self.directory),
         )
@@ -183,7 +223,7 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
                 )
                 config = dataclasses.replace(
                     make_config(self.directory),
-                    worker_listener=WorkerListenerConfig(host="127.0.0.1", port=2333),
+                    worker_listener=listener_config(self.directory),
                     llm=llm,
                     cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=self.directory),
                 )
@@ -251,12 +291,43 @@ class FakePlans:
 
 
 class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase):
-    async def compose(self, listener_config):
-        config = dataclasses.replace(make_config(self.directory), worker_listener=listener_config)
+    async def compose(self, config):
+        config = dataclasses.replace(make_config(self.directory), worker_listener=config)
         return await ApplicationFactory(config).open()
 
+    async def test_only_a_worker_with_the_sites_token_registers(self):
+        application = await self.compose(listener_config(self.directory))
+        listener = application.worker_listener
+        app = create_app(SessionService(application.sessions), application.chat, worker_listener=listener)
+        stop = asyncio.Event()
+
+        def worker(name, token):
+            registration = WorkerRegistration(
+                worker_id=name,
+                instance_id="process-1",
+                scope=AccessScope(user_id="someone", workspace_id="elsewhere"),
+                target_id=name + "-host",
+            )
+            return WorkerConnection(
+                registration, "127.0.0.1", listener.bound_port, dispatch=self.fail,
+                reconnect_delay_seconds=0.01, token=token,
+            )
+
+        async with app.router.lifespan_context(app):
+            strangers = [worker("no-token", None), worker("wrong-token", lambda: "x" * 43)]
+            known = worker("known", (self.directory / "worker-token").read_text().strip)
+            running = [asyncio.create_task(connection.run(stop)) for connection in (*strangers, known)]
+            try:
+                await listener.wait_for_worker("known", timeout_seconds=5)
+                while min(connection._connect_attempts for connection in strangers) < 3:
+                    await asyncio.sleep(0.01)
+                self.assertEqual([item.worker_id for item in listener.workers()], ["known"])
+            finally:
+                stop.set()
+                await asyncio.gather(*running)
+
     async def test_any_worker_registers_while_the_app_runs_and_the_port_closes_afterwards(self):
-        application = await self.compose(LOOPBACK_ANY_PORT)
+        application = await self.compose(listener_config(self.directory))
         listener = application.worker_listener
         app = create_app(SessionService(application.sessions), application.chat, worker_listener=listener)
         registration = WorkerRegistration(
@@ -278,7 +349,7 @@ class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsy
         async with app.router.lifespan_context(app):
             self.assertTrue(listener.is_listening)
             connection = WorkerConnection(
-                registration, "127.0.0.1", listener.bound_port, dispatch=dispatch
+                registration, "127.0.0.1", listener.bound_port, dispatch=dispatch, token=listener.logins.read
             )
             running = asyncio.create_task(connection.run(stop))
             try:
@@ -296,7 +367,7 @@ class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsy
         address = routable_ipv4_address()
         if address is None:
             self.skipTest("this host has no non-loopback IPv4 address to dial")
-        application = await self.compose(WILDCARD_ANY_PORT)
+        application = await self.compose(listener_config(self.directory, "0.0.0.0"))
         listener = application.worker_listener
         app = create_app(SessionService(application.sessions), application.chat, worker_listener=listener)
         remote = WorkerRegistration(
@@ -311,7 +382,7 @@ class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsy
             running = [
                 asyncio.create_task(
                     WorkerConnection(
-                        registration, host, listener.bound_port, dispatch=self.fail
+                        registration, host, listener.bound_port, dispatch=self.fail, token=listener.logins.read
                     ).run(stop)
                 )
                 for registration, host in ((remote, address), (local, "127.0.0.1"))
@@ -334,7 +405,7 @@ class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsy
             occupied.bind(("127.0.0.1", 0))
             occupied.listen()
             application = await self.compose(
-                WorkerListenerConfig(host="127.0.0.1", port=occupied.getsockname()[1])
+                listener_config(self.directory, port=occupied.getsockname()[1])
             )
             app = create_app(
                 SessionService(application.sessions),
@@ -423,7 +494,9 @@ class RealServerTests(TemporaryDirectoryMixin, unittest.TestCase):
 
         application = asyncio.run(
             ApplicationFactory(
-                dataclasses.replace(make_config(self.directory), worker_listener=LOOPBACK_ANY_PORT)
+                dataclasses.replace(
+                    make_config(self.directory), worker_listener=listener_config(self.directory)
+                )
             ).open()
         )
         listener = application.worker_listener
@@ -435,7 +508,8 @@ class RealServerTests(TemporaryDirectoryMixin, unittest.TestCase):
         )
 
         async def register(port):
-            websocket = await connect(f"ws://127.0.0.1:{port}", proxy=None)
+            login = {"Authorization": f"Bearer {listener.logins.read()}"}
+            websocket = await connect(f"ws://127.0.0.1:{port}", proxy=None, additional_headers=login)
             channel = WorkerChannel(websocket, timeout_seconds=5)
             try:
                 await channel.send(rpc_request("worker.register", registration.to_dict(), "register"))
@@ -493,7 +567,10 @@ class GatewayServeWiringTests(TemporaryDirectoryMixin, unittest.TestCase):
     def test_serving_hands_the_listener_to_the_app_and_announces_its_address(self):
         code, err, run, built = self.serve()
         self.assertEqual(code, 0)
-        self.assertIn("info: worker listener on 0.0.0.0:2333 accepts any worker", err)
+        self.assertIn("info: worker listener on 0.0.0.0:2333; workers log in with the token", err)
+        token = self.directory / ".khai" / "working_directory" / "worker-token"
+        self.assertEqual(token.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(token.read_text().strip(), err)
         self.assertNotIn("warning", err)
         listener = built.call_args.kwargs["worker_listener"]
         self.assertTrue(listener.open_enrollment)

@@ -61,7 +61,8 @@ class WorkerConfiguration:
 
     Every worker uses INET. A same-host worker configures loopback, which the
     plugin can require; any other worker configures an address reachable from its
-    own machine. This channel intentionally uses plaintext without authentication.
+    own machine. The channel is plain text. ``token_file`` holds the token that the
+    worker logs in with, read again for each attempt; without one the host refuses it.
     ``data_dir`` is where transfers save and read files and what containers mount
     on request; it lies inside an approved mount root. A worker without one runs
     no transfers.
@@ -90,6 +91,7 @@ class WorkerConfiguration:
     forward_job_output: bool = True  # each Job's output is also written to the service's log (the journal)
     # How long the worker journals keep a plan whose Projects have all ended (default three days).
     finished_plan_retention_seconds: float = DEFAULT_FINISHED_PLAN_RETENTION_SECONDS
+    token_file: Path | None = None
 
     def __post_init__(self) -> None:
         resources = ResourceRequirements(gpu_devices=self.required_gpu_devices)
@@ -109,7 +111,7 @@ class WorkerConfiguration:
         if type(self.host_port) is not int or not 1 <= self.host_port <= 65535:
             raise ValidationError("invalid_worker_configuration", "Host port must be 1 to 65535")
         endpoint_values = (self.docker_endpoint,)
-        paths = (self.state_dir,) if self.data_dir is None else (self.state_dir, self.data_dir)
+        paths = [self.state_dir, *(item for item in (self.data_dir, self.token_file) if item is not None)]
         for value in endpoint_values:
             if type(value) is not str or not value.strip() or any(c in value for c in "\x00\r\n"):
                 raise ValidationError("invalid_worker_configuration", "Worker endpoint settings are invalid")
@@ -186,8 +188,8 @@ def _access_scope(value: object) -> AccessScope:
         raise ValueError("Scope is invalid") from None
 
 
-class WorkerDocument(BaseModel):
-    """worker.json version 2, with every field typed exactly as JSON stores it.
+class _Document(BaseModel):
+    """What every version of worker.json holds, with every field typed exactly as JSON stores it.
 
     No value is coerced: a number is never read from a string, nor a flag from a number.
     Paths and lists arrive as JSON strings and arrays. Unknown or missing fields are
@@ -197,7 +199,7 @@ class WorkerDocument(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[2]
+    schema_version: int
     scope: Annotated[AccessScope, PlainValidator(_access_scope)]
     target_id: StrictStr
     worker_id: StrictStr
@@ -230,6 +232,7 @@ class WorkerDocument(BaseModel):
     def configuration(self) -> WorkerConfiguration:
         """Return the runtime configuration this document describes, validating its rules."""
         return WorkerConfiguration(
+            token_file=self.login_token_file(),
             scope=self.scope,
             target_id=self.target_id,
             worker_id=self.worker_id,
@@ -253,7 +256,29 @@ class WorkerDocument(BaseModel):
         )
 
 
-class WorkerDocumentV1(WorkerDocument):
+    def login_token_file(self) -> Path | None:
+        """The file with the login token; None in the versions from before workers logged in. Such a worker
+        still looks after its containers, but the host refuses it until it is set up again."""
+        return None
+
+
+class WorkerDocument(_Document):
+    """worker.json version 3, which names the file with the token that the worker logs in with."""
+
+    schema_version: Literal[3]
+    token_file: Path
+
+    def login_token_file(self) -> Path:
+        return self.token_file
+
+
+class WorkerDocumentV2(_Document):
+    """worker.json version 2, without a login."""
+
+    schema_version: Literal[2]
+
+
+class WorkerDocumentV1(_Document):
     """worker.json version 1, which also required an allowlist of approved image digests.
 
     Version 2 removed the allowlist. It is still required and type-checked here, then
@@ -267,7 +292,7 @@ class WorkerDocumentV1(WorkerDocument):
 
 # Any readable worker.json version. Each model accepts only its own schema_version, so
 # exactly one can match and a newer version matches none.
-_READABLE_DOCUMENT = TypeAdapter(WorkerDocument | WorkerDocumentV1)
+_READABLE_DOCUMENT = TypeAdapter(WorkerDocument | WorkerDocumentV2 | WorkerDocumentV1)
 
 
 def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
@@ -371,6 +396,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
     require_docker_group()
     from khai.core.telemetry import TelemetryRecorder
     from khai.integrations.compute.connections import WorkerConnection
+    from khai.integrations.compute.logins import read_token
     from khai.integrations.compute.workers.docker import DockerRuntime
     from khai.integrations.compute.workers.entrypoint import ExecutionWorker
     from khai.integrations.compute.workers.service import WorkerService
@@ -511,6 +537,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
             reconnect_delay_seconds=configuration.reconnect_delay_seconds,
             expected_host_timeout_seconds=configuration.expected_host_timeout_seconds,
             telemetry_store=telemetry_store,
+            token=partial(read_token, configuration.token_file) if configuration.token_file else None,
         )
         if transfers is None:
             _LOGGER.warning("worker.json sets no data_dir; this worker refuses transfer Jobs")

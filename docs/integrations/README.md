@@ -14,7 +14,7 @@ Own concrete LLM, storage, credentials, telemetry, transfer, compute and worker 
 - [OpenAI-compatible provider](openai-provider.md): explicit configuration and capability checks through the optional `openai` extra. SQLite requires only the Python standard library.
 - [S3-compatible object storage](s3-storage.md): `S3StorageController`/`S3Storage` implement core's `StorageController`/`Storage` over boto3 with explicit endpoint, bucket and credentials, through the optional `s3` extra. Transport only: size-checked upload/download/list, no ArtifactRef publication or delete.
 - [Code sandbox](code-sandbox.md): where agents run their scripts (`exec_bash`, `exec_python`). `OpenShellSandbox`, for a gateway on the host, creates OpenShell sandboxes through the OpenShell Python SDK (disabled for now: the SDK is not a dependency until it is approved, so a gateway on the host runs no scripts); `LocalSandbox`, for a gateway in an OpenShell sandbox, runs each script in place, narrowed by Landlock and a seccomp filter (`confine.py`). Either way: one working folder per owner, no network, the datasets read-only, the start and end of each output, and scripts that pass their timeout or print too much killed.
-- [Project compute](compute.md): ComputeController, RegisteredComputePlugin, persistent WorkerService and Docker ExecutionWorker. Install workers on their target machines; they connect to the host's plaintext WebSocket listener. A Project retains one container across its Runs and Jobs; cancellation is Project-level.
+- [Project compute](compute.md): ComputeController, RegisteredComputePlugin, persistent WorkerService and Docker ExecutionWorker. Install workers on their target machines; they log in at the host's plaintext WebSocket listener with the site's token. A Project retains one container across its Runs and Jobs; cancellation is Project-level.
 - The additive RAG contracts are in khai.core, which is in this source tree and installs with this package as one `khai` distribution.
 
 ## Layout
@@ -50,6 +50,7 @@ git clone <tao-khai url>
 cd tao-khai
 export KHAI_TARGET_ROOT=$HOME/khai-worker
 export KHAI_HOST=<host address> KHAI_HOST_PORT=<host port>
+export KHAI_WORKER_TOKEN=<what `khai worker token` prints on the host>
 bash khai/integrations/compute/scripts/setup_worker.sh
 ```
 

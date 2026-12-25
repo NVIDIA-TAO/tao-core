@@ -46,6 +46,12 @@ RESTART = {
 }
 
 
+def workspace_directory(environment: Mapping[str, str]) -> Path:
+    """The gateway's working folder: ``KHAI_WORK_DIR``, else ``.khai/working_directory`` in the home folder."""
+    given = environment.get("KHAI_WORK_DIR")
+    return Path(given) if given else Path(environment.get("HOME", Path.home())) / ".khai" / "working_directory"
+
+
 def atomic_text(path, text):
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".khai-config-")
     try:

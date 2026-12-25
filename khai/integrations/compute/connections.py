@@ -3,10 +3,12 @@
 
 """Trusted-network worker registration and JSON-RPC over plaintext WebSockets.
 
-The host listens; local and remote workers connect back over INET. Binding
-labels partition traffic; they provide no
-authentication. A listener without configured bindings accepts any well-formed
-worker registration and applies no scope or target partitioning to its requests.
+The host listens; local and remote workers connect back over INET. A worker logs in
+with a token in the request that opens its connection; a peer that the listener's
+``logins`` do not accept is answered with HTTP status 401 before it can send a message.
+Token and traffic are plain text. Binding labels partition traffic; they are no login.
+A listener without configured bindings accepts any well-formed registration of a worker
+that logged in and applies no scope or target partitioning to its requests.
 Accepted operations survive connection loss and are never replayed.
 
 Besides registration and heartbeats, a worker sends two other requests: it asks the
@@ -25,6 +27,7 @@ import socket
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -49,6 +52,7 @@ from khai.integrations.compute.channel import (
     rpc_request,
     rpc_result,
 )
+from khai.integrations.compute.logins import LOGIN_HEADER, LOGIN_SCHEME, WorkerLogins
 from khai.integrations.compute.object_url_messages import (
     CredentialReply,
     CredentialRequest,
@@ -91,6 +95,10 @@ _SEND_QUEUE_HEADROOM = 64
 _CREDENTIAL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Repeated failures to reach the host are logged at most this often.
 _CONNECT_FAILURE_LOG_INTERVAL_SECONDS = 60
+# So are the connections that the host refuses because their login is not valid.
+_REFUSED_LOGIN_LOG_INTERVAL_SECONDS = 60
+# How soon the host knows a login that was changed while it runs.
+LOGIN_RELOAD_SECONDS = 5.0
 _WORKER_METHODS = frozenset("worker." + action.value for action in WorkerAction)
 
 
@@ -129,6 +137,17 @@ async def _settle_resource_task(task: asyncio.Task) -> bool:
         except Exception:
             break
     return cancelled
+
+
+class _QuietLogger(logging.LoggerAdapter):
+    """A logger of the WebSocket library without its debug messages, whatever the level is set to: they
+    write out every header of a request, so also the login token."""
+
+    def isEnabledFor(self, level: int) -> bool:
+        return level > logging.DEBUG and super().isEnabledFor(level)
+
+    def process(self, msg: Any, kwargs: Any) -> tuple[Any, Any]:
+        return msg, kwargs
 
 
 def _library():
@@ -330,7 +349,11 @@ class HostWorkerListener:
     identities may register, and each request must belong to the addressed worker's binding.
     When omitted the listener uses open enrollment: any well-formed registration is accepted
     and a registered worker is handed whatever request names it, without comparing scope or
-    target. Neither mode authenticates peers.
+    target.
+
+    ``logins`` decides which peers may connect at all, by the token that they give in the opening
+    request; the listener loads it when it starts and again every ``LOGIN_RELOAD_SECONDS``. Without it
+    every peer that reaches the listener may connect.
 
     ``bind_host`` may be a wildcard address (``0.0.0.0`` or ``::``) to accept connections
     on every interface. Workers still need one explicit reachable address, so
@@ -361,6 +384,7 @@ class HostWorkerListener:
         object_urls: "ObjectUrlSigner | None" = None,
         telemetry_store: "SQLiteTelemetryStore | None" = None,
         credentials: tuple[str, ...] = (),
+        logins: WorkerLogins | None = None,
     ) -> None:
         _address(bind_host, allow_wildcard=True)
         if not isinstance(credentials, tuple) or any(
@@ -403,6 +427,9 @@ class HostWorkerListener:
         self.object_urls = object_urls
         self.telemetry_store = telemetry_store
         self.credentials = frozenset(credentials)
+        self.logins = logins
+        self._login_reload: asyncio.Task | None = None
+        self._refused_login_logged: float | None = None  # time.monotonic() of the last such log line
         self._registration_changed = asyncio.Event()
         self._connections: dict[str, _HostConnection] = {}
         self._handlers: set[asyncio.Task] = set()
@@ -513,6 +540,8 @@ class HostWorkerListener:
             if self._server is not None or self._closing:
                 raise ConflictError("worker_listener_started", "Listener cannot be started twice")
             _, serve = _library()
+            if self.logins is not None:
+                await asyncio.to_thread(self.logins.load)
 
             async def bind():
                 return await serve(
@@ -529,6 +558,8 @@ class HostWorkerListener:
                     max_size=MAX_FRAME_BYTES,
                     max_queue=16,
                     compression=None,
+                    process_request=self._check_login,
+                    logger=_QuietLogger(logging.getLogger("websockets.server")),
                 )
 
             pending = asyncio.create_task(bind())
@@ -549,6 +580,50 @@ class HostWorkerListener:
                 raise asyncio.CancelledError
             self._server = server
             self._bound_port = self._server.sockets[0].getsockname()[1]
+            if self.logins is not None:
+                self._login_reload = asyncio.create_task(self._reload_logins(self.logins))
+
+    async def _reload_logins(self, logins: WorkerLogins) -> None:
+        """Load the logins again and again, so that a changed one counts without a restart."""
+        failed = None
+        while True:
+            await asyncio.sleep(LOGIN_RELOAD_SECONDS)
+            try:
+                await asyncio.to_thread(logins.load)
+                failed = None
+            except KhaiError as error:
+                if error.info.message != failed:  # once, not every few seconds
+                    _LOGGER.error(
+                        "%s: %s. The logins known before stay valid", error.code, error.info.message
+                    )
+                failed = error.info.message
+
+    def _check_login(self, websocket: Any, request: Any) -> Any:
+        """Let a peer in (None), or give the HTTP answer that refuses it. It must not wait for anything: the
+        WebSocket library fails with an internal error when a peer leaves during the check."""
+        if self.logins is None:
+            return None
+        given = request.headers.get_all(LOGIN_HEADER)
+        scheme, _, token = given[0].partition(" ") if len(given) == 1 else ("", "", "")
+        if scheme.lower() == LOGIN_SCHEME.lower() and self.logins.accepts(token):
+            return None
+        self._log_refused_login(websocket)
+        response = websocket.respond(HTTPStatus.UNAUTHORIZED, "A valid worker login is required\n")
+        response.headers["WWW-Authenticate"] = LOGIN_SCHEME
+        return response
+
+    def _log_refused_login(self, websocket: Any) -> None:
+        now = time.monotonic()
+        last = self._refused_login_logged
+        if last is not None and now - last < _REFUSED_LOGIN_LOG_INTERVAL_SECONDS:
+            return
+        self._refused_login_logged = now
+        address = websocket.remote_address
+        _LOGGER.warning(
+            "Refused a connection from %s: it has no valid worker login. A worker gets the token that"
+            " 'khai worker token' prints when it is set up (KHAI_WORKER_TOKEN)",
+            address[0] if address else "an unknown address",
+        )
 
     async def _handshake(self, channel: WorkerChannel) -> _HostConnection:
         message = await channel.read()
@@ -1013,6 +1088,9 @@ class HostWorkerListener:
         async with self._lifecycle:
             self._closing = True
             self._notify_registration_change()
+            if self._login_reload is not None:
+                self._login_reload.cancel()
+                await asyncio.gather(self._login_reload, return_exceptions=True)
             if self._server is not None:
                 self._server.close()
             for connection in tuple(self._connections.values()):
@@ -1105,6 +1183,7 @@ class WorkerConnection:
         expected_host_timeout_seconds: float = 30,
         max_inflight_requests: int = _MAX_PENDING_REQUESTS,
         telemetry_store: "SQLiteTelemetryStore | None" = None,
+        token: Callable[[], str] | None = None,
     ) -> None:
         _address(host)
         _port(port)
@@ -1121,7 +1200,7 @@ class WorkerConnection:
             raise ValidationError("invalid_heartbeat_interval", "Heartbeat must precede host expiry")
         if not callable(contact_clock):
             raise ValidationError("invalid_worker_clock", "Contact clock must be callable")
-        for hook in (reject_admission, on_host_contact):
+        for hook in (reject_admission, on_host_contact, token):
             if hook is not None and not callable(hook):
                 raise ValidationError("invalid_worker_hook", "Worker hooks must be callable")
         _limit(max_inflight_requests)
@@ -1134,6 +1213,7 @@ class WorkerConnection:
         self.reconnect_delay_seconds = reconnect_delay_seconds
         self.expected_host_timeout_seconds = expected_host_timeout_seconds
         self.max_inflight_requests = max_inflight_requests
+        self._token = token
         self.telemetry_store = telemetry_store
         self.telemetry = TelemetryRecorder(telemetry_store, registration.scope, registration.worker_id)
         self._telemetry_waiters: dict[str, asyncio.Future] = {}
@@ -1391,7 +1471,7 @@ class WorkerConnection:
 
     async def _connect_and_serve(self) -> None:
         connect, _ = _library()
-        from websockets.exceptions import WebSocketException
+        from websockets.exceptions import InvalidStatus, WebSocketException
 
         self._healthy_connection = False
         self._registered = False
@@ -1407,6 +1487,9 @@ class WorkerConnection:
         close_code = 1000
         try:
             host = f"[{self.host}]" if ipaddress.ip_address(self.host).version == 6 else self.host
+            login = {}
+            if self._token is not None:
+                login[LOGIN_HEADER] = f"{LOGIN_SCHEME} {await asyncio.to_thread(self._token)}"
             try:
                 websocket = await connect(
                     f"ws://{host}:{self.port}",
@@ -1418,7 +1501,13 @@ class WorkerConnection:
                     max_size=MAX_FRAME_BYTES,
                     max_queue=16,
                     compression=None,
+                    additional_headers=login,
+                    logger=_QuietLogger(logging.getLogger("websockets.client")),
                 )
+            except InvalidStatus as error:
+                if error.response.status_code == HTTPStatus.UNAUTHORIZED:
+                    raise self._login_refused() from None
+                raise ConnectionError("Worker WebSocket could not connect") from None
             except WebSocketException:
                 raise ConnectionError("Worker WebSocket could not connect") from None
             channel = WorkerChannel(websocket, timeout_seconds=self.connect_timeout_seconds)
@@ -1496,6 +1585,20 @@ class WorkerConnection:
         finally:
             if channel is not None:
                 await channel.close(code=close_code)
+
+    def _login_refused(self) -> ProviderError:
+        """The host does not accept this worker's token, or the worker has none. Its log says once what to
+        do."""
+        failure = ("worker_login_refused", True)
+        if failure != self._registration_failure:
+            _LOGGER.warning(
+                "The host refused the login of this worker. Set the worker up again with KHAI_WORKER_TOKEN:"
+                " 'khai worker token' prints it on the gateway's machine"
+            )
+        self._registration_failure = failure
+        return ProviderError(
+            "worker_login_refused", "Host does not accept the login token of this worker", retryable=True
+        )
 
     async def _serve(
         self,

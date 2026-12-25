@@ -18,6 +18,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
+from khai.integrations.compute.logins import SharedToken, WorkerLogins
 from khai.integrations.telemetry.resource_monitoring import SystemHealth
 from khai.integrations.telemetry.store import SQLiteTelemetryStore
 from khai.core.interfaces.knowledge import KnowledgePort
@@ -226,6 +227,7 @@ class ApplicationFactory:
                     storage_endpoints,
                     telemetry_store,
                     config.llm if config.cv is not None else None,
+                    logins=await _worker_logins(config.worker_listener),
                 )
             if config.cv is not None:  # the site's model files come from its catalog sources
                 from khai.integrations.model_sources import model_store
@@ -382,13 +384,24 @@ class ApplicationFactory:
             raise
 
 
+async def _worker_logins(settings: WorkerListenerConfig) -> WorkerLogins:
+    """How workers log in: with the site's token, which the gateway makes at its first start."""
+    token = SharedToken(settings.token_file)
+    if await asyncio.to_thread(token.ensure):
+        _LOGGER.info("Made the token that workers log in with: %s", token.path)
+    return token
+
+
 def _build_worker_listener(
     settings: WorkerListenerConfig,
     endpoints: S3EndpointRegistry,
     telemetry_store: SQLiteTelemetryStore | None = None,
     llm: LLMSettings | None = None,
+    *,
+    logins: WorkerLogins,
 ) -> "HostWorkerListener":
-    """Create the worker listener with open enrollment; constructing it opens no socket.
+    """Create the worker listener with open enrollment for the workers that log in (``logins``);
+    constructing it opens no socket.
 
     It signs object URLs for worker transfers. Inference jobs can request the DEFT credential
     through ``ContainerSpec.credentials`` when the plan endpoint requires authentication.
@@ -403,6 +416,7 @@ def _build_worker_listener(
         object_urls=signer,
         telemetry_store=telemetry_store,
         credentials=tuple(_job_credentials(llm)) if llm is not None else (),
+        logins=logins,
     )
 
 

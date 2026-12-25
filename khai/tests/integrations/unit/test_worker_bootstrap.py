@@ -50,6 +50,7 @@ def configuration(tmp_path):
         host_port=43123,
         allowed_mount_roots=(tmp_path / "target-data",),
         data_dir=tmp_path / "target-data" / "work",
+        token_file=tmp_path / "worker-token",
     )
 
 
@@ -64,6 +65,7 @@ def wire(configuration):
         "host": configuration.host,
         "host_port": configuration.host_port,
         "allowed_mount_roots": [str(root) for root in configuration.allowed_mount_roots],
+        "token_file": str(configuration.token_file),
     }
     if configuration.data_dir is not None:
         data["data_dir"] = str(configuration.data_dir)
@@ -114,7 +116,7 @@ def test_configuration_policy_uses_explicit_docker_endpoint_and_unresolved_targe
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("schema_version", 3),
+        ("schema_version", 4),
         ("schema_version", True),
         ("schema_version", "1"),
         ("scope", {}),
@@ -213,6 +215,7 @@ def test_invalid_or_ambiguous_configuration_is_rejected(tmp_path, configuration,
         "host",
         "host_port",
         "allowed_mount_roots",
+        "token_file",
     ],
 )
 def test_required_configuration_fields_cannot_be_omitted(tmp_path, configuration, field):
@@ -289,6 +292,8 @@ def test_unreadable_configuration_has_safe_public_error(tmp_path):
         {"stop_timeout_seconds": 0},
         {"allowed_mount_roots": []},
         {"allowed_mount_roots": ("/data",)},
+        {"token_file": "/worker-token"},
+        {"token_file": Path("worker-token")},
     ],
 )
 def test_direct_configuration_construction_has_the_same_validation(configuration, change):
@@ -427,6 +432,7 @@ def test_service_startup_and_shutdown_release_owned_resources(
 
     caplog.set_level(logging.INFO, logger="khai.integrations")
     calls = []
+    configuration.token_file.write_text("t" * 40 + "\n")
 
     class Runtime:
         def __init__(self, endpoint):
@@ -510,7 +516,10 @@ def test_service_startup_and_shutdown_release_owned_resources(
             assert settings["reject_admission"].__self__.__class__ is Service
             assert settings["on_host_contact"].__self__.__class__ is Worker
             assert settings["contact_clock"]() == 123.0
-            assert not ({"ssl_context", "token_file", "socket_path"} & settings.keys())
+            assert not ({"ssl_context", "socket_path"} & settings.keys())
+            assert settings["token"]() == "t" * 40  # read at each login, so a new one needs no restart
+            configuration.token_file.write_text("n" * 40)
+            assert settings["token"]() == "n" * 40
             assert (
                 settings["expected_host_timeout_seconds"] == configuration.expected_host_timeout_seconds
             )
@@ -674,7 +683,7 @@ def test_inet_configuration_and_persistent_watchdog_round_trip(tmp_path, configu
     path = tmp_path / "worker.json"
     path.write_text(json.dumps(data))
     assert load_configuration(path) == configured
-    assert not ({"token_file", "ca_file", "socket_path", "transport"} & data.keys())
+    assert not ({"ca_file", "socket_path", "transport"} & data.keys())
 
 
 @pytest.mark.parametrize("timeout", [0, -1, True, float("nan"), float("inf")])
@@ -696,7 +705,7 @@ def test_group_failure_prevents_sdk_startup(configuration, monkeypatch):
         asyncio.run(bootstrap.run_service(configuration))
 
 
-# ---- schema 2, the version-1 adapter, and environment defaulting ----------------------------
+# ---- schema 3, the adapters of the versions before, and environment defaulting ---------------
 
 V1_IMAGE = "registry.invalid/cv@sha256:" + "a" * 64
 
@@ -706,34 +715,53 @@ def write(path, document):
     return path
 
 
-def test_schema_is_version_two(configuration):
-    assert SCHEMA_VERSION == 2
-    assert wire(configuration)["schema_version"] == 2
+def before_logins(configuration, version, **extra):
+    """worker.json as a setup from before workers logged in wrote it."""
+    document = {**wire(configuration), "schema_version": version, **extra}
+    del document["token_file"]
+    return document
+
+
+def test_schema_is_version_three(configuration):
+    assert SCHEMA_VERSION == 3
+    assert wire(configuration)["schema_version"] == 3
+
+
+def test_a_version_two_document_still_loads_without_a_login(tmp_path, configuration):
+    """The host refuses such a worker, but it goes on looking after the containers that it runs."""
+    loaded = load_configuration(write(tmp_path / "v2.json", before_logins(configuration, 2)))
+    assert loaded == replace(configuration, token_file=None)
+
+
+def test_a_version_two_document_may_not_name_a_token(tmp_path, configuration):
+    document = before_logins(configuration, 2, token_file=str(configuration.token_file))
+    with pytest.raises(ValidationError):
+        load_configuration(write(tmp_path / "v2-token.json", {**wire(configuration), **document}))
 
 
 def test_a_version_one_document_still_loads_and_loses_its_allowlist(tmp_path, configuration):
     """A worker deployed before the allowlist was removed must keep starting after an upgrade."""
-    document = {**wire(configuration), "schema_version": 1, "allowed_images": [V1_IMAGE]}
+    document = before_logins(configuration, 1, allowed_images=[V1_IMAGE])
     loaded = load_configuration(write(tmp_path / "v1.json", document))
-    assert loaded == configuration
+    assert loaded == replace(configuration, token_file=None)
     assert not hasattr(loaded, "allowed_images")
     assert not hasattr(loaded.launch_policy(), "allowed_images")
 
 
 def test_a_version_one_document_without_its_required_allowlist_is_rejected(tmp_path, configuration):
-    document = {**wire(configuration), "schema_version": 1}
+    document = before_logins(configuration, 1)
     with pytest.raises(ValidationError) as error:
         load_configuration(write(tmp_path / "bad-v1.json", document))
     assert error.value.code == "invalid_worker_configuration"
 
 
 def test_a_version_two_document_may_not_carry_the_removed_allowlist(tmp_path, configuration):
-    document = {**wire(configuration), "allowed_images": [V1_IMAGE]}
+    document = before_logins(configuration, 2, allowed_images=[V1_IMAGE])
     with pytest.raises(ValidationError):
         load_configuration(write(tmp_path / "v2-extra.json", document))
 
 
-@pytest.mark.parametrize("version", [3, 99])
+@pytest.mark.parametrize("version", [4, 99])
 def test_an_unsupported_newer_schema_is_refused(tmp_path, configuration, version):
     document = {**wire(configuration), "schema_version": version}
     with pytest.raises(ValidationError):
@@ -747,14 +775,16 @@ def test_an_unsupported_newer_schema_is_refused(tmp_path, configuration, version
 def test_a_schema_version_equal_to_but_not_an_integer_is_refused(
     tmp_path, configuration, version, extra
 ):
-    document = {**wire(configuration), **extra, "schema_version": version}
+    document = before_logins(configuration, version, **extra)
     with pytest.raises(ValidationError) as error:
         load_configuration(write(tmp_path / "loose-version.json", document))
     assert error.value.code == "invalid_worker_configuration"
+    with pytest.raises(ValidationError):
+        load_configuration(write(tmp_path / "v3.json", {**wire(configuration), "schema_version": 3.0}))
 
 
 def test_a_version_one_allowlist_must_hold_strings(tmp_path, configuration):
-    document = {**wire(configuration), "schema_version": 1, "allowed_images": [1]}
+    document = before_logins(configuration, 1, allowed_images=[1])
     with pytest.raises(ValidationError):
         load_configuration(write(tmp_path / "bad-v1-items.json", document))
 
@@ -785,6 +815,7 @@ def test_three_variables_produce_a_complete_document():
     assert document["state_dir"] == "/opt/khai-worker/state"
     assert document["allowed_mount_roots"] == ["/opt/khai-worker/data"]
     assert document["data_dir"] == "/opt/khai-worker/data"
+    assert document["token_file"] == "/opt/khai-worker/worker-token"
     assert document["docker_endpoint"] == "unix:///var/run/docker.sock"
     assert document["scope"]["user_id"] == "dummy-user"
     assert document["scope"]["workspace_id"] == "default"
@@ -798,7 +829,13 @@ def test_the_document_round_trips_through_load_configuration(tmp_path):
     assert loaded.state_dir == root / "state"
     assert loaded.allowed_mount_roots == (root / "data",)
     assert loaded.data_dir == root / "data"
+    assert loaded.token_file == root / "worker-token"
     assert loaded.host_port == 2333
+
+
+def test_the_token_itself_is_never_part_of_the_document():
+    document = worker_document({**ENV, "KHAI_WORKER_TOKEN": "t" * 40}, hostname="h")
+    assert "t" * 40 not in json.dumps(document)
 
 
 @pytest.mark.parametrize(

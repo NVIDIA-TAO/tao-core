@@ -140,6 +140,7 @@ class Site:
         self.folder, self.shared_folders = work, tuple(work / name for name in ("data", "models", "gears"))
         self._listener = application.worker_listener
         self.listener, self.port = self, self._listener.bound_port
+        self.token = self._listener.logins.read
         self.bucket, self.loop = Bucket(), GatewayLoop()
 
     def connected(self) -> list[str]:

@@ -454,6 +454,7 @@ class Machine:
             contact_clock=self.worker.clock,
             heartbeat_interval_seconds=1.0,
             reconnect_delay_seconds=0.05,
+            token=self.bench.token,
         )
         self.transfers.bind(connection.resolve_object_url)
         self.worker.credentials = connection.resolve_credential
@@ -481,6 +482,7 @@ class Bench(Site):
 
     FILE_STORE = ObjectStore
     STATE, JOBS = "state", "jobs"
+    token = None  # its listener lets every worker in; a real gateway has a login token
 
     def __init__(
         self,

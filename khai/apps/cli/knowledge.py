@@ -18,7 +18,7 @@ from khai.core.errors import CapabilityError, ValidationError
 
 from khai.apps.bootstrap.knowledge import open_knowledge
 from khai.apps.config.app import DEFAULT_WORKSPACE_ID, DUMMY_USER_ID
-from khai.apps.config.dotenv import apply_dotenv, load_dotenv_file
+from khai.apps.config.dotenv import apply_dotenv, load_settings_file
 from khai.apps.config.knowledge import KnowledgeSettings
 from khai.apps.config.storage import OPTIONAL_S3_FIELDS, REQUIRED_S3_FIELDS
 
@@ -141,8 +141,7 @@ def run(
     arguments: argparse.Namespace, environment: Mapping[str, str], out: TextIO
 ) -> int:
     """Execute local administration with configured scope; never contact the chat gateway."""
-    env_file = Path(environment.get("KHAI_ENV_FILE", ".env"))
-    dotenv = load_dotenv_file(env_file) if env_file.is_file() else {}
+    dotenv = load_settings_file(environment)
     if environment is os.environ:
         apply_dotenv(dotenv)
     settings = {**dotenv, **environment}

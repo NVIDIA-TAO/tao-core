@@ -8,6 +8,7 @@
 #   cd tao-khai
 #   export KHAI_TARGET_ROOT=$HOME/khai-worker
 #   export KHAI_HOST=<gateway address> KHAI_HOST_PORT=2333
+#   export KHAI_WORKER_TOKEN=<what `khai worker token` prints on the gateway's machine>
 #   bash khai/integrations/compute/scripts/setup_worker.sh
 #
 # This script fetches nothing. The sources it installs are the checkout it lives

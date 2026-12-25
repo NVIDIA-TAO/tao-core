@@ -36,6 +36,7 @@ SHIPPED_SCRIPTS = ("setup_worker.sh", "setup_worker.py", "khai-worker.service.in
 SERVICE_NAME = f"khai-worker-{pwd.getpwuid(os.getuid()).pw_name}.service"
 PYTHON = "python3"
 SECRET = "configuration-value-that-must-not-leak"
+TOKEN = "the-token-that-the-gateway-printed-0123456789"
 
 
 # ---- the checkout and the machine ---------------------------------------------------------------
@@ -199,6 +200,7 @@ def machine(tmp_path, checkout, installer, monkeypatch):
         "KHAI_TARGET_ID": "target-1",
         "KHAI_DOCKER_ENDPOINT": f"unix://{docker_socket}",
         "KHAI_SETUP_LOG": str(root / "setup.log"),
+        "KHAI_WORKER_TOKEN": TOKEN,
     }.items():
         monkeypatch.setenv(name, value)
     # The installer prepends the checkout's src directory to sys.path.
@@ -652,6 +654,7 @@ def test_two_accounts_can_install_and_remove_workers_independently(machine, monk
     machine.system.calls.clear()
     machine.system.active = False
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="second-user"))
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", TOKEN)  # each installer runs in a shell of its own
     machine.installer["setup"](str(other_root), PYTHON)
     second_name = "khai-worker-second-user.service"
     assert (other_root / second_name).is_file()
@@ -1040,6 +1043,105 @@ def test_install_writes_group_configuration_and_a_receipt_of_exactly_the_deploye
     assert configuration["state_dir"] == str(machine.root / "state")
     assert configuration["allowed_mount_roots"] == [str(machine.root / "data")]
     assert set(json.loads(machine.receipt.read_text())) == {"khai", "worker.json"}
+
+
+# ---- the login token ----------------------------------------------------------------------------
+
+
+def test_install_writes_the_login_token_for_this_account_only(machine, capsys):
+    seen = []
+    machine.system.watch = lambda argv: seen.append("KHAI_WORKER_TOKEN" in os.environ)
+
+    machine.install()
+
+    token = machine.root / "worker-token"
+    assert token.read_text() == TOKEN + "\n"
+    assert stat.S_IMODE(token.stat().st_mode) == 0o600
+    configuration = json.loads((machine.root / "worker.json").read_text())
+    assert configuration["token_file"] == str(token)
+    # Nothing else holds it: no other file, no output, and not the environment of a command that setup ran.
+    holders = [path for path, content in deployed_files(machine.root).items() if TOKEN.encode() in content]
+    assert holders == [token]
+    assert TOKEN not in machine.log.read_text()
+    assert TOKEN not in "".join(capsys.readouterr())
+    assert seen and not any(seen)
+
+
+def test_a_new_token_is_installed_without_touching_the_running_service(machine, monkeypatch, capsys):
+    """The service reads the token for each login; a restart would stop the containers that it runs."""
+    machine.install()
+    machine.system.calls.clear()
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", "n" * 40)
+
+    machine.install()
+
+    assert (machine.root / "worker-token").read_text() == "n" * 40 + "\n"
+    assert machine.system.commands_named("sudo") == []
+    assert not any(argv[1:3] == ["-m", "pip"] for argv in machine.system.calls)
+    assert machine.system.active
+    assert capsys.readouterr().out.count("KHAI worker ready.") == 2
+
+
+def test_an_upgrade_without_a_token_keeps_the_one_of_the_setup_before(machine, monkeypatch):
+    machine.install()
+    change_port(machine, monkeypatch)
+
+    machine.install()
+
+    assert (machine.root / "worker-token").read_text() == TOKEN + "\n"
+    assert json.loads((machine.root / "worker.json").read_text())["host_port"] == 43124
+
+
+def test_a_token_that_others_could_read_is_closed_again(machine):
+    machine.install()
+    (machine.root / "worker-token").chmod(0o664)
+
+    machine.install()
+
+    assert stat.S_IMODE((machine.root / "worker-token").stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_a_first_install_without_a_token_stops_before_anything_is_installed(
+    machine, monkeypatch, capsys, value
+):
+    monkeypatch.delenv("KHAI_WORKER_TOKEN")
+    if value is not None:
+        monkeypatch.setenv("KHAI_WORKER_TOKEN", value)
+
+    with failing_with(capsys, "missing_khai_worker_token"):
+        machine.install()
+
+    assert "khai worker token" in machine.log.read_text()
+    assert machine.system.calls == []
+    assert not (machine.root / "worker.json").exists()
+
+
+@pytest.mark.parametrize("value", ["short", "with spaces in it " * 3, "Bearer " + "t" * 40])
+def test_a_malformed_token_is_refused_without_quoting_it(machine, monkeypatch, capsys, value):
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", value)
+
+    with failing_with(capsys, "invalid_khai_worker_token"):
+        machine.install()
+
+    assert value.strip() not in machine.log.read_text()
+    assert machine.system.calls == []
+    assert not (machine.root / "worker-token").exists()
+
+
+def test_a_token_that_only_another_account_can_read_has_to_be_given_again(machine, monkeypatch, capsys):
+    """Another member of the root's group runs the setup again."""
+    machine.install()
+    (machine.root / "worker-token").chmod(0o000)
+    if os.access(machine.root / "worker-token", os.R_OK):
+        pytest.skip("this account can read every file")
+
+    with failing_with(capsys, "missing_khai_worker_token"):
+        machine.install()
+
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", TOKEN)
+    machine.install()
+    assert (machine.root / "worker-token").read_text() == TOKEN + "\n"
 
 
 def test_install_registers_the_named_service_running_as_the_installing_account(machine):
@@ -1640,13 +1742,11 @@ def test_installer_imports_only_the_standard_library_at_module_level():
 def test_installer_reaches_framework_code_only_through_the_dependency_free_settings_module():
     tree = ast.parse((SCRIPTS_DIR / "setup_worker.py").read_text())
 
-    deferred = {
-        node.module
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.module and node not in tree.body
-    }
+    deferred = [node for node in ast.walk(tree) if node not in tree.body]
+    modules = {node.module for node in deferred if isinstance(node, ast.ImportFrom)}
+    modules |= {alias.name for node in deferred if isinstance(node, ast.Import) for alias in node.names}
 
-    assert deferred == {"khai.integrations.compute.workers.settings"}
+    assert modules == {"khai.integrations.compute.workers.settings"}
 
 
 def test_settings_module_imports_nothing_outside_the_standard_library():

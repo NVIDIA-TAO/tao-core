@@ -28,23 +28,24 @@ Execution:
 - **WorkerService** validates requests and coordinates delivery. **ExecutionWorker** owns Project containers, Job execution, journals, reconciliation and stop enforcement.
 - Registration means the worker is available. Project readiness and Job completion require their own lifecycle observations.
 
-The worker channel intentionally uses plaintext `ws://` without authentication or TLS in the agreed trusted environment. Identity/scope checks partition requests; they do not authenticate peers. With open enrollment, any peer that can reach the listener can register as any worker ID, receive that worker's Project and Job commands, hold a worker ID that a legitimate worker then cannot use, or fill the connection limit, so bind the listener to a private interface. Worker IDs must be 1 to 256 characters with no spaces or ASCII control characters; others are rejected at registration. Under open enrollment the listener applies no scope or target partitioning: a registered worker is handed whatever request names it, routed purely by worker ID. An unregistered worker still yields a retryable not-sent error, and `TransportComputePlugin` still checks each key against its own configured scope and target, so callers going through a plugin remain partitioned. The worker also validates a request against its own configured identity, so a cross-scope request is refused by the worker as a correlated reply rather than by the host before sending. With an allowlist configured, the host refuses it before sending as `worker_binding_mismatch`. Protocol details are in [Worker protocol](worker-protocol.md).
+Workers log in with the site's token when they connect ([Login](worker-protocol.md#login)); a peer without it gets no further than the HTTP request. The channel itself is plain `ws://` without TLS, for a trusted network: whoever can listen to it can read the token. Identity/scope checks partition requests; they do not authenticate peers. With open enrollment, any peer that has the token can register as any worker ID, receive that worker's Project and Job commands, or hold a worker ID that a legitimate worker then cannot use, so bind the listener to a private interface. Worker IDs must be 1 to 256 characters with no spaces or ASCII control characters; others are rejected at registration. Under open enrollment the listener applies no scope or target partitioning: a registered worker is handed whatever request names it, routed purely by worker ID. An unregistered worker still yields a retryable not-sent error, and `TransportComputePlugin` still checks each key against its own configured scope and target, so callers going through a plugin remain partitioned. The worker also validates a request against its own configured identity, so a cross-scope request is refused by the worker as a correlated reply rather than by the host before sending. With an allowlist configured, the host refuses it before sending as `worker_binding_mismatch`. Protocol details are in [Worker protocol](worker-protocol.md).
 
 ## Installing a worker
 
-There is one way to provision a worker: an operator runs the setup script on the target machine, from a checkout they cloned themselves. The script fetches nothing. It needs no GitLab token, no SSH access and no host-side configuration; the sources it installs are the checkout it lives in. Importing a component or checking readiness never installs software.
+There is one way to provision a worker: an operator runs the setup script on the target machine, from a checkout they cloned themselves. The script fetches nothing. It needs no GitLab token, no SSH access and no host-side configuration besides the token that workers log in with; the sources it installs are the checkout it lives in. Importing a component or checking readiness never installs software.
 
 ```sh
 git clone <tao-khai url>
 cd tao-khai
 export KHAI_TARGET_ROOT=$HOME/khai-worker
 export KHAI_HOST=192.0.2.10 KHAI_HOST_PORT=43123
+export KHAI_WORKER_TOKEN=<what `khai worker token` prints on the host>
 bash khai/integrations/compute/scripts/setup_worker.sh
 ```
 
 The sources are the checkout's `khai/` folder, one source tree with no submodules; setup stops with `invalid_checkout_sources` when `khai/pyproject.toml` is missing. The operator owns cloning and updating the checkout.
 
-Only `KHAI_TARGET_ROOT` (an absolute path), `KHAI_HOST` and `KHAI_HOST_PORT` are required. `KHAI_HOST` must be an explicit IP address, not a hostname, wildcard or multicast address; `127.0.0.1` or `::1` is valid for a worker on the host's own machine. The rest default or derive in `worker_document`, which owns every default:
+Only `KHAI_TARGET_ROOT` (an absolute path), `KHAI_HOST`, `KHAI_HOST_PORT` and, at the first setup, `KHAI_WORKER_TOKEN` are required. `KHAI_WORKER_TOKEN` is the [login](worker-protocol.md#login) at the host: 32 to 256 letters, digits, `-` and `_`. Setup keeps it in `<KHAI_TARGET_ROOT>/worker-token`, which only the service's account can read, and a later run without the variable takes it from there. `KHAI_HOST` must be an explicit IP address, not a hostname, wildcard or multicast address; `127.0.0.1` or `::1` is valid for a worker on the host's own machine. The rest default or derive in `worker_document`, which owns every default:
 
 | Variable | Default / effect |
 | --- | --- |
@@ -63,7 +64,7 @@ Setup supports **Ubuntu 22.04/24.04** (`amd64` or `arm64`), **Python 3.10 to 3.1
 1. The launcher checks the OS, architecture, non-root account, systemd, `sudo -n`, and that `khai/pyproject.toml` is present.
 2. It checks Docker without installing it: a `docker` group must exist, the executing login must hold it in its **active process groups**, and the Docker daemon must be active.
 3. When `KHAI_PYTHON` is the default `python3`, the launcher installs `python3` and `python3-venv` through `apt` if the interpreter is missing, and `python3-venv` alone if it lacks `venv`; a configured interpreter is never replaced. An interpreter outside Python 3.10 to 3.12 stops setup with `unsupported_python_version`. Nothing else is installed from the OS.
-4. The standard-library-only `setup_worker.py` claims the target root, composes and validates `worker.json`, and checks that the configured Docker socket exists and is readable and writable.
+4. The standard-library-only `setup_worker.py` claims the target root, checks the login token, composes and validates `worker.json`, checks that the configured Docker socket exists and is readable and writable, and writes the token to its file.
 5. It builds a group-shared virtual environment under the target root and installs the checkout's `khai/` folder with the `compute` extra (`khai[compute]`). Transfer Jobs move objects over presigned URLs with `requests`, so the worker needs no S3 SDK and holds no storage credentials. Dependencies come from the configured Python package index.
 6. It loads the installed configuration and probes Docker through its Python SDK. `required_gpu_devices` additionally checks NVIDIA prerequisites.
 7. It renders the unit from `khai-worker.service.in`, runs `systemd-analyze verify`, installs it as `khai-worker-<username>.service`, then enables and starts it.
@@ -77,6 +78,7 @@ Members of the target root's group can share its files. Each installed service h
 | Target root | `2775`: the group can write; other users can only list it. |
 | `state/`, `data/` | `2770` |
 | `worker.json`, the unit file, the receipt, the owner marker, `setup.log` | `0660` |
+| `worker-token` | `0600`: only the service's account, not the group. |
 | Missing parent directories | `0770` from the launcher's `umask 007`; `0775` minus the umask when `setup_worker.py` runs directly. |
 
 The launcher, the installer and the service (`UMask=0007`) create everything else, including the virtual environment, without access for other users. The setgid bit on the root and its directories keeps new entries in the root's group, whoever creates them. The worker applies `2770` to `state/` and `0660` to the journals it owns at every start, because SQLite creates databases readable but not writable by the group.
@@ -95,7 +97,7 @@ find "$KHAI_TARGET_ROOT" -type d -exec chmod g+s {} +
 
 Run it as the account that owns the files; `chgrp` needs that account to be a member of `<group>`. Entries another account owns, such as files a container wrote under `data/`, report errors and must be fixed by their owner.
 
-The root holds `venv/`, `state/`, `data/`, `worker.json`, the unit file and a deployment receipt. The root is the worker's working directory: containers may mount only inside `data/` (the one `allowed_mount_roots` entry), which is also the data directory, where transfers keep their files and which containers mount on request (`ContainerSpec.data_dir_mount`). `KHAI_ALLOWED_MOUNT_ROOTS` and `KHAI_DATA_DIR` are no longer read; setup refuses them (`invalid_worker_settings`). Setup also refuses a checkout inside `data/` (`mount_root_contains_worker_sources`), so a launched container cannot rewrite the code or state the worker depends on.
+The root holds `venv/`, `state/`, `data/`, `worker.json`, `worker-token`, the unit file and a deployment receipt. The root is the worker's working directory: containers may mount only inside `data/` (the one `allowed_mount_roots` entry), which is also the data directory, where transfers keep their files and which containers mount on request (`ContainerSpec.data_dir_mount`). `KHAI_ALLOWED_MOUNT_ROOTS` and `KHAI_DATA_DIR` are no longer read; setup refuses them (`invalid_worker_settings`). Setup also refuses a checkout inside `data/` (`mount_root_contains_worker_sources`), so a launched container cannot rewrite the code or state the worker depends on.
 
 On success setup prints the worker ID, target root and host address, then names `systemctl status "khai-worker-$(id -un).service"` and `journalctl -u "khai-worker-$(id -un).service" -f`. It prints no machine-readable receipt.
 
@@ -104,6 +106,7 @@ On success setup prints the worker ID, target root and host address, then names 
 Setup is safe to re-run. The deployment receipt records a digest of the checkout's `khai/` folder (key `khai`) and a digest of `worker.json`; repository metadata, caches and tests are excluded from the source digest, because an installed source tree is not byte-reproducible.
 
 - **Nothing changed and the service is active:** setup probes readiness and reports the worker ready without touching it.
+- **Only the login token changed** (`KHAI_WORKER_TOKEN`): setup writes the new token. The service reads it for its next login, so it is not restarted and its containers go on.
 - **Sources or settings changed:** setup stops `khai-worker-<username>.service`, deletes the receipt before touching the virtual environment, rewrites `worker.json`, reinstalls and restarts. To upgrade, update the checkout (`git pull`) and run the script again with the same `KHAI_TARGET_ROOT`.
 - **A unit that is activating, auto-restarting, reloading or deactivating** must settle or be stopped first; setup refuses to alter files under it.
 - Setup takes no lock. Do not run two setups against the same target root at once: they can interleave and leave a broken deployment. Existing journals under `state` are retained.
@@ -115,7 +118,7 @@ KHAI_SETUP_LOG=$KHAI_TARGET_ROOT/setup.log \
   python3 khai/integrations/compute/scripts/setup_worker.py --uninstall "$KHAI_TARGET_ROOT"
 ```
 
-This disables and stops `khai-worker-<username>.service`, removes its unit and the receipt, and retains `state`, `data`, the virtual environment and `worker.json`.
+This disables and stops `khai-worker-<username>.service`, removes its unit and the receipt, and retains `state`, `data`, the virtual environment, `worker.json` and `worker-token`.
 
 ### Diagnostics
 
@@ -127,6 +130,7 @@ The running service writes `LEVEL logger: message` lines to stderr, which system
 | --- | --- | --- |
 | Startup and shutdown | `INFO` | `Starting worker gpu-1 for target gpu-1; host 10.0.0.5:2333`, `Docker ready; required GPU devices: none`, `Worker state recovered: 0 active Projects, 0 unfinished Jobs`, `Received SIGTERM; stopping the worker service`, `Worker service stopped` |
 | Host connection | `INFO` | `Connecting to host 10.0.0.5:2333 as worker gpu-1 (attempt 1)` before every attempt, `Registered with host 10.0.0.5:2333 as worker gpu-1 (lease 30s)`. Attempts are counted from the last healthy connection. |
+| Login refused | `WARNING` | `The host refused the login of this worker. Set the worker up again with KHAI_WORKER_TOKEN: …`, once until it works again. |
 | Lost or unreachable host | `WARNING` | `Disconnected from host 10.0.0.5:2333 (connection_failed); reconnecting in 1.0s`, `Cannot connect to host 10.0.0.5:2333 (ECONNREFUSED, attempt 1); retrying in 1.0s`. The failure warning repeats at most once a minute; the `Connecting` line still shows each retry. |
 | Project and Job state changes | `INFO`; `WARNING` for `failed` or `unknown` | `Project plan/project: starting -> ready (container=0123456789ab stop_reason=- error=-)`, `Job plan/project/run/job: running -> succeeded (exit_code=0 error=-)` |
 | Job admission | `INFO` accepted; `WARNING` refused | `Job plan/project/run/job: accepted`, `Job plan/project/run/job: refused (error=image_not_allowed)` |
@@ -177,7 +181,7 @@ New reason codes:
 
 These are accepted risks, not bugs to work around:
 
-- **Setup does not check that `KHAI_HOST`/`KHAI_HOST_PORT` is reachable.** A worker pointed at an unroutable host installs cleanly and then reconnects forever.
+- **Setup does not check that `KHAI_HOST`/`KHAI_HOST_PORT` is reachable, nor that the host knows the token.** A worker pointed at an unroutable host, or with another site's token, installs cleanly and then tries to connect forever; its log says which of the two it is.
 - **Exit status 0 does not prove enrollment.** There is no host-side handshake during setup. Confirm on the host that the worker registered, for example with `HostWorkerListener.wait_for_worker(worker_id)` or `is_connected(worker_id)`.
 - **`systemctl is-active` is racy under `Type=simple`.** A worker that crashes just after start can still be reported ready; check `journalctl -u "khai-worker-$(id -un).service"`.
 - **A failed upgrade is an outage.** Upgrading stops the running service before reinstalling. The receipt is deleted before the virtual environment is touched, so the next run re-converges rather than trusting a half-installed state, but the worker stays down until it succeeds.
@@ -193,7 +197,7 @@ These are accepted risks, not bugs to work around:
 
 ## Host composition example
 
-The host does no provisioning. It runs a `HostWorkerListener`, and builds a `RegisteredComputePlugin` for a worker that registers with it. This is an async application body; supply a reachable address and the paths. The operator must have run the setup script with `KHAI_HOST`/`KHAI_HOST_PORT` equal to the listener's address, `KHAI_WORKER_ID` and `KHAI_TARGET_ID` equal to `worker_id` and `target_id` below, and `KHAI_USER_ID`/`KHAI_WORKSPACE_ID` equal to the scope.
+The host does no provisioning. It runs a `HostWorkerListener`, and builds a `RegisteredComputePlugin` for a worker that registers with it. This is an async application body; supply a reachable address and the paths. The operator must have run the setup script with `KHAI_HOST`/`KHAI_HOST_PORT` equal to the listener's address, `KHAI_WORKER_TOKEN` the listener's token, `KHAI_WORKER_ID` and `KHAI_TARGET_ID` equal to `worker_id` and `target_id` below, and `KHAI_USER_ID`/`KHAI_WORKSPACE_ID` equal to the scope.
 
 ```python
 from pathlib import Path
@@ -203,11 +207,14 @@ from khai.integrations.compute.backends.registered import RegisteredComputePlugi
 from khai.integrations.compute.connections import HostWorkerListener
 from khai.integrations.compute.controller import ComputeController
 from khai.integrations.compute.journal import JobJournal
+from khai.integrations.compute.logins import SharedToken
 
 scope = AccessScope(user_id="developer", workspace_id="demo")
 worker_id, target_id = "worker-1", "gpu-server"
 host_ip, host_port = "192.0.2.10", 43123  # Replace with the reachable host interface.
-listener = HostWorkerListener(host_ip, host_port)  # Open enrollment; see the allowlist note below.
+logins = SharedToken(Path("/home/developer/.local/state/khai/worker-token"))
+logins.ensure()  # Makes the token the first time. Set the worker up with it (KHAI_WORKER_TOKEN).
+listener = HostWorkerListener(host_ip, host_port, logins=logins)  # Open enrollment; see the allowlist note below.
 await listener.start()
 try:
     plugin = RegisteredComputePlugin(scope, target_id, listener=listener, worker_id=worker_id)

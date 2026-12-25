@@ -32,6 +32,7 @@ PLACEHOLDER = re.compile(r"\{\{([A-Z_]+)\}\}")
 TARGET_ROOT_MODE = 0o2775
 SHARED_DIRECTORY_MODE = 0o2770
 SHARED_FILE_MODE = 0o660
+SECRET_FILE_MODE = 0o600  # the login token: for the account that the service runs as, not for the group
 
 # Digest inputs identify a deployment. Repository, cache and test directories
 # are excluded so the digest tracks installable content only.
@@ -257,13 +258,13 @@ def readiness_probe(interpreter, configuration):
         fail(code if MAXIMUM_REASON_CODE.fullmatch(code) else "readiness_probe_failed")
 
 
-def atomic_write(path, content):
-    """Replace a group-shared setup file after flushing its complete content."""
+def atomic_write(path, content, mode=SHARED_FILE_MODE):
+    """Replace a setup file, shared with the root's group by default, after flushing its complete content."""
     if path.is_symlink():
         fail("unsafe_target_path")
     descriptor, temporary = tempfile.mkstemp(prefix=".khai-", dir=path.parent)
     try:
-        os.fchmod(descriptor, SHARED_FILE_MODE)
+        os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(content)
             stream.flush()
@@ -380,22 +381,62 @@ def source_digest(tree):
     return digest.hexdigest()
 
 
+def settings_module():
+    """This checkout's ``khai.integrations.compute.workers.settings``.
+
+    It uses the standard library only, so it imports under whatever interpreter the
+    machine provides, before any environment is built.
+    """
+    # The khai package is this folder, so its parent makes it importable.
+    parent = str(checkout_root().parent)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+    try:
+        import khai.integrations.compute.workers.settings as settings
+    except ImportError:
+        fail("invalid_checkout_sources")
+    return settings
+
+
+def login_token(root):
+    """The token that this worker logs in with: KHAI_WORKER_TOKEN, else the one of the setup before."""
+    settings = settings_module()
+    given = os.environ.pop("KHAI_WORKER_TOKEN", "")  # the commands that setup runs do not get to see it
+    if not given.strip():
+        try:
+            given = (root / settings.TOKEN_FILE_NAME).read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            fail("missing_khai_worker_token", "'khai worker token' prints it on the gateway's machine")
+    try:
+        return settings.login_token(given)
+    except settings.SettingsError as error:
+        fail("invalid_khai_worker_token", str(error))
+
+
+def install_login_token(path, token):
+    """Write the login token to ``path`` when it is another one.
+
+    The service reads the file for each login, so a new token alone needs no restart, which would
+    stop the containers that the worker runs now.
+    """
+    content = token.encode("ascii") + b"\n"
+    try:
+        if not path.is_symlink() and path.read_bytes() == content and path.stat().st_mode & 0o077 == 0:
+            return
+    except OSError:  # there is none yet, or another account of the group installed it
+        pass
+    atomic_write(path, content, SECRET_FILE_MODE)
+
+
 def worker_configuration(root):
     """Compose and validate worker settings from the environment.
 
-    ``settings`` uses the standard library only, so it imports under whatever
-    interpreter the machine provides, before any environment is built. The full
-    contract check runs later through the readiness probe, which still happens
+    The full contract check runs later through the readiness probe, which still happens
     before any service is installed.
     """
     checkout = checkout_root()
     try:
-        # The khai package is this folder, so its parent makes it importable.
-        sys.path.insert(0, str(checkout.parent))
-        try:
-            from khai.integrations.compute.workers.settings import worker_document
-        except ImportError:
-            fail("invalid_checkout_sources")
+        worker_document = settings_module().worker_document
         environment = dict(os.environ)
         environment["KHAI_TARGET_ROOT"] = str(root)
         # The Docker container name includes target_id. Two installs sharing a daemon must
@@ -576,8 +617,10 @@ def install_deployment(root, python_executable):
     unit = service_name()
     checkout = checkout_root()
     require_entry_point(checkout)
+    token = login_token(root)
     configuration = worker_configuration(root)
     require_docker_socket(configuration["docker_endpoint"])
+    install_login_token(pathlib.Path(configuration["token_file"]), token)
     configuration_bytes = json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode()
     receipt_path = root / ".deployment.json"
     receipt = deployment_receipt(checkout, configuration_bytes)

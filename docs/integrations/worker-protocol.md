@@ -2,7 +2,23 @@
 
 The host listens on an explicit IPv4/IPv6 address and port. WorkerService connects to `ws://host:port`, for both local and remote targets, and uses one bidirectional WebSocket for registration, commands, replies and application heartbeats. Local composition selects loopback. The worker is installed by an operator on its own machine, then dials the host over this WebSocket; the host never connects to or provisions the worker.
 
-This transport is intentionally plaintext and unauthenticated for a trusted environment. `worker_id`, `scope`, `target_id` and `instance_id` are routing/partition identities, not credentials. A peer with access to the listener can impersonate any identity that listener accepts: a configured one when an allowlist is set, any identity under open enrollment (the default), which also applies no scope or target partitioning to the requests it routes. TLS, enrollment tokens and Unix-domain worker sockets are not part of this transport.
+A worker [logs in](#login) with the site's token before it can send a message. The transport itself is plain text, for a trusted network: whoever can listen to it can read the token and everything else. `worker_id`, `scope`, `target_id` and `instance_id` are routing/partition identities, not credentials. All workers of a site have the same token, so a peer that has it can take any identity that the listener accepts: a configured one when an allowlist is set, any identity under open enrollment (the default), which also applies no scope or target partitioning to the requests it routes. TLS, a key of its own for each worker and Unix-domain worker sockets are not part of this transport.
+
+## Login
+
+The worker gives the token in the HTTP request that opens the WebSocket:
+
+```
+GET / HTTP/1.1
+Host: 192.0.2.10:2333
+Upgrade: websocket
+Authorization: Bearer <token>
+```
+
+- **The check comes first.** `HostWorkerListener(logins=...)` asks its `WorkerLogins` (`compute/logins.py`) during the opening handshake. A peer without exactly one right `Authorization` header gets status 401 and `WWW-Authenticate: Bearer`. It never becomes a connection: it cannot send a message, and it does not take one of the places for registrations. A listener without `logins` lets every peer in; only tests use that.
+- **The gateway's side.** `SharedToken` keeps the one token of a site in a file (mode `0600`; the gateway's is `KHAI_WORK_DIR/worker-token`). The listener reads the file when it starts and again every 5 seconds, so a token that `khai worker token --new` makes is valid without a restart. When the file cannot be read, the tokens known before stay valid and the log says so once. Workers that are connected stay connected; they need the new token at their next login.
+- **The worker's side.** `worker.json` names the file with the token (`token_file`), never the token. The worker reads the file for each attempt to connect, so a new token needs no restart either, which would stop its containers. When the host refuses the login, the worker says so once with what to do (`worker_login_refused`) and keeps trying with the usual delays.
+- **What the logs hold.** Never a token. The host logs refused peers with their address, at most once a minute. Both sides keep the headers out of the debug log of the `websockets` library, which would write them.
 
 ## Wire messages
 

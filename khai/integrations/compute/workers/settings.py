@@ -17,13 +17,14 @@ import re
 from collections.abc import Mapping
 from pathlib import PurePosixPath
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCOPE_SCHEMA_VERSION = 1
 DEFAULT_DOCKER_ENDPOINT = "unix:///var/run/docker.sock"
 DEFAULT_USER_ID = "dummy-user"
 DEFAULT_WORKSPACE_ID = "default"
 MOUNT_ROOT_NAME = "data"
 STATE_DIR_NAME = "state"
+TOKEN_FILE_NAME = "worker-token"  # what the worker logs in with; the gateway's file has the same name
 MAX_ACTIVE_PROJECTS = 1000  # WorkerConfiguration's bound
 # How long the worker journals keep a plan whose Projects have all ended, and its bounds.
 DEFAULT_FINISHED_PLAN_RETENTION_SECONDS = 3 * 24 * 3600.0
@@ -32,10 +33,23 @@ MAX_FINISHED_PLAN_RETENTION_SECONDS = 3650 * 24 * 3600.0
 REQUIRED_VARIABLES = ("KHAI_TARGET_ROOT", "KHAI_HOST", "KHAI_HOST_PORT")
 
 _IPV4 = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
+_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}")
 
 
 class SettingsError(ValueError):
     """An environment setting is missing or unusable. Raised before anything is installed."""
+
+
+def login_token(text: str) -> str:
+    """The token that a worker logs in with, from ``text``: a file's content or a setting. The error never
+    quotes it."""
+    token = text.strip()
+    if _TOKEN.fullmatch(token) is None:
+        raise SettingsError(
+            "The login token of workers has 32 to 256 letters, digits, '-' and '_';"
+            " 'khai worker token' prints it on the gateway's machine"
+        )
+    return token
 
 
 def _absolute(value: str, name: str) -> PurePosixPath:
@@ -125,11 +139,12 @@ def _switch(value: str, name: str) -> bool:
 
 
 def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
-    """Build a complete version-2 worker.json from environment settings and defaults.
+    """Build a complete version-3 worker.json from environment settings and defaults.
 
     ``KHAI_TARGET_ROOT``, ``KHAI_HOST`` and ``KHAI_HOST_PORT`` are required. Identities fall
-    back to ``hostname``; the state directory and the data directory (the one mount root, where
-    containers may mount and transfers keep their files) derive from the target root.
+    back to ``hostname``; the state directory, the file with the login token and the data
+    directory (the one mount root, where containers may mount and transfers keep their files)
+    derive from the target root. The token itself is never part of the document.
     Raises :class:`SettingsError` with a message naming the variable at fault.
     """
     missing = [name for name in REQUIRED_VARIABLES if not str(environment.get(name, "")).strip()]
@@ -162,6 +177,7 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
         "data_dir": data_dir,
         "host": _reachable_address(environment["KHAI_HOST"].strip()),
         "host_port": _port(environment["KHAI_HOST_PORT"]),
+        "token_file": str(target_root / TOKEN_FILE_NAME),
     }
     gpus = (environment.get("KHAI_REQUIRED_GPU_DEVICES") or "").strip()
     if gpus:

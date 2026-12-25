@@ -104,7 +104,8 @@ On a shared server, each account needs its own checkout for its `.env` and a dif
 available ports. For example, one account can use gateway/worker ports `8650/2333` and another
 `8651/2334`. Keep each worker pointed at its own gateway's listener port. The default gateway
 database is in each user's `~/.khai`, and the default local worker root is `~/khai-worker`.
-The gateway and worker APIs are unauthenticated, so use this arrangement with trusted users.
+The gateway's API has no login, so use this arrangement with trusted users. Workers log in with the
+token of their own gateway.
 
 ```sh
 systemctl --user status khai-gateway.service
@@ -160,11 +161,13 @@ Answer **no** to the local worker. On the GPU machine, clone the repository and,
 export KHAI_TARGET_ROOT=$HOME/khai-worker
 export KHAI_HOST=<the gateway machine's address>
 export KHAI_HOST_PORT=2333        # KHAI_WORKER_LISTENER_PORT
+export KHAI_WORKER_TOKEN=<token>  # what `khai worker token` prints on the gateway's machine
 bash khai/integrations/compute/scripts/setup_worker.sh
 ```
 
 `KHAI_HOST` and `KHAI_HOST_PORT` must match the gateway's worker listener: nothing checks them at
-install time, and a mismatched worker reconnects forever without registering. Such a worker shares no
+install time, and a mismatched worker reconnects forever without registering. The token is the worker's
+login. The channel is not encrypted, so use it on a trusted network only. Such a worker shares no
 folder with the gateway, so it gets the gear's files over S3: set `transfers_url` in the working
 folder's `site.json` and add the endpoint with `khai storage endpoint add`
 ([gear-session Jobs on a worker](Knowledge.md#gear-session-jobs-on-a-worker)).
