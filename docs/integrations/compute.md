@@ -49,7 +49,7 @@ Only `KHAI_TARGET_ROOT` (an absolute path), `KHAI_HOST`, `KHAI_HOST_PORT` and, a
 
 | Variable | Default / effect |
 | --- | --- |
-| `KHAI_WORKER_ID`, `KHAI_TARGET_ID` | Worker ID defaults to the hostname. New installs use `<hostname>-<username>` for the target ID so two accounts generate distinct Docker container names. Reinstalls keep the target ID in `worker.json` unless `KHAI_TARGET_ID` overrides it. Both IDs must pass the listener's identity rule (1 to 256 characters, no spaces or control characters). |
+| `KHAI_WORKER_ID`, `KHAI_TARGET_ID` | Worker ID defaults to the hostname. New installs use `<hostname>-<username>` for the target ID so two accounts generate distinct Docker container names. Reinstalls keep the target ID in `worker.json` unless `KHAI_TARGET_ID` overrides it. Two workers with the same target ID cannot be connected at the same time (`worker_target_in_use`). Both IDs must pass the listener's identity rule (1 to 256 characters, no spaces or control characters). |
 | `KHAI_USER_ID`, `KHAI_WORKSPACE_ID` | `dummy-user` and `default`. These form the worker's scope, so set them to the `AccessScope` of the host's plugin. |
 | `KHAI_DOCKER_ENDPOINT` | `unix:///var/run/docker.sock`. |
 | `KHAI_ALLOWED_IMAGES` | The images that the worker may start besides KHAI's own, separated by commas ([Launch policy](#launch-policy)). Give it at each setup, like the settings above: a setup without it allows only KHAI's own images. |

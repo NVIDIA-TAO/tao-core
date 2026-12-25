@@ -45,8 +45,9 @@ from khai.harness.workflow.skills import SkillFolders
 from khai.harness.workflow.steps.command import CommandTask
 from khai.harness.workflow.steps.docker import ContainerSite, DockerSteps
 from khai.harness.workflow.store import WorkflowStore
-from khai.integrations.compute.backends.registered import ComputeTimings, WorkerComputes
+from khai.integrations.compute.backends.registered import JOBS_JOURNAL, ComputeTimings, WorkerComputes
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
+from khai.integrations.compute.job_access import JournaledJobs
 from khai.integrations.compute.object_url_messages import ObjectAccess, ObjectUrlReply
 from khai.integrations.compute.workers.entrypoint import ExecutionWorker
 from khai.integrations.compute.workers.policy import LaunchPolicy
@@ -520,10 +521,20 @@ class Bench(Site):
             machine.join(self)
         super().__init__(folder, options=options.pop("options", replace(FAST, poll_seconds=0.02)), **options)
 
+    @property
+    def journals(self) -> Path:
+        """The folder in which the gateway writes down what it sends to its workers."""
+        return self.folder / self.STATE / "journals"
+
     def _listen(self) -> None:
         async def listen() -> HostWorkerListener:
-            signer = self.bucket if self.storage else None
-            listener = HostWorkerListener("127.0.0.1", self.port, object_urls=signer, credentials=self.keys)
+            listener = HostWorkerListener(
+                "127.0.0.1",
+                self.port,
+                object_urls=self.bucket if self.storage else None,
+                credentials=self.keys,
+                jobs=JournaledJobs(self.journals / JOBS_JOURNAL),
+            )
             await listener.start()
             return listener
 
@@ -533,8 +544,7 @@ class Bench(Site):
     def _computes(self) -> WorkerComputes:
         """The gateway's workers, as its engine calls them."""
         moves = (self.bucket.uploads, self.bucket.downloads) if self.storage else (None, None)
-        journals = self.folder / self.STATE / "journals"
-        computes = WorkerComputes(self.listener, journals, None, TIMINGS, *moves)
+        computes = WorkerComputes(self.listener, self.journals, None, TIMINGS, *moves)
         computes.start(self.loop.loop)
         return computes
 

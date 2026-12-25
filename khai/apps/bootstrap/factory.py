@@ -18,6 +18,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
+from khai.integrations.compute.job_access import JournaledJobs, SentJobs
 from khai.integrations.compute.logins import SharedToken, WorkerLogins
 from khai.integrations.telemetry.resource_monitoring import SystemHealth
 from khai.integrations.telemetry.store import SQLiteTelemetryStore
@@ -220,6 +221,7 @@ class ApplicationFactory:
                 resources = await open_knowledge(config.knowledge, config.scope, telemetry=recorder)
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
+            execution = _gear_execution(config.cv) if config.worker_listener is not None else None
             if config.worker_listener is not None:
                 # Only gear Jobs in a configured workspace can receive the DEFT credential.
                 worker_listener = _build_worker_listener(
@@ -227,6 +229,7 @@ class ApplicationFactory:
                     storage_endpoints,
                     telemetry_store,
                     config.llm if config.cv is not None else None,
+                    jobs=_sent_jobs(config, execution),
                     logins=await _worker_logins(config.worker_listener),
                 )
             if config.cv is not None:  # the site's model files come from its catalog sources
@@ -243,7 +246,6 @@ class ApplicationFactory:
                     vlm_check=vlm_check(config.llm),
                 )
                 config = replace(config, cv=cv)
-            execution = _gear_execution(config.cv) if worker_listener is not None else None
             if execution is not None:
                 from khai.integrations.compute.backends.registered import WorkerComputes
 
@@ -392,18 +394,28 @@ async def _worker_logins(settings: WorkerListenerConfig) -> WorkerLogins:
     return token
 
 
+def _sent_jobs(config: AppConfig, execution: Any) -> SentJobs:
+    """The Jobs that this gateway has sent to workers: those of its plans (``execution``, the khai-cv config's
+    ``data_gear.execution``) and those of the GPU smoke test."""
+    from khai.integrations.compute.backends.registered import JOBS_JOURNAL
+
+    plans = [] if execution is None else [execution.root / JOURNAL_DIR]
+    return JournaledJobs(*(folder / JOBS_JOURNAL for folder in (*plans, config.gpu_smoke.journals)))
+
+
 def _build_worker_listener(
     settings: WorkerListenerConfig,
     endpoints: S3EndpointRegistry,
     telemetry_store: SQLiteTelemetryStore | None = None,
     llm: LLMSettings | None = None,
     *,
+    jobs: SentJobs,
     logins: WorkerLogins,
 ) -> "HostWorkerListener":
     """Create the worker listener with open enrollment for the workers that log in (``logins``);
     constructing it opens no socket.
 
-    It signs object URLs for worker transfers. Inference jobs can request the DEFT credential
+    It signs object URLs for the transfers of ``jobs``. Inference jobs can request the DEFT credential
     through ``ContainerSpec.credentials`` when the plan endpoint requires authentication.
     """
     from khai.integrations.compute.connections import HostWorkerListener
@@ -416,6 +428,7 @@ def _build_worker_listener(
         object_urls=signer,
         telemetry_store=telemetry_store,
         credentials=tuple(_job_credentials(llm)) if llm is not None else (),
+        jobs=jobs,
         logins=logins,
     )
 

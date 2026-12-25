@@ -96,7 +96,7 @@ A `JobSpec` runs up to three phases in order, each optional but at least one: it
 
 1. The plugin sends the Job as it is; the worker refuses it at admission when a URL is not an S3 URL (`invalid_object_url`).
 2. For each object, right before moving it, the worker sends the host `worker.resolve_object_url` with an `ObjectUrlRequest` (`compute/object_url_messages.py`: its Job, the object URL, and `read`, `write` or `list`).
-3. The host's `ObjectUrlSigner` (`compute/object_urls.py`) signs a GET, PUT or LIST URL with the credentials of the endpoint the URL names (`s3://` URLs use the default endpoint at that moment) and answers with an `ObjectUrlReply`. It does not check the object against the Job's transfers: **a registered worker may read, list and write any object the host's credentials reach.** An endpoint without credentials is refused (`storage_endpoint_unknown`, `storage_default_endpoint_missing`), and the transfer fails.
+3. The host checks that the Job is the worker's own and names the object ([below](#what-a-worker-may-ask-for)). Then its `ObjectUrlSigner` (`compute/object_urls.py`) signs a GET, PUT or LIST URL with the credentials of the endpoint the URL names (`s3://` URLs use the default endpoint at that moment) and answers with an `ObjectUrlReply`. An endpoint without credentials is refused (`storage_endpoint_unknown`, `storage_default_endpoint_missing`), and the transfer fails.
 4. The worker performs the HTTP request itself. A download goes to a private temporary file and replaces its destination once its size, and any expected SHA-256, match. An upload is hashed first and returned as an `ArtifactRef` in the Job's `JobResult`; each phase records its uploads when it ends, so a Job that fails later still reports them.
 
 A failed pre transfer fails the Job before its container operation starts; a nonzero exit fails it before its post transfers. Stopping the Project cancels a running transfer phase, and a Job whose operation succeeded but whose post transfers did not finish is CANCELLED, not SUCCEEDED. Transfers are never resumed or started after a worker restart: a Job interrupted in a transfer phase, or whose operation ends after the restart with post transfers pending, becomes UNKNOWN (`job_transfer_uncertain`). A Job without an operation has FAILED with that code instead: its transfers can be made again, and its Project takes the next Job. While the host is unreachable, the worker waits up to 120 s for a URL and then fails the Job with `object_url_unavailable`. Presigned URLs travel over the plaintext worker channel and expire after the host's configured lifetime (900 s by default); they are never logged.
@@ -124,10 +124,27 @@ A container operation that needs a secret, such as the API key of the LLM the As
 
 1. The worker refuses the Job at admission when it cannot ask its host for values (`credentials_unsupported`; the service always can).
 2. When it starts the Job's operation, and only then, the worker sends the host `worker.resolve_credential` with a `CredentialRequest` (`compute/object_url_messages.py`: the Job and the variable's name) for each credential.
-3. The host's `HostWorkerListener` answers with the variable's value from its own environment, when the name is one it gives out (`credentials`; the gateway serves only the configured DEFT key when the profile requires authentication) and the Job belongs to the worker's scope and target. It does not check that the Job declared the name: **a registered worker can get any credential the host gives out**, as it can get any object URL.
-4. The worker passes the values to `DockerRuntime.create_exec` apart from the spec, and they join only that operation's `docker exec` environment. Where the operation prints such a value, the worker keeps `[masked]` instead. A refusal (`credential_not_served`, `credential_unset`, `worker_binding_mismatch`) or no answer within 120 s (`credential_unavailable`) fails the Job before its operation starts, its error naming the credential.
+3. The host's `HostWorkerListener` answers with the variable's value from its own environment, when the Job is the worker's own and names it ([below](#what-a-worker-may-ask-for)) and the name is one the host gives out (`credentials`; the gateway serves only the configured DEFT key when the profile requires authentication).
+4. The worker passes the values to `DockerRuntime.create_exec` apart from the spec, and they join only that operation's `docker exec` environment. Where the operation prints such a value, the worker keeps `[masked]` instead. A refusal (`credential_not_in_job`, `credential_not_served`, `credential_unset`, `job_not_running`, `worker_binding_mismatch`) or no answer within 120 s (`credential_unavailable`) fails the Job before its operation starts, its error naming the credential.
 
 Values travel over the plaintext worker channel, like presigned URLs, and are never logged. The startup container of a Project declares none (`invalid_project_credentials`).
+
+### What a worker may ask for
+
+A worker asks its host for two things while it runs a Job: signed object URLs and the values of credentials. The host does not take the worker's word for the Job. It looks the Job up in its own journals (`compute/job_access.py`: `JournaledJobs`) and refuses everything that the Job does not need:
+
+| The worker asks for | The host refuses it with |
+|---|---|
+| anything for a Job of another scope or target | `worker_binding_mismatch` |
+| anything for a Job that this host never sent, that its worker refused, or that has ended | `job_not_running` |
+| an object that no transfer of the Job moves in that direction, or the list of a prefix that the Job does not download | `object_not_in_job` |
+| a credential that the Job's container does not name | `credential_not_in_job` |
+
+- A transfer of a prefix stands for every object below it. A Job that reads a data set by its prefix can read all of that data set, and nothing beside it.
+- A Job counts from the moment it is sent, before its answer arrives, until the host has seen it end. A Job that was asked to stop still counts: it uploads what it has made.
+- The journals are files, so the check also works right after a restart of the host, for Jobs that ran meanwhile.
+- A Job names its worker by scope and target. So the listener refuses a second worker with the same ones while the first is connected (`worker_target_in_use`); it may try again. All workers of a site have the same token: a worker that claims another one's target while that one is away still gets its place.
+- Each refusal is a warning in the host's log with the worker, the Job and the code, never the object or a value.
 
 ### Flow
 

@@ -14,7 +14,8 @@ Accepted operations survive connection loss and are never replayed.
 Besides registration and heartbeats, a worker sends two other requests: it asks the
 host to sign an object URL for a transfer of the Job it runs (``worker.resolve_object_url``),
 and for the value of a credential of a Job whose operation it starts
-(``worker.resolve_credential``).
+(``worker.resolve_credential``). The host answers only for a Job that it sent to this worker and
+that has not ended, and only for what the Job's request names (``job_access``).
 """
 
 import asyncio
@@ -31,6 +32,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from khai.core.contracts.jobs import JobHandle, JobSpec
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
@@ -52,6 +54,7 @@ from khai.integrations.compute.channel import (
     rpc_request,
     rpc_result,
 )
+from khai.integrations.compute.job_access import SentJobs, require_credential, require_object
 from khai.integrations.compute.logins import LOGIN_HEADER, LOGIN_SCHEME, WorkerLogins
 from khai.integrations.compute.object_url_messages import (
     CredentialReply,
@@ -97,6 +100,7 @@ _CREDENTIAL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _CONNECT_FAILURE_LOG_INTERVAL_SECONDS = 60
 # So are the connections that the host refuses because their login is not valid.
 _REFUSED_LOGIN_LOG_INTERVAL_SECONDS = 60
+_MAX_LOGGED_NAME_CHARS = 300
 # How soon the host knows a login that was changed while it runs.
 LOGIN_RELOAD_SECONDS = 5.0
 _WORKER_METHODS = frozenset("worker." + action.value for action in WorkerAction)
@@ -252,6 +256,13 @@ _HOST_REQUESTS = {
 }
 
 
+def _job_name(job: JobHandle) -> str:
+    """A Job as the log names it, escaped and cut: a worker may write anything into its request."""
+    ids = job.key.execution
+    name = "/".join(str(part) for part in (ids.plan_id, ids.project_id, ids.run_id, ids.job_id))
+    return f"Job {name[:_MAX_LOGGED_NAME_CHARS]!r}"
+
+
 def _require_request_binding(request: WorkerRequest, scope: AccessScope, target_id: str) -> None:
     if not isinstance(request, WorkerRequest):
         raise ValidationError("invalid_worker_request", "Expected a WorkerRequest")
@@ -365,8 +376,13 @@ class HostWorkerListener:
     ``credentials`` names the host environment variables whose values workers may ask for when
     they start a Job's operation (``ContainerSpec.credentials``), for instance the gateway's LLM API
     key. Each value is read from this process's environment when a worker asks; any other name is
-    refused with ``credential_not_served``. Like object URLs, a value goes to any registered worker
-    for a Job of its own scope and target: the Job's declaration is not checked.
+    refused with ``credential_not_served``.
+
+    ``jobs`` knows the Jobs that this host sent. A listener that signs URLs or gives out credentials needs
+    it: a worker gets them only for a Job that was sent to it and has not ended (``job_not_running``),
+    and only those that the Job names (``object_not_in_job``, ``credential_not_in_job``). A Job names
+    its worker by scope and target, so two workers with the same ones cannot be connected at the same
+    time (``worker_target_in_use``).
     """
 
     def __init__(
@@ -384,6 +400,7 @@ class HostWorkerListener:
         object_urls: "ObjectUrlSigner | None" = None,
         telemetry_store: "SQLiteTelemetryStore | None" = None,
         credentials: tuple[str, ...] = (),
+        jobs: SentJobs | None = None,
         logins: WorkerLogins | None = None,
     ) -> None:
         _address(bind_host, allow_wildcard=True)
@@ -393,6 +410,11 @@ class HostWorkerListener:
             raise ValidationError(
                 "invalid_worker_credentials",
                 "Name the credentials workers may ask for by environment variable",
+            )
+        if jobs is None and (object_urls is not None or credentials):
+            raise ValidationError(
+                "invalid_worker_listener",
+                "A listener that signs URLs or gives out credentials needs the Jobs that were sent",
             )
         if advertise_host is None:
             advertise_host = None if ipaddress.ip_address(bind_host).is_unspecified else bind_host
@@ -427,6 +449,7 @@ class HostWorkerListener:
         self.object_urls = object_urls
         self.telemetry_store = telemetry_store
         self.credentials = frozenset(credentials)
+        self.jobs = jobs
         self.logins = logins
         self._login_reload: asyncio.Task | None = None
         self._refused_login_logged: float | None = None  # time.monotonic() of the last such log line
@@ -642,6 +665,14 @@ class HostWorkerListener:
             if self._closing or registration.worker_id in self._connections:
                 raise ConflictError(
                     "worker_already_connected", "Worker already has an active connection", retryable=True
+                )
+            if any(
+                (item.registration.scope, item.registration.target_id)
+                == (registration.scope, registration.target_id)
+                for item in self._connections.values()
+            ):
+                raise ConflictError(
+                    "worker_target_in_use", "Another worker with this target is connected", retryable=True
                 )
             if len(self._connections) >= self.max_connections:
                 raise ProviderError(
@@ -908,20 +939,32 @@ class HostWorkerListener:
             # The connection is closing; the worker asks again on its next one.
             pass
 
+    async def _own_job(self, registration: WorkerRegistration, job: JobHandle) -> JobSpec:
+        """The request of a Job that this host sent to this worker and that has not ended."""
+        key = job.key
+        if key.scope != registration.scope or key.target_id != registration.target_id:
+            raise ValidationError("worker_binding_mismatch", "Request does not belong to this worker")
+        request = await asyncio.to_thread(self.jobs.running, job) if self.jobs is not None else None
+        if request is None:
+            raise ConflictError("job_not_running", "This host did not send the Job, or the Job has ended")
+        return request
+
     async def _object_url(
         self, registration: WorkerRegistration, request: ObjectUrlRequest
     ) -> ObjectUrlReply:
-        """Sign the requested URL for this worker's own Job, or reply with the refusal."""
+        """Sign the requested URL for an object of this worker's own Job, or reply with the refusal."""
         try:
             if self.object_urls is None:
                 raise CapabilityError("object_urls_unsupported", "This host does not sign object URLs")
-            key = request.job.key
-            if key.scope != registration.scope or key.target_id != registration.target_id:
-                raise ValidationError(
-                    "worker_binding_mismatch", "Request does not belong to this worker"
-                )
+            require_object(await self._own_job(registration, request.job), request)
             return await self.object_urls.resolve(registration, request)
         except KhaiError as error:
+            _LOGGER.warning(
+                "Refused an object URL to worker %s for %s (error=%s)",
+                registration.worker_id,
+                _job_name(request.job),
+                error.code,
+            )
             return ObjectUrlReply(request_id=request.request_id, error=error.info)
 
     def _answer_credential(self, connection: _HostConnection, message: RpcMessage) -> None:
@@ -944,7 +987,7 @@ class HostWorkerListener:
                 )
                 reply = CredentialReply(request_id=request.request_id, error=busy.info)
             else:
-                reply = self._credential(connection.registration, request)
+                reply = await self._credential(connection.registration, request)
             response = rpc_result(message.id, reply.to_dict())
         try:
             await connection.channel.send(response)
@@ -952,13 +995,13 @@ class HostWorkerListener:
             # The connection is closing; the worker asks again on its next one.
             pass
 
-    def _credential(self, registration: WorkerRegistration, request: CredentialRequest) -> CredentialReply:
-        """The value of a credential this host gives out, for this worker's own Job, read from this
+    async def _credential(
+        self, registration: WorkerRegistration, request: CredentialRequest
+    ) -> CredentialReply:
+        """The value of a credential that this worker's own Job names and this host gives out, read from this
         process's environment now; or the refusal. Only names and codes are logged."""
         try:
-            key = request.job.key
-            if key.scope != registration.scope or key.target_id != registration.target_id:
-                raise ValidationError("worker_binding_mismatch", "Request does not belong to this worker")
+            require_credential(await self._own_job(registration, request.job), request.name)
             if request.name not in self.credentials:
                 raise CapabilityError(
                     "credential_not_served", f"This host gives workers no credential {request.name}"
@@ -968,22 +1011,19 @@ class HostWorkerListener:
                 raise ProviderError("credential_unset", f"{request.name} is not set on the host")
             reply = CredentialReply(request_id=request.request_id, value=value)
         except KhaiError as error:
-            _LOGGER.info(
-                "Refused credential %s to worker %s (error=%s)",
+            _LOGGER.warning(
+                "Refused credential %s to worker %s for %s (error=%s)",
                 request.name,
                 registration.worker_id,
+                _job_name(request.job),
                 error.code,
             )
             return CredentialReply(request_id=request.request_id, error=error.info)
-        execution = key.execution
         _LOGGER.info(
-            "Gave credential %s to worker %s for Job %s/%s/%s/%s",
+            "Gave credential %s to worker %s for %s",
             request.name,
             registration.worker_id,
-            execution.plan_id,
-            execution.project_id,
-            execution.run_id,
-            execution.job_id,
+            _job_name(request.job),
         )
         return reply
 

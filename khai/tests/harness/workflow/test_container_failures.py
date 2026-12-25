@@ -10,7 +10,7 @@ from workflow_support import A100, FAST, RTX, lock, until
 
 from khai.core.errors import ProviderError
 from khai.core.workflow.names import Reason, RunState, StepState
-from khai.harness.workflow import containers
+from khai.harness.workflow import containers, files
 from khai.harness.workflow.steps import docker
 
 # Notes that it runs, and ends once the test has made the file ``<flag>``.
@@ -316,6 +316,34 @@ def test_a_program_goes_on_while_the_gateway_starts_again(bench, storage):
     run = site.engine.advance("run-1")
     assert run.state is RunState.ENDED and run.delivered == {"report": "done"}, site.error("train")
     assert len(site.docker().started()) == 1 and site.docker().open_containers() == []
+
+
+def test_an_upload_goes_on_while_the_gateway_starts_again(bench, monkeypatch):
+    """The worker asks for the URL of the next part before the restarted gateway has made its first call. The
+    Job is one that the gateway has sent, so the worker gets it."""
+    monkeypatch.setattr(files, "PART_BYTES", 40)
+    site = bench(Machine("w1", RTX, shared=False), storage=True)
+    train = Waiting(site)
+    train.end()
+    start_engine = site._engine
+
+    def parts():
+        return sum("/archive/" in url for url in site.bucket.objects)
+
+    def start_later():
+        site.bucket.may_upload.set()
+        until(lambda: parts() > 2, "the worker uploads the other parts")
+        return start_engine()
+
+    monkeypatch.setattr(site, "_engine", start_later)
+    site.create(lock(train.step(gpu=1), deliver={"report": "${steps.train.outputs.report}"}))
+    site.bucket.may_upload.clear()
+    with site.background():
+        until(lambda: site.bucket.uploading, "the worker uploads the first part")
+        assert parts() == 0
+        site.restart()
+    assert site.engine.advance("run-1").delivered == {"report": "done"}, site.error("train")
+    assert len(site.docker().started()) == 1
 
 
 @both_ways

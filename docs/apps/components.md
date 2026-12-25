@@ -109,6 +109,8 @@ Server-sent events carry lifecycle events and the complete reply, not token delt
 
 The gateway injects its DEFT profile into plan tools and the Astra worker method as `model`, `base_url` and `api_key_env`. The worker listener serves the DEFT credential only when configured. The harness key stays on the gateway.
 
+**What a worker can ask for.** A worker gets keys and signed object URLs only for a Job that this gateway sent to it and that has not ended, and only those that the Job names. The factory gives the listener the journals in which the gateway writes down what it sends (`JournaledJobs`: the plans' and the GPU smoke test's), so this holds after a restart too. See [What a worker may ask for](../integrations/README.md#what-a-worker-may-ask-for).
+
 The listener runs khai.integrations' **open enrollment** mode: khai.apps configures no worker identities, so any peer that logs in with the site's token and sends a well-formed `worker.register` is accepted, local or remote alike. Routing is by `worker_id` alone — the listener applies no scope or target partitioning to the requests it forwards. Registration alone dispatches no work.
 
 | Setting | Default | Meaning |
@@ -125,8 +127,7 @@ Limitations:
 - **Registration can be blocked by a peer with the token.** Eight concurrent WebSocket connections that log in and then send nothing exhaust `max_pending_registrations`, and every further worker is refused (close 1013) until a slot frees after `registration_timeout_seconds` (defaults: 64 connections, 8 pending registrations, 5 s timeout). Peers without the token do not get that far. Bind the listener only to a trusted network.
 - The listener's transport is a hard dependency, not an optional extra: `pyproject.toml` requires `khai[compute]` (in the `apps` extra) and `uv.lock` carries `websockets`, because the listener is enabled by default and binds during startup. An environment created before that change still fails with `missing_compute_dependency` until it is reinstalled or `KHAI_WORKER_LISTENER_ENABLED=false` is set.
 - A port that cannot be bound stops startup rather than serving without the listener.
-- Nothing in the application sends work to a registered worker. There is no Execution Controller, ComputePort or worker-facing command path composed here yet, so registration currently ends at presence.
-- Open enrollment drops an invariant the allowlist enforced: a configured listener rejects two bindings sharing a `(scope, target_id)` pair (`duplicate_worker_binding`), but two different worker IDs may both register for the same target here, and both stay connected. Nothing dispatches work today, so this is latent; it must be resolved before the Execution Controller routes GPU operations by target.
+- **One connected worker for each target.** A Job names its worker by scope and target. A worker whose scope and target another connected worker has already is refused (`worker_target_in_use`); it keeps trying, and gets in once the other one has left. The setup makes a target of its own for each machine and account; two workers with the same `KHAI_TARGET_ID` cannot run side by side.
 - The listener holds no durable state. Registrations are lost on restart and workers must reconnect; no RunStore or journal records them.
 - Under OpenShell, `scripts/sandbox.sh` forwards `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` on this machine into the sandbox, where the listener binds `0.0.0.0`. Under Docker, `scripts/container.sh` runs on the host network, so the listener binds that address directly. A loopback forward with a native worker dialing `127.0.0.1:2333` was verified on OpenShell 0.1.6 (Linux); a `0.0.0.0` forward, the Docker mode and a remote worker have not been exercised.
 

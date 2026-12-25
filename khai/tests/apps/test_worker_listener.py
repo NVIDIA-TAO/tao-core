@@ -23,6 +23,7 @@ from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.cli.main import main
 from khai.apps.config.app import AppConfig
 from khai.apps.config.cv import BUILTIN_CV_CONFIG
+from khai.apps.config.gpu_smoke import GpuSmokeConfig
 from khai.apps.config.llm import DeftModelSettings, LLMSettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.gateway.app import create_app
@@ -156,6 +157,19 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
         self.assertEqual((listener.bind_host, listener.port), ("0.0.0.0", 2333))
         self.assertFalse(listener.is_listening)
         self.assertIsNone(listener.bound_port)
+
+    def test_the_listener_knows_the_jobs_of_the_plans_and_of_the_gpu_smoke_test(self):
+        config = dataclasses.replace(
+            make_config(self.directory),
+            worker_listener=listener_config(self.directory),
+            cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=self.directory),
+            gpu_smoke=GpuSmokeConfig(state_dir=self.directory / "smoke"),
+        )
+        application = asyncio.run(ApplicationFactory(config).open())
+        journals = (application.cv_compute.journals, application.gpu_smoke._journals)
+        self.assertEqual(
+            application.worker_listener.jobs.paths, tuple(folder / "jobs.sqlite" for folder in journals)
+        )
 
     def test_no_listener_is_built_when_it_is_not_configured(self):
         self.assertIsNone(self.compose(None).worker_listener)
