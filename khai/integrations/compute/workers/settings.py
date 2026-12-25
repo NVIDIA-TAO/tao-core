@@ -25,12 +25,18 @@ DEFAULT_WORKSPACE_ID = "default"
 MOUNT_ROOT_NAME = "data"
 STATE_DIR_NAME = "state"
 TOKEN_FILE_NAME = "worker-token"  # what the worker logs in with; the gateway's file has the same name
+HOST_CA_FILE_NAME = "host-ca.pem"  # the worker's own copy of KHAI_HOST_CA_FILE
+# How the key of a single worker begins. Such a key goes only over the encrypted channel, and the one token
+# of a site (without this beginning) only over the plain one, so the login says which channel a worker uses.
+WORKER_KEY_PREFIX = "khai-worker-key-"
 MAX_ACTIVE_PROJECTS = 1000  # WorkerConfiguration's bound
 # How long the worker journals keep a plan whose Projects have all ended, and its bounds.
 DEFAULT_FINISHED_PLAN_RETENTION_SECONDS = 3 * 24 * 3600.0
 MIN_FINISHED_PLAN_RETENTION_SECONDS = 3600.0
 MAX_FINISHED_PLAN_RETENTION_SECONDS = 3650 * 24 * 3600.0
 REQUIRED_VARIABLES = ("KHAI_TARGET_ROOT", "KHAI_HOST", "KHAI_HOST_PORT")
+# Only for the encrypted channel: the certificate that signed the gateway's, and a name in the gateway's.
+HOST_TLS_VARIABLES = ("KHAI_HOST_CA_FILE", "KHAI_HOST_CERTIFICATE_NAME")
 # KHAI's own images. Every worker may start them; a site's administrator adds others (KHAI_ALLOWED_IMAGES).
 KHAI_IMAGES = (
     "ghcr.io/nvidia-tao/khai-data-services",
@@ -41,6 +47,7 @@ KHAI_IMAGES = (
 _IPV4 = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}")
 _IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*(@sha256:[0-9a-f]{64})?")
+_CERTIFICATE_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 
 
 class SettingsError(ValueError):
@@ -54,9 +61,22 @@ def login_token(text: str) -> str:
     if _TOKEN.fullmatch(token) is None:
         raise SettingsError(
             "The login token of workers has 32 to 256 letters, digits, '-' and '_';"
-            " 'khai worker token' prints it on the gateway's machine"
+            " 'khai worker token' or 'khai worker add' prints it on the gateway's machine"
         )
     return token
+
+
+def is_worker_key(token: str) -> bool:
+    """Whether ``token`` is the key of a single worker, for the encrypted channel, and not the one token of a
+    site."""
+    return token.startswith(WORKER_KEY_PREFIX)
+
+
+def certificate_name(text: str) -> str:
+    """A name in the certificate of the gateway, for a certificate that does not hold its IP address."""
+    if _CERTIFICATE_NAME.fullmatch(text) is None:
+        raise SettingsError("KHAI_HOST_CERTIFICATE_NAME must be a name such as gateway.example.com")
+    return text
 
 
 def untagged(image: str) -> str:
@@ -92,7 +112,7 @@ def _absolute(value: str, name: str) -> PurePosixPath:
     return path
 
 
-def _identity(value: str, name: str) -> str:
+def identity(value: str, name: str) -> str:
     """Validate an identity the way the host listener will.
 
     The worker registration contract permits spaces, but ``HostWorkerListener`` refuses any
@@ -169,7 +189,16 @@ def _switch(value: str, name: str) -> bool:
     raise SettingsError(f"{name} must be true or false")
 
 
-def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
+def _host_tls(environment: Mapping[str, str], target_root: PurePosixPath) -> dict:
+    """How the worker checks the certificate of its gateway."""
+    ca_file, name = (str(environment.get(key) or "").strip() for key in HOST_TLS_VARIABLES)
+    return {
+        "ca_file": str(target_root / HOST_CA_FILE_NAME) if ca_file else None,
+        "name": certificate_name(name) if name else None,
+    }
+
+
+def worker_document(environment: Mapping[str, str], *, hostname: str, own_key: bool = False) -> dict:
     """Build a complete version-3 worker.json from environment settings and defaults.
 
     ``KHAI_TARGET_ROOT``, ``KHAI_HOST`` and ``KHAI_HOST_PORT`` are required. Identities fall
@@ -177,6 +206,9 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
     directory (the one mount root, where containers may mount and transfers keep their files)
     derive from the target root. The token itself is never part of the document. The images that
     the worker may start are KHAI's own and those of ``KHAI_ALLOWED_IMAGES``.
+    ``own_key``: the worker logs in with a key of its own (``is_worker_key``), so it uses the encrypted
+    channel. It checks the gateway's certificate with its copy of ``KHAI_HOST_CA_FILE`` and against
+    ``KHAI_HOST_CERTIFICATE_NAME``.
     Raises :class:`SettingsError` with a message naming the variable at fault.
     """
     missing = [name for name in REQUIRED_VARIABLES if not str(environment.get(name, "")).strip()]
@@ -192,15 +224,15 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
         "schema_version": SCHEMA_VERSION,
         "scope": {
             "schema_version": SCOPE_SCHEMA_VERSION,
-            "user_id": _identity(
+            "user_id": identity(
                 environment.get("KHAI_USER_ID") or DEFAULT_USER_ID, "KHAI_USER_ID"
             ),
-            "workspace_id": _identity(
+            "workspace_id": identity(
                 environment.get("KHAI_WORKSPACE_ID") or DEFAULT_WORKSPACE_ID, "KHAI_WORKSPACE_ID"
             ),
         },
-        "worker_id": _identity(environment.get("KHAI_WORKER_ID") or hostname, "KHAI_WORKER_ID"),
-        "target_id": _identity(environment.get("KHAI_TARGET_ID") or hostname, "KHAI_TARGET_ID"),
+        "worker_id": identity(environment.get("KHAI_WORKER_ID") or hostname, "KHAI_WORKER_ID"),
+        "target_id": identity(environment.get("KHAI_TARGET_ID") or hostname, "KHAI_TARGET_ID"),
         "state_dir": str(target_root / STATE_DIR_NAME),
         "docker_endpoint": (
             environment.get("KHAI_DOCKER_ENDPOINT") or DEFAULT_DOCKER_ENDPOINT
@@ -212,6 +244,13 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
         "host_port": _port(environment["KHAI_HOST_PORT"]),
         "token_file": str(target_root / TOKEN_FILE_NAME),
     }
+    if own_key:
+        document["host_tls"] = _host_tls(environment, target_root)
+    elif given := [name for name in HOST_TLS_VARIABLES if str(environment.get(name) or "").strip()]:
+        raise SettingsError(
+            f"{' and '.join(given)}: only for the encrypted channel, which a worker uses when its"
+            " KHAI_WORKER_TOKEN is a key of its own ('khai worker add' on the gateway's machine)"
+        )
     gpus = (environment.get("KHAI_REQUIRED_GPU_DEVICES") or "").strip()
     if gpus:
         document["required_gpu_devices"] = [item.strip() for item in gpus.split(",") if item.strip()]

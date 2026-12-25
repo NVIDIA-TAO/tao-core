@@ -729,6 +729,62 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn("data/worker-token, the token that workers log in with", result.stderr)
         self.assertFalse(Path(f"{self.log}.worker").exists())
 
+    def encrypted_channel(self):
+        self.network_defaults(
+            KHAI_WORKER_LISTENER_CERTIFICATE="channel.pem", KHAI_WORKER_LISTENER_KEY="channel.key"
+        )
+
+    def test_on_an_encrypted_channel_the_worker_here_keeps_the_key_that_it_has(self):
+        self.install_stubs(openshell=False)
+        self.encrypted_channel()
+        worker = self.home / "khai-worker"
+        worker.mkdir()
+        key = "khai-worker-key-" + "k" * 43
+        (worker / "worker-token").write_text(key + "\n", encoding="ascii")
+
+        result = self.onboard("n", "y", "", "gpt-test", API_KEY, "n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.worker_settings()["KHAI_WORKER_TOKEN"], "")  # the setup keeps the one it has
+        self.assertFalse((worker / "data" / "worker-token").exists())  # no token for all workers
+        self.assertEqual((worker / "worker-token").read_text(encoding="ascii"), key + "\n")
+        self.assertNotIn(key, result.stdout + result.stderr + self.log.read_text(encoding="utf-8"))
+        settings = self.settings()
+        self.assertEqual(settings["KHAI_WORKER_LISTENER_CERTIFICATE"], "channel.pem")
+        self.assertEqual(settings["KHAI_WORKER_LISTENER_KEY"], "channel.key")
+        gateway = parse_dotenv(Path(f"{self.log}.env-file").read_text(encoding="utf-8"))
+        self.assertEqual(gateway["KHAI_WORKER_LISTENER_CERTIFICATE"], "channel.pem")
+
+    def test_on_an_encrypted_channel_a_worker_here_without_a_key_is_told_how_to_get_one(self):
+        self.install_stubs(openshell=False)
+        self.encrypted_channel()
+        for token in (None, "the-token-of-the-plain-channel-0000"):
+            with self.subTest(token=token):
+                if token is not None:
+                    (self.home / "khai-worker").mkdir()
+                    (self.home / "khai-worker" / "worker-token").write_text(token, encoding="ascii")
+                result = self.onboard("n", "y", "", "gpt-test", API_KEY, "n")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("khai worker add <worker ID>", result.stdout)
+                self.assertIn("KHAI_HOST=127.0.0.1 KHAI_HOST_PORT=2333 KHAI_WORKER_ID=<worker ID>", result.stdout)
+                self.assertIn("has no key of its own yet", result.stderr)
+                self.assertFalse(Path(f"{self.log}.worker").exists())
+
+    def test_on_an_encrypted_channel_the_command_for_another_machine_needs_a_key_and_a_certificate(self):
+        self.install_stubs(openshell=False)
+        self.encrypted_channel()
+
+        result = self.onboard("n", "n", "", "gpt-test", API_KEY, "", "n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "KHAI_HOST_PORT=2333 KHAI_WORKER_ID=<worker ID> KHAI_WORKER_TOKEN=<key> KHAI_HOST_CA_FILE=<certificate>"
+            " bash khai/integrations/compute/scripts/setup_worker.sh",
+            result.stdout,
+        )
+        self.assertIn("the key that 'khai worker add <worker ID>' prints on this machine", result.stdout)
+        self.assertNotIn("worker token'", result.stdout)
+
     def test_a_worker_on_a_listener_of_every_interface_dials_loopback(self):
         self.install_stubs(openshell=False)
 

@@ -167,7 +167,9 @@ bash khai/integrations/compute/scripts/setup_worker.sh
 
 `KHAI_HOST` and `KHAI_HOST_PORT` must match the gateway's worker listener: nothing checks them at
 install time, and a mismatched worker reconnects forever without registering. The token is the worker's
-login. The channel is not encrypted, so use it on a trusted network only. Such a worker shares no
-folder with the gateway, so it gets the gear's files over S3: set `transfers_url` in the working
-folder's `site.json` and add the endpoint with `khai storage endpoint add`
+login. The channel is not encrypted, so use it on a trusted network only. On any other network, set
+up an [encrypted channel](docs/integrations/compute.md#encrypted-channel) with a key for each worker.
+
+Such a worker shares no folder with the gateway, so it gets the gear's files over S3: set
+`transfers_url` in the working folder's `site.json` and add the endpoint with `khai storage endpoint add`
 ([gear-session Jobs on a worker](Knowledge.md#gear-session-jobs-on-a-worker)).

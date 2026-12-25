@@ -19,6 +19,7 @@ import pytest
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import GpuInfo
 from khai.core.errors import ProviderError, ValidationError
+from khai.integrations.compute.tls import HostTls
 from khai.integrations.compute.workers import bootstrap
 from khai.integrations.compute.workers.bootstrap import (
     SCHEMA_VERSION,
@@ -149,6 +150,11 @@ def test_configuration_policy_uses_explicit_docker_endpoint_and_unresolved_targe
         ("token_file", "/private/../worker.token"),
         ("token_file", "/tmp/\x00token"),
         ("token_file", None),
+        ("host_tls", "yes"),
+        ("host_tls", {"other": 1}),
+        ("host_tls", {"ca_file": "relative.pem"}),
+        ("host_tls", {"ca_file": "/private/../host-ca.pem"}),
+        ("host_tls", {"name": "two words"}),
         ("socket_path", "/tmp/worker.sock"),
         ("tcp_port", 43123),
         ("heartbeat_interval_seconds", 0),
@@ -416,19 +422,21 @@ def test_cancelled_worker_construction_releases_worker_and_runtime(configuration
 
 
 @pytest.mark.parametrize(
-    "failure_point",
+    ("failure_point", "host_tls", "channel"),
     [
-        None,
-        "worker_constructor",
-        "worker_start",
-        "connection_constructor",
-        "service_run",
-        "service_close",
+        (None, None, "plain text"),
+        (None, HostTls(name="gateway.example.com"), "encrypted"),
+        ("worker_constructor", None, None),
+        ("worker_start", None, None),
+        ("connection_constructor", None, None),
+        ("service_run", None, None),
+        ("service_close", None, None),
     ],
 )
 def test_service_startup_and_shutdown_release_owned_resources(
-    configuration, monkeypatch, caplog, failure_point
+    configuration, monkeypatch, caplog, failure_point, host_tls, channel
 ):
+    configuration = replace(configuration, host_tls=host_tls)
     from khai.integrations.compute import connections
     from khai.integrations.compute.workers import docker, entrypoint, service
     from khai.integrations.compute.workers.transfers import WorkerTransfers
@@ -523,6 +531,7 @@ def test_service_startup_and_shutdown_release_owned_resources(
             assert settings["token"]() == "t" * 40  # read at each login, so a new one needs no restart
             configuration.token_file.write_text("n" * 40)
             assert settings["token"]() == "n" * 40
+            assert settings["tls"] is host_tls
             assert (
                 settings["expected_host_timeout_seconds"] == configuration.expected_host_timeout_seconds
             )
@@ -566,7 +575,7 @@ def test_service_startup_and_shutdown_release_owned_resources(
         # The system health check logs its own lines, not part of the service's lifecycle.
         lifecycle = [r.getMessage() for r in caplog.records if not r.getMessage().startswith("System health")]
         assert lifecycle == [
-            "Starting worker worker for target target; host 192.0.2.10:43123",
+            f"Starting worker worker for target target; host 192.0.2.10:43123 ({channel})",
             "Docker ready; required GPU devices: none",
             "Received SIGINT; stopping the worker service",
             "Received SIGTERM; stopping the worker service",
@@ -872,6 +881,42 @@ def test_the_document_round_trips_through_load_configuration(tmp_path):
 def test_the_token_itself_is_never_part_of_the_document():
     document = worker_document({**ENV, "KHAI_WORKER_TOKEN": "t" * 40}, hostname="h")
     assert "t" * 40 not in json.dumps(document)
+
+
+@pytest.mark.parametrize(
+    ("given", "ca_file", "name"),
+    [
+        ({}, None, None),
+        ({"KHAI_HOST_CA_FILE": " ", "KHAI_HOST_CERTIFICATE_NAME": ""}, None, None),
+        ({"KHAI_HOST_CA_FILE": "/home/admin/gateway.pem"}, "host-ca.pem", None),
+        ({"KHAI_HOST_CERTIFICATE_NAME": " gateway.example.com "}, None, "gateway.example.com"),
+    ],
+)
+def test_a_worker_with_a_key_of_its_own_uses_the_encrypted_channel(tmp_path, given, ca_file, name):
+    root = tmp_path / "root"
+    environment = {**ENV, "KHAI_TARGET_ROOT": str(root), **given}
+    document = worker_document(environment, hostname="h", own_key=True)
+    loaded = load_configuration(write(tmp_path / "worker.json", document))
+    assert loaded.host_tls == HostTls(ca_file=root / ca_file if ca_file else None, name=name)
+
+
+def test_a_worker_with_the_token_of_the_site_uses_the_plain_channel(tmp_path):
+    document = worker_document(ENV, hostname="h")
+    assert "host_tls" not in document
+    assert load_configuration(write(tmp_path / "worker.json", document)).host_tls is None
+
+
+@pytest.mark.parametrize("name", ["KHAI_HOST_CA_FILE", "KHAI_HOST_CERTIFICATE_NAME"])
+def test_a_setting_of_the_encrypted_channel_never_goes_with_the_token_of_the_site(name):
+    with pytest.raises(ValidationError) as error:
+        worker_document({**ENV, name: "gateway.example.com"}, hostname="h")
+    assert name in error.value.info.message and "khai worker add" in error.value.info.message
+
+
+def test_what_is_no_name_in_a_certificate_is_refused_by_name():
+    with pytest.raises(ValidationError) as error:
+        worker_document({**ENV, "KHAI_HOST_CERTIFICATE_NAME": "https://gateway"}, hostname="h", own_key=True)
+    assert "KHAI_HOST_CERTIFICATE_NAME" in error.value.info.message
 
 
 @pytest.mark.parametrize(

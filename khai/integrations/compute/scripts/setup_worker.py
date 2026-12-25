@@ -15,6 +15,7 @@ import pathlib
 import pwd
 import re
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -32,7 +33,7 @@ PLACEHOLDER = re.compile(r"\{\{([A-Z_]+)\}\}")
 TARGET_ROOT_MODE = 0o2775
 SHARED_DIRECTORY_MODE = 0o2770
 SHARED_FILE_MODE = 0o660
-SECRET_FILE_MODE = 0o600  # the login token: for the account that the service runs as, not for the group
+SECRET_FILE_MODE = 0o600  # the login: for the account that the service runs as, not for the group
 
 # Digest inputs identify a deployment. Repository, cache and test directories
 # are excluded so the digest tracks installable content only.
@@ -233,6 +234,7 @@ def readiness_probe(interpreter, configuration):
         "from khai.core.errors import KhaiError\n"
         "from pathlib import Path\nimport sys\nr = None\ntry:\n"
         " c = load_configuration(Path(sys.argv[1]))\n"
+        " if c.host_tls is not None:\n  c.host_tls.context()\n"
         " r = DockerRuntime(c.docker_endpoint)\n"
         " r.check_prerequisites(c.required_gpu_devices)\n"
         "except KhaiError as error:\n print(error.code)\n raise SystemExit(1)\n"
@@ -399,55 +401,100 @@ def settings_module():
 
 
 def login_token(root):
-    """The token that this worker logs in with: KHAI_WORKER_TOKEN, else the one of the setup before."""
+    """What this worker logs in with: KHAI_WORKER_TOKEN, else what the setup before installed."""
     settings = settings_module()
     given = os.environ.pop("KHAI_WORKER_TOKEN", "")  # the commands that setup runs do not get to see it
     if not given.strip():
         try:
             given = (root / settings.TOKEN_FILE_NAME).read_text(encoding="ascii")
         except (OSError, UnicodeError):
-            fail("missing_khai_worker_token", "'khai worker token' prints it on the gateway's machine")
+            fail(
+                "missing_khai_worker_token",
+                "on the gateway's machine 'khai worker token' prints it, or 'khai worker add <worker ID>'"
+                " when its channel is encrypted",
+            )
     try:
         return settings.login_token(given)
     except settings.SettingsError as error:
         fail("invalid_khai_worker_token", str(error))
 
 
-def install_login_token(path, token):
-    """Write the login token to ``path`` when it is another one.
-
-    The service reads the file for each login, so a new token alone needs no restart, which would
-    stop the containers that the worker runs now.
-    """
-    content = token.encode("ascii") + b"\n"
+def host_certificate(root, configuration):
+    """The certificate that this worker checks its gateway with: the one in KHAI_HOST_CA_FILE, else the
+    worker's copy from the setup before. None: those that this machine trusts, or a plain channel."""
+    copy = (configuration.get("host_tls") or {}).get("ca_file")
+    if copy is None:
+        return None
+    given = os.environ.get("KHAI_HOST_CA_FILE", "").strip() or copy
     try:
-        if not path.is_symlink() and path.read_bytes() == content and path.stat().st_mode & 0o077 == 0:
+        content = pathlib.Path(given).read_bytes()
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=given)
+    except OSError:  # also what the TLS library raises
+        fail("invalid_khai_host_ca_file", f"{given} holds no certificate (PEM)")
+    if b"PRIVATE KEY" in content:
+        fail("invalid_khai_host_ca_file", f"{given} holds a private key, which no worker needs")
+    return content
+
+
+def install_login(root, configuration, token, certificate):
+    """Write what this worker logs in with, and what it checks its gateway with, where that is new.
+
+    The service reads both files for each attempt to connect, so other ones alone need no restart, which
+    would stop the containers that the worker runs now.
+    """
+    login = token.encode("ascii") + b"\n"
+    install_when_new(pathlib.Path(configuration["token_file"]), login, SECRET_FILE_MODE)
+    if certificate is not None:
+        install_when_new(pathlib.Path(configuration["host_tls"]["ca_file"]), certificate, SHARED_FILE_MODE)
+
+
+def install_when_new(path, content, mode):
+    """Write ``content`` to ``path``, unless it is there and open to nobody else already."""
+    try:
+        closed = path.stat().st_mode & 0o777 & ~mode == 0
+        if closed and not path.is_symlink() and path.read_bytes() == content:
             return
     except OSError:  # there is none yet, or another account of the group installed it
         pass
-    atomic_write(path, content, SECRET_FILE_MODE)
+    atomic_write(path, content, mode)
 
 
-def worker_configuration(root):
+def keep_earlier_settings(environment, root, own_key):
+    """Fill in what the environment does not give and the setup before knew: the target ID and, for a
+    worker with a key of its own, how it checks the certificate of its gateway."""
+    checks = {"KHAI_HOST_CA_FILE": "ca_file", "KHAI_HOST_CERTIFICATE_NAME": "name"} if own_key else {}
+    missing = [name for name in ("KHAI_TARGET_ID", *checks) if not environment.get(name, "").strip()]
+    previous = root / "worker.json"
+    if not missing:
+        return
+    if previous.is_file() and not previous.is_symlink():
+        earlier = json.loads(previous.read_bytes())
+    else:
+        # The Docker container name includes target_id. Two installs sharing a daemon must
+        # get distinct container names even when both gateways submit the same Project key.
+        earlier = {"target_id": f"{socket.gethostname()}-{pwd.getpwuid(os.getuid()).pw_name}"}
+    for name in missing:
+        if name == "KHAI_TARGET_ID":
+            environment[name] = earlier["target_id"]
+        else:
+            environment[name] = (earlier.get("host_tls") or {}).get(checks[name]) or ""
+
+
+def worker_configuration(root, token):
     """Compose and validate worker settings from the environment.
 
-    The full contract check runs later through the readiness probe, which still happens
-    before any service is installed.
+    The kind of login says which channel the worker uses: with a key of its own the encrypted one, with
+    the token of the site the plain one. The full contract check runs later through the readiness probe,
+    which still happens before any service is installed.
     """
     checkout = checkout_root()
     settings = settings_module()
     try:
+        own_key = settings.is_worker_key(token)
         environment = dict(os.environ)
         environment["KHAI_TARGET_ROOT"] = str(root)
-        # The Docker container name includes target_id. Two installs sharing a daemon must
-        # get distinct container names even when both gateways submit the same Project key.
-        if not environment.get("KHAI_TARGET_ID"):
-            previous = root / "worker.json"
-            if previous.is_file() and not previous.is_symlink():
-                environment["KHAI_TARGET_ID"] = json.loads(previous.read_bytes())["target_id"]
-            else:
-                environment["KHAI_TARGET_ID"] = f"{socket.gethostname()}-{pwd.getpwuid(os.getuid()).pw_name}"
-        configuration = settings.worker_document(environment, hostname=socket.gethostname())
+        keep_earlier_settings(environment, root, own_key)
+        configuration = settings.worker_document(environment, hostname=socket.gethostname(), own_key=own_key)
     except settings.SettingsError as error:  # it names the setting at fault
         fail("invalid_worker_settings", str(error))
     except Exception as error:  # noqa: BLE001 - reported as a setup code, never as a stack
@@ -608,6 +655,8 @@ def report_ready(root, configuration):
     print(f"  worker id   {configuration['worker_id']}")
     print(f"  target root {root}")
     print(f"  host        {configuration['host']}:{configuration['host_port']}")
+    encrypted = "host_tls" in configuration
+    print(f"  channel     {'encrypted' if encrypted else 'plain text, only for a trusted network'}")
     print(f"  status      systemctl status {name}")
     print(f"  logs        journalctl -u {name} -f")
 
@@ -618,9 +667,9 @@ def install_deployment(root, python_executable):
     checkout = checkout_root()
     require_entry_point(checkout)
     token = login_token(root)
-    configuration = worker_configuration(root)
+    configuration = worker_configuration(root, token)
+    certificate = host_certificate(root, configuration)
     require_docker_socket(configuration["docker_endpoint"])
-    install_login_token(pathlib.Path(configuration["token_file"]), token)
     configuration_bytes = json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode()
     receipt_path = root / ".deployment.json"
     receipt = deployment_receipt(checkout, configuration_bytes)
@@ -639,6 +688,7 @@ def install_deployment(root, python_executable):
     )
     if service_state(unit) == "active":
         if unchanged:
+            install_login(root, configuration, token, certificate)
             readiness_probe(str(root / "venv/bin/python"), root / "worker.json")
             report_ready(root, configuration)
             return
@@ -648,6 +698,8 @@ def install_deployment(root, python_executable):
         command(["sudo", "-n", "systemctl", "stop", unit])
     receipt_path.unlink(missing_ok=True)
 
+    # Only now: a service with the settings from before must not log in with a new kind of login.
+    install_login(root, configuration, token, certificate)
     for name, content in installed.items():
         atomic_write(root / name, content)
     interpreter = install_environment(root, checkout, python_executable)

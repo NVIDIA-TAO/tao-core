@@ -72,7 +72,7 @@ The interactive `/system` command edits one field at a time. Its API, `PUT /v1/c
 | `KHAI_TELEMETRY_QUEUE_CAPACITY` | `10000` |
 | `KHAI_TELEMETRY_ENABLED` | `true` |
 
-The gateway API binds to loopback. The worker listener has a separate address and port. In OpenShell, the worker listener binds inside the sandbox and the launcher configures host forwarding. The two ports must differ. Run the applicable restart command from the checkout’s `khai/` directory. [System defaults and restart commands](../../khai/apps/config/workspace.py)
+The gateway API binds to loopback. The worker listener has a separate address and port. In OpenShell, the worker listener binds inside the sandbox and the launcher configures host forwarding. The two ports must differ. `KHAI_WORKER_LISTENER_CERTIFICATE` and `KHAI_WORKER_LISTENER_KEY`, which make the worker channel [encrypted](../integrations/compute.md#encrypted-channel), are not among these fields: the gateway reads them from `.env` at each start and never saves them to `config.yaml`. Run the applicable restart command from the checkout’s `khai/` directory. [System defaults and restart commands](../../khai/apps/config/workspace.py)
 
 | Deployment | Restart command |
 | --- | --- |

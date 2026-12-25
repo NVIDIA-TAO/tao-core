@@ -12,6 +12,13 @@
 #   export KHAI_ALLOWED_IMAGES=<repository>,...   # only for images that are not KHAI's own
 #   bash khai/integrations/compute/scripts/setup_worker.sh
 #
+# When the gateway's channel is encrypted, the worker has a key of its own instead:
+#
+#   export KHAI_WORKER_ID=<worker ID>             # default: the name of this machine
+#   export KHAI_WORKER_TOKEN=<what `khai worker add <worker ID>` prints on the gateway's machine>
+#   export KHAI_HOST_CA_FILE=<the gateway's certificate, or the one that signed it (PEM)>
+#   export KHAI_HOST_CERTIFICATE_NAME=<name>      # only when it does not hold the address KHAI_HOST
+#
 # This script fetches nothing. The sources it installs are the checkout it lives
 # in (its khai/ folder), so the operator owns cloning and updating. Keep
 # package-install diagnostics out of ordinary output.

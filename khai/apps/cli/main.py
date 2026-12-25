@@ -345,12 +345,14 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
         port = (
             str(listener.port) if listener.port else "<free port, see the startup log>"
         )
-        print(
-            f"info: worker listener on {listener.host}:{port}; workers log in with the token that"
-            " 'khai worker token' prints. The channel is not encrypted: use it on a trusted network only,"
-            " or set KHAI_WORKER_LISTENER_ENABLED=false",
-            file=err,
+        login = (
+            "the channel is encrypted, and each worker logs in with a key of its own, which"
+            " 'khai worker add <worker ID>' prints"
+            if listener.certificate is not None
+            else "workers log in with the token that 'khai worker token' prints. The channel is not encrypted:"
+            " use it on a trusted network only, or set KHAI_WORKER_LISTENER_ENABLED=false"
         )
+        print(f"info: worker listener on {listener.host}:{port}; {login}", file=err)
     application = asyncio.run(ApplicationFactory(config, live).open())
     try:
         app = create_app(

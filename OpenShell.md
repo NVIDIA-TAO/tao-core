@@ -38,7 +38,7 @@ rule: workers dial in through a forward.
 | Host address | Into | For |
 | --- | --- | --- |
 | `127.0.0.1:KHAI_GATEWAY_PORT` (8650) | the gateway's REST service | The CLI, on loopback only. |
-| `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (`0.0.0.0:2333`) | the worker listener | Workers: one on this machine dials `127.0.0.1:2333`, one on another machine `<this machine's address>:2333`. Inside the sandbox the listener binds `0.0.0.0`, because the forward is its only way in. Workers log in with the token in `KHAI_WORK_DIR/worker-token`; the channel is not encrypted. |
+| `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (`0.0.0.0:2333`) | the worker listener | Workers: one on this machine dials `127.0.0.1:2333`, one on another machine `<this machine's address>:2333`. Inside the sandbox the listener binds `0.0.0.0`, because the forward is its only way in. Workers log in with the token in `KHAI_WORK_DIR/worker-token`, and the channel is plain text; for a network that you do not trust, set up an [encrypted channel](docs/integrations/compute.md#encrypted-channel). |
 
 ## Folders mounted from the host
 

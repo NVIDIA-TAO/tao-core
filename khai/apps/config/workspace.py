@@ -38,7 +38,9 @@ LAUNCHER_PREFIXES = ("KHAI_DEPLOY_", "KHAI_SANDBOX_", "KHAI_CONTAINER_")
 RETIRED = {"KHAI_DEFT_ALLOW_HTTP", "KHAI_VLM_ALLOW_HTTP"}
 # Read from the gateway's environment (or its .env file) at each start, never saved to config.yaml:
 # KHAI_LLM_ALLOW_HTTP=false refuses a plain-http harness endpoint (khai.apps.config.llm.LLMSettings).
-ENVIRONMENT_ONLY = {"KHAI_LLM_ALLOW_HTTP"}
+# The certificate of the worker channel (khai.apps.config.worker_listener): the empty values of the first
+# start, once saved, would win over the later ones, and the channel would stay plain text.
+ENVIRONMENT_ONLY = {"KHAI_LLM_ALLOW_HTTP", "KHAI_WORKER_LISTENER_CERTIFICATE", "KHAI_WORKER_LISTENER_KEY"}
 RESTART = {
     "host": "systemctl --user restart khai-gateway.service",
     "docker": "./scripts/container.sh stop && ./scripts/container.sh start",

@@ -243,7 +243,8 @@ The khai-cv config is built in: [`khai/apps/config/khai-cv.json`](khai/apps/conf
 | `state/` | The database of the plans (`loop.sqlite`, or `plans.sqlite` when they run as workflows) and a folder for each plan (`work/<plan>`). |
 | `gears/` | What the gears make. Segments: Job folders and journals (`gears/compute`), the runner workspace and its checkpoint store (`gears/runner`). Workflows: the folders of the running steps (`gears/steps`), what the steps have made (`gears/objects`) and the workers' journals (`gears/compute`). |
 | `logs/gateway/` | The OpenShell or Docker gateway's output, one log per start named by its start time in UTC. |
-| `worker-token` | The token that this site's workers log in with. The gateway makes it at its first start; only its account can read it, and `khai worker token` prints it. |
+| `worker-token` | The token that this site's workers log in with when the worker channel is plain text. The gateway makes it at its first start; only its account can read it, and `khai worker token` prints it. |
+| `worker-keys.json` | The workers that have a key of their own, for an [encrypted channel](docs/integrations/compute.md#encrypted-channel): a digest of each key (`khai worker add` prints the key itself), and what each worker registered as. |
 
 `site.json`'s optional `data_gear` section holds what differs per machine: `gpus` (how many GPUs the Jobs may use) and, under `execution`, `worker_id`, `container_user` (onboarding writes `<your uid>:<your group>`: the gateway's user, so the containers can write the Job folders the gateway creates and the gateway and you can change what they write), `shm_size` (the built-in config says `8g`), `transfers_url` (only for a worker that shares no folder with the gateway) and `min_free_gb`. The images and their routing cannot be changed there.
 

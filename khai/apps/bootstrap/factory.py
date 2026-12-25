@@ -19,7 +19,7 @@ from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.job_access import JournaledJobs, SentJobs
-from khai.integrations.compute.logins import SharedToken, WorkerLogins
+from khai.integrations.compute.logins import SharedToken, WorkerKeys, WorkerLogins
 from khai.integrations.telemetry.resource_monitoring import SystemHealth
 from khai.integrations.telemetry.store import SQLiteTelemetryStore
 from khai.core.interfaces.knowledge import KnowledgePort
@@ -387,7 +387,14 @@ class ApplicationFactory:
 
 
 async def _worker_logins(settings: WorkerListenerConfig) -> WorkerLogins:
-    """How workers log in: with the site's token, which the gateway makes at its first start."""
+    """How workers log in: on an encrypted channel each with a key of its own, on a plain one with the site's
+    token, which the gateway makes at its first start. Files that cannot be used stop the start here."""
+    if settings.certificate is not None:
+        await asyncio.to_thread(settings.certificate.context)
+        keys = WorkerKeys(settings.keys_file)
+        if not await asyncio.to_thread(keys.workers):
+            _LOGGER.warning("No worker can connect yet: 'khai worker add <worker ID>' gives one its key")
+        return keys
     token = SharedToken(settings.token_file)
     if await asyncio.to_thread(token.ensure):
         _LOGGER.info("Made the token that workers log in with: %s", token.path)
@@ -430,6 +437,7 @@ def _build_worker_listener(
         credentials=tuple(_job_credentials(llm)) if llm is not None else (),
         jobs=jobs,
         logins=logins,
+        certificate=settings.certificate,
     )
 
 

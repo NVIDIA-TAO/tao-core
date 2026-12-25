@@ -38,6 +38,7 @@ from khai.core.contracts.jobs import ResourceRequirements
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration, machine_identity
 from khai.core.errors import KhaiError, ValidationError
+from khai.integrations.compute.tls import HostTls
 from khai.integrations.compute.transport import validate_timeout
 from khai.integrations.compute.workers.policy import LaunchPolicy
 from khai.integrations.compute.workers.settings import (
@@ -57,12 +58,13 @@ _LOG_FORMAT = "%(levelname)s %(name)s: %(message)s"
 
 @dataclass(frozen=True, kw_only=True)
 class WorkerConfiguration:
-    """Target identity and explicit host endpoint for trusted-network WebSocket traffic.
+    """Target identity and explicit host endpoint for WebSocket traffic.
 
     Every worker uses INET. A same-host worker configures loopback, which the
     plugin can require; any other worker configures an address reachable from its
-    own machine. The channel is plain text. ``token_file`` holds the token that the
-    worker logs in with, read again for each attempt; without one the host refuses it.
+    own machine. ``token_file`` holds the token that the worker logs in with, read
+    again for each attempt; without one the host refuses it. ``host_tls``: the channel
+    is encrypted, and how the worker checks the host; without it the channel is plain text.
     ``data_dir`` is where transfers save and read files and what containers mount
     on request; it lies inside an approved mount root. A worker without one runs
     no transfers. ``allowed_images`` are the only images that the worker starts.
@@ -93,6 +95,7 @@ class WorkerConfiguration:
     finished_plan_retention_seconds: float = DEFAULT_FINISHED_PLAN_RETENTION_SECONDS
     token_file: Path | None = None
     allowed_images: tuple[str, ...] = ()
+    host_tls: HostTls | None = None
 
     def __post_init__(self) -> None:
         resources = ResourceRequirements(gpu_devices=self.required_gpu_devices)
@@ -112,7 +115,9 @@ class WorkerConfiguration:
         if type(self.host_port) is not int or not 1 <= self.host_port <= 65535:
             raise ValidationError("invalid_worker_configuration", "Host port must be 1 to 65535")
         endpoint_values = (self.docker_endpoint,)
-        paths = [self.state_dir, *(item for item in (self.data_dir, self.token_file) if item is not None)]
+        ca_file = self.host_tls.ca_file if self.host_tls is not None else None
+        optional = (self.data_dir, self.token_file, ca_file)
+        paths = [self.state_dir, *(item for item in optional if item is not None)]
         for value in endpoint_values:
             if type(value) is not str or not value.strip() or any(c in value for c in "\x00\r\n"):
                 raise ValidationError("invalid_worker_configuration", "Worker endpoint settings are invalid")
@@ -257,9 +262,18 @@ class _Document(BaseModel):
         )
 
 
+class _HostTlsDocument(BaseModel):
+    """How the worker checks its host on the encrypted channel (``HostTls``)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ca_file: Path | None = None
+    name: StrictStr | None = None
+
+
 class WorkerDocument(_Document):
     """worker.json version 3. It names the file with the token that the worker logs in with, and the images
-    that it may start.
+    that it may start. ``host_tls`` is there when the channel to the host is encrypted.
 
     The earlier versions have neither. Such a worker still loads and looks after the containers
     that it runs, but the host refuses its login and it starts no image until it is set up again.
@@ -268,10 +282,15 @@ class WorkerDocument(_Document):
     schema_version: Literal[3]
     token_file: Path
     allowed_images: tuple[StrictStr, ...] = WorkerConfiguration.allowed_images
+    host_tls: _HostTlsDocument | None = None
 
     def configuration(self) -> WorkerConfiguration:
+        tls = self.host_tls
         return replace(
-            super().configuration(), token_file=self.token_file, allowed_images=self.allowed_images
+            super().configuration(),
+            token_file=self.token_file,
+            allowed_images=self.allowed_images,
+            host_tls=None if tls is None else HostTls(ca_file=tls.ca_file, name=tls.name),
         )
 
 
@@ -294,7 +313,7 @@ class WorkerDocumentV1(_Document):
 _READABLE_DOCUMENT = TypeAdapter(WorkerDocument | WorkerDocumentV2 | WorkerDocumentV1)
 
 
-def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
+def worker_document(environment: Mapping[str, str], *, hostname: str, own_key: bool = False) -> dict:
     """Build worker.json from the environment and validate it against the full contract.
 
     Defaults live in :mod:`khai.integrations.compute.workers.settings`, which uses the
@@ -303,7 +322,7 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
     for host-side callers that have it.
     """
     try:
-        document = compose_worker_document(environment, hostname=hostname)
+        document = compose_worker_document(environment, hostname=hostname, own_key=own_key)
     except SettingsError as error:
         raise ValidationError("invalid_worker_configuration", str(error)) from None
     try:
@@ -404,11 +423,12 @@ async def run_service(configuration: WorkerConfiguration) -> None:
     from khai.integrations.telemetry.store import SQLiteTelemetryStore
 
     _LOGGER.info(
-        "Starting worker %s for target %s; host %s:%d",
+        "Starting worker %s for target %s; host %s:%d (%s)",
         configuration.worker_id,
         configuration.target_id,
         configuration.host,
         configuration.host_port,
+        "plain text" if configuration.host_tls is None else "encrypted",
     )
     if not configuration.allowed_images:
         _LOGGER.warning("This worker has no list of allowed images: it starts none until it is set up again")
@@ -539,6 +559,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
             expected_host_timeout_seconds=configuration.expected_host_timeout_seconds,
             telemetry_store=telemetry_store,
             token=partial(read_token, configuration.token_file) if configuration.token_file else None,
+            tls=configuration.host_tls,
         )
         if transfers is None:
             _LOGGER.warning("worker.json sets no data_dir; this worker refuses transfer Jobs")

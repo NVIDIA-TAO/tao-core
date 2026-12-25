@@ -22,9 +22,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from channel_support import certificate
 
+from khai.integrations.compute.tls import HostTls
 from khai.integrations.compute.workers import settings as worker_settings
-from khai.integrations.compute.workers.bootstrap import WorkerConfiguration
+from khai.integrations.compute.workers.bootstrap import WorkerConfiguration, load_configuration
 
 REPO_ROOT = Path(__file__).resolve().parents[3]  # khai/: the project root and the `khai` package
 PACKAGE_DIR = REPO_ROOT / "integrations"
@@ -37,6 +39,7 @@ SERVICE_NAME = f"khai-worker-{pwd.getpwuid(os.getuid()).pw_name}.service"
 PYTHON = "python3"
 SECRET = "configuration-value-that-must-not-leak"
 TOKEN = "the-token-that-the-gateway-printed-0123456789"
+KEY = "khai-worker-key-that-the-gateway-printed-0123456789"
 
 
 # ---- the checkout and the machine ---------------------------------------------------------------
@@ -1142,6 +1145,168 @@ def test_a_token_that_only_another_account_can_read_has_to_be_given_again(machin
     monkeypatch.setenv("KHAI_WORKER_TOKEN", TOKEN)
     machine.install()
     assert (machine.root / "worker-token").read_text() == TOKEN + "\n"
+
+
+# ---- a key of its own, for the encrypted channel ------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def gateway_certificate(tmp_path_factory):
+    return certificate(tmp_path_factory.mktemp("gateway"), "192.0.2.10")
+
+
+@pytest.fixture
+def encrypted(machine, monkeypatch, gateway_certificate):
+    """The machine, for a worker with a key of its own."""
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", KEY)
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(gateway_certificate.certificate))
+    return machine
+
+
+def worker_json(machine):
+    return json.loads((machine.root / "worker.json").read_text())
+
+
+def test_a_worker_with_a_key_gets_a_copy_of_the_certificate(encrypted, gateway_certificate, capsys):
+    encrypted.install()
+
+    copy = encrypted.root / "host-ca.pem"
+    assert copy.read_bytes() == gateway_certificate.certificate.read_bytes()
+    assert stat.S_IMODE(copy.stat().st_mode) == 0o660
+    assert (encrypted.root / "worker-token").read_text() == KEY + "\n"
+    assert worker_json(encrypted)["host_tls"] == {"ca_file": str(copy), "name": None}
+    installed = load_configuration(encrypted.root / "worker.json")
+    assert installed.host_tls == HostTls(ca_file=copy)
+    assert "channel     encrypted" in capsys.readouterr().out
+
+
+def test_a_worker_with_the_token_of_the_site_is_told_that_its_channel_is_plain(machine, capsys):
+    machine.install()
+
+    assert "host_tls" not in worker_json(machine)
+    assert "channel     plain text, only for a trusted network" in capsys.readouterr().out
+
+
+def test_without_a_certificate_the_worker_uses_those_that_its_machine_trusts(encrypted, monkeypatch):
+    monkeypatch.delenv("KHAI_HOST_CA_FILE")
+    monkeypatch.setenv("KHAI_HOST_CERTIFICATE_NAME", "gateway.example.com")
+
+    encrypted.install()
+
+    assert worker_json(encrypted)["host_tls"] == {"ca_file": None, "name": "gateway.example.com"}
+    assert not (encrypted.root / "host-ca.pem").exists()
+
+
+def test_a_later_setup_keeps_how_the_worker_checks_its_gateway(encrypted, monkeypatch, capsys):
+    monkeypatch.setenv("KHAI_HOST_CERTIFICATE_NAME", "gateway.example.com")
+    encrypted.install()
+    before = deployed_files(encrypted.root)
+    for name in ("KHAI_HOST_CA_FILE", "KHAI_HOST_CERTIFICATE_NAME"):
+        monkeypatch.delenv(name)
+    encrypted.system.calls.clear()
+
+    encrypted.install()
+
+    assert deployed_files(encrypted.root) == before
+    assert encrypted.system.commands_named("sudo") == []
+
+
+def test_another_certificate_is_installed_without_touching_the_running_service(
+    encrypted, monkeypatch, tmp_path
+):
+    encrypted.install()
+    newer = certificate(tmp_path / "newer", "192.0.2.10").certificate
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(newer))
+    encrypted.system.calls.clear()
+
+    encrypted.install()
+
+    assert (encrypted.root / "host-ca.pem").read_bytes() == newer.read_bytes()
+    assert encrypted.system.commands_named("sudo") == []
+
+
+@pytest.mark.parametrize("content", [None, "", "no certificate"], ids=["no file", "empty", "other text"])
+def test_a_file_without_a_certificate_stops_the_setup(encrypted, monkeypatch, capsys, tmp_path, content):
+    given = tmp_path / "given.pem"
+    if content is not None:
+        given.write_text(content)
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(given))
+
+    with failing_with(capsys, "invalid_khai_host_ca_file"):
+        encrypted.install()
+
+    assert f"{given} holds no certificate" in encrypted.log.read_text()
+    assert encrypted.system.calls == [] and not (encrypted.root / "worker-token").exists()
+
+
+def test_the_private_key_of_the_gateway_is_never_copied_to_a_worker(
+    encrypted, monkeypatch, capsys, tmp_path, gateway_certificate
+):
+    both = tmp_path / "both.pem"
+    both.write_text(gateway_certificate.certificate.read_text() + gateway_certificate.key.read_text())
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(both))
+
+    with failing_with(capsys, "invalid_khai_host_ca_file"):
+        encrypted.install()
+
+    assert "holds a private key" in encrypted.log.read_text()
+    assert not any(b"PRIVATE KEY" in content for content in deployed_files(encrypted.root).values())
+
+
+@pytest.mark.parametrize("name", ["KHAI_HOST_CA_FILE", "KHAI_HOST_CERTIFICATE_NAME"])
+def test_the_token_of_the_site_goes_with_no_setting_of_the_encrypted_channel(
+    machine, monkeypatch, capsys, name
+):
+    """The admin meant the encrypted channel, so the worker must not end up on the plain one."""
+    monkeypatch.setenv(name, "gateway.example.com")
+
+    with failing_with(capsys, "invalid_worker_settings"):
+        machine.install()
+
+    assert name in machine.log.read_text() and "khai worker add" in machine.log.read_text()
+    assert machine.system.calls == []
+
+
+@pytest.mark.parametrize("change", ["to a key", "to the token"])
+def test_a_running_service_never_sees_the_login_of_the_other_channel(
+    machine, monkeypatch, gateway_certificate, change
+):
+    """It would send a key as plain text, if it did not look at what kind of login it has."""
+    logins = [(TOKEN, None), (KEY, str(gateway_certificate.certificate))]
+    before, after = logins if change == "to a key" else reversed(logins)
+
+    def give(login):
+        monkeypatch.setenv("KHAI_WORKER_TOKEN", login[0])
+        if login[1] is None:
+            monkeypatch.delenv("KHAI_HOST_CA_FILE", raising=False)
+        else:
+            monkeypatch.setenv("KHAI_HOST_CA_FILE", login[1])
+
+    give(before)
+    machine.install()
+    seen = []
+
+    def observe(argv):
+        if machine.system.active:
+            seen.append((machine.root / "worker-token").read_text().strip())
+
+    machine.system.watch = observe
+    give(after)
+    machine.install()
+
+    assert set(seen[:-1]) == {before[0]}  # the last command looks whether the new service runs
+    assert (machine.root / "worker-token").read_text().strip() == after[0]
+    assert ("host_tls" in worker_json(machine)) == (after[0] == KEY)
+
+
+def test_the_readiness_check_finds_a_damaged_copy_of_the_certificate(encrypted):
+    encrypted.install()
+    (probe,) = (argv for argv in encrypted.system.calls if "-c" in argv)
+    (encrypted.root / "host-ca.pem").write_text("damaged")
+
+    checked = encrypted.system.real_run([sys.executable, *probe[1:]], capture_output=True, text=True)
+
+    assert (checked.returncode, checked.stdout) == (1, "host_ca_unavailable\n")
 
 
 def test_install_registers_the_named_service_running_as_the_installing_account(machine):

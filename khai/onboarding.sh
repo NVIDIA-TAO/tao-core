@@ -199,6 +199,25 @@ remote_listener_host() {
   printf '%s' "$address"
 }
 
+# Whether the worker channel is encrypted. Each worker then has a key of its own ('khai worker add'), and
+# there is no token for all of them.
+channel_encrypted() {
+  [ -n "${SETTINGS[KHAI_WORKER_LISTENER_CERTIFICATE]:-}" ]
+}
+
+# On an encrypted channel the worker setup keeps the key that the worker on this machine has. Only
+# 'khai worker add' can make one.
+require_worker_key() {
+  if grep -q '^khai-worker-key-' "$WORKER_ROOT/worker-token" 2>/dev/null; then return 0; fi
+  info "The worker channel is encrypted, so the worker on this machine needs a key of its own. Run"
+  info "  khai worker add <worker ID>"
+  info "and then, from the root of the clone, with the key that it prints:"
+  info "  KHAI_TARGET_ROOT=$WORKER_ROOT KHAI_HOST=$(local_listener_host)" \
+    "KHAI_HOST_PORT=$(setting KHAI_WORKER_LISTENER_PORT) KHAI_WORKER_ID=<worker ID> KHAI_WORKER_TOKEN=<key>" \
+    "KHAI_HOST_CA_FILE=<certificate> bash khai/integrations/compute/scripts/setup_worker.sh"
+  fail "the worker in $WORKER_ROOT has no key of its own yet; run ./onboarding.sh again when it has"
+}
+
 # The gateway's file with the token that workers log in with.
 worker_token_file() {
   printf '%s/worker-token' "$(setting KHAI_WORK_DIR)"
@@ -248,15 +267,15 @@ choose_worker() {
 # gateway claims the root separately so its listener is ready before the worker registers.
 # The setup claims only an empty root, so the gateway's data folder gets the token after it.
 install_worker() {
-  local token
+  local token=""
   load_settings
   step "Installing the GPU worker"
-  token=$(worker_token)
+  if channel_encrypted; then require_worker_key; else token=$(worker_token); fi
   KHAI_TARGET_ROOT="$WORKER_ROOT" KHAI_HOST="$(local_listener_host)" \
     KHAI_HOST_PORT="$(setting KHAI_WORKER_LISTENER_PORT)" KHAI_WORKER_TOKEN="$token" bash "$SETUP_WORKER" \
     || fail "the worker setup stopped (its KHAI_SETUP_ERROR code is above; log: $WORKER_ROOT/setup.log)." \
       "Fix the cause and run ./onboarding.sh again."
-  keep_worker_token "$token"
+  if [ -n "$token" ]; then keep_worker_token "$token"; fi
   info "The worker is installed in $WORKER_ROOT and registers with the gateway once it runs."
 }
 
@@ -285,9 +304,17 @@ print_next_steps() {
     info "GPU worker:  installed in $WORKER_ROOT, sharing $work_dir with the gateway."
   else
     info "GPU worker on another machine: clone this repository there and run, from the root of the clone:"
-    info "  KHAI_TARGET_ROOT=\$HOME/khai-worker KHAI_HOST=$(remote_listener_host) KHAI_HOST_PORT=$port" \
-      "KHAI_WORKER_TOKEN=<token> bash khai/integrations/compute/scripts/setup_worker.sh"
-    info "  The worker logs in with the token that '$CLI_COMMAND worker token' prints on this machine."
+    if channel_encrypted; then
+      info "  KHAI_TARGET_ROOT=\$HOME/khai-worker KHAI_HOST=$(remote_listener_host) KHAI_HOST_PORT=$port" \
+        "KHAI_WORKER_ID=<worker ID> KHAI_WORKER_TOKEN=<key> KHAI_HOST_CA_FILE=<certificate>" \
+        "bash khai/integrations/compute/scripts/setup_worker.sh"
+      info "  The worker logs in with the key that '$CLI_COMMAND worker add <worker ID>' prints on this machine,"
+      info "  and checks the gateway with a copy of the certificate that signed the gateway's."
+    else
+      info "  KHAI_TARGET_ROOT=\$HOME/khai-worker KHAI_HOST=$(remote_listener_host) KHAI_HOST_PORT=$port" \
+        "KHAI_WORKER_TOKEN=<token> bash khai/integrations/compute/scripts/setup_worker.sh"
+      info "  The worker logs in with the token that '$CLI_COMMAND worker token' prints on this machine."
+    fi
     info "  It shares no folder with the gateway: gear files reach it over S3 (transfers_url in the"
     info "  working folder's site.json; see README, Gear-session Jobs on a worker)."
     if [ "$listener" = 127.0.0.1 ]; then

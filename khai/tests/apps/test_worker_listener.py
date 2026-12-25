@@ -15,6 +15,8 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.errors import ProviderError, ValidationError
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
+from khai.integrations.compute.logins import SharedToken, WorkerKeys
+from khai.integrations.compute.tls import HostCertificate, HostTls
 from khai.integrations.llm.discovery import DiscoveredModelLimits
 
 from khai.harness.agents.tool_support import KhaiCvToolSettings
@@ -29,6 +31,7 @@ from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.gateway.app import create_app
 from khai.apps.gateway.service import SessionService
 from apps_support import TemporaryDirectoryMixin, make_config
+from channel_support import certificate, running, until
 
 AGENT = {}
 TOKEN_FILE = Path("/unused/worker-token")
@@ -71,6 +74,32 @@ class WorkerListenerConfigTests(unittest.TestCase):
             with self.subTest(environment=environment):
                 config = WorkerListenerConfig.from_environment(environment)
                 self.assertEqual(config.token_file, Path(folder) / "worker-token")
+
+    def test_a_certificate_makes_the_channel_encrypted(self):
+        for given, folder in (("channel", Path("/srv/khai")), ("/etc/khai/channel", Path("/etc/khai"))):
+            with self.subTest(given=given):
+                config = WorkerListenerConfig.from_environment(
+                    {
+                        "KHAI_WORK_DIR": "/srv/khai",
+                        "KHAI_WORKER_LISTENER_CERTIFICATE": f"{given}.pem",
+                        "KHAI_WORKER_LISTENER_KEY": f" {given}.key ",
+                    }
+                )
+                self.assertEqual(
+                    config.certificate,
+                    HostCertificate(certificate=folder / "channel.pem", key=folder / "channel.key"),
+                )
+                self.assertEqual(config.keys_file, Path("/srv/khai/worker-keys.json"))
+
+    def test_empty_settings_mean_no_certificate_and_one_of_the_two_is_an_error(self):
+        names = ("KHAI_WORKER_LISTENER_CERTIFICATE", "KHAI_WORKER_LISTENER_KEY")
+        for empty in ("", "  "):
+            environment = dict.fromkeys(names, empty)
+            self.assertIsNone(WorkerListenerConfig.from_environment(environment).certificate)
+            for name in names:
+                with self.subTest(empty=empty, given=name), self.assertRaises(ValidationError) as caught:
+                    WorkerListenerConfig.from_environment({**environment, name: "channel.pem"})
+                self.assertEqual(caught.exception.code, "invalid_config")
 
     def test_a_listener_without_a_login_token_cannot_be_configured(self):
         with self.assertRaises(TypeError):
@@ -139,8 +168,48 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
         token = settings.token_file.read_text()
         self.assertGreaterEqual(len(token.strip()), 32)
         self.assertEqual(settings.token_file.stat().st_mode & 0o777, 0o600)
-        self.assertTrue(self.compose(settings).worker_listener.logins.accepts(token.strip()))
+        self.assertIsNotNone(self.compose(settings).worker_listener.logins.login(token.strip()))
         self.assertEqual(settings.token_file.read_text(), token)
+
+    def encrypted(self) -> WorkerListenerConfig:
+        """A listener with a certificate, in the working folder of this test."""
+        made = certificate(self.directory / "made", "127.0.0.1")
+        return dataclasses.replace(listener_config(self.directory), certificate=made)
+
+    def test_with_a_certificate_each_worker_needs_a_key_of_its_own(self):
+        settings = self.encrypted()
+        key = WorkerKeys(settings.keys_file).add("worker-1")
+        listener = self.compose(settings).worker_listener
+        self.assertEqual(listener.certificate, settings.certificate)
+        self.assertIsInstance(listener.logins, WorkerKeys)
+        listener.logins.load()
+        self.assertEqual(listener.logins.login(key).worker_id, "worker-1")
+        self.assertFalse(settings.token_file.exists())
+
+    def test_without_a_certificate_the_channel_stays_plain(self):
+        listener = self.compose(listener_config(self.directory)).worker_listener
+        self.assertIsNone(listener.certificate)
+        self.assertIsInstance(listener.logins, SharedToken)
+
+    def test_the_log_says_when_no_worker_has_a_key_yet(self):
+        settings = self.encrypted()
+        with self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs:
+            self.compose(settings)
+        self.assertIn("khai worker add <worker ID>", logs.output[0])
+        WorkerKeys(settings.keys_file).add("worker-1")
+        with self.assertNoLogs("khai.apps.bootstrap.factory", "WARNING"):
+            self.compose(settings)
+
+    def test_a_certificate_or_a_key_file_that_cannot_be_used_stops_the_start(self):
+        settings = self.encrypted()
+        missing = dataclasses.replace(settings.certificate, key=self.directory / "none.key")
+        with self.assertRaises(ProviderError) as caught:
+            self.compose(dataclasses.replace(settings, certificate=missing))
+        self.assertEqual(caught.exception.code, "worker_certificate_unavailable")
+        settings.keys_file.write_text("damaged")
+        with self.assertRaises(ValidationError) as caught:
+            self.compose(settings)
+        self.assertEqual(caught.exception.code, "invalid_worker_keys")
 
     def test_a_damaged_login_token_stops_the_start(self):
         settings = listener_config(self.directory)
@@ -339,6 +408,25 @@ class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsy
             finally:
                 stop.set()
                 await asyncio.gather(*running)
+
+    async def test_on_an_encrypted_channel_only_a_worker_with_its_own_key_registers(self):
+        made = certificate(self.directory / "made", "127.0.0.1")
+        settings = dataclasses.replace(listener_config(self.directory), certificate=made)
+        key = WorkerKeys(settings.keys_file).add("known")
+        former = SharedToken(settings.token_file)  # from the time when the channel was plain
+        former.ensure()
+        application = await self.compose(settings)
+        listener = application.worker_listener
+        app = create_app(SessionService(application.sessions), application.chat, worker_listener=listener)
+        tls = HostTls(ca_file=made.certificate)
+        async with (
+            app.router.lifespan_context(app),
+            running(listener.bound_port, former.read, "former") as stranger,
+            running(listener.bound_port, lambda: key, "known", tls=tls),
+        ):
+            await listener.wait_for_worker("known", timeout_seconds=5)
+            await until(lambda: stranger._connect_attempts >= 2)
+            self.assertEqual([item.worker_id for item in listener.workers()], ["known"])
 
     async def test_any_worker_registers_while_the_app_runs_and_the_port_closes_afterwards(self):
         application = await self.compose(listener_config(self.directory))
@@ -591,6 +679,30 @@ class GatewayServeWiringTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual((listener.bind_host, listener.port), ("0.0.0.0", 2333))
         self.assertFalse(listener.is_listening)  # uvicorn is mocked, so the app never started
         self.assertEqual(run.call_args.kwargs["host"], "127.0.0.1")  # the REST gateway stays on loopback
+
+    def test_a_certificate_that_is_given_after_the_first_start_makes_the_channel_encrypted(self):
+        """The first start saves the gateway's settings, and saved ones win later: an empty certificate
+        must not be one of them."""
+        names = ("KHAI_WORKER_LISTENER_CERTIFICATE", "KHAI_WORKER_LISTENER_KEY")
+        _, err, _, built = self.serve(dict.fromkeys(names, ""))
+        self.assertIn("The channel is not encrypted", err)
+        self.assertIsNone(built.call_args.kwargs["worker_listener"].certificate)
+
+        work = self.directory / ".khai" / "working_directory"
+        made = certificate(work, "127.0.0.1")
+        _, err, _, built = self.serve({names[0]: "certificate.pem", names[1]: "key.pem"})
+        self.assertIn("the channel is encrypted", err)
+        self.assertIn("'khai worker add <worker ID>'", err)
+        self.assertEqual(built.call_args.kwargs["worker_listener"].certificate, made)
+        self.assertNotIn(names[0], (work / "config.yaml").read_text())
+
+    def test_serving_with_a_certificate_that_cannot_be_read_stops_before_anything_starts(self):
+        code, err, run, _ = self.serve(
+            {"KHAI_WORKER_LISTENER_CERTIFICATE": "none.pem", "KHAI_WORKER_LISTENER_KEY": "none.key"}
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("worker_certificate_unavailable", err)
+        run.assert_not_called()
 
     def test_serving_without_a_listener_when_it_is_disabled(self):
         code, err, _, built = self.serve({"KHAI_WORKER_LISTENER_ENABLED": "false"})

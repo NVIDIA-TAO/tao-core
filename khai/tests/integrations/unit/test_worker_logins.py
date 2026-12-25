@@ -5,24 +5,20 @@
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
 from functools import partial
 
 import pytest
+from channel_support import SCOPE, lines, listening, running, until
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
 from khai.core.contracts.compute_projects import ProjectKey
-from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import WorkerRegistration
-from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
+from khai.core.contracts.workers import WorkerAction, WorkerRequest
 from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.integrations.compute import connections
-from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
 from khai.integrations.compute.logins import SharedToken, read_token
 from khai.integrations.compute.workers.settings import SettingsError, login_token
 
-SCOPE = AccessScope(user_id="user", workspace_id="workspace")
 OTHER_TOKEN = "another-token-of-the-right-length-0000"
 REFUSED_BY_HOST = "Refused a connection"
 WHAT_TO_DO = "Set the worker up again with KHAI_WORKER_TOKEN"
@@ -36,60 +32,9 @@ def site(tmp_path):
     return token
 
 
-@asynccontextmanager
-async def listening(logins, **settings):
-    host = HostWorkerListener(
-        "127.0.0.1", 0, heartbeat_timeout_seconds=2, request_timeout_seconds=2, logins=logins, **settings
-    )
-    await host.start()
-    try:
-        yield host
-    finally:
-        await host.close()
-
-
-async def answer(command):
-    return WorkerReply(request_id=command.request_id, action=command.action)
-
-
-@asynccontextmanager
-async def running(host, token, worker_id="worker-1"):
-    """A worker that keeps trying to connect, and logs in with what ``token()`` gives."""
-    connection = WorkerConnection(
-        WorkerRegistration(worker_id=worker_id, instance_id="1", scope=SCOPE, target_id=worker_id + "-host"),
-        "127.0.0.1",
-        host.bound_port,
-        dispatch=answer,
-        heartbeat_interval_seconds=0.05,
-        connect_timeout_seconds=2,
-        reconnect_delay_seconds=0.01,
-        expected_host_timeout_seconds=host.heartbeat_timeout_seconds,
-        token=token,
-    )
-    stop = asyncio.Event()
-    task = asyncio.create_task(connection.run(stop))
-    try:
-        yield connection
-    finally:
-        stop.set()
-        await task
-
-
-async def until(check, timeout=5):
-    async def wait():
-        while not check():
-            await asyncio.sleep(0.005)
-
-    await asyncio.wait_for(wait(), timeout)
-
-
-def lines(caplog, text):
-    return [record.getMessage() for record in caplog.records if text in record.getMessage()]
-
-
 def test_a_worker_with_the_token_registers_and_answers_commands(site):
     async def scenario():
-        async with listening(site) as host, running(host, site.read):
+        async with listening(site) as host, running(host.bound_port, site.read):
             worker = await host.wait_for_worker("worker-1", timeout_seconds=5)
             key = ProjectKey(scope=SCOPE, target_id=worker.target_id, plan_id="p", project_id="q")
             command = WorkerRequest(request_id="r1", action=WorkerAction.LOOKUP_PROJECT, project_key=key)
@@ -139,7 +84,7 @@ def test_a_refused_worker_says_once_what_to_do_and_connects_when_its_token_fits(
     own.write_text(OTHER_TOKEN)
 
     async def scenario():
-        async with listening(site) as host, running(host, partial(read_token, own)) as worker:
+        async with listening(site) as host, running(host.bound_port, partial(read_token, own)) as worker:
             await until(lambda: worker._connect_attempts >= 4)
             assert not host.is_connected("worker-1")
             assert len(lines(caplog, WHAT_TO_DO)) == 1
@@ -154,7 +99,7 @@ def test_a_worker_without_a_token_is_told_to_get_one(site, caplog):
     """A worker that was set up before workers logged in."""
 
     async def scenario():
-        async with listening(site) as host, running(host, None) as worker:
+        async with listening(site) as host, running(host.bound_port, None) as worker:
             await until(lambda: worker._connect_attempts >= 2)
             assert not host.is_connected("worker-1")
 
@@ -166,7 +111,7 @@ def test_a_worker_that_cannot_read_its_token_keeps_trying(site, tmp_path, caplog
     own = tmp_path / "worker-token"
 
     async def scenario():
-        async with listening(site) as host, running(host, partial(read_token, own)) as worker:
+        async with listening(site) as host, running(host.bound_port, partial(read_token, own)) as worker:
             await until(lambda: worker._connect_attempts >= 2)
             assert lines(caplog, "(worker_token_unavailable, attempt 1)")
             own.write_text(site.read())
@@ -180,13 +125,13 @@ def test_a_new_token_counts_without_a_restart_and_connected_workers_stay(site, m
 
     async def scenario():
         before = site.read()
-        async with listening(site) as host, running(host, lambda: before):
+        async with listening(site) as host, running(host.bound_port, lambda: before):
             await host.wait_for_worker("worker-1", timeout_seconds=5)
             assert SharedToken(site.path).renew() != before  # as another process does it
-            await until(lambda: not site.accepts(before))
+            await until(lambda: site.login(before) is None)
             async with (
-                running(host, lambda: before, "worker-2") as late,
-                running(host, site.read, "worker-3"),
+                running(host.bound_port, lambda: before, "worker-2") as late,
+                running(host.bound_port, site.read, "worker-3"),
             ):
                 await host.wait_for_worker("worker-3", timeout_seconds=5)
                 await until(lambda: late._connect_attempts >= 2)
@@ -215,7 +160,7 @@ def test_peers_without_the_token_take_no_place_of_a_worker(site):
                 connect(f"ws://127.0.0.1:{host.bound_port}", proxy=None, close_timeout=0.1) for _ in range(3)
             ]
             opened = await asyncio.gather(*strangers, return_exceptions=True)
-            async with running(host, site.read):
+            async with running(host.bound_port, site.read):
                 await host.wait_for_worker("worker-1", timeout_seconds=5)
             assert all(isinstance(item, InvalidStatus) for item in opened)
 
@@ -230,7 +175,7 @@ def test_a_listener_does_not_start_without_a_readable_token(tmp_path):
         assert error.value.code == "worker_token_unavailable"
 
     asyncio.run(scenario())
-    assert not SharedToken(tmp_path / "worker-token").accepts("")
+    assert SharedToken(tmp_path / "worker-token").login("") is None
 
 
 def test_a_token_that_can_no_longer_be_read_stays_valid_and_the_log_says_so_once(site, caplog, monkeypatch):
@@ -242,11 +187,11 @@ def test_a_token_that_can_no_longer_be_read_stays_valid_and_the_log_says_so_once
         async with listening(site) as host:
             site.path.unlink()
             await until(lambda: lines(caplog, text))
-            async with running(host, lambda: token):
+            async with running(host.bound_port, lambda: token):
                 await host.wait_for_worker("worker-1", timeout_seconds=5)
             await asyncio.sleep(0.05)
             site.path.write_text(OTHER_TOKEN)
-            await until(lambda: site.accepts(OTHER_TOKEN))
+            await until(lambda: site.login(OTHER_TOKEN))
 
     asyncio.run(scenario())
     (line,) = lines(caplog, text)
@@ -282,8 +227,8 @@ def test_no_log_holds_a_token(site, caplog):
     async def scenario():
         async with (
             listening(site) as host,
-            running(host, site.read),
-            running(host, lambda: OTHER_TOKEN, "w2") as w2,
+            running(host.bound_port, site.read),
+            running(host.bound_port, lambda: OTHER_TOKEN, "w2") as w2,
         ):
             await host.wait_for_worker("worker-1", timeout_seconds=5)
             await until(lambda: w2._connect_attempts >= 2)
@@ -343,7 +288,7 @@ def test_a_token_must_be_given_as_a_function(site):
     async def scenario():
         async with listening(site) as host:
             with pytest.raises(ValidationError):
-                async with running(host, "a token"):
+                async with running(host.bound_port, "a token"):
                     pass
 
     asyncio.run(scenario())
