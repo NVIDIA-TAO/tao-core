@@ -23,7 +23,7 @@ def timestamp(seconds: float) -> str:
 class PlanLimits:
     """What the user approved. ``gpu_seconds``: the GPU time of all gears together. ``wall_seconds``: how long
     the plan may take from its start. ``final_gpu_seconds``: for the score of the test set, on top of the
-    budget. None: no limit.
+    budget. ``gpus``: how many GPUs its steps may have at the same time. None: no limit.
 
     ``gpu_seconds_before`` and ``wall_seconds_before``: what was used of these limits before the plan began.
     A plan that takes the place of another one without a new approval has to do with what that one left.
@@ -32,6 +32,7 @@ class PlanLimits:
     gpu_seconds: float | None = None
     wall_seconds: float | None = None
     final_gpu_seconds: float | None = None
+    gpus: int | None = None
     gpu_seconds_before: float = 0.0
     wall_seconds_before: float = 0.0
 

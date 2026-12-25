@@ -75,7 +75,7 @@ class PlanParts:
         gpu_seconds = plan.limits.gpu_seconds
         if gpu_seconds is not None:
             gpu_seconds -= plan.limits.gpu_seconds_before
-        return RunLimits(gpu_seconds, plan.deadline, plan.limits.final_gpu_seconds)
+        return RunLimits(gpu_seconds, plan.deadline, plan.limits.final_gpu_seconds, plan.limits.gpus)
 
     def gpu_seconds(self, plan: Plan) -> float:
         """The GPU time that counts against the plan's budget."""

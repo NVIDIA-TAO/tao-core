@@ -798,18 +798,20 @@ class PlanService:
         return count
 
     def _settings_problems(self, facts: PlanFacts, settings: Mapping[str, Mapping[str, Any]]) -> list[str]:
-        """What is wrong with settings that the user would be asked for."""
-        last = facts.last
+        """What is wrong with settings that the user would be asked for: nothing, when one of the gears can
+        use them that the supervisor may write a file for now."""
+        last, plan_id = facts.last, facts.plan.plan_id
         if last is not None and last.state is RunState.ATTENTION:
-            gear = last.gear
+            gears = [last.gear]
         else:
-            choices = self.parts.choices(facts)
-            if not choices:
-                return ["no gear may run any more"]
-            gear = choices[0].gear
-        plan_id = facts.plan.plan_id
-        approved, kit = self.parts.domain(plan_id).approved(facts, gear)
-        return settings_problems(settings, approved, self.parts.offer(plan_id), kit)
+            gears = [choice.gear for choice in self.parts.choices(facts)]
+        if not gears:
+            return ["no gear may run any more"]
+        domain, offer, found = self.parts.domain(plan_id), self.parts.offer(plan_id), []
+        for gear in gears:
+            approved, kit = domain.approved(facts, gear)
+            found.append(settings_problems(settings, approved, offer, kit))
+        return min(found, key=len)
 
 
 def _as_draft(spec: Mapping[str, Any]) -> dict[str, Any]:

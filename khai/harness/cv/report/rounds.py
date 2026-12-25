@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The rounds of a plan for its report: for each one its root causes, what was done about them, and what that
-brought.
+brought. A trial of a search for better training settings is a round too: it has the settings that it tried.
 
 ``round_record`` makes the record of a round from what its steps gave (``RoundParts``). ``RunRounds`` finds
 these parts in a workflow run, by what the steps do (``khai.harness.cv.report.steps``).
@@ -25,10 +25,19 @@ from khai.core.workflow.names import RunState, StepState
 from khai.core.workflow.references import fill
 from khai.harness.cv.deft.rows import row_count
 from khai.harness.cv.deft.steps import ACCUMULATE, KEEP_BEST, ROUTE
-from khai.harness.cv.report.steps import Tries, run_steps, settings_of
+from khai.harness.cv.hpo.propose import PROPOSE
+from khai.harness.cv.report.steps import Tries, run_steps, settings_of, work_of
 from khai.harness.workflow.objects import ObjectStore, bare
 from khai.harness.workflow.plans.records import SECONDS_PER_HOUR
-from khai.harness.workflow.store import FINAL, OPEN, RunRecord, TryRecord, WorkflowStore
+from khai.harness.workflow.store import (
+    FAILED_ROUND,
+    FINAL,
+    OPEN,
+    RoundRecord,
+    RunRecord,
+    TryRecord,
+    WorkflowStore,
+)
 
 TOP_CONFUSIONS = 5
 EXAMPLES = 3  # example query ids of each failure group
@@ -46,8 +55,11 @@ class RoundParts:
     generating. ``selection``: the pool rows it mined. ``generated``: the rows it generated, and
     ``generation_seconds`` how long that took. ``training_rows``: the pool rows that were mined so far.
     ``trained_rows``, ``trained_synthetic``: the rows it trained on, and how many of them were generated.
-    ``kept``: whether its model is the best one so far. ``check``: why the rounds ended with it (``cause``,
-    ``reasons``). ``cost``: what it used. ``decisions``: those that an agent took in it.
+    ``model``: the sha256 of the model that it trained.
+    ``settings``: for a trial, the training settings that it tried by name; empty for those of the plan.
+    ``kept``: whether its model is the best one so far. ``failed``: why it failed, when the work went on
+    without it. ``check``: why the rounds ended with it (``cause``, ``reasons``). ``cost``: what it used.
+    ``decisions``: those that an agent took in it.
     """
 
     number: int
@@ -62,7 +74,10 @@ class RoundParts:
     trained_rows: int | None = None
     trained_synthetic: int | None = None
     epochs: int | None = None
+    settings: Mapping[str, Any] | None = None
+    model: str | None = None
     kept: bool | None = None
+    failed: str | None = None
     check: Mapping[str, Any] = field(default_factory=dict)
     cost: Mapping[str, Any] = field(default_factory=dict)
     decisions: Sequence[Mapping[str, Any]] = ()
@@ -104,6 +119,7 @@ def round_record(parts: RoundParts, read_json: ReadJson) -> dict[str, Any]:
             "trained_rows": parts.trained_rows,
             "trained_synthetic": parts.trained_synthetic,
             "epochs": parts.epochs,
+            "settings": None if parts.settings is None else dict(parts.settings),  # only of a trial
             # the steps that got failures (mine, generate, both or neither); None when the round had no choice
             "choice": parts.choice.get("actions"),
             "choice_share": parts.choice.get("share"),
@@ -122,7 +138,9 @@ def round_record(parts: RoundParts, read_json: ReadJson) -> dict[str, Any]:
             "miss_at_1_after": _misses(after),
             "seeds_fixed": _fixed(seeds, after),
             "map_change": _map_change(before, after),
+            "checkpoint": parts.model,
             "kept": parts.kept,
+            "failed": parts.failed,
             "check": {"cause": parts.check.get("cause"), "reasons": parts.check.get("reasons", [])},
         },
         "cost": dict(parts.cost),
@@ -280,18 +298,22 @@ class RunRounds:
 
     def of(self, run: RunRecord) -> list[dict[str, Any]]:
         """One record for each round of the run that is over, in order. When the run stands still or has ended
-        in the middle of a round, that round has a record too, with what was done in it. A file without a loop
-        has one round when it mines or trains, and none when it only scores or analyses a model."""
+        in the middle of a round, that round has a record too, with what was done in it. A round of a search
+        that has trained nothing is no trial, and has none: there were no settings left to try, or the search
+        ended first. A file without a loop has one round when it mines or trains, and none when it only scores
+        or analyses a model."""
         steps, tries = run_steps(self.store, run), self._tries(run)
         rounds, goes_on = self.store.rounds(run.run_id), run.state in (RunState.READY, RunState.RUNNING)
         if not rounds:
             whole = _Round(1, tries, steps)
             worked = whole.last(Operation.MINE) or whole.last(Operation.TRAIN)
             return [self._record(whole)] if worked else []
-        records = []
+        records, searches = [], any(work_of(step) == PROPOSE for step in steps.values())
         for saved in rounds:
             its_tries = [one for one in tries if one.key.round == saved.round]
-            found = _Round(saved.round, its_tries, steps, (saved.stop or {}).get("reason"))
+            found = _Round(saved.round, its_tries, steps, saved)
+            if searches and not found.has_trained:
+                continue
             if saved.state != OPEN:
                 key = (run.run_id, saved.round)
                 if key not in self._made:
@@ -322,17 +344,24 @@ class RunRounds:
 
 
 class _Round(Tries):
-    """The tries of one round. ``stop``: why the loop ended with this round, if it did."""
+    """The tries of one round. ``saved``: what the engine says of it; None in a file without a loop."""
 
     def __init__(
         self,
         number: int,
         tries: Sequence[TryRecord],
         steps: Mapping[str, LockedStep],
-        stop: str | None = None,
+        saved: RoundRecord | None = None,
     ) -> None:
         super().__init__(tries, steps)
-        self.number, self.stop = number, stop
+        self.number = number
+        self.stop = None if saved is None else (saved.stop or {}).get("reason")
+        self.left_out = saved is not None and saved.state == FAILED_ROUND
+
+    @property
+    def has_trained(self) -> bool:
+        """Whether a training of the round has at least begun."""
+        return any(one.state is not StepState.WAITING for one in self.all(Operation.TRAIN))
 
     def parts(self, objects: ObjectStore) -> RoundParts:
         """What the steps of the round gave."""
@@ -356,21 +385,33 @@ class _Round(Tries):
             trained_rows=trained,
             trained_synthetic=synthetic,
             epochs=settings_of(train).get("epochs"),
+            settings=self._tried_settings(),
+            model=(self.output(Operation.TRAIN, "checkpoint") or {}).get("sha256"),
             kept=self.output(KEEP_BEST, "accepted"),
+            failed=self._failure(),
             check={"cause": self.stop, "reasons": self._to_review()},
-            cost={"gpu_hours": self._gpu_seconds(before) / SECONDS_PER_HOUR},
+            cost={"gpu_hours": self._gpu_seconds(before, after) / SECONDS_PER_HOUR},
         )
 
+    def _failure(self) -> str | None:
+        """Why the work went on without the round, in the words of the steps that failed."""
+        if not self.left_out:
+            return None
+        said = [one.error["message"] for one in self.tries if one.state is StepState.FAILED and one.error]
+        return "; ".join(dict.fromkeys(said)) or "a step of it has failed"
+
+    def _tried_settings(self) -> Mapping[str, Any] | None:
+        """The training settings of a trial; None for a round that is none."""
+        return (self.output(PROPOSE, "hyperparameters") or {}) if self.last(PROPOSE) else None
+
     def _scores(self) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-        """The evaluation of the model that the round started from, and of the one that it trained."""
+        """The evaluation of the model that the round started from (a trial: of the best model so far), and of
+        the one that it trained."""
+        if self.last(KEEP_BEST) is not None:  # it has compared them, and they can even be the same model
+            return self.given(KEEP_BEST, "best"), self.given(KEEP_BEST, "candidate")
         model = (self.output(Operation.TRAIN, "checkpoint") or {}).get("sha256")
         scored = [(one.outputs or {}).get("evaluation") for one in self.all(Operation.EVALUATE)]
-        read = [
-            self.given(KEEP_BEST, "best"),
-            self.given(KEEP_BEST, "candidate"),
-            self.given(Operation.ANALYZE, "evaluation"),
-            self.given(Operation.MINE, "best"),
-        ]
+        read = [self.given(Operation.ANALYZE, "evaluation"), self.given(Operation.MINE, "best")]
         found = [one for one in (*read, *scored) if one]
         its_own = [one["checkpoint"]["sha256"] == model for one in found]
         before = next((one for one, own in zip(found, its_own) if not own), {})
@@ -403,12 +444,12 @@ class _Round(Tries):
         wanted = found if rules.get("only_kinds") is None else found & set(rules["only_kinds"])
         return [f"no rule for the failures of the kind {kind}" for kind in sorted(wanted)]
 
-    def _gpu_seconds(self, before: Mapping[str, Any]) -> float:
+    def _gpu_seconds(self, before: Mapping[str, Any], after: Mapping[str, Any]) -> float:
         """The GPU time of the round. The score of the model that it started from is no part of it."""
         scores_start = {
             one.key.step
             for one in self.all(Operation.EVALUATE)
-            if before and (one.outputs or {}).get("evaluation") == before
+            if before != after and before and (one.outputs or {}).get("evaluation") == before
         }
         return sum(one.gpu_seconds for one in self.tries if one.key.step not in scores_start)
 

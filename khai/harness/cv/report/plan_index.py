@@ -55,6 +55,7 @@ from typing import Any, Protocol
 
 from khai.core.cv.schema import workflow_id
 from khai.core.errors import KhaiError, NotFoundError, ValidationError
+from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.report import record as run_record
 from khai.harness.cv.report.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
@@ -63,7 +64,7 @@ from khai.harness.cv.targets import ACCURACY, targets
 from khai.harness.masking import masked_json
 from khai.harness.workflow.plans import trace as request_trace
 
-SCHEMA_VERSION = 2  # 2: plan_config and the CONFIG_COLUMNS
+SCHEMA_VERSION = 3  # 2: plan_config and the CONFIG_COLUMNS; 3: trials
 TABLE = "plans"
 META_TABLE = "index_meta"  # the index's encoding and its generated columns' definitions
 # JSONB (SQLite 3.45+) is read without parsing text; an older SQLite keeps the JSON text.
@@ -222,8 +223,9 @@ COLUMNS = (
         "stop_case",
         "TEXT",
         "why it stopped: target_met, max_rounds, no_gain, no_failures, needs_review, no_data_left,"
-        " teachers_tried, budget, wall_time, user_stop, supervisor, worker_failed, not_repaired, step_failed,"
-        " completed (a workflow that judges no candidate ran its steps) or running",
+        " max_trials or no_settings_left (its search for better training settings ended), teachers_tried,"
+        " budget, wall_time, user_stop, supervisor, worker_failed, not_repaired, step_failed, completed (a"
+        " workflow that judges no candidate ran its steps) or running",
     ),
     Column("record_state", "TEXT", "running or final: whether its results are final"),
     Column("rounds", "INTEGER", "how many DEFT (Data Gear) rounds it ran"),
@@ -243,6 +245,11 @@ COLUMNS = (
     Column("model_card", "TEXT", "its model card model_card.json, when it exists"),
     Column("request_trace", "TEXT", "its request trace request_trace.json, when it exists"),
     Column("gap_report", "TEXT", "its delivered gap report gap_report.json, when it exists"),
+    Column(
+        "trials",
+        "INTEGER",
+        "how many trainings it ran to search for better training settings (HPO); 0 without a search",
+    ),
 )
 NAMES = tuple(column.name for column in COLUMNS)
 CONFIG = Column(
@@ -550,6 +557,7 @@ def index_row(facts: Mapping[str, Any], session_id: str) -> dict[str, Any]:
         "stop_case": results["stop_case"],
         "record_state": results["record_state"],
         "rounds": results["round_count"],
+        "trials": results["trial_count"],
         "gpu_hours_used": results["gpu_hours_used"],
         "images_added": results["images_added"],
         "mined_samples": mined.get("count"),
@@ -913,8 +921,9 @@ def _kpi(gears: Mapping[str, Any], report: Mapping[str, Any], card: Mapping[str,
 
 
 def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, Any]:
-    """What came of the plan, from its run record and its model card: why it stopped, its rounds, the root
-    causes its gap analyses found, its cost, what a mining-only plan mined and a single workflow's outcome."""
+    """What came of the plan, from its run record and its model card: why it stopped, its rounds (those of a
+    search for better training settings are its trials), the root causes its gap analyses found, its cost,
+    what a mining-only plan mined and a single workflow's outcome."""
     header = _mapping(report.get("header"))
     stop = _mapping(header.get("stop"))
     iterations = _mapping(report.get("iterations"))
@@ -922,11 +931,15 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
     cost = _mapping(report.get("cost"))
     actions = report.get("next_actions") if isinstance(report.get("next_actions"), list) else []
     mined = _mapping(card.get("mined"))
+    # an older run record names no gear, because it only has rounds of the Data Gear
+    kinds = [_mapping(item).get("gear", DATA_GEAR) for item in iterations.values()]
     return {
         "record_state": header.get("record_state"),
         "stop_case": stop.get("case"),
         "stop_rule": stop.get("rule"),
-        "round_count": len(iterations),
+        "round_count": kinds.count(DATA_GEAR),
+        "trial_count": kinds.count(HPO_GEAR),
+        "training_settings": card.get("training_settings"),
         "rounds": [
             {
                 "round": key,
@@ -934,6 +947,7 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
                     field: _mapping(item).get(field)
                     for field in (
                         "aimed_at",
+                        "settings",
                         "mined",
                         "generated",
                         "added",

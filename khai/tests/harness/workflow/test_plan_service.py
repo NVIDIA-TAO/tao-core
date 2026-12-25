@@ -349,6 +349,17 @@ def test_settings_that_the_plan_could_not_take_are_refused_before_the_user_is_as
     assert bench.store.questions(plan_id) == []
 
 
+def test_a_setting_is_fine_when_one_of_the_next_gears_can_use_it(bench):
+    settings = {"toy-find": {"depth": 3}}
+    no_search = {"skills": frozenset({"toy-score", "toy-train"})}
+    bench.site["approved"] = {"data": no_search}
+    plan_id = bench.start(gears=["data", "more"])
+    assert bench.service.ask(ANNA, bench.key(), plan_id, "May I look 3 deep?", settings)["question_id"]
+    bench.service.answer(ANNA, bench.key(), plan_id, "no", False)
+    bench.site["approved"]["more"] = no_search
+    refused("invalid_settings", bench.service.ask, ANNA, bench.key(), plan_id, "May I?", settings)
+
+
 def test_agreed_settings_add_up_and_have_to_fit_together(bench):
     plan_id = bench.start()
     for settings in ({"toy-find": {"depth": 3}}, {"toy-find": {"width": 4}}):

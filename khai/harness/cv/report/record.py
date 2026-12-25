@@ -10,8 +10,9 @@ each root cause's status and the next steps come from the rules in ``VOCABULARY`
 The KPI's change from the start checkpoint (the baseline) to the delivered model is given absolute and
 relative, for the plan and for each round. A plan that runs one workflow rather than the DEFT loop (an
 evaluation, a gap analysis, mining or training on its own) also gets its ``outcome``: what its evaluation
-scored, a summary of its gap analysis and what it mined. ``check`` refuses a record that contradicts
-itself; ``render`` prints ``report.md`` from the record alone.
+scored, a summary of its gap analysis and what it mined. A plan can have several gears, one after the other
+(``gears``). The rounds of a search for better training settings (the gear ``hpo``) are its trials. ``check``
+refuses a record that contradicts itself; ``render`` prints ``report.md`` from the record alone.
 
 The test set (the request's benchmark) is scored once, after the final checkpoint was chosen: the
 delivered Data Gear checkpoint (the winner) and the checkpoint it started from (the baseline) on the
@@ -25,6 +26,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from khai.core.cv.vocab import Operation
+from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, kind_of
 
 # v0.3 adds the KPI's absolute and relative change and the outcome; v0.4 drops provenance.decision_provenance
 # (the gear agent's decisions), which readers of an older record ignore; v0.5 adds each DEFT round's choice
@@ -36,8 +38,10 @@ from khai.core.cv.vocab import Operation
 # (``final.model.size_bytes``; an older record has none); v0.11 the stop case says why the rounds ended
 # (``ROUNDS_ENDED``) and what went wrong in a plan that failed (``problem``), the plan's targets besides the
 # KPI (``header.other_targets``), which checkpoint a gap analysis looked at, and the test set may have no
-# score of the start checkpoint (``baseline`` None)
-SCHEMA_VERSION = "khai.run-record.v0.11"
+# score of the start checkpoint (``baseline`` None); v0.12 what each gear of a plan did (``gears``; none in an
+# older record), the ``gear`` of each iteration, the training ``settings`` that a trial of a search tried, and
+# whether a round has ``failed``
+SCHEMA_VERSION = "khai.run-record.v0.12"
 # the steps a round's router sends failures to
 MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
@@ -90,6 +94,7 @@ NOTHING_TRAINED_RULE = "the workflow trains nothing: the end score is the start 
 MINED = {"aimed_at": "all failed searches", "how": "searched the data pool"}
 TRAINED = {"aimed_at": "the whole training set", "how": "trained on the user's training set"}
 GENERATED = "generated synthetic images"
+SEARCHED = "better training settings"  # what a trial aimed at
 # Where a round sent a failure group (a root cause's attempt): mining searches from the failed searches of
 # every group the round did not generate for.
 MINE_ROUTE = "search the data pool (its failed searches)"
@@ -102,6 +107,8 @@ METRIC_LABELS = {"retrieval_map": "mAP", "recall_at_1": "rank-1", "recall_at_5":
 # Why the rounds of a plan ended, as the workflow engine says it (in older records all are ``teachers_tried``)
 ROUNDS_ENDED = {
     "max_rounds": "stop when every round of the plan has run",
+    "max_trials": "stop when every trial of the search for better training settings has run",
+    "no_settings_left": "stop when the search has no other training settings to try",
     "no_gain": "stop when as many rounds in a row as the plan allows brought no better model",
     "no_failures": "stop when the gap analysis finds nothing left to fix",
     "needs_review": "stop when no rule says what to do with a kind of failure: a person has to look",
@@ -132,6 +139,13 @@ VOCABULARY = {
         TEST: "scores the final result once, at the end; never trained on, never used to choose",
         TRAINING: "the user's own training set: trained on as it is, never used to choose",
     },
+    "gears": "the parts of the plan's work, in the order in which they ran: data (the DEFT loop, or the one "
+    "workflow that the user asked for) and hpo (the search for better training settings); data-2 is the "
+    "second gear of its kind. Each has why it ended (stop), how many rounds or trials it ran, and the "
+    "tuning-set score of the best model when it ended",
+    "trial": "one round of the gear hpo: the start model was trained once more, on the same rows, with other "
+    "training settings. Its settings name only what differs from the plan's own settings: none for the trial "
+    "that uses exactly those",
     "test_change": "the winner's test-set score minus the baseline's (the start checkpoint's), scored once "
     "on the held-out benchmark after the final checkpoint was chosen; independent of tuning: it chose "
     "nothing",
@@ -211,7 +225,11 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     ``budget`` (``gpu_hours``, ``gpu_hours_used``, ``max_teachers``, ``teachers_used`` and, when the plan
     records them, the GPUs its GPU-hours count, ``gpu_count`` and ``gpu_count_basis``, and its maximum
     runtime, ``wall_clock_s``),
-    ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``), ``stop`` (the stop
+    ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``; of a plan that runs
+    workflow files also the name of its ``gear``, why it has ended, ``stop``, None while it runs, its
+    ``gpu_hours`` and the ``score`` of the best model that it had), ``agreed`` (the settings that the user
+    has agreed to while the plan ran, by step card), ``can_search`` (it has no search for better training
+    settings and could have one, so the report may suggest that; False when not given), ``stop`` (the stop
     case, such as a name in ``STOP_RULES``, when the one who ran the plan knows it; else ``stop_case`` finds
     it from the status and the budget), ``delivered``
     (the model card, or None while the plan runs), ``unjudged`` (the workflow judges no candidate: it
@@ -227,7 +245,12 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     ``gpu_hours``; ``failed`` or ``not_scored`` with a ``reason``; ``scoring`` while it runs).
     """
     rounds = [
-        {**record, "attempt": attempt["number"], "key": _round_key(attempt, record, plan["attempts"])}
+        {
+            **record,
+            "attempt": attempt["number"],
+            "gear": _kind(attempt),
+            "key": _round_key(attempt, record, plan["attempts"]),
+        }
         for attempt in plan["attempts"]
         for record in attempt["rounds"]
         if "effect" in record
@@ -246,7 +269,8 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     end = kpi.get("value")
     if start is None and delivered_round == START:  # the end score is the start checkpoint's own
         start = end
-    rule = KEEP_BEST_RULE if not unjudged else KEEP_TRAINED_RULE if trained else NOTHING_TRAINED_RULE
+    compares = not unjudged or any(r["gear"] == HPO_GEAR for r in rounds)
+    rule = KEEP_BEST_RULE if compares else KEEP_TRAINED_RULE if trained else NOTHING_TRAINED_RULE
     route = TRAINED if unjudged and trains else MINED
     spread = [f"{ONE_RUN}, so the run-to-run spread is not measured"] if trained else []
     test = plan.get("test") if "benchmark" in plan["data"] else None
@@ -312,11 +336,20 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
         "outcome": (
             _outcome(outcome, kpi, delivered_round, plan.get("delivered"), rounds) if outcome else None
         ),
+        "gears": _gears(plan["attempts"], unjudged),
+        "agreed_settings": {card: dict(settings) for card, settings in (plan.get("agreed") or {}).items()},
         "failure_base": base,
         "root_causes": causes,
         "unexplained_share": unexplained,
         "iterations": {r["key"]: {**_iteration(r, kpi["metric"]), **_aim(r, route)} for r in rounds},
-        "next_actions": _next_actions(case, causes, rounds, loop=outcome is None),
+        "next_actions": _next_actions(
+            case,
+            causes,
+            rounds,
+            _ends(plan["attempts"], case),
+            loop=outcome is None,
+            can_search=bool(plan.get("can_search")),
+        ),
         "do_not_retry": [
             {
                 "cause": key,
@@ -350,7 +383,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
             "how": f"ask KHAI to resume {plan['plan_id']}" if plan["resumable"] else None,
         },
         "provenance": {
-            "teachers": [attempt["teacher"] for attempt in plan["attempts"]],
+            "teachers": list(dict.fromkeys(attempt["teacher"] for attempt in plan["attempts"])),
             "checkpoint_source": (plan.get("delivered") or {}).get("source"),
         },
     }
@@ -435,10 +468,11 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     many of those are ``synthetic``, for a round
     that generated its ``verifier_pass_rate`` (of the ``verifier_judged`` images) and how long its
     generation took (``generation_minutes``), its tuning-set ``scores`` after training and whether it was
-    ``kept``. Empty for a plan that ran no round."""
+    ``kept`` (``failed``: why it failed instead). The trials of a search are not among them (``trials``).
+    Empty for a plan that ran no round."""
     table: list[dict[str, Any]] = []
     attempt = None
-    for key, it in record["iterations"].items():
+    for key, it in _of_gear(record, DATA_GEAR).items():
         prefix = key.rpartition(".")[0]
         if not table or prefix != attempt:
             attempt = prefix
@@ -458,9 +492,41 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "generation_minutes": _minutes(it.get("generation_seconds")),
                 "scores": it.get("scores") or {},
                 "kept": it.get("kept"),
+                **({"failed": it["failed"]} if it.get("failed") else {}),
             }
         )
     return table
+
+
+def trials(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The trials of the searches for better training settings, from the record's ``iterations``: the
+    ``settings`` that each one tried (empty for those of the plan), the rows that it trained on
+    (``training_set``), its tuning-set ``scores`` and whether it was ``kept`` (``failed``: why it failed
+    instead)."""
+    return [
+        {
+            "trial": key,
+            "settings": it["settings"],
+            "training_set": it["training_set"],
+            "scores": it["scores"],
+            "kept": it["kept"],
+            **({"failed": it["failed"]} if it["failed"] else {}),
+        }
+        for key, it in _of_gear(record, HPO_GEAR).items()
+    ]
+
+
+def settings_text(settings: Mapping[str, Any]) -> str:
+    """The training settings of a trial, in words."""
+    values = {
+        name: f"{one:.3g}" if isinstance(one, float) else str(one) for name, one in sorted(settings.items())
+    }
+    return ", ".join(f"{name} {value}" for name, value in values.items()) or "the settings of the plan"
+
+
+def _of_gear(record: Mapping[str, Any], kind: str) -> dict[str, Mapping[str, Any]]:
+    """The iterations of one kind of gear. An older record only has those of the Data Gear."""
+    return {key: it for key, it in record["iterations"].items() if it.get("gear", DATA_GEAR) == kind}
 
 
 def render(record: Mapping[str, Any]) -> str:
@@ -475,7 +541,7 @@ def render(record: Mapping[str, Any]) -> str:
         f"- **Why it stopped:** {stop['case'].replace('_', ' ')} ({stop['rule']}; {stop['observed']})",
         *([f"- **What went wrong:** {_nested(stop['problem'])}"] if stop.get("problem") else []),
         f"- **{headline['metric']} on the tuning set:** {_fmt(headline['start'])} → {_fmt(headline['end'])}"
-        f"{_change_text(headline['change'])}; target {_goal(headline)}"
+        f"{_change_text(_whole_change(record))}; target {_goal(headline)}"
         + (f", short by {_fmt(headline['gap'])}" if headline["gap"] else ""),
         *(
             [f"- **Change from the baseline:** {_change_pair(headline)}"]
@@ -489,6 +555,8 @@ def render(record: Mapping[str, Any]) -> str:
         ),
         f"- **Test set:** {header['test_set']}",
         f"- **Model to use:** {_model_text(final, stop['case'])}",
+        *_settings_lines(record),
+        *_agreed_lines(record),
         *_delivered_lines(final),
         f"- **Main caveat:** {header['main_caveat']}",
     ]
@@ -506,6 +574,7 @@ def render(record: Mapping[str, Any]) -> str:
             lines.append(f"- **Steps:** {_steps_line(progress['steps'])}")
     if stop["planner_note"]:
         lines.append(f"- **Plan supervisor's note:** {stop['planner_note']}")
+    lines += _gear_lines(record)
     lines += _outcome_lines(record)
     base, causes = record["failure_base"], record["root_causes"]
     if header["schema_version"] == "khai.run-record.v0.1":
@@ -547,13 +616,14 @@ def render(record: Mapping[str, Any]) -> str:
         f"| Round | Aimed at | Asked | Added | Tuning {headline['metric']} | Change | GPU-hours | Kept |",
         "|---|---|---|---|---|---|---|---|",
     ]
-    for key, it in record["iterations"].items():
+    for key, it in _of_gear(record, DATA_GEAR).items():
         lines.append(
             f"| {key} | {it['aimed_at']} | {_fmt(it['asked'])} | {_fmt(it['added'])} "
             f"| {_fmt(it['tuning'][0])} → {_fmt(it['tuning'][1])}{_change_text(it['change'])} "
             f"| {_change_pair(it) if it.get('absolute_change') is not None else 'n/a'} "
-            f"| {_fmt(it['gpu_hours'])} | {_yes(it['kept'])} |"
+            f"| {_fmt(it['gpu_hours'])} | {_kept(it)} |"
         )
+    lines += _failure_lines(_of_gear(record, DATA_GEAR))
     chosen = {key: it["choice"] for key, it in record["iterations"].items() if it.get("choice")}
     if chosen:
         lines += [
@@ -576,9 +646,7 @@ def render(record: Mapping[str, Any]) -> str:
             "images the verifier confirmed, of those it judged, and how long its generation step took.",
             "",
             "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it | Verifier pass "
-            "| SDG time | "
-            + "".join(f"{METRIC_LABELS.get(name, name)} | " for name in names)
-            + "Kept |",
+            "| SDG time | " + "".join(f"{METRIC_LABELS.get(name, name)} | " for name in names) + "Kept |",
             "|---" * (10 + len(names)) + "|",
         ]
         for row in table:
@@ -592,8 +660,9 @@ def render(record: Mapping[str, Any]) -> str:
                 minutes = "n/a" if row["generation_minutes"] is None else f"{row['generation_minutes']} min"
                 sdg = [verifier, minutes]
                 choice = "n/a" if row["choice"] is None else _steps(row["choice"])
-                cells = [row["round"], choice, *counts, *sdg, *scores, _yes(row["kept"])]
+                cells = [row["round"], choice, *counts, *sdg, *scores, _kept(row)]
             lines.append("| " + " | ".join(cells) + " |")
+    lines += _trial_lines(record)
     budget = record["constraints"]["budget"]
     lines += [
         "",
@@ -648,8 +717,50 @@ def _sent_off_site(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, str]
 
 
 def _round_key(attempt: Mapping[str, Any], record: Mapping[str, Any], attempts: Sequence[Any]) -> str:
+    """The name of a round: ``r2``, or with its gear when the plan had several (``hpo.r2``; ``t2.r2`` for the
+    second teacher of a plan that ran no workflow files)."""
     key = f"r{record['iteration']}"
-    return key if len(attempts) == 1 else f"t{attempt['number']}.{key}"
+    return key if len(attempts) == 1 else f"{attempt.get('gear') or 't' + str(attempt['number'])}.{key}"
+
+
+def _kind(attempt: Mapping[str, Any]) -> str:
+    return kind_of(attempt.get("gear") or DATA_GEAR)
+
+
+def _gears(attempts: Sequence[Mapping[str, Any]], unjudged: bool) -> list[dict[str, Any]]:
+    """What each gear of a plan did; empty for a plan that ran no workflow files. Its ``rounds`` are those
+    that have run to their end. ``unjudged``: the rounds of its Data Gear judge no model, so they do not say
+    whether they have."""
+
+    def ran(attempt: Mapping[str, Any]) -> int:
+        if unjudged and _kind(attempt) == DATA_GEAR:
+            return len(attempt["rounds"])
+        effects = [one["effect"] for one in attempt["rounds"]]
+        return sum(one["kept"] is not None or one["failed"] is not None for one in effects)
+
+    return [
+        {
+            "gear": attempt["gear"],
+            "model": attempt["teacher"],
+            "stop": attempt["stop"],
+            "rounds": ran(attempt),
+            "score": attempt["score"],
+            "gpu_hours": attempt["gpu_hours"],
+        }
+        for attempt in attempts
+        if "gear" in attempt
+    ]
+
+
+def _ends(attempts: Sequence[Mapping[str, Any]], case: str) -> dict[str, str]:
+    """Why the newest gear of each kind has ended, the last gear of the plan first. ``case``: why the plan has
+    stopped, which counts where a gear has no reason of its own. Work that is done once has had its only round
+    when it is completed."""
+    ends: dict[str, str] = {}
+    for attempt in reversed(attempts):
+        stop = attempt.get("stop") or case
+        ends.setdefault(_kind(attempt), "max_rounds" if stop == "completed" else stop)
+    return ends or {DATA_GEAR: case}
 
 
 def _metric(metrics: Mapping[str, Any], name: str) -> float | None:
@@ -783,6 +894,8 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
         "verifier_judged": action.get("verifier_judged") if generating else None,
         "generation_seconds": action.get("generation_seconds") if generating else None,
         "epochs": action.get("epochs"),
+        "gear": record["gear"],
+        "settings": action.get("settings"),
         "scores_before": _scores(effect["metric_before"]),
         "scores": _scores(effect["metric_after"]),
         "tuning": [before, after],
@@ -790,6 +903,7 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
         "change": effect.get("map_change"),
         "gpu_hours": _hours(record),
         "kept": effect.get("kept"),
+        "failed": effect.get("failed"),
     }
 
 
@@ -813,8 +927,11 @@ def _aim(record: Mapping[str, Any], route: Mapping[str, str]) -> dict[str, Any]:
     """What a round aimed at and how: the failure groups it generated images for when its router sent it
     some, and the failed searches of the others when it also mined; the user's training set when it trained
     without rows of its own; else ``route`` (mining every failed search, or training on the user's training
-    set); with the router's ``choice`` (actions, share, reason) when it made one."""
+    set); with the router's ``choice`` (actions, share, reason) when it made one. A trial of a search: the
+    settings that it trained with."""
     action = record["action"]
+    if record["gear"] == HPO_GEAR:
+        return {"aimed_at": SEARCHED, "how": f"trained with {settings_text(action['settings'])}"}
     actions = action.get("choice")
     made = ", ".join(action.get("choice_causes") or [])
     if actions and GENERATE in actions and MINE in actions:
@@ -871,15 +988,15 @@ def _delivered_round(
     rounds: Sequence[Mapping[str, Any]], card: Mapping[str, Any] | None, unjudged: bool, trained: bool = True
 ) -> str | None:
     """The round whose checkpoint is delivered: the last kept round of the delivered attempt (its last
-    round when the workflow judges no candidate: ``unjudged``, it keeps what it trained), else its
-    starting checkpoint (``START``, also for a workflow that judges none and trained nothing: ``trained``
-    false, e.g. mining on its own); None while the plan runs."""
+    round when the workflow judges no candidate: ``unjudged``, it keeps what it trained; a search always
+    compares its trials), else its starting checkpoint (``START``, also for a workflow that judges none and
+    trained nothing: ``trained`` false, e.g. mining on its own); None while the plan runs."""
     if card is None or card.get("from") is None:
         return None
     if unjudged and not trained:
         return START
-    attempt = card["from"]["attempt"]
-    kept = [r["key"] for r in rounds if r["attempt"] == attempt and (unjudged or r["effect"].get("kept"))]
+    made = [r for r in rounds if r["attempt"] == card["from"]["attempt"]]
+    kept = [r["key"] for r in made if r["effect"].get("kept") or (unjudged and r["gear"] != HPO_GEAR)]
     return kept[-1] if kept else START
 
 
@@ -914,7 +1031,9 @@ def _outcome(
     return {
         "workflow": {"id": workflow["id"], "title": workflow["title"], "steps": list(workflow["steps"])},
         "evaluation": _evaluation(given.get("metrics") or {}, kpi, checkpoint),
-        "gap_analysis": _gap_analysis(given.get("gap_report"), files.get("gap_report"), card, checkpoint),
+        "gap_analysis": _gap_analysis(
+            given.get("gap_report"), files.get("gap_report"), card, checkpoint, rounds
+        ),
         "mining": _mining((card or {}).get("mined"), rounds),
     }
 
@@ -937,12 +1056,17 @@ def _evaluation(
 
 
 def _gap_analysis(
-    report: Any, file: str | None, card: Mapping[str, Any] | None = None, delivered: str | None = None
+    report: Any,
+    file: str | None,
+    card: Mapping[str, Any] | None = None,
+    delivered: str | None = None,
+    rounds: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any] | None:
     """A summary of the delivered gap analysis (the analyzer's result, ``gap_report.json``): the samples it
-    analysed and how many have a failure, whose failures they are (``checkpoint``: ``START``, or the
-    ``delivered`` round; None when the report does not say, or while the plan runs), the analyzer, its failure
-    groups per kind and the first ``TOP_FAILURES`` by its rank, and its limitations; None without one."""
+    analysed and how many have a failure, whose failures they are (``checkpoint``: ``START``, or the round
+    that trained the model, such as the ``delivered`` one; None when the report does not say, or while the
+    plan runs), the analyzer, its failure groups per kind and the first ``TOP_FAILURES`` by its rank, and its
+    limitations; None without one."""
     if not isinstance(report, Mapping):
         return None
     nested, provenance = _mapping(report.get("gap_report")), _mapping(report.get("provenance"))
@@ -955,11 +1079,17 @@ def _gap_analysis(
     failed = nested.get("bad_sample_count") if not nested.get("threshold") else None
     context = _mapping(report.get("context"))
     role, analyzed_model = context.get("dataset_role"), _mapping(context.get("checkpoint")).get("sha256")
-    known = card is not None and analyzed_model is not None
+    trained_in = {r["effect"].get("checkpoint"): r["key"] for r in rounds}
+    if card is None or analyzed_model is None:
+        whose = None
+    elif analyzed_model == card.get("sha256"):
+        whose = delivered
+    else:
+        whose = trained_in.get(analyzed_model, START)
     return {
         "file": file,
         "data_role": ROLES[role]["role"] if role in ROLES else TUNING,
-        "checkpoint": (delivered if analyzed_model == card.get("sha256") else START) if known else None,
+        "checkpoint": whose,
         "analyzer": nested.get("analyzer") or provenance.get("analyzer"),
         "analyzer_version": nested.get("analyzer_version") or provenance.get("analyzer_version"),
         "model": nested.get("model"),
@@ -1124,26 +1254,31 @@ def _observed(case: str, budget: Mapping[str, Any], rounds: Sequence[Mapping[str
     if case == "teachers_tried":
         return f"{budget['teachers_used']} of {budget['max_teachers']} teachers tried; {used}"
     if case in ROUNDS_ENDED:
-        ran = f"{len(rounds)} round{'' if len(rounds) == 1 else 's'} ran"
-        return "; ".join([*_review(case, rounds), ran, used])
+        tried = sum(r["gear"] == HPO_GEAR for r in rounds)
+        ran = [_count(len(rounds) - tried, "round"), *([_count(tried, "trial")] if tried else [])]
+        return "; ".join([*_review(case, rounds), f"{' and '.join(ran)} ran", used])
     return used
 
 
 def _review(case: str, rounds: Sequence[Mapping[str, Any]]) -> list[str]:
-    """What a person has to look at, in the words of the last round."""
-    if case != "needs_review" or not rounds:
+    """What a person has to look at, in the words of the last round of the DEFT loop."""
+    last = next((r for r in reversed(rounds) if r["gear"] == DATA_GEAR), None)
+    if case != "needs_review" or last is None:
         return []
-    return list(rounds[-1]["effect"]["check"].get("reasons") or ())
+    return list((last["effect"].get("check") or {}).get("reasons") or ())  # an old round has no check
 
 
 def _next_actions(
     case: str,
     causes: Mapping[str, Mapping[str, Any]],
     rounds: Sequence[Mapping[str, Any]],
+    ends: Mapping[str, str],
     loop: bool = True,
+    can_search: bool = False,
 ) -> list[dict[str, Any]]:
-    """Next steps from the stop case and the causes' statuses (rules, in this order). ``loop``: the plan runs
-    the DEFT loop, which can have more rounds."""
+    """Next steps from the stop case, from why the gears of each kind have ended (``ends``) and from the
+    causes' statuses (rules, in this order). ``loop``: the plan runs the DEFT loop, which can have more
+    rounds. ``can_search``: the plan has no search for better training settings, and could have one."""
     if case in ("target_met", "completed", "running"):
         return []
     if case in ("worker_failed", "not_repaired"):
@@ -1160,7 +1295,8 @@ def _next_actions(
     hours = [h for h in (_hours(r) for r in rounds) if h is not None]
     per_round = sum(hours) / len(hours) if hours else None
     actions = []
-    another_helps = case == "max_rounds" or case not in ROUNDS_ENDED
+    data_end = ends.get(DATA_GEAR, case)
+    another_helps = data_end == "max_rounds" or data_end not in ROUNDS_ENDED
     for key, cause in list(causes.items())[:TOP_CAUSES]:
         if cause["status"] == "open" and another_helps:
             actions.append(
@@ -1181,18 +1317,21 @@ def _next_actions(
         actions.append({"who": "you", "what": "allow a longer maximum runtime", "from_cause": None})
     if case == "teachers_tried":
         actions.append({"who": "you", "what": "allow another teacher or more rounds", "from_cause": None})
-    if case in ROUNDS_ENDED:
-        look = "; ".join(_review(case, rounds)) or "a kind of failure that no rule covers"
-        more = "allow more rounds" if loop else "train longer or on more data, or run the DEFT loop"
-        what = {
-            "max_rounds": more,
-            "no_gain": "add other images to the data pool, or allow another model",
-            "no_failures": "check the target and the tuning set: the gap analysis finds nothing left to fix",
-            "needs_review": f"look at the failures in the gap report: {look}",
-            "no_data_left": "add new images to the data pool",
-        }[case]
-        actions.insert(0, {"who": "you", "what": what, "from_cause": None})
-    return actions
+    look = "; ".join(_review("needs_review", rounds)) or "a kind of failure that no rule covers"
+    more = "allow more rounds" if loop else "train longer or on more data, or run the DEFT loop"
+    what = {
+        "max_rounds": more,
+        "max_trials": "allow more trials in the search for better training settings",
+        "no_settings_left": "let the search try other training settings too",
+        "no_gain": "add other images to the data pool, or allow another model",
+        "no_failures": "check the target and the tuning set: the gap analysis finds nothing left to fix",
+        "needs_review": f"look at the failures in the gap report: {look}",
+        "no_data_left": "add new images to the data pool",
+    }
+    ended = [what[one] for one in dict.fromkeys(ends.values()) if one in ROUNDS_ENDED]
+    if can_search and data_end in ("max_rounds", "no_gain", "no_data_left"):
+        ended.append("let KHAI search for better training settings (HPO)")
+    return [*({"who": "you", "what": one, "from_cause": None} for one in ended), *actions]
 
 
 def _fmt(value: Any) -> str:
@@ -1217,6 +1356,15 @@ def _tokens(usage: Mapping[str, Any] | None) -> str:
 
 def _yes(value: Any) -> str:
     return "n/a" if value is None else "yes" if value else "no"
+
+
+def _kept(round: Mapping[str, Any]) -> str:
+    """Whether the model of a round or a trial was kept."""
+    return "failed" if round.get("failed") else _yes(round["kept"])
+
+
+def _count(number: int, thing: str) -> str:
+    return f"{number} {thing}{'' if number == 1 else 's'}"
 
 
 def _signed(value: float | None) -> str:
@@ -1250,6 +1398,14 @@ def _gap(kpi: Mapping[str, Any], end: float | None) -> float | None:
     return 0.0 if kpi["met"] else abs(kpi["target"] - end)
 
 
+def _whole_change(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The change of the KPI with its range, where it is the one of the whole plan: only when the delivered
+    round itself began from the start checkpoint."""
+    headline = record["header"]["headline"]
+    delivered = record["iterations"].get(headline["end_is"]) or {"tuning": (None, None)}
+    return headline["change"] if delivered["tuning"][0] == headline["start"] else None
+
+
 def _change_text(change: Mapping[str, Any] | None) -> str:
     if not change:
         return ""
@@ -1274,6 +1430,82 @@ def _steps_line(steps: Sequence[Mapping[str, Any]]) -> str:
     ]
     pending = sum(step["status"] == "pending" for step in steps)
     return ", ".join([*shown, *([f"{pending} pending"] if pending else [])]) or "none started"
+
+
+def _settings_lines(record: Mapping[str, Any]) -> list[str]:
+    """The training settings of the delivered model, when a search has found them."""
+    checkpoints = (record["final"] or {}).get("checkpoints") or {}
+    made_by = _of_gear(record, HPO_GEAR).get(checkpoints.get("delivered"))
+    if made_by is None:
+        return []
+    return [f"- **Its training settings:** {settings_text(made_by['settings'])}; the others are the plan's"]
+
+
+def _agreed_lines(record: Mapping[str, Any]) -> list[str]:
+    """The settings that the user has agreed to while the plan ran."""
+    agreed = record.get("agreed_settings") or {}
+    said = "; ".join(f"{settings_text(settings)} ({card})" for card, settings in agreed.items())
+    return [f"- **Changed on the way, as you agreed:** {said}"] if said else []
+
+
+def _gear_lines(record: Mapping[str, Any]) -> list[str]:
+    """The ``Gears`` section of a plan that had more than one."""
+    gears = record.get("gears") or ()
+    if len(gears) < 2:
+        return []
+    metric = record["header"]["headline"]["metric"]
+    lines = [
+        "",
+        "## Gears",
+        "",
+        f"| Gear | Model | Ran | Why it ended | Best tuning {metric} by then | GPU-hours |",
+        "|---|---|---|---|---|---|",
+    ]
+    for one in gears:
+        ran = _count(one["rounds"], "trial" if kind_of(one["gear"]) == HPO_GEAR else "round")
+        why = (one["stop"] or "still running").replace("_", " ")
+        lines.append(
+            f"| {one['gear']} | {one['model']} | {ran} | {why} | {_fmt(one['score'])} "
+            f"| {_fmt(one['gpu_hours'])} |"
+        )
+    return lines
+
+
+def _trial_lines(record: Mapping[str, Any]) -> list[str]:
+    """The ``Trials`` section of a plan that searched for better training settings."""
+    found = _of_gear(record, HPO_GEAR)
+    if not found:
+        return []
+    metric = record["header"]["headline"]["metric"]
+    names = [name for name in _score_names(trials(record), metric) if name != metric]
+    lines = [
+        "",
+        "## Trials",
+        "",
+        "The search for better training settings. Each trial has trained the start model once more, on the "
+        "same rows as the best model before the search. A setting that is not named here is the one of the "
+        "plan.",
+        "",
+        f"| Trial | Training settings | Tuning {metric}, best before → this trial | "
+        + "".join(f"{METRIC_LABELS.get(name, name)} | " for name in names)
+        + "GPU-hours | Kept |",
+        "|---" * (5 + len(names)) + "|",
+    ]
+    for key, it in found.items():
+        before, after = it["tuning"]
+        others = "".join(f"{_fmt(it['scores'].get(name))} | " for name in names)
+        lines.append(
+            f"| {key} | {settings_text(it['settings'])} "
+            f"| {_fmt(before)} → {_fmt(after)}{_change_text(it['change'])} | {others}"
+            f"{_fmt(it['gpu_hours'])} | {_kept(it)} |"
+        )
+    return lines + _failure_lines(found)
+
+
+def _failure_lines(iterations: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Why some rounds or trials have failed, below their table."""
+    failed = {key: it["failed"] for key, it in iterations.items() if it.get("failed")}
+    return ["", *(f"- {key} failed: {_nested(why)}" for key, why in failed.items())] if failed else []
 
 
 def _outcome_lines(record: Mapping[str, Any]) -> list[str]:
@@ -1475,5 +1707,9 @@ __all__ = [
     "kpi_change",
     "model_size",
     "render",
+    "rounds",
+    "settings_text",
     "stop_case",
+    "test_set",
+    "trials",
 ]

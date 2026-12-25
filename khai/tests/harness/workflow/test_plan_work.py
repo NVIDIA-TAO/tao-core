@@ -167,10 +167,10 @@ def test_what_a_gear_needs_is_there_before_the_supervisor_is_woken(gateway):
 
     bench.carry_on(plan_id)
     assert bench.status(plan_id) == "awaiting_decision"
-    assert bench.view(plan_id)["plan_values"]["device"] == "L4, ready for gear 1"
+    assert bench.view(plan_id)["plan_values"]["data"]["device"] == "L4, ready for gear 1"
     bench.run(plan_id)
     bench.carry_on(plan_id)
-    assert bench.view(plan_id)["plan_values"]["device"] == "L4, ready for gear 2"
+    assert bench.view(plan_id)["plan_values"]["more"]["device"] == "L4, ready for gear 2"
     bench.run(plan_id, "more")
     bench.carry_on(plan_id)
     assert bench.status(plan_id) == "exhausted"

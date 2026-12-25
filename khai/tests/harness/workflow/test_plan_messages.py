@@ -64,6 +64,22 @@ def test_the_results_of_a_round_are_read_once(gateway):
     assert read == [1]
 
 
+def test_a_round_that_has_nothing_to_tell_gives_no_message(gateway):
+    """Such as the round of a search that has found nothing new to try out."""
+    bench = gateway(**scores(0.5, 0.7))
+    plan_id = bench.start(gears=["data", "more"])
+    text = bench.domain.progress_text
+    bench.domain.progress_text = lambda facts, run, round: (
+        "" if round is not None and round.round == 2 else text(facts, run, round)
+    )
+    bench.run(plan_id)
+    bench.carry_on(plan_id)
+    assert [text for event, text in bench.told(plan_id) if event == "progress"] == [
+        f"Progress on plan {plan_id}: round 1 of the gear data has ended.",
+        f"Progress on plan {plan_id}: the gear data has ended (no_gain).",
+    ]
+
+
 def test_a_restart_repeats_nothing(gateway):
     bench = gateway(**scores(0.5, 0.7))
     plan_id = bench.start(gears=["data", "more"])

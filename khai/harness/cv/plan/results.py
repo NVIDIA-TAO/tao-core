@@ -123,15 +123,13 @@ def verdict(work: PlannedWork, runs: Sequence[RunRecord], result: GearResult | N
         "targets": judged,
         **({} if result.model is None else {"model": dict(result.model)}),
     }
-    status, reason = _judgement(judged) if work.is_judged else _done(last)
+    goals = [one for one in judged.values() if one["target"] is not None]
+    status, reason = _judgement(goals) if work.is_judged and goals else _done(last)
     return Verdict(status, reason, result.run.run_id, shown)
 
 
-def _judgement(judged: Mapping[str, Mapping[str, Any]]) -> tuple[PlanStatus, str]:
+def _judgement(goals: Sequence[Mapping[str, Any]]) -> tuple[PlanStatus, str]:
     """Whether every target is met."""
-    goals = [one for one in judged.values() if one["target"] is not None]
-    if not goals:
-        return PlanStatus.COMPLETED, "the plan has no target"
     missed = [one for one in goals if not one["met"]]
     status = PlanStatus.EXHAUSTED if missed else PlanStatus.CANDIDATE_FOUND
     return status, "; ".join(target_text(one) for one in missed or goals)
@@ -144,7 +142,7 @@ def target_text(judged: Mapping[str, Any]) -> str:
 
 
 def _done(last: RunRecord) -> tuple[PlanStatus, str]:
-    """Whether work that nobody judges is done: every step of it has run."""
+    """Whether work without a target is done: every step of it has run."""
     if last.state in RUN_OVER and last.reason in _WORK_DONE:
         return PlanStatus.COMPLETED, "every step has run"
     why = _CUT_SHORT.get(last.reason or "", "a step of it has failed")

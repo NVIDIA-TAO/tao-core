@@ -38,12 +38,13 @@ class RunBusy(RuntimeError):
 @dataclass(frozen=True)
 class RunLimits:
     """What a run may use. ``gpu_seconds``: the GPU time of the whole plan, all its gears together.
-    ``deadline``: Unix time. ``final_gpu_seconds``: the test set's own allowance, for the whole plan. None:
-    no limit."""
+    ``deadline``: Unix time. ``final_gpu_seconds``: the test set's own allowance, for the whole plan.
+    ``gpus``: how many GPUs its steps may have at the same time. None: no limit."""
 
     gpu_seconds: float | None = None
     deadline: float | None = None
     final_gpu_seconds: float | None = None
+    gpus: int | None = None
 
 
 @dataclass(frozen=True)

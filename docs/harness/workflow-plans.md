@@ -72,9 +72,10 @@ resumes the plan, it may do so twice again, because the user may have solved the
 `PlanDriver` looks every two seconds, and at once after a call, for plans that KHAI can do something for. Each one gets
 a thread of its own.
 
-- **Before a gear** it gets what the gear needs, such as the files of a model (`PlanDomain.prepare`). The supervisor is
-  woken when that is there. What was found is kept with the plan, so a restart does not begin again.
-- It drives the run of the gear.
+- **Before a gear** it gets what every gear needs that may run now, such as the files of a model (`PlanDomain.prepare`). The
+  supervisor is woken when that is there. What was found is kept with the plan, so a restart does not begin again.
+- It drives the run of the gear. When the user has said how many GPUs the plan may use (`PlanLimits.gpus`), its steps never
+  have more at the same time; a step that would need more waits for the others.
 - **A problem outside KHAI** (a lost worker, a failed image pull, a rate limit): nobody has to decide. The plan waits 1,
   5, 15 and then 30 minutes between two tries, no longer than the plan's time. The user is told once, and can have it
   tried at once (`resume`).
@@ -91,14 +92,16 @@ a thread of its own.
 ## What the user hears (`messages.py`)
 
 Each thing once, also over a restart: `submitted`, `progress` (each round and each gear), `waiting`, `question`,
-`decision_overdue` (after ten minutes), `handled` (what was done about a wish) and `ended`.
+`decision_overdue` (after ten minutes), `handled` (what was done about a wish) and `ended`. A round about which the field of
+work has nothing to say (an empty `progress_text`) gives no message.
 
 ## What people and agents see (`view.py`)
 
 `PlanView.whole` is the plan's status. `next` says who has to act: `queued`, `command`, `decide`, `wait` or `done`. While
 the supervisor has to decide, it also shows how the results stand (`standing`), which gears may run (`next_gears`, each with
-its skill and the ready file to start from) and the values that a file can use (`plan_values`). `workflow`, `step_result`
-and `step_logs` look into a gear.
+its skill, the ready file to start from, what to change in it, and why it is on offer) and, for each of these gears, the
+values that its file can use (`plan_values`). After a failure that is only the gear with the failed step. `workflow`,
+`step_result` and `step_logs` look into a gear.
 
 ## What explains a failure (`evidence.py`)
 
@@ -158,8 +161,8 @@ computer-vision plans, the second one with the real supervisor agent and a scrip
 | Method of `PlanDomain` | What it answers |
 | --- | --- |
 | `draft`, `stale`, `create`, `changed`, `costs_more`, `terms` | What a request is, and how it becomes a plan |
-| `choices` | Which gears may run next: the skill, the ready file, the steps to leave out and what else to change in it |
-| `prepare` | Gets what the next gear needs, and says what the user can read meanwhile |
+| `choices` | Which gears may run next, and why: the skill, the ready file, the steps to leave out and what else to change in it |
+| `prepare` | Gets what each of these gears needs, and says what the user can read meanwhile |
 | `approved` | What a gear's file may use, for the compile step |
 | `verdict` | How good the results are, and which run has the best one |
 | `view`, `report`, `deliver` | What is shown, the report, and the folder with what the user gets |

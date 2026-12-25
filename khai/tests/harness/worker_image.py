@@ -15,7 +15,8 @@ A model is a JSON file here: what it scores, and where it fails.
 ``rows``: how many rows it was trained on; its score is ``base + gain * rows``. ``groups``: its groups of
 failures, each with the action that the gap analysis advises from the second round on (in the first one it
 always advises to mine). ``mines``: how many rows a mining run picks. ``ledger``: what the gap analysis
-writes in the place of its ledger.
+writes in the place of its ledger. ``likes``: how much better it gets with other training settings,
+``{setting: {value: more}}``, such as ``{"train.optim.scheduler": {"linear": 0.1}}``.
 
 A Job is a process of its own, with its own environment, as in a container: ``starter().start`` starts one
 quickly, and ``python worker_image.py run --job …`` does the same.
@@ -135,7 +136,8 @@ class Work:
         if role == Role.BENCHMARK and not self.job.get("sealed_grant"):
             raise ValueError("Only the final score may read the test set")
         data, rows, _ = dataset_rows(self.artifacts, request["dataset"], role)
-        score = round(min(1.0, weights["base"] + weights["gain"] * weights["rows"]), 6)
+        score = weights["base"] + weights["gain"] * weights["rows"] + weights.get("tuned", 0)
+        score = round(min(1.0, score), 6)
         failed = {query for group in weights["groups"] for query in group["queries"]}
         queries = [
             {
@@ -317,7 +319,8 @@ class Work:
     def train(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """A model that knows the rows it was trained on: those of a training set, or a selection of the pool
         with all made rows. Like the real program it takes only those settings that a search may change."""
-        check_overrides(request.get("hyperparameters") or {}, loader.model_schema(self.job["model"]))
+        changes = request.get("hyperparameters") or {}
+        check_overrides(changes, loader.model_schema(self.job["model"]))
         validation = dataset_rows(self.artifacts, request["validation"], Role.PROXY)
         sets = [one for one in request.get("generated") or () if one.get("count")]
         if "training" in request:
@@ -343,6 +346,10 @@ class Work:
         if len({*ids, *made}) != len(ids) + len(made):
             raise ValueError("Synthetic samples repeat training or validation samples")
         weights = {**self.weights(request), "rows": len(ids) + len(made)}
+        weights["tuned"] = sum(
+            more.get(str(changes.get(name, setting(self.job["config"], name))), 0)
+            for name, more in weights.get("likes", {}).items()
+        )
         log = {"epochs": request.get("epochs"), "hyperparameters": request.get("hyperparameters")}
         return {
             "schema_version": 1,
@@ -359,6 +366,13 @@ class Work:
         name = endpoint["api_key_env"]
         if endpoint["base_url"] != OPEN_SERVER and not os.environ.get(name):
             raise KhaiError("op_failed", f"The key {name} of {endpoint['base_url']} is not here")
+
+
+def setting(config: Mapping[str, Any], name: str) -> Any:
+    """The setting ``name`` (``train.optim.scheduler``) of a model's configuration; None when it has none."""
+    for part in name.split("."):
+        config = config.get(part) if isinstance(config, Mapping) else None
+    return config
 
 
 # ---- the program -------------------------------------------------------------------------------------------

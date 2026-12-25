@@ -64,8 +64,8 @@ class PlanView:
 
     def whole(self, plan: Plan) -> dict[str, Any]:
         """All there is to know about a plan. While it waits for the supervisor, also how the results stand
-        (``standing``), which gears may run next (``next_gears``) and what their files can use of the plan
-        (``plan_values``)."""
+        (``standing``), which gears may run next (``next_gears``) and, for each gear that it can write a file
+        for, what that file can use of the plan (``plan_values``)."""
         facts, domain = self.parts.facts(plan), self.parts.domain(plan.plan_id)
         questions = self.store.questions(plan.plan_id)
         return {
@@ -110,7 +110,7 @@ class PlanView:
         verdict = domain.verdict(facts)
         failed = last is not None and last.state is RunState.ATTENTION
         choices = [] if failed else self.parts.choices(facts)
-        gear = last.gear if failed else next((choice.gear for choice in choices), None)
+        gears = [last.gear] if failed else [choice.gear for choice in choices]
         return {
             "standing": {
                 "would_end_as": verdict.status.value,
@@ -118,7 +118,7 @@ class PlanView:
                 "result": dict(verdict.result),
             },
             "next_gears": [asdict(choice) for choice in choices],
-            **({"plan_values": dict(domain.approved(facts, gear)[0].values)} if gear else {}),
+            "plan_values": {gear: dict(domain.approved(facts, gear)[0].values) for gear in gears},
         }
 
     def _budget(self, plan: Plan) -> dict[str, Any]:

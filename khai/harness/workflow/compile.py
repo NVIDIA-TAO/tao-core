@@ -70,11 +70,12 @@ class Approved:
     """What the approved plan allows one workflow file.
 
     ``values``: what ``${plan.…}`` names, with only the numbers of this gear in it. ``kinds``: the format of
-    each plan value that a step can take as an input, by its dotted name (``data.proxy``). ``gears``: the kind
-    of each value that the earlier gears handed on. ``skills``: the skills that the file may use. ``gpus``:
-    how many GPUs a step with ``gpu: plan`` gets. ``gpu_type``, ``worker``, ``gpu_devices``: where the user
-    wants the steps to run. ``rounds``: the name of the plan value that limits the loop; None: no loop.
-    ``settings``: the settings of single steps that the user approved, by step card.
+    each plan value that a step can take as an input, by its dotted name (``data.proxy``). ``gears``: the
+    earlier gears that the file may read, each with the kind of every value that it handed on. ``skills``: the
+    skills that the file may use. ``gpus``: how many GPUs a step with ``gpu: plan`` gets. ``gpu_type``,
+    ``worker``, ``gpu_devices``: where the user wants the steps to run. ``rounds``: the name of the plan value
+    that limits the loop; None: no loop. ``settings``: the settings of single steps that the user approved, by
+    step card.
     """
 
     plan_id: str
@@ -726,8 +727,8 @@ class _Compiler:
         gear, *names = reference.path
         gears = self.approved.gears
         if gear not in gears:
-            known = f"The earlier gears are {_listed(gears)}" if gears else "This is the first gear"
-            raise _Wrong(f"{reference}: the plan has no earlier gear {gear}. {known}")
+            known = f"It can read {_listed(gears)}" if gears else "No gear has run before it"
+            raise _Wrong(f"{reference}: this file cannot read a gear {gear}. {known}")
         if not names or names[0] not in gears[gear]:
             raise _Wrong(f"{reference}: the gear {gear} hands on {_listed(gears[gear])}, and nothing else")
         return self._kind_inside(gears[gear][names[0]], names[1:], reference)

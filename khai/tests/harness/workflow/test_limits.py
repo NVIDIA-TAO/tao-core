@@ -61,6 +61,24 @@ def trained(site, seconds):
 DELIVER = {"best_model": "${vars.best.model}"}
 
 
+# ---- the GPUs at one time
+
+
+def test_steps_wait_for_each_other_when_the_plan_may_not_have_more_gpus(tmp_path):
+    site = Site(tmp_path, worker("w1", RTX, RTX, RTX), a=runs, b=runs)
+    site.create(lock(step("a", gpu=1), step("b", gpu=1), step("c")), limits=RunLimits(gpus=1))
+    with site.background() as ended:
+        until(lambda: site.states().get("c") == "succeeded", "a step without a GPU does not wait")
+        until(lambda: site.states().get("b") == "waiting", "the second step with one waits")
+        assert site.programs.running() == ["a"]
+        assert site.store.last_try("run-1", "b", 0).waiting_for == (
+            "another step of the plan to end (it may use 1 GPU at the same time)"
+        )
+        site.programs.program("a").succeed()
+        site.programs.program("b").succeed()
+    assert (ended[0].state, ended[0].reason) == (RunState.ENDED, "completed")
+
+
 # ---- the GPU budget
 
 

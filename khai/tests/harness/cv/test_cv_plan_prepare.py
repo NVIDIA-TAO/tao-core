@@ -38,7 +38,7 @@ class Site:
         found = Preparation(
             self.desk.context, self.objects, self.files if files else None, lambda: self.desk.workers
         )
-        return found.run(work, model, gear, before or {}, self.said.append)
+        return found.run(work, {gear: model}, before or {}, self.said.append)
 
 
 @pytest.fixture
@@ -88,6 +88,31 @@ def test_a_second_preparation_keeps_the_start_model(site):
     assert again[GEARS] == {"data": MODEL, "data-2": MODEL}
 
 
+def test_every_gear_that_may_run_next_is_prepared_and_each_model_once(site):
+    """The plan supervisor chooses one of them only then."""
+    first, second = MODEL, "siglip2-pas-b"
+    site.desk.change(bindings=[{"id": second, "model": MODEL}])
+    work = site.desk.work(gears={"hpo": {}})
+    models = site.desk.requests.models
+    gears = {"data-2": models.model(work, second), "hpo": models.model(work, first)}
+    preparation = Preparation(site.desk.context, site.objects, site.files, None)
+    before = site.prepare()
+    site.files.asked.clear()
+    prepared = preparation.run(work, gears, before, site.said.append)
+    assert prepared[GEARS] == {"data": first, "data-2": second, "hpo": first}
+    assert set(prepared[MODELS]) == {first, second}
+    start = prepared[MODELS][first]["checkpoint"]
+    assert start == before[MODELS][first]["checkpoint"]
+
+    alone = {"hpo": gears["hpo"], "hpo-2": gears["hpo"]}
+    site.files.asked.clear()
+    preparation.run(work, {"hpo": gears["hpo"]}, before, site.said.append)
+    once = list(site.files.asked)
+    site.files.asked.clear()
+    preparation.run(work, alone, before, site.said.append)
+    assert site.files.asked == once
+
+
 def test_the_users_own_checkpoint_is_the_file_that_they_approved(site):
     own = site.desk.data / "own.pth"
     own.write_text("the user's weights")
@@ -114,7 +139,7 @@ def test_a_checkpoint_that_is_not_there_any_more_ends_the_preparation(site, chan
     change(own)
     preparation = Preparation(site.desk.context, site.objects, site.files, None)
     with pytest.raises(error) as failed:
-        preparation.run(work, model, "data", {}, site.said.append)
+        preparation.run(work, {"data": model}, {}, site.said.append)
     assert failed.value.code == code
 
 
@@ -146,7 +171,7 @@ def test_data_that_has_gone_since_the_approval_ends_the_preparation(site):
     shutil.rmtree(site.desk.data / "mining_pool")
     preparation = Preparation(site.desk.context, site.objects, site.files, None)
     with pytest.raises(ValidationError) as failed:
-        preparation.run(work, model, "data", {}, site.said.append)
+        preparation.run(work, {"data": model}, {}, site.said.append)
     assert failed.value.code == "dataset_not_found" and "mining_pool" in failed.value.message
     assert site.files.asked == []  # nothing was downloaded for it
 
@@ -167,5 +192,5 @@ def test_a_plan_waits_for_the_worker_with_its_gpus(site):
     model = site.desk.requests.models.model(work, MODEL)
     preparation = Preparation(site.desk.context, site.objects, site.files, lambda: [worker("w1", RTX)])
     with pytest.raises(ProviderError) as failed:
-        preparation.run(work, model, "data", {}, site.said.append)
+        preparation.run(work, {"data": model}, {}, site.said.append)
     assert failed.value.code == "worker_not_ready" and "the GPUs 1 of the plan" in failed.value.message

@@ -4,8 +4,8 @@
 
 Everything from the request to the delivery is KHAI's own, and so is how the parts are put together
 (``CvPlans``). Only the model is made up (``worker_image``), and the place where its files come from
-(``ModelFolder``). ``CvGateway.write`` plays the plan supervisor: it makes the file of the next gear exactly
-as the status of the plan says.
+(``ModelFolder``). ``CvGateway.write`` plays the plan supervisor: it makes the file of a gear exactly as the
+status of the plan says.
 """
 
 import json
@@ -35,6 +35,12 @@ from khai.harness.workflow.engine import WorkflowEngine
 from khai.harness.workflow.plans.parts import PlanOptions
 
 STORES = ("data", "models")
+TRAINING = ("proxy", "training", "benchmark")  # the data of a plan that only trains
+NOT_A_NUMBER = {"code": "op_failed", "message": "the loss is not a number"}  # how a training can fail
+# The files that a user gets: from every plan, from one that has made a model, and from a gap analysis
+ALWAYS = frozenset({"model_card.json", "report.json", "report.md", "request_trace.json"})
+MODEL_FILES = frozenset({"siglip2-pas.model", "training/training_log.jsonl"})
+FAILURES = frozenset({"gap_report.json", "root_cause_ledger.json"})
 
 
 @dataclass
@@ -190,11 +196,11 @@ class CvGateway(PlanBench):
     # ---- the plan supervisor
     def file(self, plan_id: str, gear: str = "data", document: Mapping[str, Any] | None = None) -> str:
         """The workflow file of a gear: the one that the plan's status describes, or ``document``."""
-        return super().file(plan_id, gear, document or self.write(plan_id))
+        return super().file(plan_id, gear, document or self.write(plan_id, gear))
 
-    def write(self, plan_id: str) -> dict[str, Any]:
-        """The file of the next gear, just as the plan's status says."""
-        return follow(self.view(plan_id)["next_gears"][0])
+    def write(self, plan_id: str, gear: str = "data") -> dict[str, Any]:
+        """The file of a gear that may run next, just as the plan's status says."""
+        return follow(next(one for one in self.view(plan_id)["next_gears"] if one["gear"] == gear))
 
     def written(self, plan_id: str) -> dict[str, Any]:
         """The newest file of the plan, as the supervisor wrote it."""
@@ -208,9 +214,55 @@ class CvGateway(PlanBench):
         return self.view(plan_id)
 
 
+class Folder:
+    """The folder that the user of a plan gets."""
+
+    def __init__(self, gateway: CvGateway, plan_id: str) -> None:
+        self.path = gateway.parts.folder(plan_id) / "delivery"
+
+    @property
+    def files(self) -> set[str]:
+        """The names of its files."""
+        return {str(one.relative_to(self.path)) for one in self.path.rglob("*") if one.is_file()}
+
+    def read(self, name: str) -> Any:
+        """A JSON file of the folder."""
+        return json.loads((self.path / name).read_text())
+
+    @property
+    def report(self) -> list[str]:
+        """The lines of ``report.md``."""
+        return (self.path / "report.md").read_text().splitlines()
+
+
+# ---- what a test does with a plan --------------------------------------------------------------------------
+def intent(**wishes: Any) -> dict[str, Any]:
+    """A request for steps that the user has chosen."""
+    return {"workflow": {"intent": wishes}}
+
+
+def train(**wishes: Any) -> dict[str, Any]:
+    """A request that trains once on the user's own rows."""
+    return {**intent(train="training", **wishes), "roles": TRAINING}
+
+
+def fails_once(gateway: CvGateway, *steps: str) -> None:
+    """The next try of each of these steps fails (``rounds.train.r1``)."""
+    gateway.site.docker().failures = {step: [dict(NOT_A_NUMBER)] for step in steps}
+
+
+def outputs(gateway: CvGateway, plan_id: str, step: str, round: int = 0) -> Mapping[str, Any]:
+    """What a step of the plan's newest gear has made."""
+    run = gateway.engine_store.runs(plan_id)[-1]
+    tries = gateway.engine_store.tries(run.run_id)
+    return [one for one in tries if (one.key.step, one.key.round) == (step, round)][-1].outputs
+
+
+# ---- how the supervisor writes a file ----------------------------------------------------------------------
 def follow(choice: Mapping[str, Any]) -> dict[str, Any]:
     """The workflow file that a choice of the next gear describes (``GearChoice``)."""
-    name = next(name for name, path in FILES.items() if str(path).endswith(f"deft/{choice['start_from']}"))
+    file = f"{choice['skill']}/{choice['start_from']}"
+    name = next(name for name, path in FILES.items() if str(path).endswith(file))
     gone = choice["leave_out"]
     document = workflow_file(name)
     drop(document, *gone)
@@ -226,6 +278,11 @@ def follow(choice: Mapping[str, Any]) -> dict[str, Any]:
 
 def _change(document: dict[str, Any], sentence: str) -> None:
     """Do what a sentence of ``GearChoice.change`` says."""
+    if match := re.fullmatch(
+        r"Read the gear (\S+): write (\$\{gears\.\1\.)…\} for every (\$\{gears\.\w+\.)…\}", sentence
+    ):
+        document.update(json.loads(json.dumps(document).replace(match[3], match[2])))
+        return
     said, reference = re.fullmatch(r"(.*?)(\$\{[^}]+\})", sentence).groups()
     if match := re.fullmatch(r"Under deliver, (\w+) is ", said):
         document["deliver"][match[1]] = reference
@@ -243,4 +300,20 @@ def _change(document: dict[str, Any], sentence: str) -> None:
         raise AssertionError(f"nobody knows how to do this: {sentence}")
 
 
-__all__ = ["CvGateway", "GatewayBench", "MadeUpRelease", "ModelFolder", "follow", "site_config"]
+__all__ = [
+    "ALWAYS",
+    "CvGateway",
+    "FAILURES",
+    "Folder",
+    "GatewayBench",
+    "MODEL_FILES",
+    "MadeUpRelease",
+    "ModelFolder",
+    "TRAINING",
+    "fails_once",
+    "follow",
+    "intent",
+    "outputs",
+    "site_config",
+    "train",
+]

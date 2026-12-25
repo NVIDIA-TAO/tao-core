@@ -4,18 +4,20 @@ The [workflow engine](workflow-engine.md) knows no computer vision. This page is
 cards of the DEFT skills, what KHAI adds to them, and which data each step may read. How a request becomes a plan with
 such files, and what the user gets, is on [the page of the plans](cv-workflow-plans.md).
 
-Status: implemented for the Data Gear (score, gap analysis, mining, generation, training, keep the best model). The
-files run from start to end in the tests with the real worker program (`khai-op`) and a made-up model. No GPU Job has
-run through them yet. Plans use them on a site that has [chosen the workflow engine](cv-workflow-plans.md#how-a-site-chooses).
+Status: implemented for the Data Gear (score, gap analysis, mining, generation, training, keep the best model) and for the
+search for better training settings (HPO). The files run from start to end in the tests with the real worker program
+(`khai-op`) and a made-up model. No GPU Job has run through them yet. Plans use them on a site that has
+[chosen the workflow engine](cv-workflow-plans.md#how-a-site-chooses).
 
 | Where | What |
 | --- | --- |
-| `khai/skills/deft-*/skill.yaml` | The step cards |
-| `khai/skills/deft/workflow.yaml`, `khai/skills/deft/workflows/` | Ready workflow files, to be copied |
+| `khai/skills/deft-*/skill.yaml`, `khai/skills/hpo-propose/skill.yaml` | The step cards |
+| `workflow.yaml` and `workflows/` in `khai/skills/deft/` and `khai/skills/hpo/` | Ready workflow files, to be copied |
 | `harness/cv/kit.py` (`CvKit`) | What KHAI adds to a file when it is compiled, and what it refuses |
 | `harness/cv/roles.py` | Which data each step may read |
 | `harness/cv/jobs.py` (`JobTask`) | `job:` on a card: writes `job.json`, reads the Job's answer |
 | `harness/cv/deft/` | The fixed rules: routing, the rows of all rounds, the better model, the target |
+| `harness/cv/hpo/` | The fixed rules of a search: what is searched (`space.py`), the values of a trial (`sampler.py`), and both as a step (`propose.py`) |
 | `harness/cv/formats.py`, `contracts.py` | What is inside the values that steps hand on; the request and the answer of each Job |
 | `harness/cv/methods.py`, `mining.py` | The methods of a plan and the servers that they call |
 
@@ -35,8 +37,11 @@ run through them yet. Plans use them on a site that has [chosen the workflow eng
 | `deft-train/train_on_set` | Trains on a training set that the user has | |
 | `deft-keep-best/check` | Does the start model reach the target already? (a fixed rule) | `target_met` |
 | `deft-keep-best/keep` | Keeps the better model (a fixed rule) | `target_met`, `no_gain` |
+| `hpo-propose` | Gives the training settings of one trial (a fixed rule) | `no_settings_left` |
 
 ## The ready files
+
+Of the skill `deft`, for the Data Gear:
 
 | File | For a plan that | Steps to take out |
 | --- | --- | --- |
@@ -46,6 +51,19 @@ run through them yet. Plans use them on a site that has [chosen the workflow eng
 | `workflows/mining-only.yaml` | only picks rows for the user | `benchmark` when it has no test set |
 | `workflows/train-only.yaml` | trains on a training set of the user | `benchmark` and `final:` when it has no test set |
 
+Of the skill `hpo`, for a search after the Data Gear. In both, `benchmark` and `final:` go when the plan has no test set:
+
+| File | For a plan whose Data Gear | What it goes on from |
+| --- | --- | --- |
+| `workflow.yaml` | was a DEFT loop | Its best model (`${gears.data.best}`) and the rows of all its rounds (`${gears.data.rows}`) |
+| `workflows/training-set.yaml` | trained on the user's own training set | Its best model, and the same training set |
+
+**A search is a loop, and one trial is one round:** `propose` gives the settings, `train` trains the start model with them,
+`evaluate` scores the result, `keep` keeps the better model. The settings of a trial follow from the approved search and from
+the number of the trial alone, never from the score of another trial. So trials can run side by side (`at_once`), some may
+fail (`allow_failed`), and the same plan always has the same trials. A trial with the same settings, rows, epochs and GPUs as
+a training of the Data Gear is not trained again.
+
 ## What KHAI adds when a file is compiled
 
 A card cannot know the approved model, the method's settings or the site. `CvKit` adds them, so the compiled file says
@@ -54,7 +72,9 @@ everything that a Job will be asked:
 - **The model** with all its settings, for each Job that runs it. The file has these settings once; the steps point to
   them. A training has the ones on top that the user has agreed to for it (`hyperparameters`), such as a smaller batch
   size. They are no part of the Job's request: there the training program takes only settings that a search may change
-  (`tunable_fields`).
+  (`tunable_fields`). In a search they hold for every trial, and the settings of the trial itself are in the request.
+- **What a trial is compared by**: the step that proposes settings gets the model with the settings that all trials share,
+  so it never proposes a training that an earlier trial has had already.
 - **The method** of the plan with all its settings (`params_from` on the card), and every other value that the Job
   decides with. The worker images decide nothing themselves.
 - **The servers.** A Job reaches only the servers that its method calls, and gets only their keys.
@@ -64,7 +84,9 @@ everything that a Job will be asked:
 
 It refuses a step that the model cannot do, another method than the approved one, a method whose server is missing, a
 step that reads the failures of the other one, a file that trains but does not hand on its best model (`best`), a test
-set score of another model, and rows that are picked but neither trained on nor handed on.
+set score of another model, and rows that are picked but neither trained on nor handed on. When a later gear of the plan
+trains on the rows of this one, the file has to hand them on (`rows`). And settings that a search proposes have to reach a
+training.
 
 ## Which data a step may read
 
@@ -118,7 +140,9 @@ wrote them.
 - `tests/harness/worker_image.py`: `khai-op` with a made-up model. It checks each request as strictly as the real one.
 - `tests/harness/cv/test_cv_workflow_files.py`: every ready file from start to end, each way in which the loop stops, a
   worker without shared folders, two GPUs, and Jobs that fail.
+- `tests/harness/cv/test_cv_plans_search.py`: the ready files of a search from start to end, as part of whole plans.
 - `tests/harness/cv/test_cv_jobs_as_today.py`: the DEFT loop asks the workers for the same Jobs as the CV service does
   today, and decides the same. It goes away together with the old way.
-- `test_cv_kit.py`, `test_cv_roles.py`, `test_cv_job_task.py`, `test_deft_steps.py`, `test_cv_formats.py`: every rule
-  on this page.
+- `test_cv_kit.py`, `test_cv_roles.py`, `test_cv_job_task.py`, `test_deft_steps.py`, `test_cv_hpo_space.py`,
+  `test_cv_hpo_propose.py`, `test_cv_formats.py`: every rule on this page.
+- `tests/checks/test_deft_skills.py`, `test_gear_skills.py`: the skills say the same as the step cards and the files.

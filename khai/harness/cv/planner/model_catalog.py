@@ -12,6 +12,7 @@ from khai.core.errors import NotFoundError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.documents import plain
 from khai.harness.cv.errors import fail
+from khai.harness.cv.hpo.space import searchable
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.catalog import entries
 
@@ -72,8 +73,9 @@ class CvModelCatalog:
 
     def detail(self, key: str) -> dict[str, Any]:
         """A site binding's catalog row, its configuration, its named ``presets`` (each a description and the
-        settings it sets) and the configuration schema, with its ``$defs`` references inlined (model
-        providers reject ``$ref`` inside tool results)."""
+        settings it sets), the settings that a search for better ones can try out (``searchable``), and the
+        configuration schema, with its ``$defs`` references inlined (model providers reject ``$ref`` inside
+        tool results)."""
         host = self.get(key)
         row = next(row for row in self.summaries() if row["id"] == host.id)
         manifest = host.binding.spec.manifest
@@ -81,6 +83,7 @@ class CvModelCatalog:
             **row,
             "config": host.binding.config,
             "presets": manifest.get("presets") or {},
+            "searchable": plain(searchable(manifest.get("config_schema") or {})),
             "config_schema": inline_refs(plain(manifest.get("config_schema", {}))),
             "supports_epochs": bool(manifest.get("supports_epochs")),
         }

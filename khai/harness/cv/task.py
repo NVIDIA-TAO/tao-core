@@ -23,7 +23,7 @@ import posixpath
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Protocol
 
 from khai.core.contracts.worker_channels import (
     WorkerRegistration,
@@ -48,6 +48,7 @@ from khai.harness.cv.gears import CONFIG_FIELD, GearsContext, Teachers, render
 from khai.harness.cv.planner.compose import INTENT_SCHEMA
 from khai.harness.cv.planner.feasibility import dataset_folder_facts, dataset_issues
 from khai.harness.cv.planner.input_determination import RequestInputDetermination
+from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
 from khai.harness.cv.runner.gears import builder as step_builder
 from khai.harness.cv.runner.gears.common.base import not_built_reason
@@ -245,6 +246,18 @@ class PlanHeader:
     trace: Mapping[str, Any] | None = None
 
 
+class GearCheck(Protocol):
+    """Fills in and checks what a request says about the gears after the Data Gear (its block ``gears``), for
+    a site that can run them (``khai.harness.cv.plan.extra``)."""
+
+    def __call__(
+        self, task: dict[str, Any], workflow: Workflow, host: HostBinding, gpus: int | None
+    ) -> tuple[list[str], list[str]]:
+        """Complete ``task`` itself. ``host``: the model that the plan starts with; ``gpus``: how many GPUs
+        its steps get, None when nobody knows. Gives a line for each value filled in, and every problem."""
+        ...
+
+
 @dataclass(frozen=True)
 class _Checked:
     task: dict[str, Any]
@@ -269,7 +282,9 @@ class PlanCompiler:
 
     ``fixed_gpus``: a request that says nothing of the number of GPUs gets it now, once and for all
     (``_gpu_count``), for the workflow engine, which books that many for each step on whatever worker is
-    free. Without it, such a plan gets every GPU of the worker that each of its gear sessions starts on."""
+    free. Without it, such a plan gets every GPU of the worker that each of its gear sessions starts on.
+
+    ``extra_gears``: completes and checks the gears after the Data Gear. None: a plan cannot have any."""
 
     def __init__(
         self,
@@ -279,9 +294,10 @@ class PlanCompiler:
         workers: Callable[[], Sequence[WorkerRegistration]] | None = None,
         *,
         fixed_gpus: bool = False,
+        extra_gears: GearCheck | None = None,
     ) -> None:
         self._context = context
-        self._fixed_gpus = fixed_gpus
+        self._fixed_gpus, self._extra_gears = fixed_gpus, extra_gears
         self._defaults = defaults or SiteDefaults()
         self._vlm_check = vlm_check
         self._workers = workers
@@ -473,6 +489,9 @@ class PlanCompiler:
             applied += self._with_gpu_type(task)
         except KhaiError as error:
             refused_gpu = error
+        if not teacher_issues and refused_gpu is None:
+            filled, gear_issues = self._with_extra_gears(task, workflow)
+            applied, issues = applied + filled, issues + gear_issues
         if vlms:
             issues += self._vlm_issues(task)
         if refused_gpu is not None and not issues:
@@ -487,6 +506,17 @@ class PlanCompiler:
         else:
             benchmark_source = USER_PROVIDED if benchmark_given else SITE_DEFAULT
         return _Checked(task, applied, runtime_source, benchmark_source)
+
+    def _with_extra_gears(self, task: dict[str, Any], workflow: Workflow) -> tuple[list[str], list[str]]:
+        """Complete and check the gears that the plan may run after its Data Gear: a line for each value
+        filled in, and every issue."""
+        if self._extra_gears is not None:
+            host = self._context.host(self._teachers.first(task))
+            return self._extra_gears(task, workflow, host, self._gpu_count(task)["count"])
+        if "gears" not in task:
+            return [], []
+        site = 'a site that runs its plans as workflows ("plans": "workflows" in its site.json)'
+        return [], [f"gears: only {site} can run other gears than the Data Gear"]
 
     def _required_without_default(self, task: Mapping[str, Any]) -> list[str]:
         """The ``USER_INPUTS`` that ``task`` (filled from the defaults) still lacks; its deployment's

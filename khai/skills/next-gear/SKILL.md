@@ -34,12 +34,20 @@ that nobody has approved, and you need not check for it.
 2. **A gear has ended. Look at the targets first.**
    - Every target is met: nothing has to be better. End the plan with `finish`.
    - A target is missed: look for a gear in `next_gears` that can change the number which falls short.
-     A Data Gear changes how good the model is at its task. `data-2` tries that with another model of the plan.
      No gear in the list can change it: `finish`.
+
+   | Gear | What it changes | It fits best when |
+   |---|---|---|
+   | `data-2` | How good the model is at its task: another model of the plan starts from the beginning | The target is far away, or the last rounds of the first model brought almost nothing |
+   | `hpo` | The same number: the best model is trained again with other training settings, on the same data | The target is close. A search most often brings a small gain |
+
+   The plan may offer both. Take `data-2` first when the target is far away: the search then works on the
+   better one of the two models.
 3. **Then ask whether it is worth it.** Do not run a gear when:
    - it has run already on the same best model, and there is nothing new for it to work with
    - what is left is clearly too little. Going by `gears`, divide the GPU-hours of the last gear by its rounds.
-     When less than one such round is left, no new model comes out of it
+     When less than one such round is left, no new model comes out of it. A trial of `hpo` costs about as much
+     as one round
 4. **In doubt, run it.** The user approved the budget for all the gears of the plan, and KHAI keeps to it.
 
 ## Then

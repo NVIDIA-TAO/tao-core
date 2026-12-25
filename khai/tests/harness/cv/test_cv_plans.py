@@ -13,6 +13,17 @@ import logging
 from dataclasses import replace
 
 import pytest
+from cv_gateway_support import (
+    ALWAYS,
+    FAILURES,
+    MODEL_FILES,
+    TRAINING,
+    Folder,
+    fails_once,
+    intent,
+    outputs,
+    train,
+)
 from plan_support import ANNA
 from workflow_support import RunningClock, until
 
@@ -22,65 +33,18 @@ from khai.harness.cv.report import delivery
 from khai.harness.workflow.store import FINAL, OPEN
 
 SLOW = {"gain": 0.0001}
-NOT_A_NUMBER = {"code": "op_failed", "message": "the loss is not a number"}
-TRAINING = ("proxy", "training", "benchmark")  # the data of a plan that only trains
-ALWAYS = {"model_card.json", "report.json", "report.md", "request_trace.json"}
-MODEL = {"siglip2-pas.model", "training/training_log.jsonl"}
-FAILURES = {"gap_report.json", "root_cause_ledger.json"}
 BETTER_DATA = ["add labelled images of accessory=black hat", "add labelled images of accessory=black bag"]
-
-
-def intent(**wishes):
-    """A request for steps that the user has chosen."""
-    return {"workflow": {"intent": wishes}}
-
-
-def train(**wishes):
-    """A request that trains once on the user's own rows."""
-    return {**intent(train="training", **wishes), "roles": TRAINING}
-
-
-def fails_once(gateway, step, round):
-    """The next try of a step in this round fails."""
-    gateway.site.docker().failures = {f"{step}.r{round}": [dict(NOT_A_NUMBER)]}
+SEARCH = "let KHAI search for better training settings (HPO)"
 
 
 def stands_still(gateway, step="rounds.train", round=2, **changes):
     """A plan that waits for its supervisor, because a step has failed."""
-    fails_once(gateway, step, round)
+    fails_once(gateway, f"{step}.r{round}")
     plan_id = gateway.start(**changes)
     view = gateway.finish(plan_id)
     assert (view["status"], view.get("delivery")) == ("awaiting_decision", None)
     assert "the loss is not a number" in view["reason"]
     return plan_id
-
-
-def outputs(gateway, plan_id, step, round=0):
-    """What a step of the plan's newest gear has made."""
-    run = gateway.engine_store.runs(plan_id)[-1]
-    tries = gateway.engine_store.tries(run.run_id)
-    return [one for one in tries if (one.key.step, one.key.round) == (step, round)][-1].outputs
-
-
-class Folder:
-    """The folder that the user gets."""
-
-    def __init__(self, gateway, plan_id):
-        self.path = gateway.parts.folder(plan_id) / "delivery"
-
-    @property
-    def files(self):
-        """The names of its files."""
-        return {str(one.relative_to(self.path)) for one in self.path.rglob("*") if one.is_file()}
-
-    def read(self, name):
-        """A JSON file of the folder."""
-        return json.loads((self.path / name).read_text())
-
-    @property
-    def report(self):
-        """The lines of ``report.md``."""
-        return (self.path / "report.md").read_text().splitlines()
 
 
 # ---- the loop ----------------------------------------------------------------------------------------------
@@ -104,7 +68,7 @@ def test_a_plan_that_meets_its_target_delivers_its_best_model(cv_gateway):
     assert (score["winner"], score["baseline"], score["of"]) == (1.0, 0.5, 4)
     assert found["gpu_hours"]["used"] > 0 and found["gpu_hours"]["test_set"] > 0
 
-    delivered = {*FAILURES, *MODEL, "root_cause_report_round_02.md"}
+    delivered = {*FAILURES, *MODEL_FILES, "root_cause_report_round_02.md"}
     assert set(found["files"]) == delivered
     assert folder.files == delivered | ALWAYS
     made = outputs(gateway, plan_id, "rounds.train", 2)
@@ -129,7 +93,7 @@ def test_a_plan_that_misses_its_target_delivers_the_best_that_it_has(cv_gateway)
     found = view["delivery"]
     assert (view["status"], found["stop"], found["round"]) == ("exhausted", "max_rounds", "r2")
     assert found["targets"]["kpi"]["value"] == found["test"]["score"]["winner"] == 0.5106
-    assert found["next"] == ["allow more rounds", *BETTER_DATA]
+    assert found["next"] == ["allow more rounds", SEARCH, *BETTER_DATA]
     assert Folder(gateway, plan_id).report[0] == f"# KHAI run {plan_id}: short of the target"
     [(_, text)] = gateway.told(plan_id)
     assert f"Plan {plan_id} has ended after 2 rounds, because every round has run." in text
@@ -158,8 +122,9 @@ def test_the_supervisor_may_try_another_model_when_the_target_is_missed(cv_gatew
     found = view["delivery"]
     assert (view["status"], found["stop"]) == ("exhausted", "max_rounds")
     assert [one["model"] for one in view["models"]] == ["siglip2-pas", "siglip2-pas-b"]
-    assert [one["round"] for one in found["rounds"]] == ["t1.start", "t1.r1", "t2.start", "t2.r1"]
-    assert found["round"] == "t1.r1"  # both are equally good, and the first one stays the best
+    names = [one["round"] for one in found["rounds"]]
+    assert names == ["data.start", "data.r1", "data-2.start", "data-2.r1"]
+    assert found["round"] == "data.r1"  # both are equally good, and the first one stays the best
     assert found["test"]["score"]["winner"] == 0.5003
 
 
@@ -211,28 +176,38 @@ def test_a_plan_that_only_mines_delivers_the_mined_rows(cv_gateway):
 
 
 @pytest.mark.parametrize(
-    ("changes", "status", "stop", "scores", "on_test"),
+    ("changes", "status", "stop", "scores", "on_test", "next_"),
     [
-        (train(keep="better"), "exhausted", "max_rounds", (0.5, 0.55), 0.55),
-        (train(), "completed", "completed", (None, None), 0.55),
+        (
+            train(keep="better"),
+            "exhausted",
+            "max_rounds",
+            (0.5, 0.55),
+            0.55,
+            ["train longer or on more data, or run the DEFT loop", SEARCH],
+        ),
+        (train(), "completed", "completed", (None, None), 0.55, []),
         (
             {**train(evaluate_after_train=True), "roles": TRAINING[:2]},
             "completed",
             "completed",
             (None, 0.55),
             None,
+            [],
         ),
     ],
     ids=["judge it", "only train", "score it, no test set"],
 )
-def test_a_plan_that_trains_once_delivers_its_model(cv_gateway, changes, status, stop, scores, on_test):
+def test_a_plan_that_trains_once_delivers_its_model(
+    cv_gateway, changes, status, stop, scores, on_test, next_
+):
     gateway = cv_gateway()
     plan_id = gateway.start(**changes)
     view, folder = gateway.finish(plan_id), Folder(gateway, plan_id)
     found = view["delivery"]
-    assert (view["status"], found["stop"], found["round"]) == (status, stop, "r1")
+    assert (view["status"], found["stop"], found["round"], found["next"]) == (status, stop, "r1", next_)
     assert (found["kpi_change"]["baseline"], found["targets"]["kpi"]["value"]) == scores
-    assert folder.files == ALWAYS | MODEL
+    assert folder.files == ALWAYS | MODEL_FILES
     trained = outputs(gateway, plan_id, "train")["checkpoint"]
     assert file_sha256(folder.path / "siglip2-pas.model") == trained["sha256"]
     if on_test is None:
@@ -247,7 +222,12 @@ def test_a_gap_analysis_beside_a_training_is_about_the_start_model(cv_gateway):
     view = gateway.finish(plan_id)
     assert view["status"] == "completed"
     assert view["delivery"]["outcome"]["gap_analysis"]["checkpoint"] == "start"
-    assert Folder(gateway, plan_id).files == {*ALWAYS, *MODEL, *FAILURES, "root_cause_report_round_01.md"}
+    assert Folder(gateway, plan_id).files == {
+        *ALWAYS,
+        *MODEL_FILES,
+        *FAILURES,
+        "root_cause_report_round_01.md",
+    }
     assert "The gap analysis of the start model found 2 groups of failures." in gateway.told(plan_id)[0][1]
 
 
@@ -291,7 +271,7 @@ def test_a_failed_plan_says_what_failed_and_goes_on_after_a_restart_where_it_sto
     gateway.carry_on(plan_id)
     view = gateway.view(plan_id)
     assert (view["status"], view["delivery"]["round"]) == ("candidate_found", "r2")
-    assert folder.files == {*ALWAYS, *FAILURES, *MODEL, "root_cause_report_round_02.md"}
+    assert folder.files == {*ALWAYS, *FAILURES, *MODEL_FILES, "root_cause_report_round_02.md"}
     made = outputs(gateway, plan_id, "rounds.train", 2)["checkpoint"]
     assert folder.read("model_card.json")["sha256"] == made["sha256"]
     run = gateway.engine_store.runs(plan_id)[-1]
@@ -449,7 +429,7 @@ def test_a_file_that_is_not_copied_well_is_no_part_of_the_delivery(cv_gateway, m
             gateway.finish(plan_id)
     assert (gateway.status(plan_id), folder.files) == ("running", {"request_trace.json"})
     gateway.carry_on(plan_id)
-    assert (gateway.status(plan_id), folder.files) == ("completed", ALWAYS | MODEL)
+    assert (gateway.status(plan_id), folder.files) == ("completed", ALWAYS | MODEL_FILES)
 
 
 def test_a_ledger_that_khai_cannot_read_is_delivered_without_a_report_on_it(cv_gateway, caplog):

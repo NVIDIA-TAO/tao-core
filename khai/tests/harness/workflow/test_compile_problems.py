@@ -144,7 +144,7 @@ ONE_LINE = {
     ),
     "an earlier gear in the first one": (
         changed("baseline", "inputs", model="${gears.data.best.model}"),
-        "${gears.data.best.model}: the plan has no earlier gear data. This is the first gear",
+        "${gears.data.best.model}: this file cannot read a gear data. No gear has run before it",
     ),
     "the round outside the loop": (
         changed("baseline", "inputs", data="${loop.round}"),
@@ -417,8 +417,7 @@ def test_a_card_that_runs_only_after_another_one():
 def test_a_gear_that_hands_on_something_else():
     document = changed("train", "inputs", model="${gears.data.best.model}")
     assert problems(document, gears={"hpo": {"best": "toy.score"}}) == [
-        "rounds.train.model: ${gears.data.best.model}: the plan has no earlier gear data."
-        " The earlier gears are hpo"
+        "rounds.train.model: ${gears.data.best.model}: this file cannot read a gear data. It can read hpo"
     ]
     assert problems(document, gears={"data": {"rows": "toy.rows"}}) == [
         "rounds.train.model: ${gears.data.best.model}: the gear data hands on rows, and nothing else"

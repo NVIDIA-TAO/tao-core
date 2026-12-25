@@ -1,0 +1,69 @@
+# The search for better training settings, for a plan that trains on a training set that the user has.
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata: {name: hpo-training-set, plan: plan-7f3a91, gear: hpo, skill: hpo}
+
+steps:
+  - id: proxy
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.proxy}"}
+    with: {role: proxy}
+  - id: training
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.training}"}
+    with: {role: training}
+  - id: benchmark             # only when the plan has a test set
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.benchmark}"}
+    with: {role: benchmark}
+  - id: disjoint
+    uses: deft-data/check_disjoint
+    inputs:
+      proxy: ${steps.proxy.outputs.dataset}
+      training: ${steps.training.outputs.dataset}
+      benchmark: ${steps.benchmark.outputs.dataset}
+
+  - id: trials
+    loop:
+      max_rounds: ${plan.trials}
+      at_once: 2              # trials side by side, as far as there are free GPUs
+      allow_failed: 2         # so many trials may fail
+      vars:
+        best:                 # the best model so far; at first the one of the Data Gear
+          start: ${gears.data.best}
+          next: ${steps.keep.outputs.best}
+      steps:
+        - id: propose         # a fixed rule: the settings of this trial
+          uses: hpo-propose
+        - id: train
+          uses: deft-train/train_on_set
+          inputs:
+            checkpoint: ${plan.start_checkpoint}
+            validation: ${steps.proxy.outputs.dataset}
+            training: ${steps.training.outputs.dataset}
+          with: {hyperparameters: "${steps.propose.outputs.hyperparameters}"}
+        - id: evaluate
+          uses: deft-evaluate
+          inputs:
+            checkpoint: ${steps.train.outputs.checkpoint}
+            dataset: ${steps.proxy.outputs.dataset}
+        - id: keep
+          uses: deft-keep-best/keep
+          inputs:
+            best: ${vars.best}
+            candidate: ${steps.evaluate.outputs.evaluation}
+
+final:                        # only when the plan has a test set
+  - id: best-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${vars.best.checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+  - id: start-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+
+deliver:
+  best: ${vars.best}

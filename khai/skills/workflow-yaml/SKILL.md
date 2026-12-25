@@ -21,7 +21,7 @@ You start from a ready file, so most of your work is to leave things out. When a
 
    | Field | What it means |
    |---|---|
-   | `gear` | The name of the gear, such as `data` or `data-2` |
+   | `gear` | The name of the gear, such as `data`, `data-2` or `hpo` |
    | `skill`, `start_from` | The skill with the ready files, and the one to copy: `deft`, `workflow.yaml` |
    | `leave_out` | The steps that this plan has no use for |
    | `change` | What else is different in this plan, one sentence for each change |
@@ -46,7 +46,7 @@ An input is one reference, never a formula, a path or a text around it:
 
 | Reference | What it gives |
 |---|---|
-| `${plan.<name>}` | A value that the user approved. `plan_values` in the status lists them |
+| `${plan.<name>}` | A value that the user approved. `plan_values` in the status lists them for each gear |
 | `${steps.<id>.outputs.<name>}` | What an earlier step made. In a round, only a step of the same round or one before the loop |
 | `${vars.<name>}` | What the round before has handed on. `start` is its value in round 1, `next` the one for the round after |
 | `${gears.<gear>.<name>}` | What an earlier gear of this plan has handed on (`hands_on` in the status) |

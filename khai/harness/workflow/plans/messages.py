@@ -81,7 +81,8 @@ class Messages:
         for ref, round in news.items():
             if ("progress", ref) not in told:
                 text = self.parts.domain(plan.plan_id).progress_text(facts, run, round)
-                yield _item(plan, "progress", ref, f"Progress on plan {plan.plan_id}: {text}.")
+                if text:
+                    yield _item(plan, "progress", ref, f"Progress on plan {plan.plan_id}: {text}.")
 
     def _waiting(self, facts: PlanFacts) -> dict[str, Any]:
         """The plan waits until a problem is solved. The user hears it once for each step that failed."""

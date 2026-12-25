@@ -178,12 +178,10 @@ class ToyDomain:
         values = {**PLAN.values, "target": {"value": task["target"]}, "rounds": task["rounds"]}
         values |= plan.prepared
         gears = {run.gear: {"best": "toy.score", "rows": "toy.rows"} for run in facts.runs}
-        return (
-            replace(
-                PLAN, plan_id=plan.plan_id, gear=gear, values=values, gears=gears, settings=plan.settings
-            ),
-            ToyKit(),
+        approved = replace(
+            PLAN, plan_id=plan.plan_id, gear=gear, values=values, gears=gears, settings=plan.settings
         )
+        return replace(approved, **self.site.get("approved", {}).get(gear, {})), ToyKit()
 
     def verdict(self, facts: PlanFacts) -> Verdict:
         """The best score of all gears, against the target."""

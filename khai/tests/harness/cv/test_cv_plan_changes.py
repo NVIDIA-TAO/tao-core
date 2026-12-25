@@ -113,6 +113,66 @@ def test_a_change_that_can_cost_more_or_does_something_new_says_what_it_is(desk,
     assert found and found[0].startswith(why), found
 
 
+# ---- the search for better training settings ---------------------------------------------------------------
+LR, DECAY, RANK = "train.optim.vision_lr", "train.optim.weight_decay", "peft.vision.rank"
+SEARCH = {"gears": {"hpo": {"trials": 6, "epochs": 2}}, "deft_mining": {"epochs": 2}, "gpu_count": 2}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"hpo": None}, {"hpo": {"trials": 3}}, {"hpo": {"epochs": 1}}, {"hpo": {"gpus_per_trial": 1}}],
+    ids=["no search", "trials", "epochs", "GPUs"],
+)
+def test_a_smaller_search_needs_no_approval(desk, change):
+    assert reasons(desk, {"gears": change}, **SEARCH) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"trials": 9}, ["the number of trials of the search goes from 6 to 9"]),
+        ({"epochs": 3}, ["the number of epochs of each trial goes from 2 to 3"]),
+        ({"method": "grid"}, ["gears.hpo.method changes from random to grid"]),
+        ({"seed": 7}, ["gears.hpo.seed changes from 0 to 7"]),
+        (
+            {"space": {"params": {LR: {"low": 1e-6, "high": 1e-4}, DECAY: None, RANK: {"choices": [8]}}}},
+            [
+                "the search tries out other settings: also peft.vision.rank, train.optim.weight_decay no"
+                " more, train.optim.vision_lr between other values"
+            ],
+        ),
+    ],
+    ids=["trials", "epochs", "method", "seed", "settings"],
+)
+def test_a_larger_search_or_another_one_has_to_be_approved(desk, change, why):
+    assert reasons(desk, {"gears": {"hpo": change}}, **SEARCH) == why
+
+
+def test_a_finer_grid_has_to_be_approved(desk):
+    grid = {"method": "grid", "space": {"params": {DECAY: None}, "grid_points": 2}}
+    before = {"gears": {"hpo": grid}}
+    assert reasons(desk, {"gears": {"hpo": {"space": {"grid_points": 5}}}}, **before) == [
+        "gears.hpo.space.grid_points changes from 2 to 5"
+    ]
+
+
+def test_a_search_that_the_plan_did_not_have_has_to_be_approved(desk):
+    assert reasons(desk, {"gears": {"hpo": {}}}) == [
+        "the plan may go on with a search for better training settings, of 8 trials"
+    ]
+
+
+def test_more_gpus_and_longer_trainings_count_for_the_trials_too(desk):
+    before = {"gears": {"hpo": {}}, "deft_mining": {"epochs": 2}, "gpu_count": 1}
+    assert reasons(desk, {"deft_mining": {"epochs": 3}, "gpu_count": 2}, **before) == [
+        "the number of GPUs for each step goes from 1 to 2",
+        "the number of epochs of each training goes from 2 to 3",
+        "the number of GPUs for each trial goes from 1 to 2",
+        "the number of epochs of each trial goes from 2 to 3",
+    ]
+
+
+# ---- targets, models, data and servers ---------------------------------------------------------------------
 def test_a_harder_limit_for_the_speed_is_a_harder_target(desk):
     kpi = {"objectives": [{"target": 0.85}], "guards": [LATENCY]}
     faster = {"kpi": {"guards": [{**LATENCY, "max": 30}]}}

@@ -111,7 +111,9 @@ A run is `ready`, `running`, `attention` (it stands still until someone decides)
   its worker first, and starts it only when it was never started.
 - **One GPU, one step.** `Placer` (`workers.py`) books GPUs in the database, one row for each GPU, for all plans
   together. It chooses the worker for each step: the one the plan names, the right GPU type and enough free GPUs,
-  where the step's files are, the least work. A worker that just failed the step comes last.
+  where the step's files are, the least work. A worker that just failed the step comes last. A run can have a limit of
+  GPUs that its steps may use at the same time (`RunLimits.gpus`): then a step waits until the others leave enough of
+  them. A step that runs alone always gets what its card says.
 - **The budget counts every GPU** (`budget.py`): GPUs × the time the program runs, over all gears and workers. A
   step without a GPU costs nothing. No round starts that would not fit, going by the last one.
 - **The same work is done once** (`fingerprints.py`): a saved result is taken when nothing that made it has

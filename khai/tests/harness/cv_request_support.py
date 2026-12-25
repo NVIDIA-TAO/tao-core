@@ -186,4 +186,49 @@ def ran(gear: str = "data", number: int = 1, **changes: Any) -> RunRecord:
     return replace(run, **changes)
 
 
-__all__ = ["ANALYSIS", "CvDesk", "cv_context", "cv_request", "ran", "write_site_data"]
+def scored(
+    value: float, *, model: str = "a", data: str = "proxy", protocol: str = "p1", settings: str = "s1"
+) -> dict[str, Any]:
+    """An evaluation of a model on the proxy set."""
+    return {
+        "metrics": {"retrieval_map": value, "recall_at_1": value},
+        "protocol": protocol,
+        "checkpoint": weights(model),
+        "provenance": {"dataset": {"sha256": data}, "dataset_role": "proxy", "binding_digest": settings},
+    }
+
+
+def weights(model: str) -> dict[str, str]:
+    """The file of a model."""
+    return {"uri": f"file:///{model}", "sha256": model * 64, "schema": "model-checkpoint"}
+
+
+def made(value: float, gear: str = "data", number: int = 1, *, rows: bool = False, **more: Any) -> RunRecord:
+    """The run of a gear that hands on a model with this score, and with ``rows`` also what it was trained
+    on. ``more``: see ``scored``."""
+    delivered = {"best": scored(value, **more)}
+    if rows:
+        delivered["rows"] = {"uri": f"file:///rows-of-{gear}", "sha256": "d" * 64, "schema": "json"}
+    return ran(gear, number, delivered=delivered)
+
+
+class NoSteps:
+    """A store for gears whose result is in what they deliver."""
+
+    def tries(self, run_id: str) -> None:
+        """None: nobody asks a gear that has a best model."""
+        raise AssertionError(f"the steps of {run_id} were read")
+
+
+__all__ = [
+    "ANALYSIS",
+    "CvDesk",
+    "NoSteps",
+    "cv_context",
+    "cv_request",
+    "made",
+    "ran",
+    "scored",
+    "weights",
+    "write_site_data",
+]

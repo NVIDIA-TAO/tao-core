@@ -3,7 +3,8 @@
 """Which worker runs a step, and on which GPUs.
 
 A worker is chosen for each step, not for a plan. The choice looks at these things in this order: the worker
-the plan names, the GPU type and enough free GPUs, where the files of the step are, and the least work.
+the plan names, the GPU type and enough free GPUs, where the files of the step are, and the least work. When
+the user has said how many GPUs a plan may use, steps that could run side by side wait for each other.
 
 GPUs are booked: the choice writes them into the engine's database before anything starts, one row for each
 GPU, so two steps never get the same one, whichever plans they belong to. The worker checks again before it
@@ -62,15 +63,22 @@ class Placer:
         self.store, self.fleet, self.clock = store, fleet, clock
         self._avoided: dict[tuple[str, str], _PassedOver] = {}  # (step of a run, worker) -> until when
 
-    def place(self, key: StepKey, step: LockedStep, near: Sequence[str] = ()) -> Placement | NoPlace:
+    def place(
+        self, key: StepKey, step: LockedStep, near: Sequence[str] = (), most: int | None = None
+    ) -> Placement | NoPlace:
         """A worker for the try ``key``, with its GPUs booked. ``near``: the workers that already have files
-        of the step, the best first."""
+        of the step, the best first. ``most``: how many GPUs all steps of the run may have at the same time;
+        a step that runs alone gets what its card says."""
         wanted = step.requirements
         connected = list(self.fleet.workers())
         fitting = [worker for worker in connected if _fits(worker, wanted)]
         if not fitting:
             return NoPlace(_missing(wanted, connected))
         booked, busy = self.store.booked(), self.store.busy_workers()
+        own = sum(held.run_id == key.run_id for gpus in booked.values() for held in gpus.values())
+        if most is not None and step.gpus and own and own + step.gpus > most:
+            count = f"{most} GPU{'' if most == 1 else 's'}"
+            return NoPlace(f"another step of the plan to end (it may use {count} at the same time)")
         order = {worker.worker_id: number for number, worker in enumerate(connected)}
         now, place = self.clock(), _place_key(key)
 

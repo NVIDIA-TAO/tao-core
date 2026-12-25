@@ -7,7 +7,8 @@
 import hashlib
 import math
 import random
-from itertools import product
+from collections.abc import Iterator
+from itertools import islice, product
 from typing import Any
 
 
@@ -18,12 +19,11 @@ def _rng(seed: int, trial: int, attempt: int) -> random.Random:
 
 
 def _quantized(param: dict, value: float) -> float:
-    """``value`` snapped to the param's ``step`` grid, inside its bounds."""
+    """``value`` snapped to the param's ``step`` grid, inside its bounds (which rounding alone can leave)."""
     step = param.get("step")
-    if step is None:
-        return value
-    snapped = param["low"] + round((value - param["low"]) / step) * step
-    return min(max(snapped, param["low"]), param["high"])
+    if step is not None:
+        value = param["low"] + round((value - param["low"]) / step) * step
+    return min(max(value, param["low"]), param["high"])
 
 
 def _draw(param: dict, rng: random.Random) -> Any:
@@ -62,6 +62,7 @@ def _grid_values(param: dict, grid_points: int) -> list:
         ]
     else:
         values = [low + (high - low) * i / (grid_points - 1) for i in range(grid_points)]
+    values = [min(max(value, low), high) for value in values]  # rounding alone can leave the range
     if param["type"] == "integer":
         values = [int(round(v)) for v in values]
         values = list(dict.fromkeys(values))
@@ -76,14 +77,19 @@ def grid_size(space: dict, grid_points: int) -> int:
     return size
 
 
-def grid_at(space: dict, grid_points: int, index: int) -> dict:
-    """The ``index``-th configuration of ``grid``'s cartesian product (sorted path order)."""
+def grid(space: dict, grid_points: int) -> Iterator[dict]:
+    """Every configuration of ``grid``'s cartesian product, in order (sorted path order)."""
     paths = sorted(space["params"])
     values = [_grid_values(space["params"][path], grid_points) for path in paths]
-    product_size = math.prod(len(v) for v in values)
-    if not 0 <= index < product_size:
-        raise ValueError(f"Trial {index + 1} is outside the {product_size}-point grid")
-    return dict(zip(paths, next(p for i, p in enumerate(product(*values)) if i == index)))
+    return (dict(zip(paths, point)) for point in product(*values))
+
+
+def grid_at(space: dict, grid_points: int, index: int) -> dict:
+    """The ``index``-th configuration of ``grid``."""
+    size = grid_size(space, grid_points)
+    if not 0 <= index < size:
+        raise ValueError(f"Trial {index + 1} is outside the {size}-point grid")
+    return next(islice(grid(space, grid_points), index, None))
 
 
 def check_values(space: dict, values: dict) -> None:

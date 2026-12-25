@@ -1058,7 +1058,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.11"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.12"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report
@@ -1195,3 +1195,156 @@ def test_a_score_recorded_for_a_plan_given_no_benchmark_is_not_shown():
     record = run_record.build(plan, run_record.FINAL)
 
     assert (record["header"]["test_set"], record["final"]["test"]) == (run_record.TEST_NOT_GIVEN, None)
+
+
+# ---- a plan with several gears -----------------------------------------------------------------------------
+LINEAR = {"train.optim.scheduler": "linear"}
+
+
+def _of_workflow(made, failed=None):
+    """A round as the workflow engine's plans record it: with its own GPU-hours, and why it has failed."""
+    effect = {**made["effect"], "failed": failed, "check": {"cause": None, "reasons": []}}
+    return {**made, "effect": effect, "cost": {"gpu_hours": 0.1}}
+
+
+def _trial(n, settings, before=None, after=None, kept=False, failed=None):
+    """A trial of a search, which mines nothing. Without a score it has failed, or was cut off."""
+    made = _of_workflow(_round(n, [], before or 0.0, after or 0.0, kept=kept), failed)
+    if after is None:
+        nothing = {"metric_before": {}, "metric_after": {}, "map_change": None, "kept": None}
+        made["effect"] = {**made["effect"], **nothing}
+    made["root_causes"].update(failures=[], failed_queries=None, analyzed_queries=None, grouped_queries=0)
+    return {**made, "action": {"settings": settings, "trained_rows": 1200}}
+
+
+def _gear(number, gear, rounds, stop, score):
+    """One gear of a plan."""
+    more = {"teacher": "siglip2-pas", "methods": {}, "rounds": rounds, "gpu_hours": 0.1 * len(rounds)}
+    return {"number": number, "gear": gear, "stop": stop, "score": score, **more}
+
+
+def _searched(*trials, data_stop="max_rounds", stop="max_trials", delivered=2, **changes):
+    """A plan with two DEFT rounds, and then a search with these trials. ``delivered``: the number of the gear
+    whose model is delivered."""
+    first = _of_workflow(_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62))
+    second = _of_workflow(_round(2, [_group(*GREY, 10, 0.2, 0.22)], 0.62, 0.64))
+    plan = _plan([], value=0.7 if delivered == 2 else 0.64)
+    plan["attempts"] = [
+        _gear(1, "data", [first, second], data_stop, 0.64),
+        _gear(2, "hpo", list(trials), stop, plan["kpi"]["value"]),
+    ]
+    plan["delivered"]["from"] = {"attempt": delivered, "stage": "data" if delivered == 1 else "hpo"}
+    return {**plan, "stop": stop, **changes}
+
+
+TRIALS = (
+    _trial(1, {}, 0.64, 0.64),
+    _trial(2, LINEAR, 0.64, 0.7, kept=True),
+    _trial(3, {"train.optim.vision_lr": 0.000123456}, failed="out of memory (op_failed)"),
+    _trial(4, {"train.optim.warmup_steps": 50}),  # the search has ended before it was over
+)
+
+
+def test_rounds_and_trials_of_a_plan_are_told_apart():
+    record = run_record.build(_searched(*TRIALS), run_record.FINAL)
+    assert list(record["iterations"]) == ["data.r1", "data.r2", "hpo.r1", "hpo.r2", "hpo.r3", "hpo.r4"]
+    assert [row["round"] for row in run_record.rounds(record)] == ["data.start", "data.r1", "data.r2"]
+    trials = run_record.trials(record)
+    assert [(one["trial"], one["settings"], one["kept"], one.get("failed")) for one in trials] == [
+        ("hpo.r1", {}, False, None),
+        ("hpo.r2", LINEAR, True, None),
+        ("hpo.r3", {"train.optim.vision_lr": 0.000123456}, None, "out of memory (op_failed)"),
+        ("hpo.r4", {"train.optim.warmup_steps": 50}, None, None),
+    ]
+    # the fourth trial has not run to its end
+    assert [(one["gear"], one["rounds"], one["stop"]) for one in record["gears"]] == [
+        ("data", 2, "max_rounds"),
+        ("hpo", 3, "max_trials"),
+    ]
+    headline = record["header"]["headline"]
+    assert (headline["start"], headline["end"], headline["end_is"]) == (0.60, 0.7, "hpo.r2")
+
+    report = run_record.render(record).splitlines()
+    assert "| data | siglip2-pas | 2 rounds | max rounds | 0.640 | 0.200 |" in report
+    assert "| hpo | siglip2-pas | 3 trials | max trials | 0.700 | 0.400 |" in report
+    assert "- **Its training settings:** train.optim.scheduler linear; the others are the plan's" in report
+    # the range belongs to the last step from 0.640, and not to the whole way from 0.600
+    assert "- **retrieval_map on the tuning set:** 0.600 → 0.700; target ≥ 0.900, short by 0.200" in report
+    [settings, better, failed, cut_off] = [line for line in report if line.startswith("| hpo.r")]
+    assert settings.startswith("| hpo.r1 | the settings of the plan | 0.640 → 0.640 ")
+    assert better.startswith("| hpo.r2 | train.optim.scheduler linear | 0.640 → 0.700 (+0.060 ± 0.010, ")
+    assert failed.startswith("| hpo.r3 | train.optim.vision_lr 0.000123 | n/a → n/a |")
+    assert [line.split(" | ")[-1] for line in (settings, better, failed, cut_off)] == [
+        "no |",
+        "yes |",
+        "failed |",
+        "n/a |",
+    ]
+    assert "- hpo.r3 failed: out of memory (op_failed)" in report
+
+
+def test_a_search_without_a_better_trial_does_not_name_any_settings():
+    record = run_record.build(_searched(TRIALS[0], delivered=1), run_record.FINAL)
+    assert record["header"]["headline"]["end_is"] == "data.r2"
+    assert "Its training settings" not in run_record.render(record)
+
+
+def test_a_plan_with_one_gear_needs_no_table_of_its_gears():
+    plan = _searched()
+    plan["attempts"].pop()
+    plan["delivered"]["from"] = {"attempt": 1, "stage": "data"}
+    plan["kpi"]["value"] = 0.64
+    record = run_record.build({**plan, "stop": "max_rounds"}, run_record.FINAL)
+    assert list(record["iterations"]) == ["r1", "r2"] and run_record.trials(record) == []
+    report = run_record.render(record)
+    assert "## Gears" not in report and "## Trials" not in report
+
+
+MORE_ROUNDS, OTHER_IMAGES = "allow more rounds", "add other images to the data pool, or allow another model"
+MORE_TRIALS = "allow more trials in the search for better training settings"
+OTHER_SETTINGS = "let the search try other training settings too"
+SEARCH = "let KHAI search for better training settings (HPO)"
+
+
+@pytest.mark.parametrize(
+    ("data_stop", "stop", "advice"),
+    [
+        ("max_rounds", "max_trials", [MORE_TRIALS, MORE_ROUNDS]),
+        ("no_gain", "no_settings_left", [OTHER_SETTINGS, OTHER_IMAGES]),
+        ("max_rounds", "budget", [MORE_ROUNDS, "approve more GPU-hours"]),
+        ("max_rounds", "target_met", []),
+    ],
+)
+def test_what_to_do_next_depends_on_why_each_gear_has_ended(data_stop, stop, advice):
+    plan = _searched(*TRIALS[:2], data_stop=data_stop, stop=stop)
+    if stop == "target_met":
+        plan["kpi"].update(target=0.7, met=True)
+    record = run_record.build(plan, run_record.FINAL)
+    assert [one["what"] for one in record["next_actions"] if one["from_cause"] is None] == advice
+
+
+@pytest.mark.parametrize(
+    ("stop", "advice"),
+    [
+        ("max_rounds", [MORE_ROUNDS, SEARCH]),
+        ("no_gain", [OTHER_IMAGES, SEARCH]),
+        ("budget", ["approve more GPU-hours"]),
+        ("needs_review", ["look at the failures in the gap report: a kind of failure that no rule covers"]),
+        ("target_met", []),
+    ],
+)
+def test_a_search_is_only_suggested_when_the_rounds_have_done_their_work(stop, advice):
+    plan = _searched(data_stop=stop, stop=stop, delivered=1, can_search=True)
+    plan["attempts"].pop()
+    if stop == "target_met":
+        plan["kpi"].update(target=0.6, met=True)
+    record = run_record.build(plan, run_record.FINAL)
+    assert [one["what"] for one in record["next_actions"] if one["from_cause"] is None] == advice
+
+
+def test_the_report_names_what_the_user_has_agreed_to_on_the_way():
+    agreed = {"deft-train/train": {"dataset.train.batch_size": 16}, "deft-generate": {"count": 40}}
+    record = run_record.build(_searched(*TRIALS, agreed=agreed), run_record.FINAL)
+    line = "dataset.train.batch_size 16 (deft-train/train); count 40 (deft-generate)"
+    assert f"- **Changed on the way, as you agreed:** {line}" in run_record.render(record).splitlines()
+    assert "as you agreed" not in run_record.render(run_record.build(_searched(*TRIALS), run_record.FINAL))

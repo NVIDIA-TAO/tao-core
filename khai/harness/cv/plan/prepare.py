@@ -75,22 +75,25 @@ class Preparation:
     def run(
         self,
         work: PlannedWork,
-        model: GearModel,
-        gear: str,
+        gears: Mapping[str, GearModel],
         before: Mapping[str, Any],
         report: Callable[[str], None],
     ) -> dict[str, Any]:
-        """Get what ``gear`` needs to work on ``model``. ``before``: what was prepared for this plan so
-        far."""
+        """Get what each of the ``gears`` needs to work on its model. ``before``: what was prepared for this
+        plan so far."""
         skipped = before.get(SKIPPED)
         prepared = {**before, SKIPPED: self._missing(work) if skipped is None else skipped}
         self._check_folders(work, prepared[SKIPPED])
         if work.gpu_devices and WORKER not in prepared:
             prepared[WORKER] = self._worker(work)
-        key, models = model.host.id, before.get(MODELS) or {}
-        files = _Fetch(self, report).of(model, models.get(key) or {})
-        prepared[MODELS] = {**models, key: files}
-        prepared[GEARS] = {**(before.get(GEARS) or {}), gear: key}
+        models = dict(before.get(MODELS) or {})
+        for key, model in {model.host.id: model for model in gears.values()}.items():
+            models[key] = _Fetch(self, report).of(model, models.get(key) or {})
+        prepared[MODELS] = models
+        prepared[GEARS] = {
+            **(before.get(GEARS) or {}),
+            **{gear: model.host.id for gear, model in gears.items()},
+        }
         return prepared
 
     # ---- the data ----------------------------------------------------------------------------------------

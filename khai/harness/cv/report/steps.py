@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from khai.core.workflow.files import LockedStep, parse_lock
+from khai.core.workflow.references import references
 from khai.harness.workflow.store import RunRecord, TryRecord, WorkflowStore
 
 
@@ -19,6 +20,12 @@ def run_steps(store: WorkflowStore, run: RunRecord) -> dict[str, LockedStep]:
     versions = range(1, run.version + 1)
     files = [parse_lock(store.lock_document(run.run_id, version)) for version in versions]
     return {step.name: step for file in files for step in file.every_step}
+
+
+def gears_read(store: WorkflowStore, run: RunRecord) -> set[str]:
+    """The earlier gears of the plan whose results the workflow file of the run reads."""
+    document = store.lock_document(run.run_id, run.version)
+    return {one.path[0] for one in references(document) if one.source == "gears"}
 
 
 def work_of(step: LockedStep) -> str | None:
@@ -56,4 +63,4 @@ class Tries:
         return None if record is None else (record.request or {}).get("inputs", {}).get(name)
 
 
-__all__ = ["Tries", "run_steps", "settings_of", "work_of"]
+__all__ = ["Tries", "gears_read", "run_steps", "settings_of", "work_of"]

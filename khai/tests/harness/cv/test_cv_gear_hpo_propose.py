@@ -8,13 +8,8 @@ import unittest
 import pytest
 
 from khai.core.cv.config import ConfigSpec, installed
+from khai.harness.cv.hpo.sampler import check_values, draw, grid_at, grid_size
 from khai.harness.cv.runner.gears.hpo_gear.decisions.propose import propose
-from khai.harness.cv.runner.gears.hpo_gear.decisions.sampler import (
-    check_values,
-    draw,
-    grid_at,
-    grid_size,
-)
 
 
 @pytest.fixture(autouse=True)

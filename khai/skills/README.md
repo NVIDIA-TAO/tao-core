@@ -37,6 +37,9 @@ their step cards and ready files are what the workflow engine runs. Other agent 
 Claude Code or Codex, run the same ops outside the gateway with `deft/scripts/deft.py`. See
 `deft/README.md`.
 
+`hpo` is the gear that searches for better training settings, with the op skill `hpo-propose`. Its other steps
+are those of the DEFT skills. Both are for KHAI alone.
+
 ## The plan supervisor's procedures
 
 | Skill | For |

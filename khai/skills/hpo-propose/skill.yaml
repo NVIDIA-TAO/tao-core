@@ -1,0 +1,16 @@
+# The step card of this skill: what KHAI runs for a step that uses hpo-propose. SKILL.md says what the step
+# means and when to use it.
+apiVersion: khai.skill/v1
+name: hpo-propose
+version: 1.0.0
+description: Choose the training settings of one trial of a search, by a fixed rule.
+task:
+  type: code
+  function: hpo.propose
+  request: {search: "${plan.search}", trial: "${loop.round}"}
+outputs:
+  hyperparameters: {type: object, required: false}  # empty: the settings of the plan itself
+  is_default: {type: boolean}                       # whether it is the trial with the settings of the plan
+  found: {type: boolean}                            # false: the search has no other settings to try
+stop_if:
+  - {value: "${outputs.found}", equals: false, reason: no_settings_left}

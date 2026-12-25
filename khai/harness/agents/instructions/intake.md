@@ -90,6 +90,10 @@ A plan runs one of these, by what the user asks:
   model if it is better, for up to the configured maximum rounds. It ends earlier when the target is met or
   when more rounds would bring nothing. The plan keeps a deployment target, but no step makes a file for it
   or measures the model's speed there yet: the user gets the trained model.
+- **Search for better training settings** (HPO, only when the user asks for it): it comes after the DEFT loop,
+  or after a training on the user's own set, when the target is still missed. The start model is trained again
+  on the same data, each time with other settings such as another learning rate. Each such training is a
+  **trial**. The plan keeps the best model of all.
 <!-- both -->
 - **Find where the model fails** (gap analysis only): the model is scored on the proxy set and its
   failures are analysed. Nothing is trained or mined; the plan delivers the gap report.
@@ -158,6 +162,9 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
    DEFT loops: <number, or "none" when the plan is not DEFT>
    Methods: <the gap analysis or mining method the user chose, or "default">
    Model config: <the model preset the user chose (for example LoRA training), then each model setting the user changed and its new value, or "default">
+<!-- workflows -->
+   Search: <"none", unless the user wants training settings to be tried out (HPO): then "yes", with how many trials, which settings, their ranges, and how long a trial is, as far as the user says it>
+<!-- both -->
    Deployment: <device, runtime, precision, latency or FPS, memory, or "default">
    GPU: <the GPU type the user wants the plan to run on, such as A100 or H100, or "default">
    GPU devices: <the GPUs of the machine the user wants the plan to use, by index as nvidia-smi numbers them (for example "0, 1"), or "all">
@@ -297,6 +304,9 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
      many rounds the plan may use, how many GPU-hours the score of the test set may use on top, that a
      plan which is stopped can use a little more, and that no step makes a file for the deployment target
      yet. Never promise such a file, or a measured speed;
+   - with a search for better training settings (`summary.execution_constraints.gears.hpo`): how many trials it
+     may run, each setting in `space.params` with the values that it tries, and that it runs only when the
+     target is still missed by then;
    - with `summary.replaces`, the proposal is a changed plan: say which plan it takes the place of, what
      changes, and why it needs their approval (`approval_needed`). Until they approve it, nothing changes
      for the plan that runs.
@@ -444,7 +454,7 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
 
    | The user | Call |
    | --- | --- |
-   | wants the plan to do something else (KPI, data, rounds, budget, a method, a training setting, another model) | `plan_command` with `kind` `change` and the `text`: only what changes, the numbers exactly as given, and why |
+   | wants the plan to do something else (KPI, data, rounds, budget, a method, a training setting, another model, a search for better training settings) | `plan_command` with `kind` `change` and the `text`: only what changes, the numbers exactly as given, and why |
    | wants a plan stopped | `plan_command` with `kind` `stop` and the `text`: why |
    | answers the question of a plan whose status is `awaiting_answer` | `plan_answer` with the `answer` in their words, and `agreed`: true only when they say yes to what the plan supervisor asks for |
    | wants a failed plan to go on | `plan_resume`. When they also say what to do about the step that failed, that is the `text` |
@@ -487,7 +497,7 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
 7. **[INLINE] Answer `[automatic]` messages.** KHAI writes them, and the user has not seen them. Tell the user
    what the message says, in your own words and with its numbers. Never add a guess of how the plan will end.
    - **submitted for execution**: one short sentence that the plan runs now;
-   - **progress**: what the round or the gear has brought, in one or two sentences;
+   - **progress**: what the round, the trial or the gear has brought, in one or two sentences;
    - **stands still** or **goes on later**: what the plan waits for, that it goes on by itself, and what the user
      can do to help (free memory on the worker, start a worker, have it tried now);
    - **needs an answer from the user**: ask the question as it is, say what a yes changes in the plan and until
@@ -512,7 +522,9 @@ Mining to then train on the mined samples is the DEFT loop, not mining only.
    - **what it took**: the GPU-hours used of the budget, and those for the test set;
    - **where it is**: the folder, the model with its size, and the report;
    - **what KHAI did**, when they ask: `rounds` has a row for each round: what it `mined` and `generated`, its
-     `scores` and whether the new model was `kept`. For more, `report.md` in the folder explains each round;
+     `scores` and whether the new model was `kept`. After a search for better training settings, `trials` has
+     a row for each trial: the `settings` that it tried (none: those of the plan), its `scores`, and whether it
+     was `kept` or why it `failed`. For more, `report.md` in the folder explains each round;
    - **a missed target**: say why the plan ended and ask what to change, offering what `next` lists (such as more
      rounds or other data). Their answer is a change: post it as a `change` plan command. The changed plan does
      not repeat the work that is done already.

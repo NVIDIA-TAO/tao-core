@@ -10,6 +10,7 @@ from cv_plan_support import CARDS, METRIC, MODEL, SERVERS, cv_plan, drop, inner,
 from khai.core.cv.container import Stage
 from khai.core.cv.resolved import EMBEDDING_SPACE, SCORING, Uses, resolve
 from khai.core.cv.vocab import Module
+from khai.harness.cv.formats import EVALUATION, ROWS
 from khai.harness.workflow.compile import settings_problems
 
 VISION, DRAWS, CHECKS = "vision_model", "image_generator", "image_checker"
@@ -377,6 +378,21 @@ def test_rows_that_nothing_trains_on_are_handed_on(lines):
     ]
 
 
+def test_rows_that_a_later_gear_trains_on_are_handed_on():
+    document = loop()
+    plan = cv_plan(narrows={"hands_on_rows": True})
+    plan.compile(document)
+    del document["deliver"]["rows"]
+    cv_plan().compile(document)  # they are in the model already
+    missing = (
+        "deliver: a later gear of the plan trains on the rows of this one, so hand them on."
+        " Add this line:  rows: ${vars.rows}"
+    )
+    assert plan.problems(document) == [missing]
+    document["deliver"]["rows"] = "${steps.baseline.outputs.evaluation}"
+    assert plan.problems(document) == [missing]
+
+
 def test_a_loop_that_only_mines_hands_on_the_rows_of_all_rounds():
     plan = cv_plan(roles=NO_TEST_SET)
     document = workflow_file("deft", "generate", "benchmark")
@@ -389,6 +405,57 @@ def test_a_loop_that_only_mines_hands_on_the_rows_of_all_rounds():
     assert plan.problems(document) == [
         "deliver: rounds.mine picks rows and nothing trains on them, so hand them on"
     ]
+
+
+# ---- a search for better training settings -----------------------------------------------------------------
+BATCH, EPOCHS, SCHEDULER = "dataset.train.batch_size", "train.num_epochs", "train.optim.scheduler"
+PROPOSED = "${steps.propose.outputs.hyperparameters}"
+
+
+def searching(**training):
+    """The plan of a search. ``training``: the settings that all of its trials share."""
+    params = {SCHEDULER: {"type": "string", "choices": ["cosine", "constant"]}}
+    space = {"params": params, "grid_points": 3, "sample_attempts": 20}
+    search = {"method": "random", "seed": 0, "default_first": True, "space": space}
+    return cv_plan(
+        chosen={},
+        gear="hpo",
+        gears={"data": {"best": EVALUATION, "rows": ROWS}},
+        rounds="trials",
+        values={"trials": 4, "search": search, "patience": None},
+        narrows={"training": {"deft-train/train": training}},
+    )
+
+
+def test_a_trial_gets_the_settings_that_all_trials_share_and_its_own_ones():
+    """The proposed ones go to the program itself, which takes only what a search may change; the others are
+    part of the model's settings. The rule that proposes them knows both, so it proposes nothing twice."""
+    locked = searching(**{BATCH: 16}).compile(workflow_file("hpo")).document
+    train, propose = inner(locked, "train"), inner(locked, "propose")
+    assert train["with"]["hyperparameters"] == PROPOSED
+    assert train["task"]["job"]["config"]["dataset"]["train"]["batch_size"] == 16
+    assert propose["task"]["request"]["config"] == train["task"]["job"]["config"]
+    assert propose["task"]["request"]["model"] == MODEL
+    scored = inner(locked, "evaluate")["task"]["job"]["config"]  # any other step has the model as it is
+    assert scored["dataset"]["train"]["batch_size"] != 16
+
+
+def test_a_search_whose_settings_reach_no_training_is_refused():
+    document = workflow_file("hpo")
+    del inner(document, "train")["with"]
+    assert searching().problems(document) == [
+        "trials.propose: no training uses its settings. Add this line under with: of the training step: "
+        f" hyperparameters: {PROPOSED}"
+    ]
+
+
+def test_a_new_setting_is_checked_together_with_the_ones_that_all_trials_share():
+    """The user has agreed to the first one before, and is asked about the other one now."""
+    asked = {"deft-train/train": {"hyperparameters": {EPOCHS: 2}}}
+    fits, not_any_more = searching(**{BATCH: 16}), searching(**{BATCH: "many"})
+    assert settings_problems(asked, fits.approved, fits.offer, fits.kit) == []
+    [problem] = settings_problems(asked, not_any_more.approved, not_any_more.offer, not_any_more.kit)
+    assert f"{BATCH}: 'many' is not of type 'integer'" in problem
 
 
 def test_a_file_that_makes_nothing_hands_on_what_it_likes():

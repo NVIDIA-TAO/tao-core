@@ -21,11 +21,11 @@ class Desk:
         document = lock(step("any"))
         self.store.create_run(NewRun("run-1", "plan-1", "data_gear", 1, folder / "run", "", document))
 
-    def place(self, name="train", gpu=1, near=(), **wanted):
+    def place(self, name="train", gpu=1, near=(), run="run-1", most=None, **wanted):
         """Place a step; the worker it gets then has one more step that runs."""
         one = parse_lock(lock(step(name, gpu=gpu, requirements=wanted))).steps[0]
-        key = StepKey("run-1", name, 0, 1)
-        place = self.placer.place(key, one, near)
+        key = StepKey(run, name, 0, 1)
+        place = self.placer.place(key, one, near, most)
         if isinstance(place, Placement):
             self.store.save_try(TryRecord(key, "main", StepState.RUNNING, place.worker_id, place.gpus))
         return place
@@ -77,6 +77,23 @@ def test_what_a_step_waits_for_when_the_right_gpus_are_in_use(tmp_path):
     assert desk.place("c", gpu=2, worker="w1") == NoPlace("2 free GPUs on the worker w1")
     assert desk.place("d", gpu=1, gpu_devices=[1]) == NoPlace("GPU 1 to be free")
     assert desk.place("e", gpu=1, gpu_devices=[0, 1]) == NoPlace("1 of the GPUs 0, 1 to be free")
+
+
+def test_a_plan_has_no_more_gpus_at_a_time_than_the_user_allows(tmp_path):
+    desk = Desk(tmp_path, worker("w1", RTX, RTX, RTX), worker("w2", RTX, RTX))
+    desk.store.create_run(NewRun("run-2", "plan-2", "data", 1, tmp_path / "2", "", lock(step("any"))))
+    assert desk.place("other", gpu=2, run="run-2").worker_id == "w1"  # what others use does not count
+    assert desk.place("a", gpu=2, most=3) == Placement("w2", (0, 1))
+    wait = NoPlace("another step of the plan to end (it may use 3 GPUs at the same time)")
+    assert desk.place("b", gpu=2, most=3) == wait
+    assert desk.place("c", gpu=1, most=3) == Placement("w1", (2,))
+    assert desk.place("d", gpu=1, most=3) == wait
+    assert desk.place("e", gpu=0, most=3).gpus == ()  # it needs none
+
+
+def test_a_step_that_runs_alone_gets_what_its_card_says(tmp_path):
+    """It would wait for ever otherwise."""
+    assert Desk(tmp_path, worker("w1", RTX, RTX)).place(gpu=2, most=1) == Placement("w1", (0, 1))
 
 
 def test_no_worker_at_all(tmp_path):

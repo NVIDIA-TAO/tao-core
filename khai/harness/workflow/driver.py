@@ -510,7 +510,8 @@ class Driver:
             if limit.reason is not None and limit.seconds < self.options.useful_seconds:
                 self._halt(limit.reason)
                 return _Turn.OVER
-            placement = self.parts.placer.place(record.key, step, self._near(step, round))
+            most = self.run.limits.gpus
+            placement = self.parts.placer.place(record.key, step, self._near(step, round), most)
             if isinstance(placement, NoPlace):
                 self._wait(record, placement.waiting_for)
                 return _Turn.WAITS

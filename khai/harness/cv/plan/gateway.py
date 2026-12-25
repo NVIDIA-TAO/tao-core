@@ -36,6 +36,7 @@ from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.deft.steps import deft_rules
 from khai.harness.cv.formats import json_formats
+from khai.harness.cv.hpo.propose import hpo_rules
 from khai.harness.cv.jobs import JobTask
 from khai.harness.cv.methods import site_servers
 from khai.harness.cv.objects import ObjectStore
@@ -123,8 +124,9 @@ class CvPlans:
         self.objects = ObjectStore(config.data_gear_root / OBJECTS_FOLDER)
         self.engine_store = WorkflowStore(database, clock=clock)
         self.store = PlanStore(self.engine_store)
-        self._rules = deft_rules(self.objects)
-        self.steps = DockerSteps(computes, _container_site(config, self.stores), self._tasks())
+        models = ModelRegistry(catalog_specs(), defaults=load_cv_defaults())
+        self._rules = {**deft_rules(self.objects), **hpo_rules(models)}
+        self.steps = DockerSteps(computes, _container_site(config, self.stores), self._tasks(models))
         self.engine = WorkflowEngine(
             self.engine_store,
             {StepType.DOCKER: self.steps, StepType.CODE: CodeSteps(self._rules)},
@@ -206,9 +208,8 @@ class CvPlans:
             workers=tuple(self._computes.workers()),
         )
 
-    def _tasks(self) -> dict[str, Any]:
+    def _tasks(self, models: ModelRegistry) -> dict[str, Any]:
         """What runs in the containers, by the word on a step card."""
-        models = ModelRegistry(catalog_specs(), defaults=load_cv_defaults())
         return {
             "command": CommandTask(self.objects, self._skills, self.services, json_formats()),
             "job": JobTask(self.objects, self.services, models),

@@ -6,7 +6,7 @@ The plan layer knows how a plan is proposed, approved, run and ended, but nothin
 that it asks this class. Most answers are in the modules beside this one:
 
 - ``request``: from what the user asks for to the approved plan, and what a change of a plan costs
-- ``models``, ``choices``: which gear may run next, on which model, and from which ready file
+- ``offers``, ``models``, ``choices``: which gears may run next, on which model, and from which ready file
 - ``prepare``, ``values``: what a gear needs on this site, and what its workflow file may use
 - ``results``, ``texts``: how the results stand, and how the user hears of them
 - ``khai.harness.cv.report.delivery``: the report, and the folder with what the user gets
@@ -22,16 +22,16 @@ from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.kit import CvKit
 from khai.harness.cv.objects import ObjectStore
 from khai.harness.cv.plan import texts
-from khai.harness.cv.plan.choices import SKILL, ready_file
-from khai.harness.cv.plan.models import DATA_GEAR, GearModel
+from khai.harness.cv.plan.choices import SEARCH_SKILL, SKILL, ready_file, search_file
+from khai.harness.cv.plan.models import GearModel
+from khai.harness.cv.plan.offers import Offer, Offers
 from khai.harness.cv.plan.prepare import ModelFiles, Preparation, Workers
 from khai.harness.cv.plan.request import Requests
-from khai.harness.cv.plan.results import GearResult, best_result, gear_result, judged_targets, missed, verdict
-from khai.harness.cv.plan.spec import PlannedWork
-from khai.harness.cv.plan.values import approved_gear, given_data
+from khai.harness.cv.plan.results import gear_result, judged_targets, verdict
+from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, PlannedWork, kind_of
+from khai.harness.cv.plan.values import GearValues, given_data
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
-from khai.harness.cv.report.delivery import PlanReports
-from khai.harness.cv.targets import own_kpi
+from khai.harness.cv.report.delivery import PlanReports, stop_name
 from khai.harness.workflow.compile import Approved
 from khai.harness.workflow.plans.domain import GearChoice, Header, NewPlan, PlanFacts, Verdict
 from khai.harness.workflow.plans.records import Proposal
@@ -64,7 +64,8 @@ class CvDomain:
     ) -> None:
         self.context, self.site = context, site
         self.requests = Requests(context, defaults, site.workers, vlm_check)
-        self.models = self.requests.models
+        self.models, self.extra = self.requests.models, self.requests.extra
+        self.offers = Offers(context, site.store, self.models, self.extra)
         self._preparation = Preparation(context, site.objects, site.files, site.workers)
 
     # ---- what a request can ask for ------------------------------------------------------------------------
@@ -108,35 +109,38 @@ class CvDomain:
 
     # ---- a plan, while it runs ---------------------------------------------------------------------------
     def choices(self, facts: PlanFacts) -> Sequence[GearChoice]:
-        """The gear that may run next: the first model, or the next one when the target is missed."""
+        """The gears that may run next, each with the ready file that its own file starts from."""
         work = self._work(facts)
-        gear = self._next_gear(work, facts)
-        if gear is None:
-            return ()
-        model = self._model(work, facts, gear)
+        return tuple(self._choice(work, facts, offer) for offer in self.offers.next(work, facts))
+
+    def _choice(self, work: PlannedWork, facts: PlanFacts, offer: Offer) -> GearChoice:
         test_set = Role.BENCHMARK in given_data(work, facts.plan.prepared)
-        file = ready_file(work, test_set=test_set, generates=model.generates)
-        why = "the plan starts with it"
-        if gear != DATA_GEAR:
-            why = f"the target is missed, and the plan may also try the model {model.host.id}"
-        return (GearChoice(gear, SKILL, **file, why=why),)
+        if kind_of(offer.gear) == HPO_GEAR:
+            skill, file = SEARCH_SKILL, search_file(work, test_set=test_set, after=offer.after)
+        else:
+            generates = self.models.model(work, offer.model).generates
+            skill, file = SKILL, ready_file(work, test_set=test_set, generates=generates)
+        return GearChoice(offer.gear, skill, **file, why=offer.why)
 
     def prepare(self, facts: PlanFacts, report: Callable[[str], None]) -> Mapping[str, Any]:
-        """Get the files that the next gear needs."""
+        """Get the files that the gears need which may run next."""
         work = self._work(facts)
-        gear = self._next_gear(work, facts)
-        return self._preparation.run(work, self._model(work, facts, gear), gear, facts.plan.prepared, report)
+        gears = {one.gear: self.models.model(work, one.model) for one in self.offers.next(work, facts)}
+        return self._preparation.run(work, gears, facts.plan.prepared, report)
 
     def approved(self, facts: PlanFacts, gear: str) -> tuple[Approved, CvKit]:
         """What the plan allows the workflow file of a gear."""
         work = self._work(facts)
-        model = self._model(work, facts, gear)
-        return approved_gear(self.context, self.site.store, facts, gear, work, model)
+        model, values = self._model(work, facts, gear), GearValues(self.context, self.site.store, facts, work)
+        if kind_of(gear) == HPO_GEAR:
+            after, space = self.offers.source(work, facts, gear), self.extra.space(work, model.host)
+            return values.search(gear, model, after, space)
+        return values.data_gear(gear, model)
 
     def verdict(self, facts: PlanFacts) -> Verdict:
         """How the results stand."""
         work = self._work(facts)
-        return verdict(work, facts.runs, self._best(work, facts))
+        return verdict(work, facts.runs, self.offers.best(work, facts.runs))
 
     def view(self, facts: PlanFacts) -> dict[str, Any]:
         """What the plan does, on which models and with which methods, and how close the best model so far is
@@ -145,7 +149,7 @@ class CvDomain:
         gears = [run.gear for run in facts.runs] or [DATA_GEAR]
         return {
             "task": work.task["task"],
-            "targets": judged_targets(work.targets, self._best(work, facts)),
+            "targets": judged_targets(work.targets, self.offers.best(work, facts.runs)),
             "work": {"id": work.workflow.id, "title": work.workflow.title, "rounds": work.rounds},
             "models": [self._model_view(self._model(work, facts, gear), gear) for gear in gears],
             "max_models": work.max_models,
@@ -166,13 +170,19 @@ class CvDomain:
         return texts.limits_text(facts.plan.spec["execution_constraints"])
 
     def progress_text(self, facts: PlanFacts, run: RunRecord, round: RoundRecord | None) -> str:
-        """What a round or a whole gear has brought."""
-        work = self._work(facts)
+        """What a round or a whole gear has brought. Empty for a round of a search that is no trial, because
+        nothing was left to try, and for a trial that was stopped."""
+        work, rounds = self._work(facts), self.site.reports.rounds.of(run)
         if round is None:
             judged = judged_targets(work.targets, gear_result(self.site.store, run))
-            return texts.gear_text(work, self.models.of(work, facts, run.gear), run.reason, judged)
-        made = self.site.reports.rounds.of(run)[round.round - 1]
-        return texts.round_text(work, round.state, made)
+            model, stop = self.models.of(work, facts, run.gear), stop_name(run.gear, run.reason)
+            better = any(one["effect"]["kept"] for one in rounds)
+            return texts.gear_text(work, run.gear, model, stop, judged, better)
+        made = next((one for one in rounds if one["iteration"] == round.round), None)
+        if made is None:
+            return ""
+        say = texts.trial_text if kind_of(run.gear) == HPO_GEAR else texts.round_text
+        return say(work, round.state, made)
 
     def ended_text(self, facts: PlanFacts) -> str:
         """The result of a plan that has ended."""
@@ -185,19 +195,10 @@ class CvDomain:
     def _model(self, work: PlannedWork, facts: PlanFacts, gear: str) -> GearModel:
         return self.models.model(work, self.models.of(work, facts, gear))
 
-    def _best(self, work: PlannedWork, facts: PlanFacts) -> GearResult | None:
-        """The best result of the plan's gears. The metrics are those of the first model, which every model
-        for the same task also has."""
-        kpi = own_kpi(self.context.host(self.models.first(work)).binding, work.gears["kpi"])
-        return best_result(self.site.store, facts.runs, kpi)
-
-    def _next_gear(self, work: PlannedWork, facts: PlanFacts) -> str | None:
-        return self.models.next_gear(work, facts, missed(work.targets, self._best(work, facts)))
-
     def _model_view(self, model: GearModel, gear: str) -> dict[str, Any]:
-        """A model of the plan, with its methods. A method that asks a vision model says which one."""
+        """The model of a gear. A Data Gear also has methods; one that asks a vision model says which one."""
         methods = {}
-        for module, method in model.methods.items():
+        for module, method in (model.methods if kind_of(gear) == DATA_GEAR else {}).items():
             vlm = self.context.vlm(module, method)
             methods[module] = {**method, **({} if vlm is None else {"vlm": vlm})}
         return {"gear": gear, "model": model.host.id, "methods": methods}

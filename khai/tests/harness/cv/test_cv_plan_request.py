@@ -179,6 +179,12 @@ def test_the_plan_has_the_limits_that_the_user_saw(desk):
     assert plan.limits.gpu_seconds == 5 * 3600
     assert plan.limits.wall_seconds == 7200
     assert plan.limits.final_gpu_seconds == 3600  # the test set has an hour of its own
+    assert plan.limits.gpus is None  # each step gets both GPUs of the first worker, and nobody asked for less
+
+
+@pytest.mark.parametrize("said", [{"gpu_count": 1}, {"gpu_devices": [1]}])
+def test_the_number_of_gpus_that_the_user_gave_is_a_limit_for_the_whole_plan(desk, said):
+    assert desk.plan(**said).limits.gpus == 1
 
 
 def test_the_user_sees_the_gpu_hours_that_the_test_set_has_on_top(desk):

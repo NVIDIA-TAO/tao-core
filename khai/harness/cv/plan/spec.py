@@ -25,10 +25,19 @@ from khai.harness.cv.registries.workflows import (
 )
 from khai.harness.cv.targets import targets
 
+# The gears of a plan, by the name of the first one of each kind; the next ones are ``data-2``, ``hpo-2``
+DATA_GEAR = "data"  # makes the model better with data. Every plan has it
+HPO_GEAR = "hpo"  # searches for better training settings
 PATIENCE = "no_gain_patience"  # under ``decisions``: how many rounds in a row may bring no better model
 SERVERS = "servers"  # in the limits that the user sees: the servers that the work calls
 TEST_SET_HOURS = "test_set_gpu_hours"  # in their ``budget``: what the score of the test set has on top
+EXTRA_GEARS = "gears"  # in a request, and in the limits: what the plan may do after its Data Gear
 NEXT_MODEL = "propose"  # the action that only the DEFT loop has, in a plan profile (``Workflow.profile``)
+
+
+def kind_of(gear: str) -> str:
+    """The kind of a gear, by its name in a plan: ``data`` for ``data-2``."""
+    return gear.partition("-")[0]
 
 
 @dataclass(frozen=True)
@@ -73,9 +82,15 @@ class PlannedWork:
         return NEXT_MODEL in self.profile.actions
 
     @property
-    def is_judged(self) -> bool:
-        """Whether its result is judged against the target. Any other work ends when its steps have run."""
+    def keeps_best(self) -> bool:
+        """Whether its own steps compare models, and keep the one that is closer to the target."""
         return PlanStatus.CANDIDATE_FOUND.value in self.profile.ends_as
+
+    @property
+    def is_judged(self) -> bool:
+        """Whether its result is judged against the target: by its own steps, or by a search after them. Any
+        other work ends when its steps have run."""
+        return self.keeps_best or HPO_GEAR in self.extra_gears
 
     @property
     def trains(self) -> bool:
@@ -136,6 +151,12 @@ class PlannedWork:
         """After how many rounds in a row without a better model the loop stops."""
         return (self.gears.get("decisions") or {}).get(PATIENCE, 1)
 
+    @property
+    def extra_gears(self) -> Mapping[str, Mapping[str, Any]]:
+        """What it may do after its Data Gear, each gear with all of its settings, as the user has seen them
+        (``khai.harness.cv.plan.extra``)."""
+        return self.constraints.get(EXTRA_GEARS) or {}
+
     # ---- its targets and limits ----------------------------------------------------------------------------
     @property
     def targets(self) -> dict[str, dict[str, Any]]:
@@ -146,6 +167,13 @@ class PlannedWork:
     def gpus(self) -> int:
         """How many GPUs each step that needs one gets, and that the budget counts."""
         return self.constraints["budget"].get("gpu_count") or 1
+
+    @property
+    def gpu_limit(self) -> int | None:
+        """How many GPUs the whole plan may have at the same time: the number that the user has given. None:
+        the user has said nothing."""
+        said = self.task.get("gpu_count") or self.task.get("gpu_devices")
+        return self.gpus if said else None
 
     @property
     def test_set_hours(self) -> float:
@@ -159,4 +187,13 @@ class PlannedWork:
         return tuple(named) if named else None
 
 
-__all__ = ["PATIENCE", "PlannedWork", "SERVERS", "TEST_SET_HOURS"]
+__all__ = [
+    "DATA_GEAR",
+    "EXTRA_GEARS",
+    "HPO_GEAR",
+    "PATIENCE",
+    "PlannedWork",
+    "SERVERS",
+    "TEST_SET_HOURS",
+    "kind_of",
+]

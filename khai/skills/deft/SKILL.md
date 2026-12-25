@@ -209,6 +209,8 @@ results/<step>.json  each step's result document
 
 ## Not covered by these skills
 
+- **A search for better training settings (HPO).** In KHAI it is a gear of its own, which can come
+  after the loop: the skill `hpo`.
 - **Model Gear** (`export`, `quantize`, `distill`, and the deploy image's `compile` and `measure`).
   KHAI starts it only when the KPI is met and a latency or memory target is set. Its
   `compress` workflow cannot be built today, because its `fit` step is not built.

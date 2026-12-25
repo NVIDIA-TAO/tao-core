@@ -7,6 +7,7 @@ do. It completes the file with what no card and no supervisor can know, and refu
 
 - each Job gets the approved model with its settings, the approved method with all of its settings, and every
   other value that it decides with (``khai.harness.cv.jobs`` lists them)
+- the step that proposes the settings of a trial knows the model and the settings that all trials share
 - a Job may call only the servers that its method needs
 - the failures of a round go to the step that they were routed to, and the router knows whether there is one
   that generates
@@ -29,6 +30,7 @@ from khai.core.workflow.references import references, whole
 from khai.harness.cv.contracts import OPERATION_USES, contract
 from khai.harness.cv.deft.steps import KEEP_BEST, ROUTE
 from khai.harness.cv.formats import CHECKPOINT, EVALUATION, GENERATED, ROWS, SELECTION, formats
+from khai.harness.cv.hpo.propose import PROPOSE
 from khai.harness.cv.jobs import GPU_FIELDS
 from khai.harness.cv.methods import called_servers, missing_servers
 from khai.harness.cv.mining import KNN, KNN_POLICY
@@ -37,7 +39,8 @@ from khai.harness.cv.roles import DATA, connect_test_set, data_problems
 from khai.harness.cv.schema import merged
 from khai.harness.workflow.compile import Approved, Draft, DraftStep, OwnSettings, Part
 
-BEST = "best"  # under ``deliver``: the best model, with its score
+# Under ``deliver``: the best model with its score, and the rows that a loop has collected
+BEST, COLLECTED = "best", "rows"
 HYPERPARAMETERS = "hyperparameters"  # of a training step: changes of the model's settings, by dotted name
 NAMESPACE_CHARS = 32  # of the name that keeps the rows of one generation apart from all others
 # What a step that made rows hands on, when nothing trains on them
@@ -53,7 +56,12 @@ class CvKit:
 
     What the plan may narrow: ``kinds``, the kinds of failure that are mined for (None: every kind that the
     model's analysis knows); ``only_kinds``, the kinds that it is about, so that all others are left out;
-    ``scores_model``: False when the user wants no score of the model that the plan trains."""
+    ``scores_model``: False when the user wants no score of the model that the plan trains.
+
+    ``hands_on_rows``: a later gear of the plan trains on the rows of this one, so the file must hand them on.
+
+    ``training``: for a gear that tries out training settings, the ones that hold for all of its trainings, by
+    step card. (Settings under ``Approved.settings`` would be all that a training step can have.)"""
 
     def __init__(
         self,
@@ -64,9 +72,12 @@ class CvKit:
         kinds: Collection[str] | None = None,
         only_kinds: Collection[str] | None = None,
         scores_model: bool = True,
+        hands_on_rows: bool = False,
+        training: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self.binding, self.methods, self.scores_model = binding, methods, scores_model
-        self.kinds, self.only_kinds = kinds, only_kinds
+        self.hands_on_rows = hands_on_rows
+        self.kinds, self.only_kinds, self.training = kinds, only_kinds, training or {}
         self.defaults = with_methods(defaults, methods)
         self.config = dict(binding.config)  # one object for all steps: the compiled file has it once
 
@@ -106,9 +117,14 @@ class CvKit:
                 found += [f"{step.name}: {text}" for text in self._complete_job(step)]
             elif step.task.get("function") == ROUTE:
                 self._complete_route(step, draft)
+        for step in draft.steps:
+            if step.task.get("function") == PROPOSE:
+                found += [f"{step.name}: {text}" for text in self._complete_proposal(step, draft)]
         found += _wrong_routes(draft)
         found += data_problems(draft, approved)
         found += _lost_results(draft, approved, self.scores_model)
+        if self.hands_on_rows:
+            found += _lost_rows(draft)
         return found
 
     def _complete_job(self, step: DraftStep) -> Iterator[str]:
@@ -143,14 +159,15 @@ class CvKit:
         them, and not of its request: there the training program takes only what a search may change, and
         refuses any other setting, such as the batch size."""
         approved = step.settings.get(HYPERPARAMETERS)
-        if not isinstance(approved, Mapping):  # there are none, or another step gives them
-            return self.config
-        del step.settings[HYPERPARAMETERS]
-        return merged(self.config, as_config(approved))
+        changes = dict(self.training.get(step.card.uses) or {})
+        if isinstance(approved, Mapping):  # else there are none, or another step gives them
+            changes.update(approved)
+            del step.settings[HYPERPARAMETERS]
+        return merged(self.config, as_config(changes)) if changes else self.config
 
     def settings_problem(self, card: StepCard, settings: Mapping[str, Any]) -> str | None:
         """Whether the model takes the training settings of a step (``hyperparameters``)."""
-        changes = settings.get(HYPERPARAMETERS) or {}
+        changes = {**(self.training.get(card.uses) or {}), **(settings.get(HYPERPARAMETERS) or {})}
         for name in changes:
             if name.rsplit(".", 1)[-1] in GPU_FIELDS:
                 return f"{name}: a step runs on all the GPUs that it gets, so nobody sets this"
@@ -216,6 +233,18 @@ class CvKit:
         if self.only_kinds is not None:
             step.settings["only_kinds"] = list(self.only_kinds)
 
+    def _complete_proposal(self, step: DraftStep, draft: Draft) -> Iterator[str]:
+        """What the rule that proposes training settings compares them by: whole trainings, of the plan's
+        model and with the settings that all trials share. Those are the ones of the training that uses
+        them."""
+        training = next((one for one in draft.steps if step.id in _proposers(one)), None)
+        if training is None:
+            line = f"{HYPERPARAMETERS}: {_output_named(step, HYPERPARAMETERS)}"
+            yield f"no training uses its settings. Add this line under with: of the training step:  {line}"
+            return
+        config = training.task["job"].get("config", self.config)
+        step.task["request"].update(model=self.binding.spec.id, config=config)
+
 
 def _rule(schema: Mapping[str, Any], required: bool) -> dict[str, Any]:
     """The rule of one setting, as on a card, from the JSON Schema of a method's parameter. What a card cannot
@@ -241,6 +270,13 @@ def _routers(step: DraftStep, draft: Draft) -> dict[str, str]:
     }
 
 
+def _proposers(step: DraftStep) -> set[str]:
+    """The steps whose training settings this one uses."""
+    if step.operation != Operation.TRAIN:
+        return set()
+    return {one.path[0] for one in references(step.settings.get(HYPERPARAMETERS)) if one.source == "steps"}
+
+
 def _wrong_routes(draft: Draft) -> Iterator[str]:
     """A step that reads the failures of the other one: it would find none that are its own."""
     for step in draft.steps:
@@ -262,6 +298,15 @@ def _lost_results(draft: Draft, approved: Approved, scores_model: bool) -> Itera
             step = next(step for step in draft.steps if step.operation == operation)
             line = f"rows: {_output(step, form)}" if step.part is Part.MAIN else ""
             yield f"deliver: {step.name} {does} rows and nothing trains on them, so hand them on{_add(line)}"
+
+
+def _lost_rows(draft: Draft) -> Iterator[str]:
+    """The rows of all rounds, when a later gear of the plan trains on them."""
+    if draft.delivers.get(COLLECTED) == ROWS:
+        return
+    name = next((name for name, kind in draft.variables.items() if kind == ROWS), None)
+    line = _add(f"{COLLECTED}: ${{vars.{name}}}" if name else "")
+    yield f"deliver: a later gear of the plan trains on the rows of this one, so hand them on{line}"
 
 
 def _lost_model(draft: Draft, approved: Approved, scores_model: bool) -> Iterator[str]:
@@ -325,7 +370,12 @@ def _same_model(draft: Draft, checkpoint: Any) -> Any:
 
 
 def _output(step: DraftStep, form: str) -> str:
-    name = next(name for name, rule in step.card.outputs.items() if rule.get("format") == form)
+    return _output_named(
+        step, next(name for name, rule in step.card.outputs.items() if rule.get("format") == form)
+    )
+
+
+def _output_named(step: DraftStep, name: str) -> str:
     return f"${{steps.{step.id}.outputs.{name}}}"
 
 
@@ -333,4 +383,4 @@ def _add(line: str) -> str:
     return f". Add this line:  {line}" if line else ""
 
 
-__all__ = ["BEST", "CvKit"]
+__all__ = ["BEST", "COLLECTED", "HYPERPARAMETERS", "CvKit"]

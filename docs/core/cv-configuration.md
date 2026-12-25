@@ -196,6 +196,15 @@ release stored with it still loads (`schema.common.Budget` ignores it). A reques
 how many GPUs of one worker its plan gets; with `gpu_devices` it must be their number. The gear
 requests (`data-gear-request.v1`, `model-gear-request.v1`) carry it as an optional field.
 
+A request's `gears` (`schema.request.ExtraGears`, optional) says what the plan may do after its Data Gear. It has one
+field, `hpo` (`HpoGear`): the search for better training settings, with `trials` (at most `MAX_TRIALS`, 50), `method`,
+`seed`, `default_first`, `space` (a `HyperparameterSpace`), `gpus_per_trial` and `epochs`, each of them optional. A gear
+that is `null` counts as not asked for. What a request leaves out comes from the defaults' `planner.gears.hpo`
+(`trials` 8, `method` `random`, `seed` 0, `default_first` true), which also has the limits of every search space:
+`grid_points` (3), how many values a grid takes from a range without a `step`, and `sample_attempts` (20), how many draws
+in a row may be nothing new. A defaults file without this section loads with the same values. Only a site that runs its
+plans as workflows can do this: see [the plans](../harness/cv-workflow-plans.md#more-than-the-data-gear-the-block-gears).
+
 ## Compatibility and delivery
 
 Model experiment bases live in `cv.config.common.common_config`; deployment defaults

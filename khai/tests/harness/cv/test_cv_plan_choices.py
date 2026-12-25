@@ -8,7 +8,7 @@ import pytest
 from cv_gateway_support import follow
 from cv_plan_support import cv_plan, methods
 
-from khai.harness.cv.plan.choices import allowed_skills, problems, ready_file
+from khai.harness.cv.plan.choices import SKILL, allowed_skills, problems, ready_file, search_file
 from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.cv.registries.workflows import resolve_workflow
 
@@ -118,8 +118,18 @@ def test_a_file_that_is_changed_as_khai_says_is_a_right_one(desk, name, test_set
         narrows=narrows,
         skills=allowed_skills(work, test_set=test_set, generates=work.is_loop),
     )
-    compiled = plan.compile(follow(choice))
+    compiled = plan.compile(follow({"skill": SKILL, **choice}))
     assert ("best" in compiled.document["deliver"]) == work.trains
+
+
+def test_a_search_starts_from_the_file_that_reads_the_same_data(desk):
+    loop, once = desk.work(**WORK["loop"]), desk.work(**WORK["train and score"])
+    whole = {"start_from": "workflow.yaml", "leave_out": (), "change": ()}
+    assert search_file(loop, test_set=True, after="data") == whole
+    own_data = {"start_from": "workflows/training-set.yaml", "leave_out": TEST, "change": ()}
+    assert search_file(once, test_set=False, after="data") == own_data
+    another = ("Read the gear data-2: write ${gears.data-2.…} for every ${gears.data.…}",)
+    assert search_file(loop, test_set=True, after="data-2") == {**whole, "change": another}
 
 
 def test_a_gear_may_only_use_the_skills_of_its_work(desk):

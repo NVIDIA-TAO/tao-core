@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""What the user reads in the chat about a round, a gear and the end of a CV plan."""
+"""What the user reads in the chat about a round, a trial, a gear and the end of a CV plan."""
 
 import pytest
 
 from khai.core.workflow.names import PlanStatus
-from khai.harness.cv.plan.texts import ended_text, gear_text, limits_text, round_text, why
+from khai.harness.cv.plan.texts import ended_text, gear_text, limits_text, round_text, trial_text, why
 
 GOAL = {"metric": "retrieval_map", "target": 0.85, "direction": "maximize"}
 SPEED = {"metric": "latency_ms", "target": 40, "direction": "minimize"}
@@ -13,6 +13,8 @@ ANALYZE = {"workflow": {"intent": {"analyze": True}}}
 TRAIN = {"workflow": {"intent": {"train": "training"}}, "roles": ("proxy", "training", "benchmark")}
 TRAIN_AND_KEEP = {**TRAIN, "workflow": {"intent": {"train": "training", "keep": "better"}}}
 MINE = {"workflow": {"intent": {"mine": True}}}
+SEARCH = {"gears": {"hpo": {"trials": 6}}}
+RATE = {"train.optim.vision_lr": 0.000123456, "train.optim.scheduler": "linear"}
 
 
 def judged(value, goal=GOAL):
@@ -21,14 +23,15 @@ def judged(value, goal=GOAL):
     return {**goal, "value": value, "met": met}
 
 
-def round_(before=0.5, after=0.61, rows=12, cause=None):
-    """The record of the second round."""
+def round_(before=0.5, after=0.61, rows=12, cause=None, settings=None, failed=None):
+    """The record of the second round, or of the second trial with its ``settings``."""
     return {
         "iteration": 2,
-        "action": {"trained_rows": rows},
+        "action": {"trained_rows": rows, "settings": settings},
         "effect": {
             "metric_before": {} if before is None else {"retrieval_map": before},
             "metric_after": {} if after is None else {"retrieval_map": after},
+            "failed": failed,
             "check": {"cause": cause, "reasons": []},
         },
     }
@@ -93,6 +96,26 @@ def test_work_that_is_done_once_has_no_rounds_that_could_end_early(desk, request
     assert "round" not in text and "deployment" not in text
 
 
+@pytest.mark.parametrize(
+    ("search", "a_trial"),
+    [
+        ({}, "one training with other values of"),
+        ({"epochs": 3}, "one training of 3 epochs with other values of"),
+        ({"epochs": 1, "gpus_per_trial": 1}, "one training of 1 epoch on 1 GPU with other values of"),
+    ],
+    ids=["as the plan trains", "with epochs of its own", "on fewer GPUs"],
+)
+def test_a_proposal_says_what_a_search_may_do(desk, search, a_trial):
+    params = {"train.optim.vision_lr": {"low": 1e-5, "high": 1e-4}, "train.optim.warmup_steps": None}
+    others = dict.fromkeys(("train.optim.text_lr", "train.optim.weight_decay"))
+    space = {"params": {**params, **others}}
+    request = desk.draft(gears={"hpo": {"trials": 6, "space": space, **search}})
+    assert (
+        "Unless the target is met by then, it may go on with a search for better training settings (HPO) of"
+        f" at most 6 trials. A trial is {a_trial} train.optim.scheduler and train.optim.vision_lr. The score"
+    ) in request["summary"]["execution_disclosure"]
+
+
 # ---- while the plan runs -----------------------------------------------------------------------------------
 @pytest.mark.parametrize(
     ("made", "text"),
@@ -119,24 +142,70 @@ def test_a_round_in_one_sentence(desk, made, text):
 
 
 def test_a_failed_round_does_not_end_the_plan(desk):
-    text = round_text(desk.work(), "failed", round_(after=None))
-    assert text == "round 2 of 2 has failed, and the plan goes on with the best model so far"
+    text = round_text(desk.work(), "failed", round_(after=None, failed="out of memory (op_failed)"))
+    assert text == (
+        "round 2 of 2 has failed, and the plan goes on with the best model so far: out of memory (op_failed)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("state", "made", "text"),
+    [
+        (
+            "done",
+            round_(settings=RATE),
+            "trial 2 of 6 (train.optim.scheduler linear, train.optim.vision_lr 0.000123) reaches"
+            " retrieval_map 0.610 on the proxy set; the best one before it had 0.500",
+        ),
+        (
+            "done",
+            round_(settings={}),
+            "trial 2 of 6 (the settings of the plan) reaches retrieval_map 0.610 on the proxy set; the best"
+            " one before it had 0.500",
+        ),
+        (
+            "failed",
+            round_(after=None, settings={}, failed="out of memory (op_failed)"),
+            "trial 2 of 6 (the settings of the plan) has failed, and the search goes on: out of memory"
+            " (op_failed)",
+        ),
+        ("stopped", round_(after=None, settings=RATE), ""),
+    ],
+    ids=["with other settings", "with those of the plan", "failed", "stopped"],
+)
+def test_a_trial_in_one_sentence(desk, state, made, text):
+    assert trial_text(desk.work(**SEARCH), state, made) == text
+
+
+@pytest.mark.parametrize(
+    ("better", "brought"),
+    [
+        (True, "its best model reaches retrieval_map 0.610"),
+        (False, "no trial was better than the model before it, which reaches retrieval_map 0.610"),
+    ],
+)
+def test_a_search_says_whether_it_has_found_something_better(desk, better, brought):
+    work, found = desk.work(**SEARCH), {"kpi": judged(0.61)}
+    assert gear_text(work, "hpo", "siglip2-pas", "max_trials", found, better) == (
+        "the search for better training settings has ended, because every trial has run:"
+        f" {brought} on the proxy set, and the target is 0.85 or more"
+    )
 
 
 def test_a_gear_says_why_it_ended_and_how_good_its_model_is(desk):
     work = desk.work(decisions={"no_gain_patience": 2})
-    assert gear_text(work, "siglip2-pas", "no_gain", {"kpi": judged(0.61)}) == (
+    assert gear_text(work, "data", "siglip2-pas", "no_gain", {"kpi": judged(0.61)}) == (
         "the work with the model siglip2-pas has ended, because the last 2 rounds brought no better model:"
         " its best model reaches retrieval_map 0.610 on the proxy set, and the target is 0.85 or more"
     )
     analysis = desk.work(**ANALYZE)
-    assert gear_text(analysis, "siglip2-pas", "completed", {"kpi": judged(None)}) == (
+    assert gear_text(analysis, "data", "siglip2-pas", "completed", {"kpi": judged(None)}) == (
         "the work with the model siglip2-pas has ended, because every step has run"
     )
 
 
 def test_a_model_that_was_compared_with_nothing_is_not_called_the_best_one(desk):
-    text = gear_text(desk.work(**TRAIN), "siglip2-pas", "completed", {"kpi": judged(0.55)})
+    text = gear_text(desk.work(**TRAIN), "data", "siglip2-pas", "completed", {"kpi": judged(0.55)})
     assert text.endswith(
         "because every step has run: its trained model reaches retrieval_map 0.550 on the proxy"
         " set, and the target is 0.85 or more"
@@ -166,10 +235,41 @@ def test_a_plan_that_missed_its_target_says_what_it_has_and_what_can_be_done(des
     )
 
 
+TRIALS = [
+    {"trial": "hpo.r1", "settings": {}, "kept": False},
+    {"trial": "hpo.r2", "settings": RATE, "kept": True},
+    {"trial": "hpo.r3", "settings": {}, "kept": None, "failed": "out of memory (op_failed)"},
+    {"trial": "hpo.r4", "settings": {}, "kept": None},  # the search has ended before it was over
+]
+
+
+def test_a_plan_says_which_settings_have_made_its_best_model(desk):
+    analysis = {"gap_analysis": {"failure_groups": 2, "checkpoint": "data.r2"}}
+    searched = {"stop": "no_settings_left", "trials": TRIALS, "outcome": analysis}
+    result, _ = ended(desk, request=SEARCH, round="hpo.r2", **searched)
+    assert result.startswith(
+        "Plan plan-7f3a91 has ended after 2 rounds and 3 trials, because the search has no other settings to"
+        " try. **The target was not met:** the best model reaches retrieval_map 0.610"
+    )
+    assert (
+        " A trial of the search has made it, with train.optim.scheduler linear, train.optim.vision_lr"
+        " 0.000123. The start model had 0.500. The gap analysis of the model before the search found 2 groups"
+    ) in result
+    result, _ = ended(desk, request=SEARCH, round="data.r2", **searched)
+    assert "A trial of the search" not in result
+    assert "The gap analysis of the best model found 2 groups" in result
+
+
 def test_training_once_is_no_round_of_a_loop(desk):
     result, _ = ended(desk, request=TRAIN_AND_KEEP, round="r1")
     assert result.startswith(
         "Plan plan-7f3a91 has ended, because every step has run. **The target was not met:** the best model"
+    )
+    scored = {"workflow": {"intent": {"train": "training", "evaluate_after_train": True}}}
+    request = {**TRAIN, **scored, **SEARCH}
+    result, _ = ended(desk, request=request, round="hpo.r2", stop="max_trials", trials=TRIALS)
+    assert result.startswith(
+        "Plan plan-7f3a91 has ended after 3 trials, because every trial has run. **The target was not met:**"
     )
 
 

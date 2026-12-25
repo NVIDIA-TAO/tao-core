@@ -27,8 +27,8 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
     when the request chooses none: every module runs its default method), so requests that leave them
     out and requests that spell out their defaults have the same fields. The canonical form is itself a
     valid request, so normalizing it again changes nothing. ``max_candidates`` and ``orientation`` stay
-    unset unless given, so the planner's defaults apply; a ``null`` model, KPI or deployment counts as
-    omitted.
+    unset unless given, so the planner's defaults apply; a ``null`` model, KPI, deployment or extra gear
+    counts as omitted.
     ``defaults`` are the caller's loaded khai.op defaults (the shipped ones when omitted). Raises
     ``ValueError`` naming the first invalid field.
     """
@@ -49,6 +49,9 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
         value["kpi"] = _canonical_kpi(value["kpi"], value["task"][0])
     if value.get("deployment") is None:
         value.pop("deployment", None)
+    gears = _canonical_gears(value.pop("gears", None) or {})
+    if gears:
+        value["gears"] = gears
     value.setdefault("methods", {})
     value.setdefault("decisions", {"answerer": Answerer.AGENT.value})
     value.setdefault("target", {"kind": TargetKind.LOCAL.value})
@@ -99,6 +102,16 @@ def _canonical_model(model: Mapping[str, Any], max_candidates: int) -> dict[str,
     if canonical.get("max_candidates", 1) > max_candidates:
         raise ValueError(f"model.max_candidates is at most {max_candidates}")
     return canonical
+
+
+def _canonical_gears(gears: Mapping[str, Any]) -> dict[str, Any]:
+    """The extra gears that the request asks for, each with the settings that it gives. (A ``null`` inside a
+    search space means something: this setting is not searched.)"""
+    return {
+        name: {key: value for key, value in settings.items() if value is not None}
+        for name, settings in gears.items()
+        if settings is not None
+    }
 
 
 def _canonical_kpi(kpi: Mapping[str, Any], primary_task: str) -> dict[str, Any]:

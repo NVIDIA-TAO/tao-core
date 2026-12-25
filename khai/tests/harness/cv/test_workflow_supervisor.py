@@ -83,11 +83,17 @@ def test_the_examples_of_a_change_make_a_new_request(desk):
     )
     before, after = desk.draft(), {}
     for wish, change in shown:
-        after[wish] = desk.requests.draft(desk.requests.changed(before, json.loads(change)))["task"]
-    assert after["another target"]["kpi"]["objectives"][0]["target"] == 0.8
-    assert after["4 rounds"]["deft_mining"]["iterations"] == 4
-    assert after["20 GPU-hours"]["budget"]["gpu_hours"] == 20
-    assert len(after) == 3
+        after[wish] = desk.requests.draft(desk.requests.changed(before, json.loads(change)))
+    assert after["another target"]["task"]["kpi"]["objectives"][0]["target"] == 0.8
+    assert after["4 rounds"]["task"]["deft_mining"]["iterations"] == 4
+    assert after["20 GPU-hours"]["task"]["budget"]["gpu_hours"] == 20
+    searches = after["a search for better training settings"]
+    assert "gears" not in before["task"] and list(searches["task"]["gears"]) == ["hpo"]
+    assert len(after) == 4
+    # The same row says how to take the search out again.
+    [leave_out] = re.findall(r"`(\{[^`]*null\}\})`", SKILLS.skills["plan-command"].instructions)
+    without = desk.requests.draft(desk.requests.changed(searches, json.loads(leave_out)))
+    assert "gears" not in without["summary"]["execution_constraints"]
 
 
 # ---- the agent ---------------------------------------------------------------------------------------------

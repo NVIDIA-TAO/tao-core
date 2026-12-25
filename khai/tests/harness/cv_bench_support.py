@@ -22,6 +22,7 @@ from khai.core.cv.container import ENTRYPOINT, JOB_FILE, RESULT_FILE
 from khai.core.cv.vocab import ArtifactSchema
 from khai.core.workflow.names import StepType
 from khai.harness.cv.deft.steps import deft_rules
+from khai.harness.cv.hpo.propose import hpo_rules
 from khai.harness.cv.jobs import JOB_FOLDER, JobTask
 from khai.harness.cv.objects import ObjectStore
 from khai.harness.cv.runner.compose import default_models
@@ -92,8 +93,9 @@ class CvBench(Bench):
         return {**super().tasks(), "job": job}
 
     def runners(self) -> dict[StepType, Any]:
-        """Container steps, and the fixed rules of DEFT."""
-        return {**super().runners(), StepType.CODE: CodeSteps(deft_rules(self.objects))}
+        """Container steps, and the fixed rules of DEFT and of a search."""
+        rules = {**deft_rules(self.objects), **hpo_rules(default_models())}
+        return {**super().runners(), StepType.CODE: CodeSteps(rules)}
 
     def methods(self, *args: Any, **changes: Any) -> dict[str, Any]:
         """``cv_plan_support.methods`` with this site's folders."""

@@ -15,8 +15,9 @@ from khai.core.cv.kpi import Direction
 from khai.core.cv.schema import workflow_id
 from khai.harness.cv.approval import duration_text
 from khai.harness.cv.defaults import DATA_ROOT_FIELD
-from khai.harness.cv.plan.spec import PATIENCE, SERVERS, PlannedWork
-from khai.harness.cv.schema import merged, require_schema
+from khai.harness.cv.plan.extra import SPACE
+from khai.harness.cv.plan.spec import EXTRA_GEARS, HPO_GEAR, PATIENCE, SERVERS, PlannedWork
+from khai.harness.cv.schema import by_path, merged, require_schema
 from khai.harness.cv.targets import wanted
 
 # A partial request: only the fields that the user has changed. The new request is checked in full later.
@@ -24,7 +25,7 @@ CHANGE_SCHEMA = {"type": "object", "minProperties": 1}
 # A change that gives one of these blocks of a request replaces it whole; any other block is merged.
 REPLACED_BLOCKS = ("data", "model", "task", "workflow")
 # The parts of a request that have a rule of their own below
-_RULED_BLOCKS = ("schema_version", "budget", "kpi", "workflow", "gpu_count")
+_RULED_BLOCKS = ("schema_version", "budget", "kpi", "workflow", "gpu_count", EXTRA_GEARS)
 _RULED_SETTINGS = ("iterations", "epochs")
 _RULED_VALUES = ("model.max_candidates", f"decisions.{PATIENCE}")
 
@@ -50,7 +51,12 @@ def costs_more(before: PlannedWork, after: PlannedWork) -> list[str]:
     """Why the user has to approve the plan ``after``, which takes the place of the approved ``before``: what
     it may use more of, and everything that it does in another way. A change that has no rule here counts as
     one that the user has to see."""
-    return [*_more_time(before, after), *_harder_targets(before, after), *_other_work(before, after)]
+    return [
+        *_more_time(before, after),
+        *_harder_targets(before, after),
+        *_other_work(before, after),
+        *_other_search(before.extra_gears.get(HPO_GEAR), after.extra_gears.get(HPO_GEAR)),
+    ]
 
 
 def _more_time(before: PlannedWork, after: PlannedWork) -> Iterator[str]:
@@ -71,13 +77,23 @@ def _more_time(before: PlannedWork, after: PlannedWork) -> Iterator[str]:
         "rounds in a row that may bring no better model": (before.patience, after.patience),
         "GPUs for each step": (before.gpus, after.gpus),
     }
+    yield from _more(counts)
+    if after.trains:
+        yield from _more_epochs("training", before.epochs, after.epochs)
+
+
+def _more(counts: Mapping[str, tuple[int, int]]) -> Iterator[str]:
+    """The counts that go up."""
     for what, (was, now) in counts.items():
         if now > was:
             yield f"the number of {what} goes from {was} to {now}"
-    was, now = before.epochs, after.epochs
-    if after.trains and was != now and (was is None or now is None or now > was):
+
+
+def _more_epochs(what: str, was: int | None, now: int | None) -> Iterator[str]:
+    """Longer trainings, or trainings whose length the model decides (None), which may be longer."""
+    if was != now and (was is None or now is None or now > was):
         said = ["as many as the model says" if one is None else str(one) for one in (was, now)]
-        yield f"the number of epochs of each training goes from {said[0]} to {said[1]}"
+        yield f"the number of epochs of each {what} goes from {said[0]} to {said[1]}"
 
 
 def _harder_targets(before: PlannedWork, after: PlannedWork) -> Iterator[str]:
@@ -117,20 +133,46 @@ def _other_work(before: PlannedWork, after: PlannedWork) -> Iterator[str]:
             yield f"the server {name} changes from {was} to {now}"
 
 
+def _other_search(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> Iterator[str]:
+    """A search for better training settings (HPO) that is new, can cost more, or tries out other settings. A
+    plan that does without the search, or with fewer trials, only gets smaller."""
+    if after is None:
+        return
+    if before is None:
+        yield f"the plan may go on with a search for better training settings, of {after['trials']} trials"
+        return
+    counts = {
+        "trials of the search": (before["trials"], after["trials"]),
+        "GPUs for each trial": (before["gpus_per_trial"], after["gpus_per_trial"]),
+    }
+    yield from _more(counts)
+    yield from _more_epochs("trial", before["epochs"], after["epochs"])
+    for name in ("method", "seed", "default_first"):
+        if before[name] != after[name]:
+            yield f"gears.hpo.{name} changes from {before[name]} to {after[name]}"
+    old, new = before[SPACE]["params"], after[SPACE]["params"]
+    changed = [
+        *(f"also {name}" for name in sorted(new.keys() - old.keys())),
+        *(f"{name} no more" for name in sorted(old.keys() - new.keys())),
+        *(
+            f"{name} between other values"
+            for name in sorted(old.keys() & new.keys())
+            if old[name] != new[name]
+        ),
+    ]
+    if changed:
+        yield f"the search tries out other settings: {', '.join(changed)}"
+    for name in sorted((before[SPACE].keys() | after[SPACE].keys()) - {"params"}):
+        if before[SPACE].get(name) != after[SPACE].get(name):
+            yield f"gears.hpo.space.{name} changes from {before[SPACE].get(name)} to {after[SPACE].get(name)}"
+
+
 def _values(work: PlannedWork) -> dict[str, Any]:
     """Every value of a request that has no rule of its own, by its path."""
     own = workflow_id(work.task)
     task = {name: value for name, value in work.task.items() if name not in (*_RULED_BLOCKS, own)}
     task[own] = {name: value for name, value in work.settings.items() if name not in _RULED_SETTINGS}
-    return {path: value for path, value in _by_path(task) if path not in _RULED_VALUES}
-
-
-def _by_path(value: Any, path: str = "") -> Iterator[tuple[str, Any]]:
-    if not isinstance(value, Mapping):
-        yield path, value
-        return
-    for name, child in value.items():
-        yield from _by_path(child, f"{path}.{name}" if path else str(name))
+    return {path: value for path, value in by_path(task) if path not in _RULED_VALUES}
 
 
 def _shown(value: Any) -> str:

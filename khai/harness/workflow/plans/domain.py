@@ -167,7 +167,7 @@ class PlanDomain(Protocol):
 
     def progress_text(self, facts: PlanFacts, run: RunRecord, round: RoundRecord | None) -> str:
         """What a round that has ended has brought, or for None the whole gear, in one sentence without its
-        full stop."""
+        full stop. Empty: there is nothing to say about it."""
         ...
 
     def ended_text(self, facts: PlanFacts) -> str:

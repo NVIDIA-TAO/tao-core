@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Which model each gear of a plan works on, and what the plan uses of it.
 
-A plan that improves a model may try more than one, one after the other, each in a gear of its own: ``data``,
-``data-2``, ``data-3``. It begins with the model of the approved request. The next one is the first in the
-order of the site's catalog that serves the request and has not had its turn. KHAI says which one that is; the
-plan supervisor decides whether it is worth trying.
+A plan that improves a model may try more than one, one after the other, each in a Data Gear of its own:
+``data``, ``data-2``, ``data-3``. It begins with the model of the approved request. The next one is the first
+in the order of the site's catalog that serves the request and has not had its turn. A gear of another kind
+goes on with the model of an earlier gear (``khai.harness.cv.plan.offers``).
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,7 +24,6 @@ from khai.harness.cv.planner.model_selection import TeacherSelection
 from khai.harness.cv.registries.bindings import HostBinding, by_priority
 from khai.harness.workflow.plans.domain import PlanFacts
 
-DATA_GEAR = "data"  # the gear that improves a model with data; also its name in a plan
 GEARS = "gears"  # in what KHAI prepared for a plan: the model of each gear
 
 
@@ -50,25 +49,18 @@ class PlanModels:
         self._teachers = Teachers(context, defaults.model_gear, defaults.teacher_wall_clock_s)
         self._selection = TeacherSelection(context)
 
-    def next_gear(self, work: PlannedWork, facts: PlanFacts, missed: bool) -> str | None:
-        """The name of the gear that may run next; None when there is none. ``missed``: the plan has a target
-        that a better model could still reach."""
-        if not facts.runs:
-            return DATA_GEAR
-        if not (work.is_loop and missed and len(facts.runs) < work.max_models):
-            return None
-        gear = f"{DATA_GEAR}-{len(facts.runs) + 1}"
-        return gear if self.of(work, facts, gear) is not None else None
+    def of(self, work: PlannedWork, facts: PlanFacts, gear: str) -> str:
+        """The id of the model that a gear works on: the one that KHAI has prepared for it. Before that there
+        is only the first model of the plan."""
+        return (facts.plan.prepared.get(GEARS) or {}).get(gear) or self.first(work)
 
-    def of(self, work: PlannedWork, facts: PlanFacts, gear: str) -> str | None:
-        """The id of the model that a gear works on: the one that KHAI prepared for it, else the next one that
-        has not had its turn. None when no other model can do the work."""
+    def another(self, work: PlannedWork, facts: PlanFacts, gear: str, tried: Sequence[str]) -> str | None:
+        """The id of the model for the next Data Gear ``gear``: the one that KHAI has prepared for it, else
+        the next one that no gear in ``tried`` has worked on. None when no other model can do the work."""
         prepared = facts.plan.prepared.get(GEARS) or {}
         if gear in prepared:
             return prepared[gear]
-        if gear == DATA_GEAR:
-            return self.first(work)
-        used = {prepared.get(run.gear) or self.first(work) for run in facts.runs}
+        used = {self.of(work, facts, one) for one in tried}
         hosts = by_priority({host.id: host for host in serving_bindings(self.context, work.task)})
         for host in hosts:
             if host.id not in used and not self._selection.teacher_issues(host.id, work.task):
@@ -103,4 +95,4 @@ def _generates(method: Mapping[str, Any] | None) -> bool:
     return not missing_servers(method["name"], method["params"])
 
 
-__all__ = ["DATA_GEAR", "GEARS", "GearModel", "PlanModels"]
+__all__ = ["GEARS", "GearModel", "PlanModels"]

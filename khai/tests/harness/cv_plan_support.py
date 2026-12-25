@@ -19,6 +19,7 @@ from khai.core.cv.defaults import load, with_methods
 from khai.core.cv.vocab import ArtifactSchema, Method
 from khai.core.errors import ValidationError
 from khai.harness.cv.deft.steps import deft_rules
+from khai.harness.cv.hpo.propose import hpo_rules
 from khai.harness.cv.jobs import pin_gpus
 from khai.harness.cv.kit import CvKit
 from khai.harness.cv.methods import IMAGE_CHECKER, IMAGE_GENERATOR, VISION_MODEL
@@ -37,8 +38,9 @@ METRIC = "retrieval_map"
 SKILLS = SkillFolders(SKILLS_ROOT)
 CARDS = SKILLS.cards()
 DEFT_SKILLS = frozenset(card.skill for card in CARDS.values())
-FILES = {path.stem: path for path in (SKILLS_ROOT / "deft" / "workflows").glob("*.yaml")}
-FILES["deft"] = SKILLS_ROOT / "deft" / "workflow.yaml"
+# The ready files: ``deft`` and ``hpo`` are the ones at the top of these skills
+FILES = {skill: SKILLS_ROOT / skill / "workflow.yaml" for skill in ("deft", "hpo")}
+FILES |= {path.stem: path for skill in FILES for path in SKILLS_ROOT.glob(f"{skill}/workflows/*.yaml")}
 SITE_CONFIG = Path(__file__).resolve().parents[2] / "apps" / "config" / "khai-cv.json"
 IMAGES = json.loads(SITE_CONFIG.read_text())["data_gear"]["execution"]["images"]
 SERVERS = {
@@ -163,7 +165,7 @@ def cv_plan(
         fingerprint=SKILLS.fingerprint,
         images=IMAGES,
         servers=frozenset(SERVERS),
-        rules=frozenset(deft_rules(None)),
+        rules=frozenset({**deft_rules(None), **hpo_rules(models)}),
         workers=(worker("w1", *[RTX] * gpus),),
     )
     return CvPlan(

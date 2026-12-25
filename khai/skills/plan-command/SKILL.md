@@ -27,6 +27,7 @@ change: that is your own decision.)
    | 4 rounds | `{"deft_mining": {"iterations": 4}}`, under the name of the plan's `workflow` |
    | 20 GPU-hours | `{"budget": {"gpu_hours": 20}}` |
    | another training setting | the whole `model` block of the request, with the setting under its `config` |
+   | a search for better training settings | `{"gears": {"hpo": {}}}`, with `trials` or a `space` in it when the user said so; `{"gears": {"hpo": null}}` takes the search out |
 
    A `data`, `model`, `task` or `workflow` in the change replaces that block whole, so write all of it.
    Every other block keeps what you leave out. Never change a number that the user did not mention.

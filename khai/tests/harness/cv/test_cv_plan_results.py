@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 from cv_plan_support import MODEL
-from cv_request_support import ran
+from cv_request_support import NoSteps, made, ran, scored, weights
 
 from khai.core.workflow.names import PlanStatus, RunState
 from khai.harness.cv.deft.best import is_better
@@ -25,34 +25,6 @@ GOAL = {"kpi": {"metric": "retrieval_map", "target": 0.85, "direction": "maximiz
 SPEED = {"latency": {"metric": "latency_ms", "target": 40, "direction": "minimize"}}
 NO_GOAL = {"kpi": {"metric": "retrieval_map", "target": None, "direction": "maximize"}}
 NO_IMAGE = {"step": "baseline", "round": 0, "cause": "program_error", "message": "no image was found"}
-
-
-def scored(value, *, model="a", data="proxy", protocol="p1", settings="s1"):
-    """An evaluation of a model on the proxy set."""
-    return {
-        "metrics": {"retrieval_map": value, "recall_at_1": value},
-        "protocol": protocol,
-        "checkpoint": weights(model),
-        "provenance": {"dataset": {"sha256": data}, "dataset_role": "proxy", "binding_digest": settings},
-    }
-
-
-def weights(model):
-    """The file of a model."""
-    return {"uri": f"file:///{model}", "sha256": model * 64, "schema": "model-checkpoint"}
-
-
-def made(value, gear="data", number=1, **more):
-    """A gear that delivers a model with this score."""
-    return ran(gear, number, delivered={"best": scored(value, **more)})
-
-
-class NoSteps:
-    """A store for gears whose result is in what they deliver."""
-
-    def tries(self, run_id):
-        """None: nobody asks a gear that has a best model."""
-        raise AssertionError(f"the steps of {run_id} were read")
 
 
 # ---- the best of all gears ---------------------------------------------------------------------------------
@@ -134,12 +106,27 @@ def test_a_plan_has_met_its_target_only_when_all_of_them_are_measured_and_reache
     assert unknown.reason == "latency_ms was not measured, and the target is 40 or less"
 
 
-def test_a_plan_without_a_target_is_complete(desk):
+@pytest.mark.parametrize(
+    ("reason", "status"), [("max_rounds", PlanStatus.COMPLETED), ("budget", PlanStatus.EXHAUSTED)]
+)
+def test_a_plan_without_a_target_is_complete_when_nothing_has_cut_it_short(desk, reason, status):
     work = desk.work()
     objective = {"metric": "retrieval_map", "direction": "maximize"}
     work = replace(work, gears={**work.gears, "kpi": {"objectives": [objective]}})
-    run = made(0.1)
-    assert verdict(work, [run], gear_result(NoSteps(), run)).status is PlanStatus.COMPLETED
+    run = replace(made(0.1), reason=reason)
+    assert verdict(work, [run], gear_result(NoSteps(), run)).status is status
+
+
+def test_a_plan_that_trains_once_is_judged_when_it_goes_on_with_a_search(desk):
+    """Its own steps compare no models, but the trials of a search do."""
+    intent = {"train": "training", "evaluate_after_train": True}
+    once = {"workflow": {"intent": intent}, "roles": ("proxy", "training")}
+    run = made(0.6)
+    alone = verdict(desk.work(**once), [run], gear_result(NoSteps(), run))
+    assert (alone.status, alone.reason) == (PlanStatus.COMPLETED, "every step has run")
+    judged = verdict(desk.work(**once, gears={"hpo": {}}), [run], gear_result(NoSteps(), run))
+    assert judged.status is PlanStatus.EXHAUSTED
+    assert judged.reason == "retrieval_map is 0.600, and the target is 0.85 or more"
 
 
 @pytest.mark.parametrize(

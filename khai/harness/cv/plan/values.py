@@ -3,7 +3,8 @@
 """What an approved CV plan allows the workflow file of a gear.
 
 A file never repeats a value that the user has approved. It says ``${plan.epochs}``, and here is what that
-means: for this plan, this gear and the model that the gear works on.
+means: for this plan, this gear and the model that the gear works on. Each kind of gear has values of its own:
+the Data Gear has ``rounds``, and a search for better training settings has ``trials`` and ``search``.
 """
 
 from collections.abc import Mapping
@@ -12,13 +13,15 @@ from typing import Any
 from khai.core.cv.vocab import Module, Role
 from khai.core.workflow.files import parse_lock
 from khai.harness.cv.context import CvContext
+from khai.harness.cv.hpo.space import searched_epochs
 from khai.harness.cv.jobs import pin_gpus
-from khai.harness.cv.kit import CvKit
-from khai.harness.cv.plan.choices import allowed_skills
+from khai.harness.cv.kit import HYPERPARAMETERS, CvKit
+from khai.harness.cv.plan.choices import SEARCH_SKILLS, allowed_skills
 from khai.harness.cv.plan.data import folder, used_data
+from khai.harness.cv.plan.extra import SPACE
 from khai.harness.cv.plan.models import GearModel
 from khai.harness.cv.plan.prepare import MODELS, SKIPPED, WORKER
-from khai.harness.cv.plan.spec import PlannedWork
+from khai.harness.cv.plan.spec import EXTRA_GEARS, HPO_GEAR, PlannedWork
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.models import BindingRequest, ModelBinding
 from khai.harness.cv.roles import DATA
@@ -28,8 +31,9 @@ from khai.harness.workflow.compile import Approved
 from khai.harness.workflow.plans.domain import PlanFacts
 from khai.harness.workflow.store import WorkflowStore
 
-ROUNDS = "rounds"  # the plan value that limits the loop
+ROUNDS, TRIALS = "rounds", "trials"  # the plan value that limits the loop of a gear
 START = "start_checkpoint"
+_TRAINING = ("deft-train/train", "deft-train/train_on_set")  # the steps that train a model
 
 
 def bind_model(context: CvContext, host: HostBinding, changes: Mapping[str, Any], gpus: int) -> ModelBinding:
@@ -52,55 +56,131 @@ def given_data(work: PlannedWork, prepared: Mapping[str, Any]) -> dict[str, str]
     return {role: folder(entry) for role, entry in data.items() if role not in skipped}
 
 
-def approved_gear(
-    context: CvContext,
-    store: WorkflowStore,
-    facts: PlanFacts,
-    gear: str,
-    work: PlannedWork,
-    model: GearModel,
-) -> tuple[Approved, CvKit]:
-    """What the plan allows the file of ``gear``, which works on ``model``, and the kit that completes the
-    file. KHAI has prepared the gear (``khai.harness.cv.plan.prepare``)."""
-    prepared = facts.plan.prepared
-    files, data = prepared[MODELS][model.host.id], given_data(work, prepared)
-    methods = _with_detector(model.methods, files.get("detector"))
-    binding = bind_model(context, model.host, files["config"], work.gpus)
-    values = {
-        "model": binding.model,
-        "task": task_name(binding),
-        "data_format": binding.format,
-        START: files["checkpoint"],
-        DATA: data,
-        "target": own_kpi(binding, work.gears["kpi"]),
-        "methods": {module: one["name"] for module, one in methods.items()},
-        **({ROUNDS: work.rounds} if work.is_loop else {}),
-        "epochs": work.epochs,
-        "patience": work.patience,
+class GearValues:
+    """What a plan allows the files of its gears, each with the kit that completes the file. ``facts``: the
+    plan as things stand. ``work``: what it does. KHAI has prepared the gear
+    (``khai.harness.cv.plan.prepare``)."""
+
+    def __init__(self, context: CvContext, store: WorkflowStore, facts: PlanFacts, work: PlannedWork) -> None:
+        self.context, self.store, self.facts, self.work = context, store, facts, work
+        self.data = given_data(work, facts.plan.prepared)
+
+    def data_gear(self, gear: str, model: GearModel) -> tuple[Approved, CvKit]:
+        """The gear that makes a model better with data."""
+        work, files = self.work, self._files(model)
+        methods = _with_detector(model.methods, files.get("detector"))
+        binding = bind_model(self.context, model.host, files["config"], work.gpus)
+        values = {
+            "methods": {module: one["name"] for module, one in methods.items()},
+            **({ROUNDS: work.rounds} if work.is_loop else {}),
+            "epochs": work.epochs,
+            "patience": work.patience,
+        }
+        approved = self._approved(
+            gear,
+            files,
+            self._values(binding, files) | values,
+            gears={
+                run.gear: _hands_on(self.store, run.run_id) for run in self.facts.runs if run.gear != gear
+            },
+            skills=allowed_skills(work, test_set=Role.BENCHMARK in self.data, generates=model.generates),
+            gpus=work.gpus,
+            rounds=ROUNDS if work.is_loop else None,
+            settings=self.facts.plan.settings,
+        )
+        kit = CvKit(
+            self.context.defaults,
+            binding,
+            methods,
+            kinds=work.kinds,
+            only_kinds=work.only_kinds,
+            scores_model=work.scores_model,
+            hands_on_rows=work.is_loop and HPO_GEAR in work.extra_gears,
+        )
+        return approved, kit
+
+    def search(
+        self, gear: str, model: GearModel, after: str, space: Mapping[str, Any]
+    ) -> tuple[Approved, CvKit]:
+        """The gear that searches for better training settings. ``after``: the gear that it goes on from; the
+        file can read no other one, whose model may be another. ``space``: what it tries out."""
+        work, files, wanted = self.work, self._files(model), self.work.extra_gears[HPO_GEAR]
+        # with the GPUs of the whole plan: only scores of the same model settings can be compared
+        binding = bind_model(self.context, model.host, files["config"], work.gpus)
+        agreed, settings = _agreed(self.facts.plan.settings)
+        space = _without(space, agreed, work)
+        searched = searched_epochs(space)
+        values = {
+            TRIALS: wanted["trials"],
+            "search": {**{name: wanted[name] for name in ("method", "seed", "default_first")}, SPACE: space},
+            "epochs": None if searched else wanted["epochs"] or work.epochs,
+            "patience": None,  # a trial that brings nothing says nothing about the next one
+        }
+        source = next(run for run in self.facts.runs if run.gear == after)
+        approved = self._approved(
+            gear,
+            files,
+            self._values(binding, files) | values,
+            gears={after: _hands_on(self.store, source.run_id)},
+            skills=SEARCH_SKILLS,
+            gpus=wanted["gpus_per_trial"],
+            rounds=TRIALS,
+            settings=settings,
+        )
+        # a search over the number of epochs begins with the one of the plan
+        own = {searched: work.epochs} if searched and work.epochs else {}
+        training = {card: {**own, **agreed.get(card, {})} for card in _TRAINING}
+        return approved, CvKit(self.context.defaults, binding, {}, training=training)
+
+    def _files(self, model: GearModel) -> Mapping[str, Any]:
+        return self.facts.plan.prepared[MODELS][model.host.id]
+
+    def _values(self, binding: ModelBinding, files: Mapping[str, Any]) -> dict[str, Any]:
+        """The values that every gear can use."""
+        return {
+            "model": binding.model,
+            "task": task_name(binding),
+            "data_format": binding.format,
+            START: files["checkpoint"],
+            DATA: self.data,
+            "target": own_kpi(binding, self.work.gears["kpi"]),
+        }
+
+    def _approved(
+        self, gear: str, files: Mapping[str, Any], values: Mapping[str, Any], **more: Any
+    ) -> Approved:
+        work, plan = self.work, self.facts.plan
+        folders = {f"{DATA}.{role}": "folder" for role in self.data}
+        return Approved(
+            plan_id=plan.plan_id,
+            gear=gear,
+            values=values,
+            kinds={START: files["checkpoint"]["schema"], **folders},
+            gpu_type=work.task.get("gpu_type"),
+            worker=plan.prepared.get(WORKER),
+            gpu_devices=work.gpu_devices,
+            **more,
+        )
+
+
+def _agreed(settings: Mapping[str, Mapping[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """What the user has agreed to since the approval: the settings of the trainings, by step card, and all
+    others. In a search the first are not all that a training gets, so they go into the model's settings."""
+    training = {card: one[HYPERPARAMETERS] for card, one in settings.items() if one.get(HYPERPARAMETERS)}
+    others = {
+        card: {name: value for name, value in one.items() if name != HYPERPARAMETERS}
+        for card, one in settings.items()
     }
-    approved = Approved(
-        plan_id=facts.plan.plan_id,
-        gear=gear,
-        values=values,
-        kinds={START: files["checkpoint"]["schema"], **{f"{DATA}.{role}": "folder" for role in data}},
-        gears={run.gear: _hands_on(store, run.run_id) for run in facts.runs if run.gear != gear},
-        skills=allowed_skills(work, test_set=Role.BENCHMARK in data, generates=model.generates),
-        gpus=work.gpus,
-        gpu_type=work.task.get("gpu_type"),
-        worker=prepared.get(WORKER),
-        gpu_devices=work.gpu_devices,
-        rounds=ROUNDS if work.is_loop else None,
-        settings=facts.plan.settings,
-    )
-    kit = CvKit(
-        context.defaults,
-        binding,
-        methods,
-        kinds=work.kinds,
-        only_kinds=work.only_kinds,
-        scores_model=work.scores_model,
-    )
-    return approved, kit
+    return training, {card: one for card, one in others.items() if one}
+
+
+def _without(space: Mapping[str, Any], agreed: Mapping[str, Any], work: PlannedWork) -> dict[str, Any]:
+    """``space`` without the settings that the user has given a value since: it stays as it is, unless the
+    request itself names the setting for the search."""
+    named = (work.task[EXTRA_GEARS][HPO_GEAR].get(SPACE) or {}).get("params") or {}
+    given = {name for settings in agreed.values() for name in settings} - set(named)
+    left = {name: one for name, one in space["params"].items() if name not in given}
+    return {**space, "params": left or space["params"]}
 
 
 def _with_detector(
@@ -119,4 +199,4 @@ def _hands_on(store: WorkflowStore, run_id: str) -> Mapping[str, str]:
     return parse_lock(store.lock_document(run_id)).delivers
 
 
-__all__ = ["ROUNDS", "START", "approved_gear", "bind_model", "given_data", "task_name"]
+__all__ = ["GearValues", "ROUNDS", "START", "TRIALS", "bind_model", "given_data", "task_name"]

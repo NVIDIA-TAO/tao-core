@@ -9,6 +9,7 @@ the complete request with its limits, and approves exactly that:
 - how many GPUs the steps get is fixed in the proposal, because the GPU budget counts each of them
 - so are the servers that the work calls; when the site changes one before the approval, the plan has to be
   proposed again
+- what the plan may do after its Data Gear is part of the limits, with every setting (``extra``)
 - the plan keeps the limits as the proposal showed them
 """
 
@@ -27,9 +28,10 @@ from khai.harness.cv.methods import called_servers
 from khai.harness.cv.plan.changes import changed_task, costs_more, server_text
 from khai.harness.cv.plan.choices import problems
 from khai.harness.cv.plan.data import folder, held_out, used_data
+from khai.harness.cv.plan.extra import ExtraGears, grid_warnings
 from khai.harness.cv.plan.models import GearModel, PlanModels
 from khai.harness.cv.plan.prepare import CHECKPOINT_CHANGED
-from khai.harness.cv.plan.spec import PATIENCE, SERVERS, TEST_SET_HOURS, PlannedWork
+from khai.harness.cv.plan.spec import EXTRA_GEARS, PATIENCE, SERVERS, TEST_SET_HOURS, PlannedWork
 from khai.harness.cv.plan.texts import limits_text
 from khai.harness.cv.plan.values import bind_model
 from khai.harness.cv.targets import own_kpi, wanted
@@ -56,7 +58,10 @@ class Requests:
         vlm_check: Callable[[str, str], None] | None = None,
     ) -> None:
         self.context, self.workers, self.models = context, workers, PlanModels(context, defaults)
-        self.compiler = PlanCompiler(context, defaults, vlm_check, workers, fixed_gpus=True)
+        self.extra = ExtraGears(context)
+        self.compiler = PlanCompiler(
+            context, defaults, vlm_check, workers, fixed_gpus=True, extra_gears=self.extra.complete
+        )
 
     # ---- the proposal ------------------------------------------------------------------------------------
     def draft(self, task: Any) -> dict[str, Any]:
@@ -72,7 +77,10 @@ class Requests:
         if work.scores_test_set:
             hours = self.context.defaults["planner"]["plan"]["final_benchmark_gpu_hours"]
             constraints["budget"] = {**constraints["budget"], TEST_SET_HOURS: hours}
-        warnings = [*(summary.get("warnings") or ()), *_unmeasured(work, model)]
+        gears = self.extra.shown(work, model.host)
+        if gears:
+            constraints[EXTRA_GEARS] = gears
+        warnings = [*(summary.get("warnings") or ()), *_unmeasured(work, model), *grid_warnings(gears)]
         shown = {
             **summary,
             "execution_constraints": constraints,
@@ -163,10 +171,12 @@ class Requests:
         refuse_changed_checkpoint(proposal.draft, spec)
         spec["execution_constraints"] = proposal.draft["summary"]["execution_constraints"]
         budget, context = spec["budget"], self.context
+        work = PlannedWork.of_plan(spec, context.workflows)
         limits = PlanLimits(
             gpu_seconds=budget["gpu_hours"] * SECONDS_PER_HOUR,
             wall_seconds=budget.get("wall_clock_s"),
-            final_gpu_seconds=PlannedWork.of_plan(spec, context.workflows).test_set_hours * SECONDS_PER_HOUR,
+            final_gpu_seconds=work.test_set_hours * SECONDS_PER_HOUR,
+            gpus=work.gpu_limit,
         )
         servers = {
             "llm_endpoint": context.llm_endpoint,

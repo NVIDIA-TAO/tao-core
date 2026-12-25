@@ -7,11 +7,7 @@ host-validated, up to ``sample_attempts``) or the ``grid`` point of the trial's 
 from khai.core.cv.config.models import loader
 from khai.core.cv.config.tuning import trial_config
 from khai.core.cv.vocab import HpoMethod
-from khai.harness.cv.runner.gears.hpo_gear.decisions.sampler import (
-    check_values,
-    draw,
-    grid_at,
-)
+from khai.harness.cv.hpo.sampler import check_values, draw, grid_at
 
 
 def _validate(request, values):

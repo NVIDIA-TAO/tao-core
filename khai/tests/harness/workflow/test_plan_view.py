@@ -53,7 +53,7 @@ def test_the_status_says_who_has_to_act_next(gateway):
 def test_a_decision_comes_with_the_facts_it_needs(gateway):
     bench = gateway(**scores(0.5, 0.7))
     bench.site["change"] = ["Give the step train the file's epochs."]
-    plan_id = bench.start(gears=["data", "more"], gpu_hours=2.0, hours=3.0)
+    plan_id = bench.start(gears=["data", "more", "last"], gpu_hours=2.0, hours=3.0)
     bench.run(plan_id)
     assert "standing" not in bench.view(plan_id)  # nothing to decide while a gear runs
     bench.carry_on(plan_id)
@@ -71,7 +71,8 @@ def test_a_decision_comes_with_the_facts_it_needs(gateway):
         "change": ("Give the step train the file's epochs.",),
         "why": "the target is not met",
     }
-    assert view["plan_values"]["rounds"] == 2
+    assert [one["gear"] for one in view["next_gears"]] == ["more", "last"]
+    assert {gear: values["rounds"] for gear, values in view["plan_values"].items()} == {"more": 2, "last": 2}
     assert view["gears"][0]["hands_on"] == ["best", "rows"]
     assert view["budget"] == {
         "gpu_hours": 2.0,

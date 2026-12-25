@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Which ready workflow file the Data Gear of a plan starts from, and what to change in it.
+"""Which ready workflow file each gear of a plan starts from, and what to change in it.
 
-The plan supervisor writes the workflow file of a gear, but not from nothing: the skill ``deft`` has a ready
-file for each kind of work. This module knows which file does what a request asks for, which of its steps the
-plan has no use for, and what else has to change in it. Work that no ready file does is refused before the
-user sees a proposal (``problems``), so nobody approves a plan that KHAI cannot run.
+The plan supervisor writes the workflow file of a gear, but not from nothing: the skill of the gear has a
+ready file for each kind of work, ``deft`` for the Data Gear and ``hpo`` for the search for better training
+settings. This module knows which file does what a request asks for, which of its steps the plan has no use
+for, and what else has to change in it. Work that no ready file does is refused before the user sees a
+proposal (``problems``), so nobody approves a plan that KHAI cannot run.
 """
 
 from collections import Counter
@@ -17,9 +18,10 @@ from khai.core.cv.vocab import Role, Slot
 from khai.core.cv.workflows.steps import options
 from khai.core.workflow.names import READY_FILE
 from khai.harness.cv.kit import BEST
-from khai.harness.cv.plan.spec import PlannedWork
+from khai.harness.cv.plan.spec import DATA_GEAR, PlannedWork
 
-SKILL = "deft"  # the skill with the ready files
+SKILL, SEARCH_SKILL = "deft", "hpo"  # the skills with the ready files, of the Data Gear and of the search
+SEARCH_SKILLS = frozenset({"deft-data", "deft-train", "deft-evaluate", "deft-keep-best", "hpo-propose"})
 _TEST_SET = ("benchmark", "best-on-benchmark", "start-on-benchmark")  # the steps that need a test set
 _TRAINED = "${steps.train.outputs.checkpoint}"
 
@@ -146,8 +148,20 @@ def _training(work: PlannedWork, test_set: bool) -> tuple[list[str], list[str]]:
     return [step for step, wanted in needed.items() if not wanted], change
 
 
+def search_file(work: PlannedWork, *, test_set: bool, after: str) -> dict[str, Any]:
+    """The same for the search for better training settings, which goes on from the gear ``after``."""
+    change = []
+    if after != DATA_GEAR:
+        change.append(f"Read the gear {after}: write ${{gears.{after}.…}} for every ${{gears.{DATA_GEAR}.…}}")
+    return {
+        "start_from": READY_FILE if work.is_loop else "workflows/training-set.yaml",
+        "leave_out": () if test_set else _TEST_SET,
+        "change": tuple(change),
+    }
+
+
 def allowed_skills(work: PlannedWork, *, test_set: bool, generates: bool) -> frozenset[str]:
-    """The skills whose steps a gear may use: those of the work that the user has approved."""
+    """The skills whose steps a Data Gear may use: those of the work that the user has approved."""
     skills = {
         "deft-data": True,
         "deft-evaluate": work.does("evaluate") or (work.trains and test_set),
@@ -161,4 +175,12 @@ def allowed_skills(work: PlannedWork, *, test_set: bool, generates: bool) -> fro
     return frozenset(name for name, used in skills.items() if used)
 
 
-__all__ = ["SKILL", "allowed_skills", "problems", "ready_file"]
+__all__ = [
+    "SEARCH_SKILL",
+    "SEARCH_SKILLS",
+    "SKILL",
+    "allowed_skills",
+    "problems",
+    "ready_file",
+    "search_file",
+]
