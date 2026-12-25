@@ -25,17 +25,20 @@ files and `__pycache__` are skipped.
   instructions and adds the `skill_load` tool; a name the bundle lacks raises `invalid_skill`. The
   index gives each skill's name and description and tells the agent to load a skill before it acts
   in the situation the skill covers. No skill's instructions are put in a prompt up front.
-- `skill_load` (`Skills.binding()`, read-only) takes `name` and an optional `file`. Without
-  `file`, it returns the skill's instructions (`SKILL.md` without its front matter) and the names
-  of its other files; with `file`, that file's text. An unknown skill or file is refused
-  (`invalid_arguments`), with the names that exist.
+- `skill_load` (`Skills.binding()`, read-only, version 2) takes the `name` of one skill, or the
+  `names` of several. For each one it returns the instructions (`SKILL.md` without its front
+  matter), the step cards (`skill.yaml`) when the skill has any, and the names of its other files.
+  With `name` and `file` it returns that file's text. An unknown skill or file is refused
+  (`invalid_arguments`), with the names that exist. Several skills that are too long for one answer
+  (63 KiB, `MAX_ANSWER_BYTES`) are refused too, with the size of each one, so that the agent can
+  load them in two calls.
 - `Skills.digest` is a SHA-256 over every file's path and content. It is the `skill_load`
   binding's `implementation_version`, so changing any skill changes the fingerprint of every agent
   that can load skills.
 
 The factory registers the `skill_load` binding and gives each agent its skills. The plan supervisor
 (`plan_supervisor_definition(model, limits, skills)`) keeps in its instructions what it needs on
-every wake-up and names five skills (`SKILLS`):
+every wake-up. While plans run as segments it names five skills (`SKILLS`):
 
 | Skill | Loaded when |
 | --- | --- |
@@ -44,6 +47,20 @@ every wake-up and names five skills (`SKILLS`):
 | `plan-command` | it is woken for a plan command: `stop` or `replan` |
 | `next-teacher` | its decision is the next teacher: `catalog`, `model`, `revision_validate`, `propose` |
 | `run-report` | the plan ends: the final report Intake gives the user |
+
+When plans run as [workflows](workflow-plans.md) (`workflows=True`), the supervisor writes workflow
+files, and has these skills instead (`PROCEDURES` and `Skills.of_gears()`):
+
+| Skill | Loaded when |
+| --- | --- |
+| `next-gear` | a plan has just started or a gear has ended: which gear runs next, or whether the plan ends here |
+| `workflow-yaml` | before it writes a workflow file or repairs one: the format, the values of the plan, the answers of the compile step, and what to do about each kind of failure |
+| `plan-command` | the user wants a change: `replan` |
+| `deft`, `deft-data`, `deft-mine`… | it writes the file of a gear: the skill that `next_gears` in the status names, and the skills of the steps in its ready file |
+
+`Skills.of_gears()` finds the skills of the last row by themselves: each one with step cards (`skill.yaml`)
+or with a ready file (`workflow.yaml`). So a new gear or step is in the supervisor's index as soon as its
+folder is in the bundle. The four or five skills that a DEFT file needs fit into one `skill_load` call.
 
 With a code sandbox (`tools/sandbox.py`), Intake, the CV agent and the plan supervisor also get
 `exec_bash`, `exec_python` and the `run-code` skill, which says what the sandbox holds (Python's
@@ -62,7 +79,7 @@ uses:
   `deft/scripts/deft.py` (`khai/skills/deft/README.md`).
 
 While plans run as segments, no agent definition names these skills, so they are in no agent's index.
-Like any skill in the bundle, `skill_load` still serves them by name, its refusal of an unknown name
+When plans run as workflows, the plan supervisor has all of them in its index. Like any skill in the bundle, `skill_load` still serves them by name, its refusal of an unknown name
 lists them, and their files count in `Skills.digest`. `khai/tests/checks/test_deft_skills.py` checks that
 the loader accepts them and that they still match KHAI's contracts, step cards and ready files.
 
@@ -103,7 +120,8 @@ a quarter of the result's JSON characters; None keeps every result whole).
 **A skill stays whole until compaction; then the skills the summary names come back.**
 
 - A skill the run loaded stays whole in every request. Of two successful reads of the same skill
-  file, the older carries a short stub instead.
+  file, the older carries a short stub instead. A read of several skills (`names`) stays whole until
+  each of them was read again.
 - When compaction (`context-compaction.md`) summarizes the part of the exchange that loaded skills,
   the summarizer is given the names of those skills (and of those an earlier summary kept) as
   `loaded_skills`, and ends the summary with a `Skills still needed:` section: one line per skill
@@ -113,7 +131,8 @@ a quarter of the result's JSON characters; None keeps every result whole).
 - In every later request, the reads of those skills come right after the summary, exactly as the
   agent read them (the newest read of each skill file, as an assistant message holding just its
   `skill_load` call, followed by its result), unless the agent read the file again after the
-  summary. The others are left to the summary; the agent loads one again if it needs it.
+  summary. A read of several skills comes back with only those that are still needed. The others are
+  left to the summary; the agent loads one again if it needs it.
 
 Only the request changes. The run's stored exchange (checkpoints, the invocation record,
 compaction's source) keeps every result whole. Compaction measures the request as sent and gives

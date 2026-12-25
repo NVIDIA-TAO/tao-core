@@ -87,8 +87,9 @@ class Folder:
 def test_a_plan_that_meets_its_target_delivers_its_best_model(cv_gateway):
     gateway = cv_gateway()
     plan_id = gateway.start()
-    work = gateway.view(plan_id)["work"]
+    work, target = gateway.view(plan_id)["work"], gateway.view(plan_id)["targets"]["kpi"]
     assert work == {"id": "deft_mining", "title": work["title"], "rounds": 2}
+    assert (target["target"], target["value"], target["met"]) == (0.85, None, False)  # nothing has run
     view = gateway.finish(plan_id)
     assert view["status"] == "candidate_found"
     assert view["reason"] == (
@@ -148,6 +149,7 @@ def test_the_supervisor_may_try_another_model_when_the_target_is_missed(cv_gatew
         "awaiting_decision",
         "the gear data has ended (max_rounds). What runs next?",
     )
+    assert (first["targets"]["kpi"]["value"], first["targets"]["kpi"]["met"]) == (0.5003, False)
     [choice] = first["next_gears"]
     assert choice["gear"] == "data-2"
     assert choice["why"] == "the target is missed, and the plan may also try the model siglip2-pas-b"
@@ -365,8 +367,7 @@ def test_a_plan_whose_time_is_up_delivers_its_best_model_without_a_score_of_the_
 def test_a_smaller_plan_takes_over_and_repeats_no_program(cv_gateway):
     gateway = cv_gateway(model=SLOW)
     old = stands_still(gateway)
-    fewer = {"deft_mining": {"iterations": 1}}
-    new = gateway.service.replan(ANNA, gateway.key(), old, fewer, "one round is enough")["plan_id"]
+    new = gateway.change(old, {"deft_mining": {"iterations": 1}}, "one round is enough")["plan_id"]
     gateway.carry_on(old)
     view = gateway.view(old)
     assert (view["status"], view["replaced_by"], view["delivery"]["round"]) == ("stopped", new, "r1")

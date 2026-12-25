@@ -34,12 +34,8 @@ from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.agent_tasks import AgentTask, AnsweredBy, LlmAgentTasks
 from khai.harness.agents.definitions import ToolRef
 from khai.harness.agents.instructions import PLAN_OBSERVER, agent_instructions
-from khai.harness.agents.khai_cv_tool import (
-    MAX_OUTPUT_BYTES,
-    TEXT_SCHEMA,
-    KhaiCvToolSettings,
-    run_action_async,
-)
+from khai.harness.agents.khai_cv_tool import run_action_async
+from khai.harness.agents.tool_support import MAX_OUTPUT_BYTES, TEXT_SCHEMA, KhaiCvToolSettings
 from khai.harness.cv.loop.service import MAX_FACTS_PLANS
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
 

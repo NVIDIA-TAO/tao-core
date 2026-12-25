@@ -27,16 +27,11 @@ from khai.core.contracts.llm import AgentModelConfig, Role
 from khai.core.contracts.tools import ToolDefinition
 from khai.harness import __version__
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolRef
-from khai.harness.agents.khai_cv_tool import (
-    FEEDBACK_ROLE,
-    REPORTS_SCHEMA,
-    TEXT_SCHEMA,
-    khai_cv_instructions,
-    khai_cv_tool_refs,
-)
+from khai.harness.agents.khai_cv_tool import FEEDBACK_ROLE, khai_cv_instructions, khai_cv_tool_refs
 from khai.harness.agents.plan_observations import PLAN_OBSERVATIONS_TOOL
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.agents.task_agent import SubAgent, SubAgentHandler
+from khai.harness.agents.tool_support import REPORTS_SCHEMA, TEXT_SCHEMA
 from khai.harness.tools.registry import BoundTool, ToolEffect
 
 FEEDBACK_AGENT = AgentRef(name="khai-feedback-agent", version=__version__)

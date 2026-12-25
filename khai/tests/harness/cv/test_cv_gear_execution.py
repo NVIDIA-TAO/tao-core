@@ -17,7 +17,8 @@ from harness_support import dataset_folder
 
 from khai.core.cv.container import JobState
 from khai.core.errors import NotFoundError, ProviderError, ValidationError
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, run_action_async
+from khai.harness.agents.khai_cv_tool import run_action_async
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.gear_session import GearSessions, GearSite, SessionState, _preparation_phase
 from khai.harness.cv.loop.actions import run_action

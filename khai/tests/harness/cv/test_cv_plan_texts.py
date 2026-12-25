@@ -5,7 +5,7 @@
 import pytest
 
 from khai.core.workflow.names import PlanStatus
-from khai.harness.cv.plan.texts import ended_text, gear_text, round_text, why
+from khai.harness.cv.plan.texts import ended_text, gear_text, limits_text, round_text, why
 
 GOAL = {"metric": "retrieval_map", "target": 0.85, "direction": "maximize"}
 SPEED = {"metric": "latency_ms", "target": 40, "direction": "minimize"}
@@ -65,6 +65,32 @@ def ended(desk, *, status=PlanStatus.EXHAUSTED, request=None, **changes):
     """The two paragraphs about a plan that has ended."""
     facts = desk.facts(desk.plan(**(request or {})), status=status, delivery=delivery(**changes))
     return ended_text(facts.plan, desk.work(**(request or {}))).split("\n\n")
+
+
+# ---- the limits --------------------------------------------------------------------------------------------
+def test_a_proposal_says_in_plain_words_what_the_plan_may_use(desk):
+    assert desk.draft()["summary"]["execution_disclosure"] == (
+        "The plan may use at most 5 GPU-hours (hours x GPUs; a step on a GPU gets 2 GPUs), 100 hours from its"
+        " start and 2 rounds. When a limit is reached, KHAI stops what runs. That takes a moment, so it can"
+        " use a little more. It ends earlier when the target is met or when more rounds would bring nothing."
+        " The score on the test set comes last, and may use 1 GPU-hour on top of that. The plan keeps your"
+        " deployment target (orin, trt), but no step makes a file for it yet: you get the trained model."
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_", "end"),
+    [
+        (ANALYZE, "so it can use a little more."),
+        (MINE, "so it can use a little more."),
+        (TRAIN, "and may use 1 GPU-hour on top of that."),
+    ],
+    ids=["analyze", "mine", "train"],
+)
+def test_work_that_is_done_once_has_no_rounds_that_could_end_early(desk, request_, end):
+    text = limits_text(desk.draft(**request_, deployment=None)["summary"]["execution_constraints"])
+    assert text.endswith(end)
+    assert "round" not in text and "deployment" not in text
 
 
 # ---- while the plan runs -----------------------------------------------------------------------------------

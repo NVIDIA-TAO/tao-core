@@ -33,7 +33,7 @@ from khai.harness.agents.feedback_agent import (
     feedback_agent_definition,
 )
 from khai.harness.agents.intake import IntakeAgent, intake_definition
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, khai_cv_bindings
+from khai.harness.agents.khai_cv_tool import khai_cv_bindings
 from khai.harness.agents.plan_observations import plan_observations_binding
 from khai.harness.agents.plan_supervisor import (
     PlanSupervisor,
@@ -41,6 +41,7 @@ from khai.harness.agents.plan_supervisor import (
 )
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.agents.task_agent import SubAgent
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.context import EstimatedTokenCounter
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.context.retrieval import RetrievalPorts

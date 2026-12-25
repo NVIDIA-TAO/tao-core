@@ -9,7 +9,9 @@ Every member is its wire string. A stop reason of a step card is not in a set: a
 import re
 from enum import Enum
 
-CARD_VERSION = "khai.skill/v1"  # ``apiVersion`` of a step card, ``skill.yaml``
+CARDS_FILE = "skill.yaml"  # a skill's step cards, beside its ``SKILL.md``
+READY_FILE = "workflow.yaml"  # the ready workflow file of a gear, in the main skill of that gear
+CARD_VERSION = "khai.skill/v1"  # ``apiVersion`` of a step card
 WORKFLOW_VERSION = "khai.workflow/v1"  # of a workflow file, ``workflow.yaml``
 LOCK_VERSION = "khai.workflow.lock/v1"  # of the compiled file, ``workflow.lock.yaml``
 WORKFLOW_KIND = "Workflow"
@@ -164,12 +166,14 @@ class CommandKind(_Name):
 
 
 __all__ = [
+    "CARDS_FILE",
     "CARD_NAME",
     "CARD_VERSION",
     "Cause",
     "CommandKind",
     "LOCK_VERSION",
     "PlanStatus",
+    "READY_FILE",
     "Reason",
     "RunState",
     "SKILL_NAME",

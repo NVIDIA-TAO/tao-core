@@ -29,7 +29,8 @@ from khai.harness.cv.plan.choices import problems
 from khai.harness.cv.plan.data import folder, held_out, used_data
 from khai.harness.cv.plan.models import GearModel, PlanModels
 from khai.harness.cv.plan.prepare import CHECKPOINT_CHANGED
-from khai.harness.cv.plan.spec import PATIENCE, SERVERS, PlannedWork
+from khai.harness.cv.plan.spec import PATIENCE, SERVERS, TEST_SET_HOURS, PlannedWork
+from khai.harness.cv.plan.texts import limits_text
 from khai.harness.cv.plan.values import bind_model
 from khai.harness.cv.targets import own_kpi, wanted
 from khai.harness.cv.task import PlanCompiler, PlanHeader, Replan
@@ -68,10 +69,14 @@ class Requests:
             raise ValidationError("invalid_task", "The task cannot be planned", details)
         summary, model = draft["summary"], self.models.model(work, self.models.first(work))
         constraints = {**summary["execution_constraints"], SERVERS: self._servers(work, model)}
+        if work.scores_test_set:
+            hours = self.context.defaults["planner"]["plan"]["final_benchmark_gpu_hours"]
+            constraints["budget"] = {**constraints["budget"], TEST_SET_HOURS: hours}
         warnings = [*(summary.get("warnings") or ()), *_unmeasured(work, model)]
         shown = {
             **summary,
             "execution_constraints": constraints,
+            "execution_disclosure": limits_text(constraints),
             **({"warnings": warnings} if warnings else {}),
         }
         return {**draft, "summary": shown}
@@ -158,11 +163,10 @@ class Requests:
         refuse_changed_checkpoint(proposal.draft, spec)
         spec["execution_constraints"] = proposal.draft["summary"]["execution_constraints"]
         budget, context = spec["budget"], self.context
-        test_hours = context.defaults["planner"]["plan"]["final_benchmark_gpu_hours"]
         limits = PlanLimits(
             gpu_seconds=budget["gpu_hours"] * SECONDS_PER_HOUR,
             wall_seconds=budget.get("wall_clock_s"),
-            final_gpu_seconds=test_hours * SECONDS_PER_HOUR,
+            final_gpu_seconds=PlannedWork.of_plan(spec, context.workflows).test_set_hours * SECONDS_PER_HOUR,
         )
         servers = {
             "llm_endpoint": context.llm_endpoint,

@@ -102,7 +102,8 @@ class Proposal:
 
     ``task``: the request as the agent wrote it. ``draft``: the same, complete and checked, with what the user
     is shown (``summary``). ``digest`` names exactly this draft. ``origin``: the user's request and the intent
-    that it came from. ``replaces``: for a change of a plan, its ``plan_id`` and the ``reason``.
+    that it came from. ``replaces``: for a change of a plan, its ``plan_id``, the ``reason`` and the
+    ``command_id`` of the user's wish.
     """
 
     owner: str

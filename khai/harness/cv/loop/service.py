@@ -119,7 +119,7 @@ from urllib.parse import urlparse
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.cv.container import ExecutionPort, JobState
 from khai.core.cv.schema import workflow_id
-from khai.core.cv.validation import atomic_json, inline_refs
+from khai.core.cv.validation import atomic_json
 from khai.core.cv.vocab import ErrorCode, Module
 from khai.core.errors import BudgetExceeded, ConflictError, KhaiError, NotFoundError, ValidationError
 from khai.core.interfaces.telemetry import ModelUsageReader
@@ -127,8 +127,6 @@ from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.approval import execution_disclosure
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
-from khai.harness.cv.documents import plain
-from khai.harness.cv.errors import fail
 from khai.harness.cv.extract import extract
 from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
 from khai.harness.cv.loop import plan_index
@@ -560,46 +558,23 @@ class CvService:
         self._run_seconds: dict[str, float] = {}  # by plan that ran to its end: how long it ran
 
     def catalog(self, task_profile: str | None = None) -> dict[str, Any]:
-        """The site's catalog: its model rows (of ``task_profile`` when given), the recipes and the
-        planning inputs; ``unknown_task`` for a task profile the site does not have, naming the ones it
-        has (``details.task_profiles``: each id and category), so a filter never reads as an empty
-        catalog (QAB-070)."""
-        if task_profile is not None and task_profile not in self._context.tasks.ids():
-            known = [
-                {"id": key, "category": self._context.tasks.describe(key)["category"]}
-                for key in self._context.tasks.ids()
-            ]
-            fail(
-                ErrorCode.UNKNOWN_TASK,
-                f"No task profile {task_profile!r}; the site's task profiles: "
-                + ", ".join(f"{t['id']} ({t['category']})" for t in known)
-                + ". Ask again with one of them, or without a task profile for every model",
-                details={"task_profiles": known},
-            )
+        """The site's catalog: its model rows (of ``task_profile`` when given; ``unknown_task`` for one the
+        site does not have), the recipes and the planning inputs."""
+        models = self._catalog.for_agent(task_profile)
         recipes = {
             gear.value: [{"step": step.name, "operation": step.operation} for step in steps]
             for gear, steps in self._stages.items()
         }
         return {
-            "models": self._catalog.summaries(task_profile),
+            "models": models,
             "recipe_version": RECIPE_VERSION,
             "recipes": recipes,
             "planning": self._compiler.input_requirements(task_profile),
         }
 
     def model(self, model_id: str) -> dict[str, Any]:
-        """A site binding's catalog row, its configuration, its named ``presets`` (each a description and
-        the settings it sets) and the configuration schema, with its ``$defs`` references inlined (model
-        providers reject ``$ref`` inside tool results)."""
-        host = self._catalog.get(model_id)
-        row = next(row for row in self._catalog.summaries() if row["id"] == host.id)
-        return {
-            **row,
-            "config": host.binding.config,
-            "presets": host.binding.spec.manifest.get("presets") or {},
-            "config_schema": inline_refs(plain(host.binding.spec.manifest.get("config_schema", {}))),
-            "supports_epochs": bool(host.binding.spec.manifest.get("supports_epochs")),
-        }
+        """A site binding, whole (``CvModelCatalog.detail``)."""
+        return self._catalog.detail(model_id)
 
     def draft_task(self, task: Any) -> dict[str, Any]:
         """Complete and check ``task`` (``PlanCompiler.draft``). The gateway log gets the task as given

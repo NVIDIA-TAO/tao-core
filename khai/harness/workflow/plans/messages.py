@@ -140,8 +140,27 @@ class Messages:
             f"The plan supervisor has handled the user's command to {command.kind} plan {plan.plan_id}. Its"
             " report:",
             command.report,
+            self._changed_plan(plan, command),
         )
         return _item(plan, "handled", command.command_id, text)
+
+    def _changed_plan(self, plan: Plan, command: PlanCommand) -> str:
+        """What came of the user's change, as KHAI has saved it, whatever the supervisor's report says: a new
+        plan, a proposal that they have to approve, or nothing."""
+        new_id = self.store.replaced_by(plan.plan_id)
+        if new_id is not None:
+            trace = self.store.plan(new_id).spec.get("trace") or {}
+            if command.command_id in trace.get("commands", ()):
+                return f"The changed plan is {new_id}. It has taken the place of {plan.plan_id}."
+        proposal = self.store.proposal(plan.owner)
+        if proposal is None or (proposal.replaces or {}).get("command_id") != command.command_id:
+            return ""
+        why = "\n".join(f"- {one}" for one in proposal.draft["summary"]["replaces"]["approval_needed"])
+        return (
+            "The changed plan is a proposal that waits for the user's approval. They have to approve it"
+            f" because:\n{why}\n\nShow the user the proposal, and ask whether they approve it. Until then"
+            f" nothing changes for plan {plan.plan_id}."
+        )
 
     def _ended(self, plan: Plan) -> dict[str, Any]:
         text = self.parts.domain(plan.plan_id).ended_text(self.parts.facts(plan))

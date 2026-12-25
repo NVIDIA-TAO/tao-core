@@ -155,6 +155,14 @@ def test_other_work_says_only_what_it_does_besides(desk):
     assert server == "the server vision_model changes from none to a-vision-model at http://vision.example/v1"
 
 
+def test_more_gpu_hours_for_the_test_set_have_to_be_approved(desk):
+    plan = desk.plan()
+    task = desk.requests.changed(desk.draft(), {"deft_mining": {"iterations": 1}})
+    for hours, why in ((0.5, []), (2, ["the GPU budget of the test set goes from 1 to 2 GPU-hours"])):
+        desk.change(defaults={"planner": {"plan": {"final_benchmark_gpu_hours": hours}}})
+        assert desk.requests.costs_more(plan.spec, desk.requests.draft(task)) == why
+
+
 def test_a_server_that_the_site_has_changed_has_to_be_approved(desk):
     plan = desk.plan()
     draft = desk.requests.draft(cv_request(desk.data))

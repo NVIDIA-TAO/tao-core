@@ -31,7 +31,7 @@ FAST = DriverOptions(
     avoid_seconds=0.03,
     rate_limit_pause_seconds=0.05,
 )
-WAIT = 10.0  # how long a test waits for something that takes a few milliseconds
+WAIT = 60.0  # when a test gives up. Most waits take milliseconds, but a busy disk makes each save slow
 
 
 def step(

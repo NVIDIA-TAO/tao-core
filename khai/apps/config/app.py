@@ -14,7 +14,7 @@ from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import ValidationError
 from khai.harness.agents.intake import INTAKE_AGENT
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 
 from khai.apps.config.cv import (
     PlanRuntimeSettings,

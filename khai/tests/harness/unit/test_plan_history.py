@@ -29,12 +29,7 @@ from khai.core.errors import ProviderError, ValidationError
 from khai.harness.agents.agent_tasks import AgentTaskResult, AnsweredBy, LlmAgentTasks
 from khai.harness.agents.feedback_agent import FEEDBACK_DELEGATE_RULES, feedback_agent_definition
 from khai.harness.agents.instructions import INTAKE, PLAN_OBSERVER, agent_instructions
-from khai.harness.agents.khai_cv_tool import (
-    FEEDBACK_ROLE,
-    KhaiCvToolSettings,
-    khai_cv_bindings,
-    khai_cv_instructions,
-)
+from khai.harness.agents.khai_cv_tool import FEEDBACK_ROLE, khai_cv_bindings, khai_cv_instructions
 from khai.harness.agents.plan_observations import (
     MISSING,
     PLAN_OBSERVATIONS_TOOL,
@@ -42,6 +37,7 @@ from khai.harness.agents.plan_observations import (
     fallback_observation,
     plan_observations_binding,
 )
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.cv.loop import plan_index
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.plan_index import PlanDocuments, PlanIndex, index_path, plan_facts, run_query

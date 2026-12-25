@@ -3,14 +3,15 @@
 """What the user and the agents can do with a plan, and what they cannot."""
 
 import json
+import logging
 
 import pytest
 from compile_support import inner, workflow
-from plan_support import ANNA, BEN, PlanBench, scores
+from plan_support import ANNA, BEN, PlanBench, score, scores
 from workflow_support import fails
 
 from khai.core.errors import ConflictError, NotFoundError, ValidationError
-from khai.core.workflow.names import CommandKind
+from khai.core.workflow.names import Cause, CommandKind
 from khai.harness.workflow.plans.record import RECORD_FILE
 
 ASKED = {"message_id": "request:1", "text": "reach 0.9 with my data"}
@@ -88,6 +89,17 @@ def test_only_the_exact_draft_that_was_checked_is_proposed(bench):
     )
     assert error.detail["expected_digest"] != draft["digest"]
     assert bench.service.propose(ANNA, "call-2", {"target": 0.8}, draft["digest"])["proposed"]
+
+
+def test_a_draft_is_checked_and_nothing_of_it_is_kept(bench, caplog):
+    caplog.set_level(logging.WARNING)
+    draft = bench.service.draft(ANNA, {"target": 0.8})
+    assert (draft["task"]["rounds"], "rounds" in draft["defaults_applied"]) == (2, True)
+    assert bench.service.proposal(ANNA) == {"proposal": None}
+    refused("invalid_task", bench.service.draft, ANNA, {"taregt": 0.8})
+    [(event, said)] = [(one.getMessage(), one.khai_event_fields) for one in caplog.records]
+    assert (event, said["session_id"], said["error_code"]) == ("plan.draft_refused", ANNA, "invalid_task")
+    assert said["task"] == {"taregt": 0.8}
 
 
 def test_a_proposal_that_the_site_has_outdated_cannot_be_approved(bench):
@@ -397,14 +409,24 @@ def test_a_change_that_only_makes_a_plan_smaller_goes_on_at_once(bench):
         assert refused("plan_replaced", call, ANNA, bench.key(), plan_id).detail["replaced_by"] == new.plan_id
 
 
+def test_nobody_changes_a_plan_unless_the_user_wants_it(bench):
+    plan_id = bench.start()
+    refused("no_command", bench.service.replan, ANNA, bench.key(), plan_id, {"rounds": 1}, "it is slow")
+    bench.service.post_command(ANNA, bench.key(), plan_id, CommandKind.CHANGE, "more rounds")
+    bench.say(plan_id, "I would rather not")
+    refused("no_command", bench.service.replan, ANNA, bench.key(), plan_id, {"rounds": 1}, "it is slow")
+    assert (len(bench.store.plans()), bench.store.proposal(ANNA)) == (1, None)
+
+
 def test_a_change_that_can_cost_more_needs_the_users_approval_and_the_old_plan_goes_on(bench):
     plan_id = bench.start()
-    shown = bench.service.replan(ANNA, bench.key(), plan_id, {"rounds": 5}, "more rounds")
+    shown = bench.change(plan_id, {"rounds": 5}, "more rounds")
     assert shown["approval_needed"] == ["rounds goes from 2 to 5"]
     assert shown["summary"]["replaces"]["plan_id"] == plan_id
     assert bench.status(plan_id) == "awaiting_decision"
     assert len(bench.store.plans()) == 1
 
+    bench.say(plan_id)
     created = bench.service.approve(ANNA, bench.key(), [APPROVED])
     assert created["parent_plan_id"] == plan_id
     assert bench.store.plan(created["plan_id"]).limits.gpu_seconds_before == 0  # a budget of its own
@@ -412,24 +434,40 @@ def test_a_change_that_can_cost_more_needs_the_users_approval_and_the_old_plan_g
     assert bench.status(plan_id) == "stopped"
 
 
+def test_a_changed_plan_can_be_approved_only_once_the_user_has_heard_of_it(bench):
+    """The supervisor makes the change while nobody talks to the user. A "yes" that the user says at that
+    moment is about something else."""
+    plan_id = bench.start()
+    bench.change(plan_id, {"rounds": 5}, "more rounds")
+    refused("approval_pending", bench.service.approve, ANNA, "call-yes", [ASKED, APPROVED])
+    [command] = bench.store.commands(plan_id, pending=True)
+    said = {"agent": "supervisor", "report": "Five rounds", "command_id": command.command_id}
+    bench.service.record_run(ANNA, plan_id, said)  # saved, but not told yet
+    refused("approval_pending", bench.service.approve, ANNA, "call-yes", [ASKED, APPROVED])
+    assert len(bench.store.plans()) == 1
+
+    assert [event for event, _ in bench.told(plan_id)] == ["submitted", "handled"]
+    assert bench.service.approve(ANNA, "call-yes", [ASKED, APPROVED])["parent_plan_id"] == plan_id
+
+
 def test_a_second_change_is_made_to_the_proposal_that_waits(bench):
     plan_id = bench.start()
-    bench.service.replan(ANNA, bench.key(), plan_id, {"rounds": 5}, "more rounds")
-    shown = bench.service.replan(ANNA, bench.key(), plan_id, {"target": 0.8}, "and a lower target")
+    bench.change(plan_id, {"rounds": 5}, "more rounds")
+    shown = bench.change(plan_id, {"target": 0.8}, "and a lower target")
     assert (shown["task"]["rounds"], shown["task"]["target"]) == (5, 0.8)
     other = bench.start(target=0.7)
-    assert bench.service.replan(ANNA, bench.key(), other, {"rounds": 3}, "more")["task"]["target"] == 0.7
+    assert bench.change(other, {"rounds": 3}, "more")["task"]["target"] == 0.7
 
 
 def test_a_value_that_khai_had_added_is_still_not_the_users_after_a_change(bench):
     plan_id = bench.start(target=0.8)
-    smaller = bench.service.replan(ANNA, bench.key(), plan_id, {"rounds": 1}, "one round is enough")
+    smaller = bench.change(plan_id, {"rounds": 1}, "one round is enough")
     assert bench.store.plan(smaller["plan_id"]).spec["defaults_applied"] == ["gears", "gpu_hours", "hours"]
 
     other = bench.start(target=0.7)
-    shown = bench.service.replan(ANNA, bench.key(), other, {"rounds": 5}, "more rounds")
+    shown = bench.change(other, {"rounds": 5}, "more rounds")
     assert shown["defaults_applied"] == ["gears", "gpu_hours", "hours"]
-    shown = bench.service.replan(ANNA, bench.key(), other, {"gpu_hours": 12.0}, "and more hours")
+    shown = bench.change(other, {"gpu_hours": 12.0}, "and more hours")
     assert shown["defaults_applied"] == ["gears", "hours"]
 
 
@@ -438,8 +476,9 @@ def test_a_change_of_a_plan_that_has_ended_is_a_new_plan_to_approve(bench):
     bench.run(plan_id)
     bench.work.carry_on(plan_id)
     assert bench.status(plan_id) == "exhausted"
-    shown = bench.service.replan(ANNA, bench.key(), plan_id, {"rounds": 1}, "once more")
+    shown = bench.change(plan_id, {"rounds": 1}, "once more")
     assert "has ended" in shown["approval_needed"][0]
+    bench.say(plan_id)
     created = bench.service.approve(ANNA, bench.key())
     assert (created["parent_plan_id"], created["parent_status"]) == (plan_id, "exhausted")
     assert bench.status(plan_id) == "exhausted"  # what it reached stays
@@ -448,7 +487,7 @@ def test_a_change_of_a_plan_that_has_ended_is_a_new_plan_to_approve(bench):
 def test_a_change_that_leaves_nothing_of_the_limits_is_refused(bench):
     plan_id = bench.start(hours=5.0)
     bench.clock.now += 2 * 3600
-    error = refused("nothing_left", bench.service.replan, ANNA, bench.key(), plan_id, {"hours": 1.0}, "short")
+    error = refused("nothing_left", bench.change, plan_id, {"hours": 1.0})
     assert error.detail["hours_used"] == 2
     assert bench.status(plan_id) == "awaiting_decision"
 
@@ -459,6 +498,89 @@ def test_only_a_failed_or_a_waiting_plan_can_be_resumed(bench):
     refused("plan_not_failed", bench.service.resume, ANNA, bench.key(), plan_id)
     bench.service.start(ANNA, plan_id, "executor-1")
     refused("plan_not_failed", bench.service.resume, ANNA, bench.key(), plan_id)
+
+
+def failed_plan(bench, note="the program is broken"):
+    """A plan whose first program fails, and whose supervisor has given up."""
+    plan_id = bench.start()
+    bench.run(plan_id)
+    bench.work.carry_on(plan_id)
+    bench.service.finish(ANNA, bench.key(), plan_id, note)
+    bench.work.carry_on(plan_id)
+    assert bench.status(plan_id) == "failed"
+    return plan_id
+
+
+def test_what_the_user_says_with_a_resume_is_for_the_supervisor(tmp_path):
+    """The step is not run again as it is: the supervisor decides, with the user's words before it."""
+    bench = PlanBench(tmp_path, baseline=fails(times=1, then=score(0.5)))
+    plan_id = failed_plan(bench)
+    bench.clock.now += 60
+    assert bench.service.resume(ANNA, bench.key(), plan_id, "look at the other half")["status"] == (
+        "awaiting_decision"
+    )
+    assert bench.reason(plan_id) == "the user resumed it and says: look at the other half"
+    assert bench.view(plan_id)["next"] == "decide"
+    assert (bench.store.plan(plan_id).lost_seconds, bench.programs.names().count("baseline~2")) == (60, 0)
+    bench.run(plan_id)
+    bench.work.carry_on(plan_id)
+    assert bench.status(plan_id) == "exhausted"
+    bench.engine.close()
+
+
+def test_the_users_words_need_a_step_that_has_failed(bench):
+    problem = ValidationError("no_such_file", "the file of the model is not there")
+    bench.site["prepare"] = lambda facts, report: (_ for _ in ()).throw(problem)
+    plan_id = bench.approve()
+    bench.service.start(ANNA, plan_id, "executor-1")
+    bench.carry_on(plan_id)
+    assert bench.status(plan_id) == "failed"
+    refused("no_failed_step", bench.service.resume, ANNA, bench.key(), plan_id, "use another file")
+    del bench.site["prepare"]
+    assert bench.service.resume(ANNA, bench.key(), plan_id)["status"] == "running"
+
+
+def test_a_plan_that_waits_for_a_worker_listens_to_the_user(tmp_path):
+    lost = fails(Cause.WORKER_LOST, "the worker is gone")
+    bench = PlanBench(tmp_path, baseline=lost)
+    plan_id = bench.start()
+    bench.run(plan_id)
+    bench.work.carry_on(plan_id)
+    assert bench.status(plan_id) == "running" and bench.store.plan(plan_id).retry_at is not None
+    assert bench.service.resume(ANNA, bench.key(), plan_id, "end it here")["status"] == "awaiting_decision"
+    assert bench.store.plan(plan_id).retry_at is None
+    bench.engine.close()
+
+
+def test_the_user_gives_the_supervisor_new_tries_to_repair_a_step(tmp_path):
+    """Two repairs of a step are enough for an agent alone. After that it has to ask the user, and what the
+    user says would be of no use without another try."""
+    bench = PlanBench(tmp_path, baseline=fails())
+    plan_id = bench.start()
+    bench.run(plan_id)
+    bench.work.carry_on(plan_id)
+
+    def repair():
+        bench.service.run(ANNA, bench.key(), plan_id)
+        bench.work.carry_on(plan_id)
+
+    def no_more():
+        refused("repair_limit", bench.service.run, ANNA, bench.key(), plan_id)
+
+    for _ in range(2):
+        repair()
+    no_more()
+    bench.service.ask(ANNA, bench.key(), plan_id, "May I look 3 deep?", {"toy-find": {"depth": 3}})
+    bench.service.answer(ANNA, bench.key(), plan_id, "yes", True)
+    for _ in range(2):
+        repair()
+    no_more()
+    bench.service.finish(ANNA, bench.key(), plan_id)
+    bench.work.carry_on(plan_id)
+    bench.service.resume(ANNA, bench.key(), plan_id, "once more, please")
+    repair()
+    assert bench.status(plan_id) == "awaiting_decision"
+    bench.engine.close()
 
 
 def test_a_resumed_plan_runs_the_step_again_that_the_supervisor_gave_up_on(tmp_path):

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""What people and agents see of a plan: its status, its workflow runs, and the results and logs of its steps.
+"""What people and agents see of a plan: its status, what was approved, its workflow files and their runs, and
+the results and logs of its steps.
 
 Nobody sees anything of the test set's score before the plan has ended: no decision may depend on it.
 """
@@ -16,7 +17,15 @@ from khai.harness.masking import mask_secrets
 from khai.harness.workflow.engine import round_hours
 from khai.harness.workflow.plans.domain import PlanFacts
 from khai.harness.workflow.plans.parts import PlanParts
-from khai.harness.workflow.plans.records import SECONDS_PER_HOUR, Plan, PlanCommand, Question, timestamp
+from khai.harness.workflow.plans.records import (
+    SECONDS_PER_HOUR,
+    AgentReport,
+    Plan,
+    PlanCommand,
+    Question,
+    WrittenFile,
+    timestamp,
+)
 from khai.harness.workflow.store import FINAL, OPEN, RunRecord, TryRecord
 
 LOG_LINES, MAX_LOG_LINES = 60, 400  # of a step's log, from its end
@@ -32,6 +41,15 @@ class PlanView:
         self.parts, self.store, self.engine = parts, parts.store, parts.engine
 
     # ---- a plan ------------------------------------------------------------------------------------------
+    def listed(self, owner: str) -> dict[str, Any]:
+        """The plans of a conversation, oldest first."""
+        return {
+            "plans": [
+                {**self.brief(plan), "reason": plan.reason, "created_at": timestamp(plan.created_at)}
+                for plan in self.store.plans(owner)
+            ]
+        }
+
     def brief(self, plan: Plan) -> dict[str, Any]:
         """A plan in a few words. ``next``: what has to happen now: its turn has to come (``queued``), the
         supervisor has to handle a ``command`` or to ``decide``, KHAI works or the user has to answer
@@ -70,6 +88,22 @@ class PlanView:
             **domain.view(facts),
             **(self._decision(facts) if plan.status is PlanStatus.AWAITING_DECISION else {}),
         }
+
+    def approved(self, plan: Plan) -> dict[str, Any]:
+        """What the plan was approved to do (``spec``), the ``settings`` that the user has agreed to since,
+        and the workflow ``files`` that were written for it."""
+        return {
+            "plan_id": plan.plan_id,
+            "created_at": timestamp(plan.created_at),
+            "spec": plan.spec,
+            "settings": plan.settings,
+            "files": [self._file(file) for file in self.store.files(plan.plan_id)],
+        }
+
+    def reports(self, plan: Plan, last: int) -> dict[str, Any]:
+        """The ``last`` reports of the agents about a plan, oldest first."""
+        found = self.store.reports(plan.plan_id, last)
+        return {"plan_id": plan.plan_id, "reports": [_report(one) for one in found]}
 
     def _decision(self, facts: PlanFacts) -> dict[str, Any]:
         """What the supervisor has to know to decide."""
@@ -143,6 +177,42 @@ class PlanView:
         }
 
     # ---- a gear and its steps ----------------------------------------------------------------------------
+    def workflow_file(
+        self, plan: Plan, gear: str | None = None, version: int | None = None
+    ) -> dict[str, Any]:
+        """The text of the newest workflow file of a plan (or of a ``gear``, or with a ``version``). It may be
+        a wrong one: then its ``problems`` say why. A ``version`` is the right file if there is one."""
+        files = self.store.files(plan.plan_id)
+        found = [one for one in files if gear in (None, one.gear) and version in (None, one.version)]
+        if version is not None:
+            found = [one for one in found if one.lock is not None] or found
+        if not found:
+            raise NotFoundError(
+                "unknown_file",
+                f"The plan {plan.plan_id} has no such workflow file",
+                {"files": [{"gear": one.gear, "version": one.version} for one in files]},
+            )
+        file = found[-1]
+        return {
+            "plan_id": plan.plan_id,
+            **self._file(file),
+            **({"problems": list(file.problems)} if file.problems else {}),
+            **({"notes": list(file.notes)} if file.notes else {}),
+            "workflow": file.source,
+        }
+
+    def _file(self, file: WrittenFile) -> dict[str, Any]:
+        """Which file it is, and what became of it: ``wrong``, ``checked``, or ``started``."""
+        runs = {run.number: run.run_id for run in self.engine.store.runs(file.plan_id)}
+        versions = self.engine.store.versions(runs[file.number]) if file.number in runs else []
+        started = any((one["version"], one["source"]) == (file.version, file.source) for one in versions)
+        return {
+            "gear": file.gear,
+            "version": file.version,
+            "written_at": timestamp(file.created_at),
+            "state": "wrong" if file.lock is None else "started" if started else "checked",
+        }
+
     def workflow(self, plan: Plan, gear: str | None = None) -> dict[str, Any]:
         """The run of a gear, or of the newest one, with all its steps."""
         run = self._run(plan, gear)
@@ -229,6 +299,15 @@ def _next(plan: Plan) -> str:
     if plan.status.ended:
         return "done"
     return "decide" if plan.status is PlanStatus.AWAITING_DECISION else "wait"
+
+
+def _report(report: AgentReport) -> dict[str, Any]:
+    return {
+        "agent": report.agent,
+        "report": report.report,
+        "created_at": timestamp(report.created_at),
+        **({"command_id": report.command_id} if report.command_id else {}),
+    }
 
 
 def _command(command: PlanCommand) -> dict[str, Any]:

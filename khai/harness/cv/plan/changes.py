@@ -58,6 +58,9 @@ def _more_time(before: PlannedWork, after: PlannedWork) -> Iterator[str]:
     old, new = before.task["budget"], after.task["budget"]
     if new["gpu_hours"] > old["gpu_hours"]:
         yield f"the GPU budget goes from {old['gpu_hours']:g} to {new['gpu_hours']:g} GPU-hours"
+    was, now = before.test_set_hours, after.test_set_hours
+    if now > was:
+        yield f"the GPU budget of the test set goes from {was:g} to {now:g} GPU-hours"
     was, now = old.get("wall_clock_s"), new.get("wall_clock_s")
     if was is not None and (now is None or now > was):
         limit = "no limit" if now is None else duration_text(now)

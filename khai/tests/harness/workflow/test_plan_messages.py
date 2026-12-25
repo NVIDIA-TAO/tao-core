@@ -179,7 +179,43 @@ def test_what_was_done_about_a_command_is_told(gateway):
     report = {"agent": "supervisor", "report": "It has one round now", "command_id": change["command_id"]}
     bench.service.record_run(ANNA, plan_id, report)
     [(event, text)] = bench.told(plan_id)
-    assert event == "handled" and "to change plan" in text and "It has one round now" in text
+    assert event == "handled" and "to change plan" in text and text.endswith("It has one round now")
+
+
+def test_a_change_that_needs_the_users_approval_says_so_and_why(gateway):
+    """Whatever the supervisor's report says: the user hears it from KHAI."""
+    bench = gateway()
+    plan_id = bench.start()
+    bench.told(plan_id)
+    bench.change(plan_id, {"rounds": 5, "gpu_hours": 12.0})
+    [command] = bench.store.commands(plan_id, pending=True)
+    said = {"agent": "supervisor", "report": "I have changed it.", "command_id": command.command_id}
+    bench.service.record_run(ANNA, plan_id, said)
+    [(event, text)] = bench.told(plan_id)
+    assert event == "handled" and "I have changed it." in text
+    assert "a proposal that waits for the user's approval" in text
+    assert "- rounds goes from 2 to 5\n- gpu_hours goes from 10.0 to 12.0" in text
+    assert text.endswith(f"nothing changes for plan {plan_id}.")
+
+    # a later answer about the same plan is not about that proposal
+    other = bench.service.post_command(ANNA, bench.key(), plan_id, CommandKind.CHANGE, "paint it blue")
+    said = {"agent": "supervisor", "report": "It has no colour.", "command_id": other["command_id"]}
+    bench.service.record_run(ANNA, plan_id, said)
+    [(_, text)] = bench.told(plan_id)
+    assert text.endswith("It has no colour.")
+
+
+def test_a_change_that_was_made_at_once_names_the_new_plan(gateway):
+    bench = gateway()
+    plan_id = bench.start()
+    bench.told(plan_id)
+    new_id = bench.change(plan_id, {"rounds": 1})["plan_id"]
+    [command] = bench.store.commands(plan_id, pending=True)
+    said = {"agent": "supervisor", "report": "One round now.", "command_id": command.command_id}
+    bench.service.record_run(ANNA, plan_id, said)
+    [(event, text)] = bench.told(plan_id)
+    assert event == "handled"
+    assert text.endswith(f"The changed plan is {new_id}. It has taken the place of {plan_id}.")
 
 
 def test_a_stop_is_told_with_the_end_of_the_plan_and_not_twice(gateway):
@@ -202,7 +238,7 @@ def test_a_plan_that_another_one_replaces_ends_without_a_word(gateway):
     bench = gateway()
     plan_id = bench.start()
     bench.told(plan_id)
-    bench.service.replan(ANNA, bench.key(), plan_id, {"rounds": 1}, "one is enough")
+    bench.change(plan_id, {"rounds": 1})
     bench.carry_on(plan_id)
     assert (bench.status(plan_id), bench.told(plan_id)) == ("stopped", [])
 

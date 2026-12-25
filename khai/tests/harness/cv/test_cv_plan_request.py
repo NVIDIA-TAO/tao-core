@@ -181,6 +181,25 @@ def test_the_plan_has_the_limits_that_the_user_saw(desk):
     assert plan.limits.final_gpu_seconds == 3600  # the test set has an hour of its own
 
 
+def test_the_user_sees_the_gpu_hours_that_the_test_set_has_on_top(desk):
+    task = cv_request(desk.data)
+    draft = desk.requests.draft(task)
+    assert constraints(draft)["budget"]["test_set_gpu_hours"] == 1
+    desk.change(defaults={"planner": {"plan": {"final_benchmark_gpu_hours": 3}}})
+    assert desk.create(task, draft).limits.final_gpu_seconds == 3600  # what was approved
+    assert desk.plan().limits.final_gpu_seconds == 3 * 3600
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [{"workflow": SCORE}, {"workflow": GAPS}, {"roles": ("proxy", "mining_pool")}],
+    ids=["score", "gap analysis", "no test set"],
+)
+def test_a_plan_that_scores_no_test_set_gets_no_gpu_hours_for_it(desk, request_):
+    assert "test_set_gpu_hours" not in constraints(desk.draft(**request_))["budget"]
+    assert desk.plan(**request_).limits.final_gpu_seconds == 0
+
+
 def test_the_plan_keeps_the_servers_of_its_approval(desk):
     resolved = desk.plan().resolved
     assert resolved["vlm_endpoint"] == endpoint(VISION_MODEL)

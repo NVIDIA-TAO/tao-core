@@ -6,8 +6,9 @@ from collections.abc import Mapping
 from typing import Any
 
 # The notices the gateway shows with a proposal (``proposal_notices``), by name.
+REPLACES_NOTICE = "proposal_replaces"
 MODEL_NOTICE, SYNTHETIC_NOTICE, WARNINGS_NOTICE = "proposal", "proposal_synthetic_data", "proposal_warnings"
-PROPOSAL_NOTICES = (MODEL_NOTICE, SYNTHETIC_NOTICE, WARNINGS_NOTICE)
+PROPOSAL_NOTICES = (REPLACES_NOTICE, MODEL_NOTICE, SYNTHETIC_NOTICE, WARNINGS_NOTICE)
 SOURCES = {"request": "the method you chose", "model": "the model's own method"}  # a method's ``source``
 # The notice the gateway shows when a plan was created (``created_notice``).
 CREATED_NOTICE = "plan_created"
@@ -17,6 +18,21 @@ def created_notice(created: Mapping[str, Any]) -> str:
     """The created plan's id and state as the action returned them (``plan_id``, ``status``), shown by
     the gateway itself so the reply names the real plan whatever the model writes."""
     return f"Plan {created['plan_id']} was created: {created.get('status') or 'queued'} for execution."
+
+
+def replaces_notice(proposal: Mapping[str, Any]) -> str | None:
+    """Which plan a proposal changes, and why the user has to approve it (``summary.replaces``). None for a
+    proposal of a new plan."""
+    replaces = proposal.get("summary", {}).get("replaces")
+    if not replaces:
+        return None
+    return "\n".join(
+        [
+            f"This proposal takes the place of plan {replaces['plan_id']} once you approve it"
+            f" ({replaces['reason']}). It needs your approval because:",
+            *(f"- {why}" for why in replaces["approval_needed"]),
+        ]
+    )
 
 
 def proposal_model_notice(proposal: Mapping[str, Any]) -> str:
@@ -63,12 +79,15 @@ def _service(service: Mapping[str, Any]) -> str:
 
 
 def proposal_notices(proposal: Mapping[str, Any]) -> dict[str, str]:
-    """What the gateway shows with a proposal, including a stored one, by notice name: the model recorded
+    """What the gateway shows with a proposal, including a stored one, by notice name: which plan it changes
+    (``REPLACES_NOTICE``, ``replaces_notice``, when it changes one), the model recorded
     when it was made (``MODEL_NOTICE``), whether the plan uses synthetic data generation
     (``SYNTHETIC_NOTICE``, ``synthetic_data_notice``) and, when it has any, its ``summary.warnings``
     (``WARNINGS_NOTICE``: what the user is told before approving that does not block the plan, such as a
     maximum runtime that may be too short)."""
-    notices = {MODEL_NOTICE: proposal_model_notice(proposal)}
+    replaces = replaces_notice(proposal)
+    notices = {} if replaces is None else {REPLACES_NOTICE: replaces}
+    notices[MODEL_NOTICE] = proposal_model_notice(proposal)
     synthetic = synthetic_data_notice(proposal)
     if synthetic is not None:
         notices[SYNTHETIC_NOTICE] = synthetic

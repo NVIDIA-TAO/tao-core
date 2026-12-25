@@ -9,14 +9,15 @@ its instructions. Any other files in the folder (references, scripts) are served
 
 An agent never gets a skill's instructions up front. ``Skills.add_to`` appends the index of the
 agent's own skills (each one's name and description) to its instructions and gives it the
-``skill_load`` tool, which returns a skill's instructions and the names of its other files, or one
-of those files.
+``skill_load`` tool, which returns the instructions of one or several skills, with their step cards
+(``skill.yaml``) when they have any and the names of their other files, or one of those files.
 ``load_skills`` reads the bundle once at start-up and refuses it if any skill is invalid; nothing
 outside ``khai/skills/`` is loaded. The bundle's digest is the ``skill_load`` binding's
 implementation version, so a changed skill changes the fingerprint of every agent that loads it.
 """
 
 import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -28,14 +29,16 @@ import yaml
 
 from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKind
 from khai.core.errors import ValidationError
+from khai.core.workflow.names import CARDS_FILE, READY_FILE
 from khai.harness.agents.definitions import AgentDefinition, ToolRef
-from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
+from khai.harness.tools.registry import DEFAULT_MAX_OUTPUT_BYTES, BoundTool, ToolContext, ToolEffect
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "skills"
 SKILL_FILE = "SKILL.md"
 SKILL_LOAD = "skill_load"
-SKILL_LOAD_REF = ToolRef(name=SKILL_LOAD, version="1")
+SKILL_LOAD_REF = ToolRef(name=SKILL_LOAD, version="2")
 MAX_FILE_BYTES = 32 * 1024  # once JSON-encoded, a served file stays under the 64 KiB tool output limit
+MAX_ANSWER_BYTES = DEFAULT_MAX_OUTPUT_BYTES - 1024  # what one call gives, without what is around it
 MAX_NAME_CHARS = 64
 MAX_DESCRIPTION_CHARS = 1024
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -45,8 +48,9 @@ SKILLS_RULES = """\
 
 A skill holds the procedure for a situation that comes up only sometimes; its instructions are not
 in this prompt. When a situation below applies, call `skill_load` with the skill's `name` first and
-follow what it returns. A loaded skill stays in your context; when your earlier work is summarized
-to save context, the skills you still need come back right after the summary.
+follow what it returns; when you need several skills, load them in one call with `names`. A loaded
+skill stays in your context; when your earlier work is summarized to save context, the skills you
+still need come back right after the summary.
 
 """
 
@@ -54,19 +58,25 @@ SKILL_LOAD_DEFINITION = ToolDefinition(
     name=SKILL_LOAD,
     version=SKILL_LOAD_REF.version,
     description=(
-        "Load a skill from the Skills list in your instructions: its instructions and the names of "
-        "its other files, or, with `file`, one of those files."
+        "Load a skill from the Skills list in your instructions: its instructions, its step cards "
+        "(`skill.yaml`) when it has steps, and the names of its other files; or, with `file`, one of "
+        "those files. Several skills in one call: `names` instead of `name`."
     ),
     input_schema={
         "type": "object",
         "additionalProperties": False,
-        "required": ["name"],
         "properties": {
             "name": {"type": "string", "description": "The skill's name, as the Skills list gives it"},
             "file": {
                 "type": "string",
-                "description": "One of the skill's other files, as its `files` list names it; "
+                "description": "With `name`: one of the skill's other files, as its `files` list names it; "
                 "leave out to load the skill's instructions",
+            },
+            "names": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string"},
+                "description": "Several skills to load at once, instead of `name`",
             },
         },
     },
@@ -90,6 +100,12 @@ class Skills:
 
     skills: Mapping[str, Skill]
     digest: str
+
+    def of_gears(self) -> tuple[str, ...]:
+        """The skills that a workflow file is made with: those with step cards, and those with the ready file
+        of a gear."""
+        ours = {CARDS_FILE, READY_FILE}
+        return tuple(name for name, skill in self.skills.items() if ours & skill.files.keys())
 
     def index(self, names: Sequence[str]) -> str:
         """The Skills section of an agent's instructions: how to load a skill, then the name and
@@ -123,13 +139,20 @@ class Skills:
     async def _load(
         self, arguments: Mapping[str, Any], context: ToolContext
     ) -> Mapping[str, Any] | ToolFailure:
-        skill = self.skills.get(arguments["name"])
-        if skill is None:
-            names = ", ".join(self.skills)
-            return _refused(f"No skill is named {arguments['name']!r}. The skills are: {names}")
-        file = arguments.get("file")
+        name, names, file = (arguments.get(key) for key in ("name", "names", "file"))
+        if (name is None) == (names is None) or (names is not None and file is not None):
+            return _refused(
+                "Give the `name` of one skill, with `file` for one of its files, or the `names` of several"
+            )
+        asked = [name] if names is None else list(dict.fromkeys(names))
+        unknown = " or ".join(repr(one) for one in asked if one not in self.skills)
+        if unknown:
+            return _refused(f"No skill is named {unknown}. The skills are: {', '.join(self.skills)}")
+        if names is not None:
+            return _together([_whole(self.skills[one]) for one in asked])
+        skill = self.skills[name]
         if file is None:
-            return {"skill": skill.name, "instructions": skill.instructions, "files": sorted(skill.files)}
+            return _whole(skill)
         if file not in skill.files:
             listed = ", ".join(sorted(skill.files)) or "none"
             return _refused(f"The skill {skill.name!r} has no file {file!r}. Its files are: {listed}")
@@ -183,6 +206,34 @@ def _load_skill(folder: Path, digest: Any) -> Skill:
         instructions=instructions.strip("\n") + "\n",
         files=MappingProxyType(files),
     )
+
+
+def _whole(skill: Skill) -> dict[str, Any]:
+    """A skill as an agent reads it: its instructions, its step cards when it has any, and the names of its
+    other files."""
+    files = dict(skill.files)
+    cards = files.pop(CARDS_FILE, None)
+    return {
+        "skill": skill.name,
+        "instructions": skill.instructions,
+        **({} if cards is None else {CARDS_FILE: cards}),
+        "files": sorted(files),
+    }
+
+
+def _together(skills: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | ToolFailure:
+    """Several skills in one answer, unless they are too long for it."""
+    if _size(skills) <= MAX_ANSWER_BYTES:
+        return {"skills": skills}
+    sizes = ", ".join(f"{one['skill']} {_size(one) // 1024 + 1}" for one in skills)
+    return _refused(
+        f"Together these skills are too long for one answer ({MAX_ANSWER_BYTES // 1024} KiB). Load them with"
+        f" more than one call. Their sizes in KiB: {sizes}"
+    )
+
+
+def _size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode())
 
 
 def _front_matter(folder: Path, text: str) -> tuple[Mapping[str, Any], str]:

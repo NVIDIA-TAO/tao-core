@@ -17,7 +17,7 @@ from khai.core.errors import ProviderError, ValidationError
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
 from khai.integrations.llm.discovery import DiscoveredModelLimits
 
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 
 from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.cli.main import main

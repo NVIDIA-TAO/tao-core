@@ -20,7 +20,7 @@ from workflow_support import FAST, RTX, WAIT, Clock, Play, Program, Programs, Wo
 
 from khai.core.cv.validation import digest
 from khai.core.errors import ValidationError
-from khai.core.workflow.names import PlanStatus, RunState, StepType
+from khai.core.workflow.names import CommandKind, PlanStatus, RunState, StepType
 from khai.harness.workflow.documents import write_yaml
 from khai.harness.workflow.engine import WorkflowEngine
 from khai.harness.workflow.plans.backend import WorkflowPlanBackend
@@ -346,6 +346,19 @@ class PlanBench:
         answer = self.compile(plan_id, gear, document)
         assert answer["version"] is not None, answer
         self.service.run(self.store.plan(plan_id).owner, self.key(), plan_id, answer["version"])
+
+    def change(self, plan_id: str, change: Mapping[str, Any], reason: str = "the user wants it") -> dict:
+        """The user wants a change (``reason``), and the supervisor makes it."""
+        owner = self.store.plan(plan_id).owner
+        self.service.post_command(owner, self.key(), plan_id, CommandKind.CHANGE, reason)
+        return self.service.replan(owner, self.key(), plan_id, change, reason)
+
+    def say(self, plan_id: str, report: str = "It is done.") -> None:
+        """The supervisor reports on the user's command that it has in hand, and the user hears it."""
+        owner, [command, *_] = self.store.plan(plan_id).owner, self.store.commands(plan_id, pending=True)
+        said = {"agent": "supervisor", "report": report, "command_id": command.command_id}
+        self.service.record_run(owner, plan_id, said)
+        self.backend.reported(owner, plan_id, "handled", command.command_id)
 
     def carry_on(self, plan_id: str) -> None:
         """KHAI does all that it can do for the plan now."""

@@ -18,7 +18,7 @@ from khai.core.errors import ProviderError, ValidationError
 from khai.harness.agents.cv_agent import DELEGATE_TOOL
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT, FEEDBACK_TOOL
 from khai.harness.agents.plan_observations import PLAN_OBSERVATIONS_TOOL
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.agents.retrieval import (
     KnowledgeRetrieval,
     RetrievalFailureMode,

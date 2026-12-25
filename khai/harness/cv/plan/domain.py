@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from khai.core.cv.vocab import Role
-from khai.harness.cv.approval import execution_disclosure
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.kit import CvKit
@@ -30,6 +29,7 @@ from khai.harness.cv.plan.request import Requests
 from khai.harness.cv.plan.results import GearResult, best_result, gear_result, judged_targets, missed, verdict
 from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.cv.plan.values import approved_gear, given_data
+from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.report.delivery import PlanReports
 from khai.harness.cv.targets import own_kpi
 from khai.harness.workflow.compile import Approved
@@ -67,6 +67,16 @@ class CvDomain:
         self.models = self.requests.models
         self._preparation = Preparation(context, site.objects, site.files, site.workers)
 
+    # ---- what a request can ask for ------------------------------------------------------------------------
+    def catalog(self, task_profile: str | None = None) -> dict[str, Any]:
+        """The site's models, all or those for a task, and what a request has to say (``planning``)."""
+        models = CvModelCatalog(self.context).for_agent(task_profile)
+        return {"models": models, "planning": self.requests.compiler.input_requirements(task_profile)}
+
+    def model(self, model_id: str) -> dict[str, Any]:
+        """One model of the site, with its settings."""
+        return CvModelCatalog(self.context).detail(model_id)
+
     # ---- a request, until it is a plan -------------------------------------------------------------------
     def draft(self, task: Any) -> dict[str, Any]:
         """The request, complete and checked."""
@@ -93,7 +103,7 @@ class CvDomain:
         constraints = spec["execution_constraints"]
         return {
             "execution_constraints": constraints,
-            "execution_disclosure": execution_disclosure(constraints),
+            "execution_disclosure": texts.limits_text(constraints),
         }
 
     # ---- a plan, while it runs ---------------------------------------------------------------------------
@@ -129,12 +139,13 @@ class CvDomain:
         return verdict(work, facts.runs, self._best(work, facts))
 
     def view(self, facts: PlanFacts) -> dict[str, Any]:
-        """What the plan does, on which models and with which methods."""
+        """What the plan does, on which models and with which methods, and how close the best model so far is
+        to its targets."""
         work = self._work(facts)
         gears = [run.gear for run in facts.runs] or [DATA_GEAR]
         return {
             "task": work.task["task"],
-            "targets": work.targets,
+            "targets": judged_targets(work.targets, self._best(work, facts)),
             "work": {"id": work.workflow.id, "title": work.workflow.title, "rounds": work.rounds},
             "models": [self._model_view(self._model(work, facts, gear), gear) for gear in gears],
             "max_models": work.max_models,
@@ -152,7 +163,7 @@ class CvDomain:
     # ---- words for the user ------------------------------------------------------------------------------
     def started_text(self, facts: PlanFacts) -> str:
         """The limits of the plan."""
-        return execution_disclosure(facts.plan.spec["execution_constraints"])
+        return texts.limits_text(facts.plan.spec["execution_constraints"])
 
     def progress_text(self, facts: PlanFacts, run: RunRecord, round: RoundRecord | None) -> str:
         """What a round or a whole gear has brought."""

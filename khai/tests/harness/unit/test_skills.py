@@ -129,12 +129,52 @@ def test_skill_load_returns_the_instructions_and_file_names_or_one_file(tmp_path
     assert one.to_dict()["output"] == {"skill": "mining", "file": "reference/methods.md", "content": "knn"}
 
 
+def test_a_skill_with_steps_gives_its_step_cards_with_its_instructions(tmp_path):
+    write_skill(tmp_path, "mining", files={"skill.yaml": "steps: {}\n", "scripts/run.py": "print(1)"})
+
+    given = load(load_skills(tmp_path), name="mining").to_dict()["output"]
+
+    assert given == {
+        "skill": "mining",
+        "instructions": "Do it.\n",
+        "skill.yaml": "steps: {}\n",
+        "files": ["scripts/run.py"],
+    }
+
+
+def test_several_skills_come_in_one_call_as_each_would_alone(tmp_path):
+    write_skill(tmp_path, "mining", body="Mine the pool.", files={"skill.yaml": "steps: {}\n"})
+    write_skill(tmp_path, "export", body="Export it.")
+    write_skill(tmp_path, "report", body="Write it.")
+    skills = load_skills(tmp_path)
+
+    given = load(skills, names=["report", "mining", "report"]).to_dict()["output"]
+
+    assert given == {"skills": [load(skills, name=name).to_dict()["output"] for name in ("report", "mining")]}
+
+
+def test_skills_that_are_too_long_for_one_answer_say_how_long_each_is(tmp_path):
+    for name in ("one", "two", "three"):
+        write_skill(tmp_path, name, body="x" * 30_000)
+    skills = load_skills(tmp_path)
+
+    refused = load(skills, names=["one", "two", "three"])
+
+    assert refused.failure.kind is ToolFailureKind.INVALID_ARGUMENTS
+    assert "more than one call. Their sizes in KiB: one 30, two 30, three 30" in refused.failure.message
+    assert load(skills, names=["one", "two"]).ok
+
+
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
         ({"name": "mine"}, "No skill is named 'mine'. The skills are: mining"),
+        ({"names": ["mine", "mining", "dig"]}, "No skill is named 'mine' or 'dig'. The skills are: mining"),
         ({"name": "mining", "file": "../SKILL.md"}, "has no file '../SKILL.md'. Its files are: notes.md"),
         ({"name": "mining", "file": "SKILL.md"}, "has no file 'SKILL.md'"),
+        ({}, "Give the `name` of one skill"),
+        ({"name": "mining", "names": ["mining"]}, "Give the `name` of one skill"),
+        ({"names": ["mining"], "file": "notes.md"}, "Give the `name` of one skill"),
     ],
 )
 def test_skill_load_refuses_unknown_skills_and_files(tmp_path, arguments, message):

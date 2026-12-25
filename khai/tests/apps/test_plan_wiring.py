@@ -16,7 +16,7 @@ from unittest import mock
 import httpx
 import pytest
 from apps_support import make_config
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.agents.cv_agent import CV_AGENT
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
 from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR

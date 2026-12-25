@@ -31,6 +31,7 @@ is to end.
 
 | Call | Who | What it does |
 | --- | --- | --- |
+| `draft` | CV agent | Completes and checks a request. Nothing is kept |
 | `propose`, `proposal`, `approve` | CV agent, Intake | From a request to a queued plan |
 | `compile` | Supervisor | Checks a workflow file for the next gear, or for the one whose step failed. Gives a version number, or every problem. Three wrong files in a row end the plan |
 | `run` | Supervisor | Starts the checked version. After a failure: the failed step again, or the new version from that step on |
@@ -38,12 +39,17 @@ is to end.
 | `ask`, `answer` | Supervisor, Intake | A question to the user. A setting that can change the result gets into a plan only this way. It is checked before the user is asked |
 | `finish` | Supervisor | Ends the plan with the best result so far |
 | `post_command` | Intake | The user wants a change (the supervisor is woken), or a stop (KHAI does it at once, with no agent) |
-| `replan` | Supervisor | A new plan takes the place of this one, see below |
-| `resume` | Intake | A failed plan goes on. The step that failed runs again when the supervisor had given up on it; else the supervisor decides again. A plan that waits for a problem outside KHAI tries at once |
+| `replan` | Supervisor | Makes the change that the user wants: a new plan takes the place of this one, see below |
+| `resume` | Intake | A failed plan goes on. The step that failed runs again when the supervisor had given up on it; else the supervisor decides again. With a `text` of the user (what to do about the step) the supervisor always decides. A plan that waits for a problem outside KHAI tries at once |
 
-**Changing a plan** (`replan`). When the new plan only does less, it starts at once and gets what is left of the old
-limits. When it can cost more or does something new, the user has to approve it first, and the old plan goes on until
-then. Steps that the old plan has finished are not repeated.
+**Changing a plan** (`replan`). Only the user changes a plan, so this needs a `change` command of theirs that nobody has
+handled yet. When the new plan only does less, it starts at once and gets what is left of the old limits. When it can
+cost more or does something new, it is a proposal that the user has to approve (`summary.replaces` says which plan it
+changes, and why it needs the approval), and the old plan goes on until then. A second change builds on the proposal that
+still waits. Steps that the old plan has finished are not repeated.
+
+**Repairs.** The supervisor may repair a step twice in one round (`MAX_REPAIRS`). When the user answers a question or
+resumes the plan, it may do so twice again, because the user may have solved the problem.
 
 ## What is guaranteed in code
 
@@ -53,6 +59,8 @@ then. Steps that the old plan has finished are not repeated.
 - A conversation sees only its own plans.
 - A decision is taken only when one is due. A checked file counts only until the plan's state changes.
 - Nobody can read the test set's score before the plan has ended.
+- A changed plan can be approved only after the user has heard of it. That is when KHAI tells them what the supervisor did
+  about their wish (`handled`).
 - A stop, a decision and what the engine is to do about it are saved in one transaction, before anything happens. After a
   restart KHAI goes on at the same place.
 - A supervisor that decides nothing in five turns, or writes three wrong files in a row, does not run for ever: the plan
@@ -90,6 +98,37 @@ Each thing once, also over a restart: `submitted`, `progress` (each round and ea
 the supervisor has to decide, it also shows how the results stand (`standing`), which gears may run (`next_gears`, each with
 its skill and the ready file to start from) and the values that a file can use (`plan_values`). `workflow`, `step_result`
 and `step_logs` look into a gear.
+
+## The tools of the agents (`harness/agents/plan_tools.py`)
+
+An agent reaches the plans only through its tools. Each agent has the tools of its role and no other.
+
+| Tools | Intake | CV agent | Supervisor | Feedback |
+| --- | --- | --- | --- | --- |
+| `status`, `plan` | yes | yes | yes | yes |
+| `reports`, `workflow_status`, `workflow_file`, `step_result`, `step_logs` | yes | | yes | yes |
+| `catalog` | yes | yes | yes | yes |
+| `model` | | yes | yes | |
+| `task_draft`, `plan_propose` | | yes | | |
+| `plan_proposal` | yes | | | yes |
+| `plan_approve`, `plan_command`, `plan_answer`, `plan_resume` | yes | | | |
+| `workflow_compile`, `workflow_run`, `workflow_cancel`, `ask_user`, `finish`, `replan` | | | yes | |
+
+A tool that changes something takes an `idempotency_key`, which is the request id of the call. A refused call gives the
+`code`, the `message` and the `details` of the refusal, and has changed nothing.
+
+The plans check everything that is about a plan. The tools check what is about the turn of the chat that a call belongs to:
+
+| Refusal | When |
+| --- | --- |
+| `approval_pending` | The plan was proposed in this turn, so the user has not seen it yet. Only a later message of theirs approves it |
+| `no_user_message` | KHAI has started the turn by itself (`[automatic]`). Only a message of the user approves, changes, stops, answers or resumes |
+| `other_plan` | The supervisor was woken for another plan |
+| `deft_not_configured` | The gateway has no model for the supervisor (`/model`), so no plan could go on |
+
+The texts of the agents are in `harness/agents/instructions/`, and the supervisor's procedures are
+[skills](skills.md). `tests/harness/cv/test_plan_tools.py` and `test_workflow_supervisor.py` run these tools on whole
+computer-vision plans, the second one with the real supervisor agent and a scripted model.
 
 ## A field of work (`domain.py`)
 

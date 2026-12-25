@@ -166,6 +166,11 @@ class WorkflowEngine:
         self.store.add_event(run_id, "version_added", version=version, note=note)
         return self.store.update_run(run_id, state=RunState.READY, detail={})
 
+    def allow_repairs(self, run_id: str) -> None:
+        """The user has stepped in: from now on the supervisor may repair each step ``MAX_REPAIRS`` times
+        again."""
+        self.store.add_event(run_id, "repairs_allowed")
+
     def _standing_still(self, run_id: str) -> RunRecord:
         run = self.store.run(run_id)
         if run.state is not RunState.ATTENTION:
@@ -195,11 +200,12 @@ class WorkflowEngine:
 
     def _count_repairs(self, run: RunRecord, failed: list[TryRecord], kind: str) -> None:
         """Save one repair for each failed step; refuse the one that would be too many."""
-        done = [
-            (event["step"], event["round"])
-            for event in self.store.events(run.run_id, limit=100_000)
-            if event["kind"] == "repair"
-        ]
+        done: list[tuple[str, int]] = []
+        for event in self.store.events(run.run_id, limit=100_000):
+            if event["kind"] == "repairs_allowed":
+                done.clear()
+            elif event["kind"] == "repair":
+                done.append((event["step"], event["round"]))
         for record in failed:
             if done.count((record.key.step, record.key.round)) >= MAX_REPAIRS:
                 raise ConflictError(

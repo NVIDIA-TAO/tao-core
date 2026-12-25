@@ -70,10 +70,19 @@ KHAI completes the request with the site's defaults and checks it, as it always 
 A limit that no step can measure, such as how fast the model is on its device, gives a warning (`guard_not_measured`). It
 counts as not met until somebody has measured it.
 
+**What the user reads about the limits** before the approval is one text made by code (`limits_text` in `plan/texts.py`): how
+many GPU-hours the plan may use and what counts, how much time it has, how many rounds at most and what ends them earlier, and
+how many GPU-hours the score of the test set may use on top of that (`execution_constraints.budget.test_set_gpu_hours`, from
+the site's `planner.plan.final_benchmark_gpu_hours`). The plan is created with exactly these limits.
+
+**What the agents know to write a request with** comes from the site: `catalog` gives the models and what a request can say
+(the kinds of work with their settings, the defaults, the values without a default), and `model` gives one model with all its
+settings.
+
 ## A change of a plan
 
-The user has to approve the changed plan when it can cost more or does something new: more GPU-hours, time, rounds, models,
-epochs or GPUs, a harder target, other data, another model, method, workflow or server. Everything that has no rule counts
+The user has to approve the changed plan when it can cost more or does something new: more GPU-hours (for the work or for the
+test set), time, rounds, models, epochs or GPUs, a harder target, other data, another model, method, workflow or server. Everything that has no rule counts
 as new. Only a plan that gets smaller goes on at once: fewer rounds, a smaller budget, an easier target.
 
 ## What a gear needs
@@ -101,6 +110,9 @@ whether it is worth it.
 | only mines | `workflows/mining-only.yaml` |
 | only looks where the model fails | `workflows/gap-only.yaml` |
 | only scores the model | `workflows/score-only.yaml` |
+
+While a plan runs, its status shows each target with the best value so far (`value`) and whether that meets it (`met`), so
+that the user can always hear how good the model is.
 
 The status of the plan says which file to start from (`start_from`), which steps to leave out (`leave_out`) and what else
 to change, in one sentence each (`change`). `tests/harness/cv_gateway_support.py` follows exactly these words, so they

@@ -35,4 +35,16 @@ Two more files make a skill usable in the workflow files that KHAI's engine runs
 `deft-generate`, `deft-train`, `deft-keep-best`) describe the DEFT loop for two kinds of reader. In KHAI,
 their step cards and ready files are what the workflow engine runs. Other agent harnesses, such as
 Claude Code or Codex, run the same ops outside the gateway with `deft/scripts/deft.py`. See
-`deft/README.md`. `deft-loop` and `workflow` are for plans that still run as segments.
+`deft/README.md`.
+
+## The plan supervisor's procedures
+
+| Skill | For |
+|---|---|
+| `next-gear` | Which gear of a plan runs next, or that the plan ends |
+| `workflow-yaml` | The workflow file of a gear: write, check, start and repair it |
+| `plan-command` | A change that the user wants |
+| `run-code` | Code in the sandbox, when the gateway has one |
+
+`deft-loop`, `workflow`, `next-teacher` and `run-report` are for plans that still run as segments. They go
+when no site runs such plans any more.

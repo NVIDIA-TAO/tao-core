@@ -31,17 +31,18 @@ from khai.harness.agents.khai_cv_tool import (
     FEEDBACK_ROLE,
     INTAKE_ROLE,
     PLAN_SUPERVISOR_ROLE,
-    KhaiCvToolSettings,
     khai_cv_bindings,
     khai_cv_instructions,
     khai_cv_tool_refs,
 )
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.store import LoopStore, Proposal
 from khai.harness.cv.registries.packaged import model_manifests
 from khai.harness.cv.runner.run_spec import no_gain_patience
 from khai.harness.cv.site import endpoint_defaults, load_site
 from khai.harness.logs import CorrelationFilter, TextFormatter
+from khai.harness.planning.manager import automatic_message
 from khai.harness.skills import load_skills
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
 from khai.harness.tools.registry import ToolContext, ToolEffect, ToolRegistry
@@ -602,6 +603,25 @@ def test_the_cv_agent_can_only_propose_and_intake_approves_what_the_user_saw(con
     assert create.failure.kind is ToolFailureKind.NOT_ALLOWED
     assert same_turn.failure.details["error"]["code"] == "approval_pending"
     assert waiting.output["result"]["proposal"]["digest"] == proposed.output["result"]["digest"]
+
+
+def test_a_turn_that_khai_started_itself_cannot_approve_a_plan(config):
+    """In an automatic turn Intake tells the user about a plan. Nobody has said yes to anything in it."""
+    run_action(config, "s1", "plan-propose", {"task": task(), "idempotency_key": "p1"})
+    news = {"message_id": "request:2", "text": automatic_message({"text": "Plan plan-1 has ended."})}
+    request = {"message_id": "request:3", "text": "yes, start it"}
+
+    told = ToolContext(owner="s1", user_prompts=(news,))
+    refused = _dispatch(
+        _settings(config), INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a1"}), told
+    )
+    said = ToolContext(owner="s1", user_prompts=(news, request))
+    approved = _dispatch(
+        _settings(config), INTAKE_ROLE, _call("plan_approve", {"idempotency_key": "a2"}), said
+    )
+
+    assert refused.failure.details["error"]["code"] == "approval_pending"
+    assert approved.ok and approved.output["result"]["status"] == "queued"
 
 
 def test_harness_only_configuration_explains_why_a_plan_cannot_be_approved(config):

@@ -52,7 +52,7 @@ from khai.harness.workflow.plans.records import (
     timestamp,
 )
 from khai.harness.workflow.plans.store import SavedResponse
-from khai.harness.workflow.store import NewRun
+from khai.harness.workflow.store import NewRun, RunRecord
 
 _LOGGER = logging.getLogger(__name__)
 QUEUED_REASON = "waiting for its turn"
@@ -94,6 +94,12 @@ class PlanService:
         self._locks: dict[str, threading.RLock] = {}
 
     # ---- a plan before it exists -------------------------------------------------------------------------
+    def draft(self, owner: str, task: Any) -> dict[str, Any]:
+        """Complete and check a request, without keeping anything of it. The ``digest`` names exactly this
+        draft (``propose``)."""
+        with self._refusals_logged(owner, "draft", {"task": task}):
+            return self.parts.domain(None).draft(task)
+
     def propose(
         self,
         owner: str,
@@ -138,13 +144,21 @@ class PlanService:
         self, owner: str, request_id: str, prompts: Sequence[Mapping[str, str]] = ()
     ) -> dict[str, Any]:
         """Create the plan of the conversation's proposal, exactly as it was shown. ``prompts``: every request
-        of the user in this conversation; the last one is the approval."""
+        of the user in this conversation; the last one is the approval. A changed plan can be approved once
+        the user has heard of it, which is when KHAI tells them what the supervisor did about their wish."""
         with self._call(owner, request_id, "approve", {}) as call:
             if call.answered:
                 return call.response
             proposal = self.store.proposal(owner)
             if proposal is None:
                 raise NotFoundError("no_proposal", "There is no plan proposal to approve", {})
+            if not self._was_told(proposal):
+                raise ConflictError(
+                    "approval_pending",
+                    "The user has not heard of this changed plan yet; KHAI tells them next. Show them the"
+                    " proposal then, and wait for their approval",
+                    {"plan_id": proposal.replaces["plan_id"]},
+                )
             stale = self.parts.domain(None).stale(proposal.draft)
             if stale is not None:
                 raise ConflictError(stale["code"], stale["message"], stale["details"])
@@ -163,16 +177,25 @@ class PlanService:
     def replan(
         self, owner: str, request_id: str, plan_id: str, change: Mapping[str, Any], reason: str
     ) -> dict[str, Any]:
-        """Change a plan as the user wants it: a new plan takes its place, and what is done already is not
-        done again. When the new plan only does less, it is created at once, with what is left of the old
-        plan's limits. When it can cost more or does something new, it is a proposal that the user approves
-        first (``approval_needed`` says why); until then the old plan goes on."""
+        """Change a plan as the user wants it (their ``change`` command, which waits for an answer): a new
+        plan takes its place, and what is done already is not done again. When the new plan only does less,
+        it is created at once, with what is left of the old plan's limits. When it can cost more or does
+        something new, it is a proposal that the user approves first (``approval_needed`` says why); until
+        then the old plan goes on. Without such a command, nobody changes a plan."""
         arguments = {"plan_id": plan_id, "change": change, "reason": reason}
         with self._call(owner, request_id, "replan", arguments) as call:
             if call.answered:
                 return call.response
             plan = self.owned(owner, plan_id)
             self._refuse_replaced(plan)
+            in_hand = next(iter(self.store.commands(plan_id, pending=True)), None)
+            if in_hand is None:
+                raise ConflictError(
+                    "no_command",
+                    f"The user wants no change of the plan {plan_id} now, and only they change a plan. For a"
+                    " setting that the plan does not have, ask them (ask_user)",
+                    {},
+                )
             domain, waiting = self.parts.domain(None), self.store.proposal(owner)
             on_top = waiting is not None and (waiting.replaces or {}).get("plan_id") == plan_id
             task = domain.changed(waiting.draft if on_top else _as_draft(plan.spec), change)
@@ -180,12 +203,7 @@ class PlanService:
             why = list(domain.costs_more(plan.spec, draft))
             if plan.status.ended:
                 why.insert(0, f"{plan_id} has ended, so this is a new plan with a budget of its own")
-            in_hand = next(iter(self.store.commands(plan_id, pending=True)), None)
-            replaces = {
-                "plan_id": plan_id,
-                "reason": reason,
-                **({"command_id": in_hand.command_id} if in_hand else {}),
-            }
+            replaces = {"plan_id": plan_id, "reason": reason, "command_id": in_hand.command_id}
             shown = {**draft["summary"], "replaces": {**replaces, "approval_needed": why}}
             proposal = Proposal(
                 owner,
@@ -193,7 +211,7 @@ class PlanService:
                 draft["digest"],
                 {**draft, "summary": shown},
                 self.store.clock(),
-                origin=in_hand.origin if in_hand else None,
+                origin=in_hand.origin,
                 replaces=replaces,
             )
             if why:
@@ -255,7 +273,7 @@ class PlanService:
 
     def answer(self, owner: str, request_id: str, plan_id: str, answer: str, agreed: bool) -> dict[str, Any]:
         """The user's answer to the supervisor's question. With ``agreed``, the settings of the question are
-        part of the plan from now on."""
+        part of the plan from now on. A step that has failed may be repaired again."""
         arguments = {"plan_id": plan_id, "answer": answer, "agreed": agreed}
         with self._call(owner, request_id, "answer", arguments) as call:
             if call.answered:
@@ -273,6 +291,9 @@ class PlanService:
                 settings = dict(plan.settings)
                 for card, values in question.settings.items() if agreed else ():
                     settings[card] = {**settings.get(card, {}), **values}
+                failed = self._failed_run(plan)
+                if failed is not None:
+                    self.engine.allow_repairs(failed.run_id)
                 self.store.update(
                     plan_id,
                     status=PlanStatus.AWAITING_DECISION,
@@ -288,47 +309,58 @@ class PlanService:
                     }
                 )
 
-    def resume(self, owner: str, request_id: str, plan_id: str) -> dict[str, Any]:
+    def resume(self, owner: str, request_id: str, plan_id: str, text: str = "") -> dict[str, Any]:
         """Go on with a failed plan at the step where it stopped, with what is left of its limits. A plan that
-        waits for a problem outside KHAI tries again now."""
-        with self._call(owner, request_id, "resume", {"plan_id": plan_id}) as call:
+        waits for a problem outside KHAI tries again now. ``text``: what the user wants done about the step
+        that failed. The supervisor then decides about that step, instead of KHAI running it again as it
+        is."""
+        with self._call(owner, request_id, "resume", {"plan_id": plan_id, "text": text}) as call:
             if call.answered:
                 return call.response
             with self.store.transaction():
                 plan = self.owned(owner, plan_id)
                 self._refuse_replaced(plan)
-                if plan.status is PlanStatus.RUNNING and plan.retry_at is not None:
-                    status = self.store.update(plan_id, retry_at=self.store.clock()).status
-                elif plan.status is PlanStatus.FAILED:
-                    status = self._go_on(plan)
-                else:
+                waits = plan.status is PlanStatus.RUNNING and plan.retry_at is not None
+                if not waits and plan.status is not PlanStatus.FAILED:
                     raise ConflictError(
                         "plan_not_failed",
                         f"The plan {plan_id} is {plan.status}, so there is nothing to resume",
                         {"status": plan.status.value},
                     )
+                status = self._go_on(plan, text)
                 return call.answer({"plan_id": plan_id, "status": status.value})
 
-    def _go_on(self, plan: Plan) -> PlanStatus:
-        """Bring a failed plan back. A step that failed runs again, because the user may have solved the
-        problem. When the supervisor could not repair it, the supervisor decides again. Between two gears,
-        KHAI gets ready for the next one again."""
-        last, now = next(reversed(self.engine.store.runs(plan.plan_id)), None), self.store.clock()
-        status = PlanStatus.RUNNING
-        if last is not None and last.state is RunState.ATTENTION:
-            if plan.decision is not None and plan.decision.by == SUPERVISOR:
-                self.engine.retry(last.run_id, repair=False)
-            else:
-                status = PlanStatus.AWAITING_DECISION
+    def _go_on(self, plan: Plan, text: str) -> PlanStatus:
+        """Bring back a plan that has failed or waits. A step that failed runs again, because the user may
+        have solved the problem. When the user has said what to do, or the supervisor could not repair the
+        step, the supervisor decides. Between two gears, KHAI gets ready for the next one again."""
+        failed, now = self._failed_run(plan), self.store.clock()
+        if text and failed is None:
+            raise ConflictError(
+                "no_failed_step",
+                f"No step of the plan {plan.plan_id} has failed, so the supervisor can do nothing with what"
+                " the user says. Resume the plan without it",
+                {"status": plan.status.value},
+            )
+        if plan.status is not PlanStatus.FAILED and not text:
+            return self.store.update(plan.plan_id, retry_at=now).status
+        gave_up = plan.decision is not None and plan.decision.by == SUPERVISOR
+        decides = failed is not None and (bool(text) or not gave_up)
+        if failed is not None:
+            self.engine.allow_repairs(failed.run_id)
+            if not decides:
+                self.engine.retry(failed.run_id, repair=False)
         self.store.forget_told(plan.plan_id, "ended")
+        stood_still = now - plan.ended_at if plan.ended_at is not None else 0.0
         return self.store.update(
             plan.plan_id,
-            status=status,
-            reason="the user resumed it",
+            status=PlanStatus.AWAITING_DECISION if decides else PlanStatus.RUNNING,
+            reason=f"the user resumed it{f' and says: {text}' if text else ''}",
             decision=None,
             delivery=None,
             ended_at=None,
-            lost_seconds=plan.lost_seconds + (now - plan.ended_at),
+            retry_at=None,
+            lost_seconds=plan.lost_seconds + stood_still,
         ).status
 
     # ---- the supervisor's decisions ------------------------------------------------------------------------
@@ -548,18 +580,25 @@ class PlanService:
     def _call(
         self, owner: str, request_id: str, action: str, arguments: Mapping[str, Any]
     ) -> Iterator[_Call]:
-        """A call that changes something. The calls of one conversation run one after the other. A refusal is
-        logged with its reason, because the diagnosis of a plan shows it."""
+        """A call that changes something. The calls of one conversation run one after the other."""
         with self._locks.setdefault(owner, threading.RLock()):
-            try:
+            with self._refusals_logged(owner, action, arguments, idempotency_key=request_id):
                 yield _Call(self.parts, owner, request_id, action, arguments)
-            except KhaiError as error:
-                said = {**arguments, "reason": error.message, "details": error.detail}
-                fields = {"session_id": owner, "error_code": error.code, "idempotency_key": request_id}
-                event = f"plan.{action}_refused"
-                log_event(_LOGGER, event, level=logging.WARNING, **fields, **loggable(said))
-                raise
         self.changed()
+
+    @contextmanager
+    def _refusals_logged(
+        self, owner: str, action: str, arguments: Mapping[str, Any], **ids: str
+    ) -> Iterator[None]:
+        """Log a refusal with its reason, because the diagnosis of a plan shows it."""
+        try:
+            yield
+        except KhaiError as error:
+            said = {**arguments, "reason": error.message, "details": error.detail}
+            fields = {"session_id": owner, "error_code": error.code, **ids}
+            event = f"plan.{action}_refused"
+            log_event(_LOGGER, event, level=logging.WARNING, **fields, **loggable(said))
+            raise
 
     def owned(self, owner: str, plan_id: str) -> Plan:
         """The plan; another conversation's plan is as unknown as one that does not exist."""
@@ -578,6 +617,18 @@ class PlanService:
                 {"status": plan.status.value},
             )
         return plan
+
+    def _failed_run(self, plan: Plan) -> RunRecord | None:
+        """The run of the newest gear, when it stands still because a step has failed."""
+        last = next(reversed(self.engine.store.runs(plan.plan_id)), None)
+        return last if last is not None and last.state is RunState.ATTENTION else None
+
+    def _was_told(self, proposal: Proposal) -> bool:
+        """Whether the user knows what waits for their approval. An agent shows them a proposal in the turn
+        that made it. A changed plan is made while nobody talks to the user, so they hear of it with the
+        answer to their command."""
+        replaces = proposal.replaces
+        return replaces is None or ("handled", replaces["command_id"]) in self.store.told(replaces["plan_id"])
 
     def _refuse_replaced(self, plan: Plan) -> None:
         replaced_by = self.store.replaced_by(plan.plan_id)
@@ -599,8 +650,10 @@ class PlanService:
 
     def _commands_of(self, proposal: Proposal) -> list[PlanCommand]:
         """The user's command that a changed plan comes from."""
-        replaces = proposal.replaces or {}
-        commands = self.store.commands(replaces["plan_id"]) if "command_id" in replaces else []
+        replaces = proposal.replaces
+        if replaces is None:
+            return []
+        commands = self.store.commands(replaces["plan_id"])
         return [one for one in commands if one.command_id == replaces["command_id"]]
 
     def _compiled(self, proposal: Proposal, source: Source) -> tuple[Plan, NewPlan]:

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from khai.core.cv.schema import workflow_id
-from khai.core.cv.vocab import Slot
+from khai.core.cv.vocab import Role, Slot
 from khai.core.workflow.names import PlanStatus
 from khai.harness.cv.registries.workflows import (
     CHECKPOINT,
@@ -27,6 +27,7 @@ from khai.harness.cv.targets import targets
 
 PATIENCE = "no_gain_patience"  # under ``decisions``: how many rounds in a row may bring no better model
 SERVERS = "servers"  # in the limits that the user sees: the servers that the work calls
+TEST_SET_HOURS = "test_set_gpu_hours"  # in their ``budget``: what the score of the test set has on top
 NEXT_MODEL = "propose"  # the action that only the DEFT loop has, in a plan profile (``Workflow.profile``)
 
 
@@ -94,6 +95,11 @@ class PlannedWork:
         """Whether it scores the model that it starts from."""
         return any(step["step"] == "evaluate" for step in self.workflow.baseline)
 
+    @property
+    def scores_test_set(self) -> bool:
+        """Whether the model that it makes is scored on the test set, once and at the end."""
+        return self.trains and Role.BENCHMARK.value in self.task["data"]
+
     # ---- its settings --------------------------------------------------------------------------------------
     @property
     def settings(self) -> Mapping[str, Any]:
@@ -142,10 +148,15 @@ class PlannedWork:
         return self.constraints["budget"].get("gpu_count") or 1
 
     @property
+    def test_set_hours(self) -> float:
+        """The GPU-hours that the score of the test set has, on top of the budget."""
+        return self.constraints["budget"].get(TEST_SET_HOURS) or 0.0
+
+    @property
     def gpu_devices(self) -> tuple[int, ...] | None:
         """The GPUs that the user named, by their index on the worker."""
         named = self.task.get("gpu_devices")
         return tuple(named) if named else None
 
 
-__all__ = ["PATIENCE", "PlannedWork", "SERVERS"]
+__all__ = ["PATIENCE", "PlannedWork", "SERVERS", "TEST_SET_HOURS"]

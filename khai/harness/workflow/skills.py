@@ -14,11 +14,9 @@ from pathlib import Path
 from khai.core.cv.validation import digest, file_sha256
 from khai.core.errors import ValidationError
 from khai.core.workflow.cards import StepCard, parse_cards
-from khai.core.workflow.names import Cause
+from khai.core.workflow.names import CARDS_FILE, Cause
 from khai.harness.workflow.documents import read_yaml
 from khai.harness.workflow.steps import StepFailed
-
-CARDS_FILE = "skill.yaml"
 
 
 class SkillFolders:
@@ -91,4 +89,4 @@ def _ignored(name: str) -> bool:
     return name.startswith(".") or name == "__pycache__"
 
 
-__all__ = ["CARDS_FILE", "SkillFolders"]
+__all__ = ["SkillFolders"]

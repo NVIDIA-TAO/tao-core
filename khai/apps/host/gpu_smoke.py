@@ -58,7 +58,7 @@ from khai.harness.cv.runner.operations import DatasetOperations, OperationScope
 from khai.apps.config.gpu_smoke import GpuSmokeConfig
 
 if TYPE_CHECKING:
-    from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+    from khai.harness.agents.tool_support import KhaiCvToolSettings
     from khai.integrations.compute.backends.registered import ObjectMoves
     from khai.integrations.compute.connections import HostWorkerListener
     from khai.integrations.storage.s3_config import S3StorageConfig

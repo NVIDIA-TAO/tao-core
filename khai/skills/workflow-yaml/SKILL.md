@@ -1,0 +1,132 @@
+---
+name: workflow-yaml
+description: >-
+  Write, check, start and repair the workflow file of a gear: which ready file to start from, how the steps
+  are connected, what to leave to KHAI, how to fix the problems that KHAI lists, and what to do about a step
+  that failed. Load it when the next gear has no workflow file yet, or when a step has failed.
+---
+
+# The workflow file of a gear
+
+One gear of a plan is one YAML file. You write it, `workflow_compile` checks and completes it, and
+`workflow_run` starts it. KHAI then runs it from the first step to the last, every round included. You never
+run a step yourself.
+
+You start from a ready file, so most of your work is to leave things out. When a step has failed, go to
+"When a step has failed".
+
+## Write the file of the next gear
+
+1. **Read `status`.** The gear's entry in `next_gears` says where to start:
+
+   | Field | What it means |
+   |---|---|
+   | `gear` | The name of the gear, such as `data` or `data-2` |
+   | `skill`, `start_from` | The skill with the ready files, and the one to copy: `deft`, `workflow.yaml` |
+   | `leave_out` | The steps that this plan has no use for |
+   | `change` | What else is different in this plan, one sentence for each change |
+
+2. **Load the ready file**: `skill_load` with the `name` of that skill and `start_from` as the `file`. Copy the
+   whole file, with the ids and the order of its steps.
+3. **Set the four names under `metadata`**: `plan` is the id of the plan, `gear` and `skill` are the ones from
+   step 1, and `name` is a short name for the file, such as `deft-siglip2-pas`.
+4. **Take out every step in `leave_out`, and every line that reads it.** Search the whole file for
+   `steps.<its id>.`: other steps, `vars` and `deliver` can have such a line. When no step is left under
+   `final:`, take `final:` out too.
+5. **Do what each sentence in `change` says.** An empty list means that nothing else changes.
+6. **Check it** with `workflow_compile`: `gear`, and the whole text of the file as `workflow`. It gives a
+   `version`, or every problem of the file. Fix all of them, and check it again. After three wrong files in a
+   row the plan has failed, so never send the same mistake twice.
+7. **Start it** with `workflow_run` and that `version`. Then write your report and end. KHAI wakes you when the
+   gear has ended or a step has failed.
+
+## How the steps are connected
+
+An input is one reference, never a formula, a path or a text around it:
+
+| Reference | What it gives |
+|---|---|
+| `${plan.<name>}` | A value that the user approved. `plan_values` in the status lists them |
+| `${steps.<id>.outputs.<name>}` | What an earlier step made. In a round, only a step of the same round or one before the loop |
+| `${vars.<name>}` | What the round before has handed on. `start` is its value in round 1, `next` the one for the round after |
+| `${gears.<gear>.<name>}` | What an earlier gear of this plan has handed on (`hands_on` in the status) |
+
+- The step card (`skill.yaml`) of a skill lists the inputs, settings and outputs of its steps. An output fits
+  an input when both have the same `format`. `skill_load` gives the card together with the skill, and `names`
+  loads several skills in one call.
+- **Leave the settings of a step out.** KHAI takes them from the plan, and it refuses a value that the user has
+  not approved. To say a value of the plan anyway, write its reference (`${plan.epochs}`), never the number.
+- Only the settings under `runtime:` are yours, because they cannot change a result. For the steps that run
+  the model, these are its loader processes:
+
+  ```yaml
+  with:
+    runtime: {dataset.train.num_workers: 4}
+  ```
+
+- KHAI adds the rest: the order of the steps, images, commands, GPUs, time limits, retries, budgets, the test
+  set that mining must stay away from. Never write any of these, and never a password or the name of a worker.
+- The test set is read by the data steps before the loop and by the steps under `final:`, by nothing else. You
+  do not see its score before the plan has ended.
+
+## When a step has failed
+
+The reason of the plan then says `a step of the gear … has failed`. Everything that has finished keeps its
+result, and nothing else runs until you decide.
+
+1. **Find out why.** `failures` in the gear's entry of the status has the step, the round, the `cause` and the
+   message. Read `step_logs` for that step and round, and the skill of the step, such as `deft-train`.
+2. **Choose one of these:**
+
+   | Do this | When |
+   |---|---|
+   | Run the step again: `workflow_run` without a `version` | The error can go away by itself: a server did not answer in time, or a loader process died |
+   | Change the file: `workflow_file` gives you the last one. Change it, check it with `workflow_compile` for the same gear, then `workflow_run` with the new `version` and a `note` that says what you changed and why | Something that you may change solves it, or `cause` is `bad_request` because the files of a skill have changed: then the same text is enough |
+   | Ask the user: `ask_user` | Only a setting that the plan does not have would solve it, or something that only a person can do, such as making room on a worker |
+   | End the gear: `workflow_cancel` | This gear cannot be saved, but the plan can go on with another one, such as another model |
+   | End the plan: `finish` | Nothing above helps. The user gets the best model so far |
+
+3. The same step of the same round can be repaired **twice** (`repair_limit`). So do not run it again just to
+   see: an error in the data or in the settings comes back.
+
+What the causes mean:
+
+| `cause` | What happened |
+|---|---|
+| `program_error` | The program has ended with an error. The end of its log says which |
+| `killed` | The worker has killed the program, most likely because its memory was full. Fewer loader processes (`runtime:`) need less memory. Otherwise the user has to free some |
+| `timeout` | The step ran longer than its card allows |
+| `bad_output` | The program ended well, but a result is missing or wrong |
+| `bad_request` | An input or a setting does not fit, or the files of a skill have changed since the file was checked |
+| `agent_failed` | The step is a small agent, and it ended without a valid answer |
+| `worker_lost`, `worker_not_ready`, `image_pull_failed`, `rate_limited` | The problem lies outside the step. KHAI tries again by itself and does not wake you for it |
+| `budget`, `cancelled` | KHAI has stopped the step, because a limit was reached or its gear was ended. There is nothing to repair |
+
+**Asking for a setting.** `ask_user` takes one question that a yes or no can answer, and the `settings` that a
+yes adds to the plan, by step card:
+
+```json
+{"question": "Training ran out of GPU memory with 32 images at a time. May I use 16? It can change the result.",
+ "settings": {"deft-train/train": {"hyperparameters": {"dataset.train.batch_size": 16}}}}
+```
+
+The plan then waits. When the user agrees, the setting is part of the plan, and KHAI fills it in: check the
+same file again and start the new version. When they do not, choose something else.
+
+## When a call is refused
+
+| Code | What to do |
+|---|---|
+| `gear_not_allowed` | Take a gear from `next_gears` |
+| `gear_not_over` | A step of another gear has failed. Repair that gear first, or end it with `workflow_cancel` |
+| `not_compiled` | Check the file with `workflow_compile`, and run the version that it gives. A version from before the last wake-up does not count |
+| `repair_limit` | This step was repaired twice. Ask the user, end the gear or `finish` |
+| `invalid_settings` | `details.problems` says which setting of your question the plan cannot take |
+| `no_decision_due` | The plan does not wait for you. Report what `status` says, and end |
+
+## Never
+
+- Never rewire the ready file to skip a check, to train more often or to use other data. When a problem seems to
+  need that, ask the user or `finish`.
+- Never write an image name, a command, a budget or a password into the file.
+- Never run `deft.py`. It is for the time outside KHAI.

@@ -3,6 +3,7 @@
 """What people, agents and the plan threads see of a plan."""
 
 import pytest
+from compile_support import inner, workflow
 from plan_support import ANNA, BEN, PlanBench, score, scores, trains
 from workflow_support import fails, runs
 
@@ -98,6 +99,76 @@ def test_the_live_view_shows_the_round_and_the_step_that_run_now(gateway):
         ]
         trains(program)
     assert bench.view(plan_id)["active"] is None
+
+
+def test_a_conversation_sees_its_own_plans(gateway):
+    bench = gateway()
+    first, second, other = bench.approve(), bench.start(), bench.approve(BEN)
+    view = bench.backend.view
+    assert [(one["plan_id"], one["status"], one["next"]) for one in view.listed(ANNA)["plans"]] == [
+        (first, "queued", "queued"),
+        (second, "awaiting_decision", "decide"),
+    ]
+    assert view.listed(ANNA)["plans"][1]["reason"] == "it needs the workflow file of its first gear"
+    assert [one["plan_id"] for one in view.listed(BEN)["plans"]] == [other]
+    assert view.listed("session-carl") == {"plans": []}
+
+
+# ---- the plan as it was approved, and its files ----------------------------------------------------------
+def test_an_approved_plan_shows_what_was_written_for_it_and_what_became_of_that(gateway):
+    bench = gateway(baseline=fails())
+    plan_id = bench.start(target=0.8)
+    wrong = workflow()
+    inner(wrong, "train")["uses"] = "toy-train/tarin"
+    bench.compile(plan_id, document=wrong)
+    bench.run(plan_id)
+    bench.carry_on(plan_id)
+    bench.service.ask(ANNA, bench.key(), plan_id, "May I?", {"toy-find": {"depth": 3}})
+    bench.service.answer(ANNA, bench.key(), plan_id, "yes", True)
+    bench.compile(plan_id)
+
+    found = bench.backend.view.approved(bench.store.plan(plan_id))
+    assert found["spec"]["source_task"]["target"] == 0.8
+    assert found["settings"] == {"toy-find": {"depth": 3}}
+    assert [(one["gear"], one["version"], one["state"]) for one in found["files"]] == [
+        ("data", 1, "wrong"),
+        ("data", 1, "started"),
+        ("data", 2, "checked"),
+    ]
+
+
+def test_the_newest_file_is_the_one_to_go_on_with(gateway):
+    """Each time the supervisor is woken it starts afresh, so it has to get its last file back, right or
+    wrong."""
+    bench = gateway(baseline=fails())
+    plan_id = bench.start()
+
+    def file(**which):
+        return bench.backend.view.workflow_file(bench.store.plan(plan_id), **which)
+
+    with pytest.raises(NotFoundError) as refused:
+        file()
+    assert refused.value.code == "unknown_file"
+    bench.run(plan_id)
+    bench.carry_on(plan_id)
+    assert (file()["state"], file()["version"], file()["workflow"]) == ("started", 1, bench.file(plan_id))
+    assert "problems" not in file()
+
+    wrong = workflow()
+    inner(wrong, "train")["uses"] = "toy-train/tarin"
+    bench.compile(plan_id, document=wrong)
+    newest = file()
+    assert (newest["state"], newest["version"]) == ("wrong", 2)
+    assert "toy-train/tarin" in newest["workflow"] and "toy-train/tarin" in newest["problems"][0]
+    assert file(version=1)["state"] == "started"
+
+    bench.compile(plan_id)
+    bench.compile(plan_id, document=wrong)
+    assert file()["state"] == "wrong"
+    assert file(version=2, gear="data")["state"] == "checked"  # the right one of that version
+    with pytest.raises(NotFoundError) as refused:
+        file(gear="more")
+    assert [one["version"] for one in refused.value.detail["files"]] == [1, 2, 2, 2]
 
 
 # ---- the test set stays closed ---------------------------------------------------------------------------
@@ -213,3 +284,8 @@ def test_the_last_reports_of_the_agents_are_kept(gateway):
     for number in (1, 2, 3):
         bench.backend.record_run(ANNA, plan_id, {"agent": "supervisor", "report": f"report {number}"})
     assert bench.backend.runs(ANNA, plan_id, 2) == ["report 2", "report 3"]
+    found = bench.backend.view.reports(bench.store.plan(plan_id), 2)["reports"]
+    assert [(one["agent"], one["report"]) for one in found] == [
+        ("supervisor", "report 2"),
+        ("supervisor", "report 3"),
+    ]

@@ -17,7 +17,7 @@ from khai.core.errors import ConflictError, NotFoundError, ProviderError, Valida
 
 from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.config.llm import DeftModelSettings, LLMSettings
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.agents.intake import INTAKE_BASE_PROMPT
 from khai.harness.context.tool_results import RESULT_SUMMARY_INSTRUCTIONS
 from khai.harness.runtime.engine import MAX_USER_TEXT_CHARS

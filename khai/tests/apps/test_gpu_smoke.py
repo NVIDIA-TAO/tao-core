@@ -34,7 +34,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.contracts.workers import MOUNT_CHECK_FILE, WorkerAction, WorkerReply
 from khai.core.errors import CapabilityError, ConflictError, ProviderError, ValidationError
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.integrations.compute.object_url_messages import ObjectAccess, ObjectUrlRequest
 from khai.integrations.compute.object_urls import ObjectUrlSigner
 from khai.integrations.model_sources.store import LocalRelease

@@ -630,7 +630,7 @@ def test_a_smaller_plan_takes_over_and_repeats_nothing(gateway):
     bench.run(plan_id)
     with bench.background(plan_id):
         program = bench.programs.program("rounds.train#2")
-        new_id = bench.service.replan(ANNA, bench.key(), plan_id, {"rounds": 1}, "one is enough")["plan_id"]
+        new_id = bench.change(plan_id, {"rounds": 1})["plan_id"]
     assert (bench.status(plan_id), program.state) == ("stopped", StepState.CANCELLED)
 
     bench.service.start(ANNA, new_id, "executor-1")

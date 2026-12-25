@@ -85,6 +85,12 @@ def skill(call_id: str, name: str, file: str | None = None) -> tuple[Message, Me
     return turn(call(call_id, SKILL_LOAD, **arguments)), ok(call_id, skill=name, instructions=f"{name} steps")
 
 
+def several(call_id: str, *names: str) -> tuple[Message, Message]:
+    """A read of several skills in one call."""
+    skills = [{"skill": name, "instructions": f"{name} steps"} for name in names]
+    return turn(call(call_id, SKILL_LOAD, names=list(names))), ok(call_id, skills=skills)
+
+
 def outputs(messages) -> dict[str, object]:
     """Each result's output as plain JSON (None for a failure), by call id."""
     return {
@@ -171,6 +177,39 @@ def test_after_compaction_the_skills_the_summary_names_come_back_first_as_they_w
     assert request_exchange((*summarized, *tail), len(summarized)) == tail  # names nothing: nothing back
 
 
+def test_a_read_of_several_skills_is_a_stub_once_all_of_them_are_loaded_again():
+    exchange = (*several("s1", "alpha", "beta"), *skill("s2", "alpha"))
+
+    assert outputs(request_exchange(exchange))["s1"] != {"cleared": CLEARED}  # beta is only there
+    again = outputs(request_exchange((*exchange, *several("s3", "beta", "gamma"))))
+    assert again["s1"] == {"cleared": CLEARED}
+    assert again["s2"] == {"skill": "alpha", "instructions": "alpha steps"}
+
+
+def test_after_compaction_a_read_of_several_skills_brings_back_the_needed_ones_alone():
+    summarized = (*several("s1", "alpha", "beta", "gamma"), *skill("s2", "beta"), turn(call("c0")), ok("c0"))
+    tail = (turn(call("c1")), ok("c1"))
+
+    def back(*skills, tail=tail):
+        seen = request_exchange((*summarized, *tail), len(summarized), skills)
+        assert seen[len(seen) - len(tail) :] == tail
+        return seen[: len(seen) - len(tail)]
+
+    both = back("gamma", "alpha")
+    assert dict(both[0].tool_calls[0].to_dict()["arguments"]) == {"names": ["alpha", "gamma"]}
+    assert [one["skill"] for one in outputs(both)["s1"]["skills"]] == ["alpha", "gamma"]
+    every = back("alpha", "beta", "gamma")
+    assert outputs(every) == {**outputs(both), "s2": outputs(summarized)["s2"]}  # the newer copy of beta
+    assert back("alpha", tail=(*tail, *skill("s9", "alpha"))) == ()
+
+
+def test_after_compaction_a_read_of_several_skills_that_are_all_needed_comes_back_as_it_was():
+    summarized = (*several("s1", "alpha", "beta"), turn(call("c0")), ok("c0"))
+    tail = (turn(call("c1")), ok("c1"))
+    seen = request_exchange((*summarized, *tail), len(summarized), ("beta", "alpha"))
+    assert (seen[0].tool_calls, *seen[1:]) == (summarized[0].tool_calls, summarized[1], *tail)
+
+
 def test_loaded_skills_are_named_once_in_the_order_first_read():
     failed = (
         turn(call("s4", SKILL_LOAD, name="gamma")),
@@ -181,6 +220,7 @@ def test_loaded_skills_are_named_once_in_the_order_first_read():
     messages = (*skill("s1", "beta"), *skill("s2", "alpha"), *skill("s3", "beta", file="ref.md"), *failed)
 
     assert loaded_skills(messages) == ("beta", "alpha")
+    assert loaded_skills((*messages, *several("s5", "delta", "alpha"))) == ("beta", "alpha", "delta")
 
 
 class SummaryModel:

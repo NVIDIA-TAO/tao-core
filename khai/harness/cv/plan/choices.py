@@ -15,6 +15,7 @@ from typing import Any
 
 from khai.core.cv.vocab import Role, Slot
 from khai.core.cv.workflows.steps import options
+from khai.core.workflow.names import READY_FILE
 from khai.harness.cv.kit import BEST
 from khai.harness.cv.plan.spec import PlannedWork
 
@@ -34,7 +35,7 @@ class _Ready:
     may: tuple[str, ...] = ()
 
 
-LOOP, TRAINING = "workflow.yaml", "workflows/train-only.yaml"
+LOOP, TRAINING = READY_FILE, "workflows/train-only.yaml"
 MINING, GAPS = "workflows/mining-only.yaml", "workflows/gap-only.yaml"
 _READY = (
     _Ready(

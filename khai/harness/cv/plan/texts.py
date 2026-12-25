@@ -7,12 +7,13 @@ sentence each, without its full stop. The end of a plan gets two short paragraph
 it took and where it is.
 """
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from khai.core.workflow.names import PlanStatus
+from khai.harness.cv.approval import duration_text
 from khai.harness.cv.plan.results import target_text
-from khai.harness.cv.plan.spec import PlannedWork
+from khai.harness.cv.plan.spec import TEST_SET_HOURS, PlannedWork
 from khai.harness.cv.report.record import START, TEST_NOT_GIVEN
 from khai.harness.cv.targets import ACCURACY, wanted
 from khai.harness.workflow.plans.records import Plan
@@ -33,6 +34,35 @@ _WHY = {
     "supervisor": "the plan supervisor ended it",
 }
 _CUT_OFF = ("user_stop", "budget", "wall_time", "supervisor")  # such an end can come in the middle of a round
+
+
+def limits_text(constraints: Mapping[str, Any]) -> str:
+    """How much a plan may use, and what it does not promise. ``constraints``: the limits as its proposal
+    showed them (``execution_constraints``)."""
+    budget, runtime = constraints["budget"], constraints.get("runtime")
+    gpus, rounds = budget["gpu_count"], constraints["rounds"]
+    each = f"; a step on a GPU gets {_count(gpus, 'GPU')}" if gpus else ""
+    limits = [f"{budget['limit_hours']:g} GPU-hours (hours x GPUs{each})"]
+    if runtime:
+        limits.append(f"{duration_text(runtime['limit_seconds'])} from its start")
+    loops = "target_met" in rounds["early_stop_reasons"]  # other work is done once
+    if loops:
+        limits.append(_count(rounds["maximum"], "round"))
+    text = [
+        f"The plan may use at most {_and(limits)}. When a limit is reached, KHAI stops what runs. That takes"
+        " a moment, so it can use a little more."
+    ]
+    if loops:
+        text.append("It ends earlier when the target is met or when more rounds would bring nothing.")
+    if hours := budget.get(TEST_SET_HOURS):
+        more = f"{hours:g} GPU-hour{'' if hours == 1 else 's'}"
+        text.append(f"The score on the test set comes last, and may use {more} on top of that.")
+    if target := (constraints.get("deployment") or {}).get("target"):
+        text.append(
+            f"The plan keeps your deployment target ({', '.join(map(str, target.values()))}), but no step"
+            " makes a file for it yet: you get the trained model."
+        )
+    return " ".join(text)
 
 
 def why(reason: str, work: PlannedWork) -> str:
@@ -176,8 +206,13 @@ def _files(found: Mapping[str, Any]) -> str:
         things.insert(0, f"the model ({found['model_size']['text']})")
     if len(found["files"]) > bool(found["model"]):
         things.append("the other files")
-    listed = " and ".join(filter(None, [", ".join(things[:-1]), things[-1]]))
-    return _sentence(f"{listed} {'is' if len(things) == 1 else 'are'} in the folder {found['directory']}")
+    are = "is" if len(things) == 1 else "are"
+    return _sentence(f"{_and(things)} {are} in the folder {found['directory']}")
+
+
+def _and(things: Sequence[str]) -> str:
+    """``a, b and c``."""
+    return " and ".join(filter(None, [", ".join(things[:-1]), things[-1]]))
 
 
 def _count(number: int, thing: str) -> str:
@@ -189,4 +224,4 @@ def _sentence(text: str) -> str:
     return f"{text[0].upper()}{text[1:]}."
 
 
-__all__ = ["ended_text", "gear_text", "round_text", "why"]
+__all__ = ["ended_text", "gear_text", "limits_text", "round_text", "why"]

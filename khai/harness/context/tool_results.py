@@ -12,7 +12,8 @@ Every request carries the run's tool exchange so far (``request_exchange``):
 - A skill the run loaded (``skill_load``) stays whole until compaction summarizes the part of the
   exchange that loaded it. That summary names the skills the agent still needs
   (``khai.harness.context.compaction``), and their reads come back right after it, as the agent
-  read them. Of two reads of the same skill file, only the newer stays whole.
+  read them; of a read of several skills, only those it still needs. Of two reads of the same skill
+  file, only the newer stays whole (a read of several stays whole while one of them is not read again).
 
 Only the request changes: the run's stored exchange (checkpoints, the invocation record,
 compaction's source) stays complete. A summary is made once and replaces a result near the end of
@@ -101,7 +102,7 @@ def long_result(call: ToolCall, result: ToolResult, limit: int | None) -> bool:
 
 def loaded_skills(messages: Sequence[Message]) -> tuple[str, ...]:
     """The skills ``messages`` read successfully, in the order of their first read."""
-    return tuple(dict.fromkeys(str(_skill_key(call)[0]) for _, call in _reads(messages)))
+    return tuple(dict.fromkeys(str(name) for _, call in _reads(messages) for name, _ in _skill_keys(call)))
 
 
 def tokens(message: Message) -> int:
@@ -216,26 +217,40 @@ def _skill_reads(
     calls = _calls((*summarized, *tail))
     newest: dict[tuple[Any, Any], tuple[Message, ToolCall]] = {}
     for message, call in _reads(summarized, calls):
-        if _skill_key(call)[0] in skills:
-            newest.pop(_skill_key(call), None)  # keep the order of the newest reads
-            newest[_skill_key(call)] = (message, call)
+        for key in _skill_keys(call):
+            if key[0] in skills:
+                newest.pop(key, None)  # keep the order of the newest reads
+                newest[key] = (message, call)
     for _, call in _reads(tail, calls):
-        newest.pop(_skill_key(call), None)
-    return tuple(
-        carried
-        for message, call in newest.values()
-        for carried in (Message(role=Role.ASSISTANT, tool_calls=(call,)), message)
-    )
+        for key in _skill_keys(call):
+            newest.pop(key, None)
+    wanted: dict[str, tuple[Message, ToolCall, list[Any]]] = {}
+    for (name, _), (message, call) in newest.items():
+        wanted.setdefault(call.call_id, (message, call, []))[2].append(name)
+    return tuple(carried for read in wanted.values() for carried in _read_of(*read))
+
+
+def _read_of(message: Message, call: ToolCall, names: Sequence[str]) -> tuple[Message, Message]:
+    """The skill read ``call`` with its result ``message``, as the agent made it; of a read of several
+    skills, only ``names``."""
+    asked = (call.arguments or {}).get("names")
+    if asked is not None and set(asked) != set(names):
+        given = message.tool_result.to_dict()["output"]["skills"]
+        call = ToolCall(call_id=call.call_id, name=call.name, arguments={"names": list(names)})
+        output = {"skills": [one for one in given if one["skill"] in names]}
+        message = Message.from_tool_result(ToolResult.succeeded(call.call_id, output))
+    return Message(role=Role.ASSISTANT, tool_calls=(call,)), message
 
 
 def _repeated_skill_reads(messages: tuple[Message, ...]) -> set[str]:
-    """The call ids of successful skill reads that a later read of the same skill file repeats."""
+    """The call ids of successful skill reads that later reads of the same skill files repeat."""
     seen: set[tuple[Any, Any]] = set()
     repeated: set[str] = set()
-    for message, call in reversed(list(_reads(messages))):
-        if _skill_key(call) in seen:
+    for _, call in reversed(list(_reads(messages))):
+        keys = _skill_keys(call)
+        if seen.issuperset(keys):
             repeated.add(call.call_id)
-        seen.add(_skill_key(call))
+        seen.update(keys)
     return repeated
 
 
@@ -255,9 +270,13 @@ def _calls(messages: Sequence[Message]) -> dict[str, ToolCall]:
     return {call.call_id: call for message in messages for call in message.tool_calls}
 
 
-def _skill_key(call: ToolCall) -> tuple[Any, Any]:
+def _skill_keys(call: ToolCall) -> tuple[tuple[Any, Any], ...]:
+    """What the skill read ``call`` gave: each skill, with the file; None for its instructions."""
     arguments = call.arguments or {}
-    return arguments.get("name"), arguments.get("file")
+    names = arguments.get("names")
+    if names is None:
+        return ((arguments.get("name"), arguments.get("file")),)
+    return tuple((name, None) for name in names)
 
 
 def _shorten(value: Any) -> Any:
