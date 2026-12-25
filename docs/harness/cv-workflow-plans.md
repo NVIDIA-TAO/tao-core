@@ -4,9 +4,9 @@ The [plans on the workflow engine](workflow-plans.md) know nothing about models 
 does: `khai.harness.cv.plan` (`CvDomain`) and `khai.harness.cv.report` (the report and the delivery). The steps
 themselves have [their own page](cv-workflow-steps.md).
 
-Status: implemented for the Data Gear. Whole plans run in the tests, from the request to the delivery, with the real
-worker program (`khai-op`) and a made-up model. No GPU Job has run through them yet, and no plan of a user uses them yet:
-plans still run through the CV service (`harness/cv/loop/`).
+Status: implemented for the Data Gear. Whole plans run in the tests, from the first word of the user in the chat to the
+delivery, with the real worker program (`khai-op`) and a made-up model. No GPU Job has run through them yet. A site chooses
+whether its plans run this way; without that choice they run through the CV service (`harness/cv/loop/`).
 
 | Where | What |
 | --- | --- |
@@ -25,6 +25,36 @@ plans still run through the CV service (`harness/cv/loop/`).
 | `report/rounds.py`, `report/steps.py` | What each round did, read from what the engine has saved |
 | `report/record.py`, `report/root_causes.py` | `report.json` and `report.md`; the report on the root causes |
 | `report/plan_index.py` (`PastPlans`), `plan/past_plans.py` | The search over the plans that this gateway ran |
+
+## How a site chooses
+
+A gateway runs all its plans in one of two ways. `plans` in the site file (`<KHAI_WORK_DIR>/site.json`) says which:
+
+| `plans` | Who runs the plans | Their database |
+| --- | --- | --- |
+| `segments`, or no such line | The CV service (`harness/cv/loop/`). The plan supervisor sends the steps of one round at a time | `state/loop.sqlite` |
+| `workflows` | The workflow engine. The plan supervisor writes one workflow file for each gear | `state/plans.sqlite` |
+
+To switch a site:
+
+1. Let the plans that run now end, or stop them.
+2. Add the line to the site file, beside `stores`:
+
+   ```json
+   {"plans": "workflows", "stores": {"data": {"backend": "local", "root": "data"}}}
+   ```
+
+3. Start the gateway again. It reads the site file only once.
+
+What to know before:
+
+- **While a plan has not ended, the gateway does not start the other way** (`unfinished_plans`). It names the plans and what
+  to do. A plan that failed and that KHAI would resume by itself counts too (`cv/loop/switch.py`).
+- **Each way sees only its own plans.** The chat does not show the plans of the other way, the search over past plans does
+  not find them, and a failed one cannot be resumed. Nothing of them is deleted. They are there again when the site goes back.
+- **Workflows need workers.** With `KHAI_WORKER_LISTENER_ENABLED=false` the gateway does not start
+  (`worker_listener_disabled`). What else a site must have is [below](#the-plans-of-a-gateway-plangatewaypy).
+- **The Model Gear and HPO do not run as workflows yet.** A request for a smaller model is refused before anybody approves it.
 
 ## The plans of a gateway (`plan/gateway.py`)
 
@@ -158,14 +188,16 @@ The Feedback agent answers questions such as "which gap analysis method gives th
 SQL query (`plan_search`) and has a model describe each one (`plan_observations`). Both see the plans of every
 conversation, also those that still run: their numbers are those of the last report, which is new after each round.
 
-The index has the same columns for both ways to run plans, but each way has its own plans. So a gateway that runs workflows
-does not find the plans that ran as segments before.
+The index has the same columns for both ways to run plans, but [each way has its own plans](#how-a-site-chooses).
 
 ## How it is tested
 
 - `tests/harness/cv/test_cv_plans.py`: whole plans, each way to end, a second model, a restart, a plan that takes over.
   They run on `CvPlans` with KHAI's own config file and a site file (`tests/harness/cv_gateway_support.py`).
 - `test_cv_plan_gateway.py`: the servers of a plan, the site's settings, and what is refused at the start.
+- `test_how_plans_run.py`: the choice of the site, and plans of the other way that have not ended.
+- `tests/apps/test_workflow_plans.py`: a whole gateway with its HTTP API. One plan runs from the first word of the user to
+  its results; the language models and Docker are played.
 - `test_cv_past_plans.py`: the search over past plans, with the plans of two conversations.
 - `test_cv_plan_request.py`, `test_cv_plan_changes.py`, `test_cv_plan_choices.py`, `test_cv_plan_models.py`,
   `test_cv_plan_prepare.py`, `test_cv_plan_results.py`, `test_cv_plan_texts.py`, `test_cv_report_rounds.py`: every rule

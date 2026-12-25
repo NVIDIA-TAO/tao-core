@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from khai.core.cv.container import ExecutionPort
-from khai.core.errors import KhaiError, ValidationError
+from khai.core.errors import ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.benchmark import BENCHMARK_STEPS, BenchmarkSessions
 from khai.harness.cv.context import CvContext
@@ -41,8 +41,8 @@ from khai.harness.cv.recipes import STAGES
 from khai.harness.cv.report.plan_index import index_path
 from khai.harness.cv.schema import read_json
 from khai.harness.cv.segment_session import SegmentSessions
-from khai.harness.cv.site import PRODUCTION_DOMAIN, CvConfig, load_site
-from khai.harness.cv.stores import ContainerPaths, Stores
+from khai.harness.cv.site import PRODUCTION_DOMAIN, CvConfig, load_site, store_paths
+from khai.harness.cv.stores import ContainerPaths
 from khai.harness.cv.targets import Gear
 
 PRODUCTION_STAGES = {
@@ -66,14 +66,7 @@ def storage_paths(config: CvConfig) -> dict[str, str]:
     if config.data_gear_root is not None:
         paths["runner"] = config.data_gear_root / RUNNER_DIR
         paths["gear_sessions"] = config.data_gear_root / SESSIONS_DIR
-    try:
-        raw = read_json(config.site, "site")
-        stores = Stores.load(raw["stores"], config.site.parent) if "stores" in raw else None
-    except (KhaiError, KeyError, TypeError, OSError):
-        stores = None
-    if stores is not None:
-        paths |= {"datasets": stores.data, "models": stores.models}
-    return {name: str(path) for name, path in paths.items()}
+    return {name: str(path) for name, path in {**paths, **store_paths(config.site)}.items()}
 
 
 @contextmanager

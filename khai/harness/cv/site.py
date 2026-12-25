@@ -16,17 +16,20 @@ or against the folder that ``load`` is given (the gateway's working folder, for 
 - ``defaults`` (optional): the site's task defaults, which complete a partial request (``cv/defaults.py``).
 - ``decision_overdue_seconds`` (optional): how long a plan may wait for the plan supervisor's decision before
   the user is told.
+- ``plans`` (optional): how the plans of a gateway run. ``segments`` (the default): the CV service runs them
+  (``cv/loop/``). ``workflows``: the workflow engine does (``cv/plan/gateway.py``).
 - ``domain`` and ``execution``: whether plans run on workers (``production``) or on the scripted backends of
   the tests (``scripted``, the default; ``cv/loop/session.py``).
 
 ``load_site`` reads ``site.json``, what a site says of itself (``CvContext``)::
 
-    {"stores": {...}, "data_gear": {...}}
+    {"stores": {...}, "data_gear": {...}, "plans": "workflows"}
 
 - ``stores``: the site's dataset and model folders, and the model sources' local mirrors (``cv/stores.py``;
   the sources' keys are in the gateway's environment, not here).
 - ``data_gear`` (optional): this machine's values of the config's ``data_gear``: ``gpus``, and the
   ``worker_id``, ``container_user``, ``shm_size``, ``transfers_url`` and ``min_free_gb`` of its execution.
+- ``plans`` (optional): as in the config, over its value.
 
 The models are not the site's: the catalog is KHAI's built-in model configurations
 (``khai/core/cv/config/models``), one binding for each model with its id. The CV defaults are KHAI's own too
@@ -46,7 +49,7 @@ from typing import Any
 
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.cv.vocab import Operation
-from khai.core.errors import ValidationError
+from khai.core.errors import KhaiError, ValidationError
 from khai.harness.cv.context import ENDPOINT_PARAMS, CvContext
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings
@@ -58,6 +61,8 @@ SCRIPTED_BACKEND = "scripted"
 SCRIPTED_DOMAIN = "scripted"
 PRODUCTION_DOMAIN = "production"
 DECISION_OVERDUE_SECONDS = 600.0
+SEGMENTS, WORKFLOWS = "segments", "workflows"  # how the plans of a gateway run
+_PLANS_SCHEMA = {"enum": [SEGMENTS, WORKFLOWS]}
 
 # ``data_gear.execution``: how the gear Jobs run on a worker through ComputeController: the images and
 # which one each operation uses, the worker (None: the first to register), the containers' user and
@@ -161,6 +166,7 @@ CONFIG_SCHEMA = {
         "defaults": {"type": "string"},
         "domain": {"enum": [SCRIPTED_DOMAIN, PRODUCTION_DOMAIN]},
         "decision_overdue_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "plans": _PLANS_SCHEMA,
         "data_gear": {
             "type": "object",
             "additionalProperties": False,
@@ -211,6 +217,7 @@ SITE_SCHEMA = {
         "bindings": {"type": "array", "items": {"type": "object"}},  # retired: only an empty list
         "stores": STORES_SCHEMA,
         "data_gear": SITE_DATA_GEAR_SCHEMA,
+        "plans": _PLANS_SCHEMA,
     },
 }
 
@@ -230,12 +237,13 @@ class CvConfig:
     gear_execution: GearExecution | None = None
     gpus: int | None = None
     decision_overdue_seconds: float = DECISION_OVERDUE_SECONDS
+    plans: str = SEGMENTS
 
     @classmethod
     def load(cls, path: Path, base: Path | None = None) -> "CvConfig":
         """The config at ``path``, its relative paths resolved against ``base`` (default: the file's
-        own folder). When the site file exists, its ``data_gear`` section overrides this machine's
-        values of the config's ``data_gear`` (``SITE_DATA_GEAR_SCHEMA``)."""
+        own folder). When the site file exists, its ``plans`` and this machine's values in its ``data_gear``
+        section (``SITE_DATA_GEAR_SCHEMA``) go over the config's."""
         if not path.is_file():
             raise ValidationError("invalid_config", f"No khai.op config at {path}", {"path": str(path)})
         raw = read_json(path, "khai.op config")
@@ -243,7 +251,8 @@ class CvConfig:
         root = base if base is not None else path.parent
         site = root / raw["site"]
         execution = raw["execution"]
-        gear = _with_site_values(raw.get("data_gear"), site)
+        machine = _site_values(site)
+        gear = _with_site_values(raw.get("data_gear"), machine.get("data_gear", {}))
         return cls(
             db=root / raw["db"],
             workspace=root / raw["workspace"],
@@ -258,19 +267,27 @@ class CvConfig:
             ),
             gpus=gear.get("gpus") if gear else None,
             decision_overdue_seconds=raw.get("decision_overdue_seconds", DECISION_OVERDUE_SECONDS),
+            plans=machine.get("plans", raw.get("plans", SEGMENTS)),
         )
 
 
-def _with_site_values(gear: Mapping[str, Any] | None, site: Path) -> dict[str, Any] | None:
-    """The config's ``data_gear`` with the site file's ``data_gear`` values over it; a missing site
-    file changes nothing (``load_site`` reports it). ``invalid_config`` for an invalid section."""
+def _site_values(site: Path) -> dict[str, Any]:
+    """What the site file says about the config's own settings: ``plans`` and ``data_gear``. A missing file
+    says nothing (``load_site`` reports it). ``invalid_config`` for a wrong value."""
+    if not site.is_file():
+        return {}
+    raw = read_json(site, "site")
+    names = {name: SITE_SCHEMA["properties"][name] for name in ("plans", "data_gear")}
+    values = {name: raw[name] for name in names if name in raw} if isinstance(raw, Mapping) else {}
+    for name, value in values.items():
+        require_schema(names[name], value, "invalid_config", f"{name} in {site} is invalid")
+    return values
+
+
+def _with_site_values(gear: Mapping[str, Any] | None, values: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The config's ``data_gear`` with the ``values`` of the site file over it."""
     if gear is None:
         return None
-    if not site.is_file():
-        return dict(gear)
-    raw = read_json(site, "site")
-    values = raw.get("data_gear", {}) if isinstance(raw, Mapping) else {}
-    require_schema(SITE_DATA_GEAR_SCHEMA, values, "invalid_config", "The site's data_gear section is invalid")
     merged = {**gear, "execution": {**gear["execution"], **values.get("execution", {})}}
     if "gpus" in values:
         merged["gpus"] = values["gpus"]
@@ -309,6 +326,17 @@ def site_stores(path: Path) -> Stores | None:
             {"path": str(path)},
         )
     return Stores.load(raw["stores"], path.parent) if "stores" in raw else None
+
+
+def store_paths(site: Path) -> dict[str, Path]:
+    """Where the stores of the site file at ``site`` are, for a gateway that lists its folders: ``datasets``
+    and ``models``. Nothing for a file that names none or cannot be read; ``load_site`` says why."""
+    try:
+        raw = read_json(site, "site")
+        stores = Stores.load(raw["stores"], site.parent) if "stores" in raw else None
+    except (KhaiError, KeyError, TypeError, OSError):
+        stores = None
+    return {"datasets": stores.data, "models": stores.models} if stores else {}
 
 
 def site_context(

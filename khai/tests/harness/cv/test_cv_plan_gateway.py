@@ -9,6 +9,7 @@ from dataclasses import replace
 import pytest
 from cv_gateway_support import site_config
 from cv_plan_support import IMAGES, SERVERS
+from cv_request_support import ANALYSIS
 from worker_image import OPEN_SERVER
 from workflow_support import RTX, Workers, until, worker
 
@@ -17,12 +18,6 @@ from khai.harness.cv.jobs import JOB_FOLDER
 from khai.harness.cv.methods import VISION_MODEL
 from khai.harness.cv.plan.gateway import CvPlans
 
-# The quickest plan with a step that calls a server: it scores the start model, and asks the vision model what
-# its failures have in common
-ANALYSIS = {
-    "workflow": {"intent": {"analyze": True}},
-    "methods": {"gap_analysis": {"name": "astra_attribute"}},
-}
 WITHOUT_KEY = {"model": "another-model", "base_url": OPEN_SERVER, "api_key_env": "OTHER_KEY"}
 
 

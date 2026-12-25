@@ -35,6 +35,21 @@ from khai.harness.workflow.plans.domain import Header, NewPlan, PlanFacts
 from khai.harness.workflow.plans.records import Plan, Proposal
 from khai.harness.workflow.store import MAIN, RunLimits, RunRecord
 
+# The quickest plan with a step that calls a server: it scores the start model, and asks the vision model what
+# its failures have in common
+ANALYSIS = {
+    "workflow": {"intent": {"analyze": True}},
+    "methods": {"gap_analysis": {"name": "astra_attribute"}},
+}
+
+
+def write_site_data(data: Path) -> None:
+    """The folders of the roles in ``data``, and the vocabulary beside them."""
+    for role, (first, count) in ROWS.items():
+        worker_image.write_data(data, role, count, first)
+    (data / VOCABULARY).mkdir()
+    (data / VOCABULARY / worker_image.VOCABULARY).write_text("{}")
+
 
 def cv_context(
     data: Path,
@@ -86,10 +101,7 @@ class CvDesk:
     def __init__(self, folder: Path, *workers: WorkerRegistration, **context: Any) -> None:
         self.data, self.models = folder / "data", folder / "models"
         self.models.mkdir(parents=True)
-        for role, (first, count) in ROWS.items():
-            worker_image.write_data(self.data, role, count, first)
-        (self.data / VOCABULARY).mkdir()
-        (self.data / VOCABULARY / worker_image.VOCABULARY).write_text("{}")
+        write_site_data(self.data)
         self.workers = list(workers) or [worker("w1", RTX)]
         self.checked: list[tuple[str, str]] = []  # the vision models that KHAI asked about
         self.change(**context)
@@ -174,4 +186,4 @@ def ran(gear: str = "data", number: int = 1, **changes: Any) -> RunRecord:
     return replace(run, **changes)
 
 
-__all__ = ["CvDesk", "cv_context", "cv_request", "ran"]
+__all__ = ["ANALYSIS", "CvDesk", "cv_context", "cv_request", "ran", "write_site_data"]

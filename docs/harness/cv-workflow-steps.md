@@ -6,7 +6,7 @@ such files, and what the user gets, is on [the page of the plans](cv-workflow-pl
 
 Status: implemented for the Data Gear (score, gap analysis, mining, generation, training, keep the best model). The
 files run from start to end in the tests with the real worker program (`khai-op`) and a made-up model. No GPU Job has
-run through them yet, and no plan of a user uses them yet: plans still run through the CV service (`harness/cv/loop/`).
+run through them yet. Plans use them on a site that has [chosen the workflow engine](cv-workflow-plans.md#how-a-site-chooses).
 
 | Where | What |
 | --- | --- |

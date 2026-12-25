@@ -359,6 +359,11 @@ gateway and its workers together, since each refuses the other's version.
 
 ## Gear-session Jobs on a worker
 
+This is about plans that run as segments, the default. When `site.json` says `"plans": "workflows"`, there are no gear
+sessions: each step gets a container of its own on a worker that has the GPUs it needs, so the steps of one plan can run
+on several workers. See [how a site chooses](docs/harness/cv-workflow-plans.md#how-a-site-chooses) and
+[container steps](docs/harness/workflow-engine.md#container-steps-stepsdockerpy).
+
 Every gear-session Job runs in a compute Project on a registered worker, through ComputeController;
 the harness never starts a process for a Job. The built-in khai-cv config's `data_gear.execution`
 names the images and which one each operation uses (khai.harness `cv/site.py`). The working

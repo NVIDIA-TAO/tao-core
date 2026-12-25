@@ -80,6 +80,9 @@ class PlanDriver:
                 self.work.carry_on(plan_id)
                 self._errors.pop(plan_id, None)
             except Exception as error:  # a mistake in KHAI may hold up this plan, but no other one
+                if self._stopping.is_set():  # the gateway closes: the next one goes on with what was saved
+                    _LOGGER.info("The work on plan %s ended with the gateway: %s", plan_id, error)
+                    return
                 _LOGGER.exception("The work on plan %s failed", plan_id)
                 self._errors[plan_id] = times = self._errors.get(plan_id, 0) + 1
                 self.work.held_up(plan_id, error, times)

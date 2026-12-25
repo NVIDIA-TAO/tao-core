@@ -185,6 +185,7 @@ def test_runtime_updates_and_plan_binding(tmp_path, monkeypatch):
             assert store.read()["userconfig"]["KHAI_SDG_VERIFIER_MODEL"] == "pas-vlm"
             assert put("sdg", **{k: "" for k in sdg}).status_code == 200
             assert live.profiles.current[0].sdg is None and live.profiles.current[1].sdg_endpoint is None
+            assert verifier_ref not in os.environ and "verifier-key" not in live.profiles.file.read_text()
             assert put("hugging_face", api_key="hf-test").status_code == 200
             assert os.environ["HF_TOKEN"] == "hf-test"
             count = len(requests)

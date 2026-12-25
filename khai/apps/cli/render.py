@@ -41,8 +41,8 @@ LIVE_TICK_SECONDS = 0.25  # how often the live status's spinner turns
 # How long after a line more input may arrive and still be the same paste (a terminal sends a paste at
 # once, in chunks over SSH): the lines that arrive within it are one message (``Renderer.read_line``).
 PASTE_SECONDS = 0.1
-_GEARS = {"data": "Data Gear", "model": "Model Gear", "benchmark": "Final benchmark"}
-_LIVE_STATUS = {"awaiting_decision": "waiting for a decision"}
+_GEARS = {"data": "Data Gear", "hpo": "HPO", "model": "Model Gear", "benchmark": "Final benchmark"}
+_LIVE_STATUS = {"awaiting_decision": "waiting for a decision", "awaiting_answer": "waiting for your answer"}
 _SAVE_CURSOR, _RESTORE_CURSOR = "\0337", "\0338"
 
 _RESET = "\033[0m"
@@ -387,8 +387,8 @@ def _typed() -> str:
 def live_lines(plans: Sequence[Mapping[str, Any]], *, frame: str, dot: str, since: float = 0.0) -> list[str]:
     """The live status of a session's plans (``/v1/sessions/{id}/progress``'s ``plans``), ``since``
     seconds after the gateway gave it: for an executing plan, ``frame`` (the spinner), its status, run
-    time and attempt, then its gear stage, the step it runs of how many, the DEFT round and the next
-    step (or what it prepares); one line for a queued plan and for one waiting to resume."""
+    time and attempt, then its gear stage, the step it runs of how many, the DEFT round, the next step and
+    what a step waits for (or what it prepares); one line for a queued plan and for one waiting to resume."""
     lines = []
     for plan in plans:
         plan_id, status = plan.get("plan_id"), plan.get("status")
@@ -410,9 +410,9 @@ def live_lines(plans: Sequence[Mapping[str, Any]], *, frame: str, dot: str, sinc
             total = f" of {plan['max_attempts']}" if plan.get("max_attempts") else ""
             parts.append(f"attempt {plan['attempt']}{total}")
         lines.append(f" {dot} ".join(parts))
-        detail = [_GEARS.get(plan.get("stage"), plan.get("stage"))] if plan.get("stage") else []
+        detail = [_gear(plan["stage"])] if plan.get("stage") else []
         if status == "awaiting_decision":
-            detail.append("the stage ended; the plan supervisor decides what runs next")
+            detail.append("the plan supervisor decides what runs next")
         elif plan.get("steps_total"):
             running, done, total = (
                 list(plan.get("running") or ()),
@@ -425,12 +425,22 @@ def live_lines(plans: Sequence[Mapping[str, Any]], *, frame: str, dot: str, sinc
                 detail.append(f"round {plan['round']}")
             if plan.get("next_step"):
                 detail.append(f"next: {plan['next_step']}")
+            for one in plan.get("steps") or ():
+                if one.get("waiting_for"):
+                    detail.append(f"{one['step']} waits for {one['waiting_for']}")
         elif plan.get("phase"):
             detail.append(str(plan["phase"]))
         if detail:
             lines.append(f"  {f' {dot} '.join(detail)}")
         lines.extend(_disclosure_lines(plan))
     return lines
+
+
+def _gear(stage: str) -> str:
+    """The name of a gear stage for the user; ``data-2`` is the second run of the Data Gear."""
+    gear, _, number = stage.partition("-")
+    name = _GEARS.get(gear, gear)
+    return f"{name} {number}" if number else name
 
 
 def _queue_parts(plan: Mapping[str, Any], since: float = 0.0) -> list[str]:

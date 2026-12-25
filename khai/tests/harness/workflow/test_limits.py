@@ -222,6 +222,19 @@ def test_the_test_set_is_scored_only_on_request_and_from_its_own_gpu_time(tmp_pa
     assert (site.store.gpu_seconds("plan-1"), site.store.gpu_seconds("plan-1", "final")) == (HOUR, 120.0)
 
 
+def test_a_run_whose_file_scores_nothing_stays_as_it_is(tmp_path):
+    """It does not note that the GPU time was used up, for a score that nobody has asked for."""
+    site = Site(tmp_path, train=ends(model="m1"))
+    document = lock(
+        step("train", gpu=1, outputs=["model"]), deliver={"model": "${steps.train.outputs.model}"}
+    )
+    ended = site.run(document, limits=RunLimits(gpu_seconds=HOUR))
+    before = site.store.events("run-1")
+    assert site.engine.score("run-1") == ended
+    assert (ended.state, ended.reason, ended.detail) == (RunState.ENDED, "completed", {})
+    assert site.store.events("run-1") == before
+
+
 def test_the_same_model_is_scored_once(tmp_path):
     site = models(Site(tmp_path, worker("w1", RTX, RTX)), start="m0", best="m0")
     site.programs.plays.update(best_score=runs)

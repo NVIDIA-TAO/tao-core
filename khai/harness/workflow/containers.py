@@ -211,8 +211,11 @@ class Container:
         async def prepare(controller: Any) -> Any:
             return await controller.prepare_open(self._project(controller, profile))
 
+        def say(state: ProjectState) -> None:
+            if state is ProjectState.PULLING:
+                self.call.say(f"its image, which the worker {self.worker_id} pulls")
+
         deadline = time.monotonic() + self.compute.timings.project_ready_seconds
-        states: list[ProjectState] = []
         while True:
             try:
                 handle = self._ask(
@@ -229,7 +232,7 @@ class Container:
                         handle,
                         timeout_seconds=SLICE_SECONDS,
                         poll_seconds=self.poll_seconds,
-                        on_state=states.append,
+                        on_state=say,
                     ),
                     SLICE_SECONDS + CALL_SECONDS,
                 )
@@ -237,8 +240,6 @@ class Container:
             except KhaiError as error:
                 if error.code != "project_ready_timeout" or time.monotonic() > deadline:
                     raise
-            if states[-1:] == [ProjectState.PULLING]:
-                self.call.say(f"its image, which the worker {self.worker_id} pulls")
             self._stop_if_asked()
 
     def move(

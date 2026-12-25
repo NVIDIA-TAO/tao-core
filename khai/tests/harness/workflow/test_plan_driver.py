@@ -8,8 +8,9 @@ import pytest
 from plan_support import ANNA, BEN, PlanBench, scores, trains
 from workflow_support import runs, until
 
-from khai.core.workflow.names import CommandKind
+from khai.core.workflow.names import CommandKind, PlanStatus
 from khai.harness.workflow.plans.driver import PlanDriver
+from khai.harness.workflow.plans.parts import PREPARING
 from khai.harness.workflow.plans.service import PlanService
 
 
@@ -106,6 +107,28 @@ def test_an_error_in_khai_holds_up_only_its_own_plan_and_the_user_hears_of_it(ma
         bench.service.resume(ANNA, bench.key(), plan_id)
         ends_as(bench, plan_id, "candidate_found")
         until(lambda: driver._errors == {}, "the driver counts from the start again")
+
+
+def test_work_that_the_end_of_the_gateway_cuts_off_does_not_hold_up_the_plan(made, caplog):
+    """Otherwise the user would hear of an error in KHAI, and the next gateway would wait a minute."""
+    bench = made()
+    with driven(bench) as driver:
+
+        def prepare(facts, report):
+            until(driver._stopping.is_set, "the gateway stops")
+            raise RuntimeError("the connection was closed")
+
+        bench.site["prepare"] = prepare
+        plan_id = bench.approve()
+        bench.service.start(ANNA, plan_id, "executor-1")
+        until(lambda: driver._busy, "the work on the plan has started")
+    plan = bench.store.plan(plan_id)
+    assert (plan.status, plan.reason, plan.retry_at) == (PlanStatus.RUNNING, PREPARING, None)
+    assert "failed" not in caplog.text
+    bench.site.clear()
+    bench.restart()
+    with driven(bench):
+        ends_as(bench, plan_id, "awaiting_decision")
 
 
 def test_a_stop_by_the_user_does_not_wait_for_the_next_look(made):

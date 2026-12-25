@@ -13,15 +13,9 @@ import re
 
 from cv_plan_support import FILES, cv_plan, inner, methods, workflow_file
 from plan_support import ANNA
+from script_support import Scripted, call, writes_the_next_file
 
-from khai.core.contracts.llm import (
-    AgentModelConfig,
-    FinishReason,
-    LLMTurn,
-    ModelCapabilities,
-    ModelRef,
-)
-from khai.core.contracts.tools import ToolCall
+from khai.core.contracts.llm import AgentModelConfig, ModelCapabilities, ModelRef
 from khai.core.workflow.names import Cause, CommandKind
 from khai.harness.agents.definitions import ExecutionLimits
 from khai.harness.agents.plan_supervisor import PROCEDURES, PlanSupervisor, plan_supervisor_definition
@@ -31,7 +25,7 @@ from khai.harness.skills import load_skills
 from khai.harness.tools.dispatcher import ToolDispatcher
 from khai.harness.tools.registry import ToolContext, ToolRegistry
 from khai.harness.workflow.compile import settings_problems
-from khai.harness.workflow.documents import read_yaml, write_yaml
+from khai.harness.workflow.documents import read_yaml
 
 SKILLS = load_skills()
 MODEL = AgentModelConfig(model=ModelRef(provider="test", name="model"), max_output_tokens=4_000)
@@ -97,32 +91,6 @@ def test_the_examples_of_a_change_make_a_new_request(desk):
 
 
 # ---- the agent ---------------------------------------------------------------------------------------------
-class Scripted:
-    """A model that follows a ``script``: a generator that yields the next call (the tool's name and its
-    arguments), gets what the tool gave, and returns the agent's last words."""
-
-    def __init__(self, script):
-        self.script, self.requests = script, []
-
-    async def generate(self, request):
-        self.requests.append(request)
-        given = request.messages[-1].tool_result
-        try:
-            tool, arguments = self.script.send(given)
-        except StopIteration as end:
-            return LLMTurn(text=end.value, finish_reason=FinishReason.END_TURN)
-        call = ToolCall(call_id=f"call-{len(self.requests)}", name=tool, arguments=arguments)
-        return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE, tool_calls=(call,))
-
-
-def call(tool, **arguments):
-    """One call in a script: what the tool gives, without what is around it."""
-    given = yield tool, arguments
-    assert given.ok, given
-    output = given.to_dict()["output"]
-    return output.get("result", output)
-
-
 def wake(gateway, script, plan_id, command=None):
     """Wake the real plan supervisor of a gateway for a plan. Its report, and what the plans know of the
     run."""
@@ -134,31 +102,6 @@ def wake(gateway, script, plan_id, command=None):
     run = asyncio.run(agent.supervise(ANNA, plan_id, command, (), context=context))
     assert run.error is None, run.error
     return run
-
-
-def writes_the_next_file(plan_id):
-    """The way of the skills ``next-gear`` and ``workflow-yaml``: read how the plan stands, load the skills
-    and the ready file, change it as the status says, check it and start it."""
-    status = yield from call("status", plan_id=plan_id)
-    [choice] = status["next_gears"]
-    loaded = yield from call("skill_load", names=["next-gear", "workflow-yaml", choice["skill"]])
-    assert [one["skill"] for one in loaded["skills"]] == ["next-gear", "workflow-yaml", "deft"]
-    ready = yield from call("skill_load", name=choice["skill"], file=choice["start_from"])
-    document = read_yaml(ready["content"], choice["start_from"])
-    document["steps"] = [step for step in document["steps"] if step.get("id") not in choice["leave_out"]]
-    document["metadata"] = {
-        "name": "deft-score",
-        "plan": plan_id,
-        "gear": choice["gear"],
-        "skill": choice["skill"],
-    }
-    text = write_yaml(document)
-    checked = yield from call(
-        "workflow_compile", plan_id=plan_id, gear=choice["gear"], workflow=text, idempotency_key="check-1"
-    )
-    assert checked.get("problems") is None, checked
-    yield from call("workflow_run", plan_id=plan_id, version=checked["version"], idempotency_key="run-1")
-    return "Nothing had run yet, so I started the Data Gear."
 
 
 def test_the_supervisor_writes_the_file_of_a_gear_and_starts_it(cv_gateway):

@@ -99,7 +99,8 @@ class WorkflowEngine:
 
     def score(self, run_id: str) -> RunRecord:
         """Run the ``final:`` steps of a run whose main part has ended: the test set is scored here, and only
-        here. Again on the same run, it does what is still missing. A run the user stopped is not scored."""
+        here. Again on the same run, it does what is still missing. A run the user stopped is not scored, and
+        one whose file has no such steps stays as it is."""
         with self.store.driving(run_id):
             run = self.store.run(run_id)
             if run.part == MAIN:
@@ -107,6 +108,8 @@ class WorkflowEngine:
                     raise ConflictError(
                         "run_not_ended", f"The run {run_id} has not ended, so it cannot be scored"
                     )
+                if not parse_lock(self.store.lock_document(run_id)).final:
+                    return run
                 self.store.clear_stop(run_id)  # the supervisor's: it ended the main part, not the score
                 run = self.store.update_run(run_id, part=FINAL, state=RunState.READY)
             elif run.state is RunState.ENDED:

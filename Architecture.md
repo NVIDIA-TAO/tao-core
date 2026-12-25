@@ -202,7 +202,8 @@ that delivers a Model Gear student or no model gives the reason it was not score
 Ask about the plans KHAI ran, in any conversation, in plain words: for example "compare the mAP of
 the plans of the last two days" or "which gap analysis method gives the best results". Intake hands
 the question to the Feedback agent. It searches the plan index with one read-only SQL query:
-`<KHAI_WORK_DIR>/state/loop.plan-index.sqlite`, one row per plan with its configuration (teacher,
+`<KHAI_WORK_DIR>/state/loop.plan-index.sqlite` (`plans.plan-index.sqlite` on a site whose plans
+[run as workflows](docs/harness/cv-workflow-plans.md#how-a-site-chooses)), one row per plan with its configuration (teacher,
 GPU type, gap analysis and mining methods, training settings, datasets), status, results (KPI
 baseline and value with the change, target met, rounds, root causes) and the paths of its files. A
 model then writes an observation of each plan it found from the plan's `plan.json`, `report.json`
@@ -229,11 +230,15 @@ The khai-cv config is built in: [`khai/apps/config/khai-cv.json`](khai/apps/conf
 | --- | --- |
 | `site.json` | The site: the `data/` and `models/` stores and this machine's gear values (`data_gear`); the model sources' keys are in `.env`, not here ([Model sources](#model-sources)). Written when missing, never overwritten. It names no models and no CV methods: the model catalog is khai's built-in model configurations (`khai/core/cv/config/models`, today `siglip2-pas` for `embedding.retrieval.v1`), one binding per model, the CV defaults are khai's (`khai/core/cv/defaults.py`) and a plan's request chooses its methods (`methods`); a site file that still lists `bindings` or has `cv_defaults` is refused. |
 | `data/`, `models/` | The stores; the gear containers mount them read-only. |
-| `state/` | The khai-cv loop database and its workspace. |
-| `gears/` | The gear sessions: Job folders and journals (`gears/compute`), the runner workspace and its checkpoint store (`gears/runner`). |
+| `state/` | The database of the plans (`loop.sqlite`, or `plans.sqlite` when they run as workflows) and a folder for each plan (`work/<plan>`). |
+| `gears/` | What the gears make. Segments: Job folders and journals (`gears/compute`), the runner workspace and its checkpoint store (`gears/runner`). Workflows: the folders of the running steps (`gears/steps`), what the steps have made (`gears/objects`) and the workers' journals (`gears/compute`). |
 | `logs/gateway/` | The OpenShell or Docker gateway's output, one log per start named by its start time in UTC. |
 
 `site.json`'s optional `data_gear` section holds what differs per machine: `gpus` (how many GPUs the Jobs may use) and, under `execution`, `worker_id`, `container_user` (onboarding writes `<your uid>:<your group>`: the gateway's user, so the containers can write the Job folders the gateway creates and the gateway and you can change what they write), `shm_size` (the built-in config says `8g`), `transfers_url` (only for a worker that shares no folder with the gateway) and `min_free_gb`. The images and their routing cannot be changed there.
+
+`site.json`'s optional `plans` says how the plans of this gateway run: `segments` (the default) or `workflows`, on the
+workflow engine. A gateway runs all its plans one way, and does not start while plans of the other way have not ended:
+see [how a site chooses](docs/harness/cv-workflow-plans.md#how-a-site-chooses).
 
 A GPU worker's working directory is its `KHAI_TARGET_ROOT` (for example `~/khai-worker`), which only the worker knows. Its containers may mount only inside its `data/` folder, which is also where its transfers keep their files; its environment, state and `worker.json` beside it stay out of reach. When the worker runs on the gateway's machine (onboarding installs it on request), the gateway's working folder is that `data/` folder, so they share files directly; the sandboxed gateway never reaches the worker's code, which runs on this machine with access to Docker.
 

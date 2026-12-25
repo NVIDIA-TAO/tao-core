@@ -110,7 +110,8 @@ def test_an_image_that_cannot_be_pulled_ends_the_try_at_once(bench):
     assert site.docker().started() == [] and site.docker().open_containers() == []
 
 
-def test_the_user_sees_that_the_worker_pulls_the_image(bench):
+def test_the_user_sees_at_once_that_the_worker_pulls_the_image(bench, monkeypatch):
+    monkeypatch.setattr(containers, "SLICE_SECONDS", 1000.0)
     site = bench()
     image = f"registry.example/large@sha256:{'c' * 64}"
     site.docker().registry[image] = None

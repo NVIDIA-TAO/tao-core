@@ -5,8 +5,9 @@ A **plan** is what the user approved. It has one or more **gears**, and each gea
 `khai.harness.workflow.plans`. It knows no computer vision: a field of work plugs in (`PlanDomain`, below). The one for
 computer vision has [its own page](cv-workflow-plans.md).
 
-Status: implemented and tested, with a made-up field of work and with computer vision. No plan of a user runs on it
-yet: plans still run through the CV service (`harness/cv/loop/`).
+Status: implemented and tested, with a made-up field of work and with computer vision. A site chooses whether its
+plans run this way ([how to switch](cv-workflow-plans.md#how-a-site-chooses)). Without that choice they run through the
+CV service (`harness/cv/loop/`).
 
 ## The life of a plan
 

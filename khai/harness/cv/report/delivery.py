@@ -234,9 +234,9 @@ class _Delivery:
             return _unscored("the plan's workflow delivers no model to score")
         if self.model is None:
             return _unscored("the plan ended before it had a model")
-        if self.run.part != FINAL:
-            how = "was stopped" if self.plan.status is PlanStatus.STOPPED else "failed"
-            return _unscored(f"the plan {how} before its model was scored")
+        ends = {PlanStatus.STOPPED: "was stopped", PlanStatus.FAILED: "failed"}
+        if self.run.part != FINAL and self.plan.status in ends:
+            return _unscored(f"the plan {ends[self.plan.status]} before its model was scored")
         scores = {
             one.outputs["evaluation"]["checkpoint"]["sha256"]: one.outputs["evaluation"]
             for one in self.final.all(Operation.EVALUATE)

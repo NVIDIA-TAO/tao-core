@@ -6,8 +6,9 @@ a plan.
 
 Status: the formats (`khai.core.workflow`), the compile step, the engine and its container steps
 (`khai.harness.workflow`) are implemented. They are tested with KHAI's real worker service, but with local processes in
-place of Docker and a stand-in for object storage: no GPU program has run through them yet. No plan uses them yet
-either: plans still run through the CV service (`harness/cv/loop/`).
+place of Docker and a stand-in for object storage: no GPU program has run through them yet. Plans use the engine on a
+site that has [chosen it](cv-workflow-plans.md#how-a-site-chooses); on all others they run through the CV service
+(`harness/cv/loop/`).
 
 The step cards and the rules of computer vision have [a page of their own](cv-workflow-steps.md), and so do the
 [plans](workflow-plans.md) that the runs belong to.

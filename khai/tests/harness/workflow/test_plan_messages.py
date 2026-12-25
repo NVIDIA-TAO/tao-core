@@ -85,6 +85,22 @@ def test_the_end_of_each_gear_is_told(gateway):
     )
 
 
+def test_the_end_of_the_last_gear_is_told_only_with_the_end_of_the_plan(gateway):
+    """The user would hear the same thing twice."""
+    bench = gateway(**scores(0.5, 0.7))
+    plan_id, heard, score_run = bench.start(), [], bench.engine.score
+
+    def scoring(run_id):  # the gear has ended, and the plan has not
+        heard.extend(bench.told(plan_id))
+        return score_run(run_id)
+
+    bench.engine.score = scoring
+    bench.run(plan_id)
+    bench.carry_on(plan_id)
+    assert events(heard) == ["submitted", "progress", "progress"]  # its two rounds
+    assert events(bench.told(plan_id)) == ["ended"]
+
+
 def test_a_message_goes_to_the_conversation_of_its_plan(gateway):
     bench = gateway()
     mine, theirs = bench.start(ANNA), bench.start(BEN)

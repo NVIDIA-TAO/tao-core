@@ -14,10 +14,11 @@ from khai.core.workflow.names import PlanStatus, RunState, StepState
 from khai.harness.workflow.plans.domain import PlanFacts
 from khai.harness.workflow.plans.parts import RUN_OVER, PlanParts
 from khai.harness.workflow.plans.records import Plan, PlanCommand, timestamp
-from khai.harness.workflow.store import MAIN, OPEN, RunRecord
+from khai.harness.workflow.store import OPEN, RunRecord
 
 EVENTS = ("submitted", "progress", "waiting", "question", "decision_overdue", "handled", "ended")
 _RUNNING = tuple(status for status in PlanStatus if not status.ended and status is not PlanStatus.QUEUED)
+_ASKS = (PlanStatus.AWAITING_DECISION, PlanStatus.AWAITING_ANSWER)  # what runs next is still to be decided
 
 
 class Messages:
@@ -43,8 +44,8 @@ class Messages:
         gears, whose results take a while to read, what the user was ``told`` is left out here."""
         facts = self.parts.facts(plan)
         started = (
-            f"Plan {plan.plan_id} was submitted for execution. You will hear when a round ends, when the plan"
-            " needs you, and when it has ended."
+            f"Plan {plan.plan_id} was submitted for execution. You will hear how it goes on, when it needs"
+            " you, and when it has ended."
         )
         more = self.parts.domain(plan.plan_id).started_text(facts)
         yield _item(plan, "submitted", "", _joined(started, more))
@@ -70,10 +71,12 @@ class Messages:
     def _progress(
         self, facts: PlanFacts, run: RunRecord, told: Collection[tuple[str, str]]
     ) -> Iterator[dict[str, Any]]:
-        """What each round of a gear has brought, and then the gear itself."""
+        """What each round of a gear has brought, and then the gear itself, once it is clear that the plan
+        goes on after it. If not, the end of the plan says the same."""
         plan, rounds = facts.plan, self.parts.engine.store.rounds(run.run_id)
         news = {f"{run.number}/r{round.round}": round for round in rounds if round.state != OPEN}
-        if run.part == MAIN and run.state in RUN_OVER:
+        goes_on = run is not facts.runs[-1] or plan.status in _ASKS
+        if run.state in RUN_OVER and goes_on:
             news[f"{run.number}"] = None
         for ref, round in news.items():
             if ("progress", ref) not in told:

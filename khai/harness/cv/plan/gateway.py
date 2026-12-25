@@ -45,7 +45,7 @@ from khai.harness.cv.plan.prepare import ModelFiles
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.report.delivery import PlanReports, Usage
 from khai.harness.cv.report.plan_index import PastPlans, index_path
-from khai.harness.cv.site import CvConfig, site_context, site_stores
+from khai.harness.cv.site import CvConfig, site_context, site_stores, store_paths
 from khai.harness.cv.stores import Stores
 from khai.harness.readers import LogReader
 from khai.harness.skills import SKILLS_ROOT
@@ -158,7 +158,8 @@ class CvPlans:
         self.past_plans = PastPlans(WorkflowPlans(self.store), config.workspace, index_path(database), clock)
 
     def close(self) -> None:
-        """Close the database. Nothing may use the plans any more."""
+        """Let go of the runs and close the database. Nothing may use the plans any more."""
+        self.engine.close()
         self.engine_store.close()
 
     # ---- the site, for a request or for a plan -------------------------------------------------------------
@@ -214,6 +215,17 @@ class CvPlans:
         }
 
 
+def plan_paths(config: CvConfig) -> dict[str, str]:
+    """Where the plans of a gateway keep their things, each folder and file by a short name: their database,
+    their own folders, the site file, the folders that running containers see (``jobs``), what the steps have
+    made (``objects``), and the site's ``datasets`` and ``models``."""
+    paths = {"cv_database": config.db.with_name(DATABASE), "plans": config.workspace, "site": config.site}
+    if config.data_gear_root is not None:
+        paths["jobs"] = config.data_gear_root / STEPS_FOLDER
+        paths["objects"] = config.data_gear_root / OBJECTS_FOLDER
+    return {name: str(path) for name, path in {**paths, **store_paths(config.site)}.items()}
+
+
 def _checked(config: CvConfig) -> tuple[Stores, SiteDefaults]:
     """The folders and the task defaults of a site that can run plans as workflows. ``ValidationError`` for
     any other site, and for a setting that would have no effect."""
@@ -264,4 +276,4 @@ def _container_site(config: CvConfig, stores: Stores) -> ContainerSite:
     )
 
 
-__all__ = ["CvPlans", "ModelStore", "ServerSettings"]
+__all__ = ["DATABASE", "CvPlans", "ModelStore", "ServerSettings", "plan_paths"]

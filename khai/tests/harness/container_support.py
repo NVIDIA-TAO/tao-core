@@ -360,7 +360,7 @@ class Bucket:
         pass
 
 
-class _Loop:
+class GatewayLoop:
     """The event loop of the gateway and of the workers, on a thread of its own."""
 
     def __init__(self) -> None:
@@ -499,7 +499,7 @@ class Bench(Site):
         self.services = services or Services()
         self.objects = self.FILE_STORE(state / "objects")
         self.formats = dict(formats or {})
-        self.bucket, self.loop, self.port = Bucket(), _Loop(), 0
+        self.bucket, self.loop, self.port = Bucket(), GatewayLoop(), 0
         self._listen()
         self.machines = {machine.worker_id: machine for machine in machines}
         for machine in machines:

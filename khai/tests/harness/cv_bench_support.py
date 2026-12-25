@@ -35,6 +35,8 @@ ROWS = {"proxy": ("q", 6), "mining_pool": ("p", 12), "benchmark": ("b", 4), "tra
 _KIND = {"kind": "attribute.violation"}
 HATS = {**_KIND, "name": "accessory=black hat", "queries": ["q1", "q2"], "advice": "mine"}
 BAGS = {**_KIND, "name": "accessory=black bag", "queries": ["q3"], "advice": "generate"}
+# What the made-up start model can do (``worker_image``)
+WEIGHTS = {"rows": 0, "base": 0.5, "gain": 0.01, "mines": 3, "groups": [HATS, BAGS]}
 
 
 class WorkerImages(LocalDocker):
@@ -82,8 +84,7 @@ class CvBench(Bench):
         (self.data / "words").mkdir()
         (self.data / "words" / worker_image.VOCABULARY).write_text("{}")
         (self.models / "people.pth").write_text("a model that finds people")
-        weights = {"rows": 0, "base": 0.5, "gain": 0.01, "mines": 3, "groups": [HATS, BAGS]}
-        self.start_model = self.objects.put_json({**weights, **(model or {})}, ArtifactSchema.CHECKPOINT)
+        self.start_model = self.objects.put_json({**WEIGHTS, **(model or {})}, ArtifactSchema.CHECKPOINT)
 
     def tasks(self) -> dict[str, Any]:
         """``command:`` and ``job:``."""
@@ -155,4 +156,4 @@ def machine(worker_id: str = "w1", *gpus: str, **options: Any) -> Machine:
     return Machine(worker_id, *(gpus or (RTX,)), runtime=WorkerImages, **options)
 
 
-__all__ = ["BAGS", "HATS", "KEYS", "ROWS", "CvBench", "WorkerImages", "machine"]
+__all__ = ["BAGS", "HATS", "KEYS", "ROWS", "WEIGHTS", "CvBench", "WorkerImages", "machine"]
