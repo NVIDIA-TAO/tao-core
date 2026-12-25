@@ -122,6 +122,27 @@ def test_a_model_that_was_just_scored_is_kept_although_the_budget_is_used_up(tmp
     assert [record.state for record in site.store.rounds("run-1")] == ["done", "done"]
 
 
+def test_a_rule_of_a_later_round_is_no_reason_when_the_budget_has_cut_off_a_round_before_it(tmp_path):
+    """Round 2 finds nothing left to try. But the loop does not end because of that: round 1 is not over."""
+    propose = step(
+        "propose",
+        type="code",
+        task={"function": "propose"},
+        settings={"round": "${loop.round}"},
+        outputs=["found"],
+        stop_if=[{"value": "${outputs.found}", "equals": False, "reason": "nothing_left"}],
+        reuse="never",
+    )
+    trials = loop("trials", [propose, step("train", gpu=1, needs=["propose"])], max_rounds=9, at_once=2)
+    site = Site(tmp_path, rules={"propose": lambda call: {"found": call.round == 1}}, trials__train=runs)
+    site.create(lock(step("data"), trials), limits=RunLimits(gpu_seconds=HOUR))
+    with site.background() as ended:
+        until(lambda: site.states().get("trials.propose#2") == "succeeded", "round 2 has nothing to try")
+        site.programs.program("trials.train#1").seconds = 2 * HOUR  # longer than what was left
+    assert (ended[0].state, ended[0].reason) == (RunState.ENDED, "budget")
+    assert [record.stop["reason"] for record in site.store.rounds("run-1")] == ["budget", "budget"]
+
+
 def test_the_gears_of_a_plan_share_one_budget(tmp_path):
     site = Site(tmp_path, train=ends(0.75 * HOUR), tune=ends(HOUR))
     limits = RunLimits(gpu_seconds=HOUR)

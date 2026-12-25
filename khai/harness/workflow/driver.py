@@ -16,7 +16,8 @@ The rules:
   after the loop still run.
 - After a failure nothing new starts; what runs may finish.
 - When the budget or the time is used up, everything that runs is stopped. Fixed rules (``code`` steps) may
-  still finish the round, so that a model that was just scored is not lost.
+  still finish the round, so that a model that was just scored is not lost. The loop ends in the first round
+  that is cut off.
 """
 
 import logging
@@ -294,7 +295,8 @@ class Driver:
             return False
         failed, ended = self._round_failed(record.round), self.stop
         if ended is None and self.halt is not None and not self._round_complete(record.round):
-            ended = _LoopStop(self.halt.value, None, record.round)
+            # the loop ends in this round, whatever the rules of a later one say
+            ended = self.stop = _LoopStop(self.halt.value, None, record.round)
         state = FAILED_ROUND if failed else STOPPED_ROUND if ended and ended.round <= record.round else DONE
         before = self._variables(record.round)
         closed = replace(

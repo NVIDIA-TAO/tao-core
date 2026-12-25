@@ -99,7 +99,8 @@ A run is `ready`, `running`, `attention` (it stands still until someone decides)
 5. After a failure nothing new starts, and what runs may finish. A loop with `allow_failed` loses that round
    instead, unless the cause lies outside the step (a lost worker, a failed image pull, a rate limit).
 6. When the GPU budget or the time is used up, everything that runs is stopped. `code` steps may still finish the
-   round, so a model that was just scored is kept.
+   round, so a model that was just scored is kept. The loop ends in the first round that is cut off, and that limit is
+   its reason, whatever a rule in a later round says.
 7. The test set (`final`) has its own GPU time. It is not scored after the user stopped the run, or after the
    deadline.
 
