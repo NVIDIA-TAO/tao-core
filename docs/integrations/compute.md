@@ -52,12 +52,13 @@ Only `KHAI_TARGET_ROOT` (an absolute path), `KHAI_HOST`, `KHAI_HOST_PORT` and, a
 | `KHAI_WORKER_ID`, `KHAI_TARGET_ID` | Worker ID defaults to the hostname. New installs use `<hostname>-<username>` for the target ID so two accounts generate distinct Docker container names. Reinstalls keep the target ID in `worker.json` unless `KHAI_TARGET_ID` overrides it. Both IDs must pass the listener's identity rule (1 to 256 characters, no spaces or control characters). |
 | `KHAI_USER_ID`, `KHAI_WORKSPACE_ID` | `dummy-user` and `default`. These form the worker's scope, so set them to the `AccessScope` of the host's plugin. |
 | `KHAI_DOCKER_ENDPOINT` | `unix:///var/run/docker.sock`. |
+| `KHAI_ALLOWED_IMAGES` | The images that the worker may start besides KHAI's own, separated by commas ([Launch policy](#launch-policy)). Give it at each setup, like the settings above: a setup without it allows only KHAI's own images. |
 | `KHAI_REQUIRED_GPU_DEVICES` | Comma-separated `all`, indices or GPU UUIDs; omitted means CPU-only readiness. |
 | `KHAI_MAX_ACTIVE_PROJECTS` | How many Projects (containers) may be open at once, 1 to 1000; defaults to 100, so it rarely needs setting. A gear session opens one per image of the khai-cv config's `data_gear.execution`. The unit's stop timeout grows with it (see below). |
 | `KHAI_FORWARD_JOB_OUTPUT` | `true`: each Job's output (its operation's stdout and stderr, `khai-op`'s log records among them) is also written to the service's log, so `journalctl -u "khai-worker-$(id -un).service"` shows it next to the Job's states, with the credential values the worker gave the Job masked. `false` keeps it only with the Job. |
 | `KHAI_PYTHON` | `python3`. |
 
-Settings are validated after the launcher's OS and Docker checks and before the virtual environment is built or any unit is installed, including identities the host listener would refuse at registration. Setup reports only a reason code (`invalid_worker_settings`) for a bad value, not which variable is wrong.
+Settings are validated after the launcher's OS and Docker checks and before the virtual environment is built or any unit is installed, including identities the host listener would refuse at registration. Setup prints only a reason code (`invalid_worker_settings`) for a bad value; the setup log also says which variable is wrong.
 
 Setup supports **Ubuntu 22.04/24.04** (`amd64` or `arm64`), **Python 3.10 to 3.12**, systemd and a non-root account with non-interactive `sudo`. The worker service runs as that account. These requirements are the variables at the top of `setup_worker.sh`. In order:
 
@@ -295,9 +296,18 @@ Docker exec output cannot generally be reattached after service failure. Retaine
 
 ## Launch policy
 
-Worker configuration requires explicit `allowed_mount_roots`; empty roots permit no mounts. Its optional `data_dir` must lie inside one of them, so the data directory mount passes the same checks; a worker.json without it (written before the setting existed) still loads, but that worker refuses transfers and `data_dir_mount`. There is no approved-image allowlist: any repository the host asks for is launched. khai.core still requires every reference to carry a SHA-256 digest, so a tag is refused as `unpinned_container_image` before the request reaches the worker, but the repository is not constrained. A mount root may not contain the worker's own target root or the source checkout it was installed from (setup refuses it as `mount_root_contains_worker_sources`), so an agent-requested container cannot reach the venv, `worker.json`, the journals or the installed sources. Resolve target paths to prevent symlink escape; reject host root, socket mounts and directories exposing the Docker socket. Check policy before admission and launch. Keep cancellation/status usable for accepted work after a policy change.
+**Images.** A worker starts only the images on its own list, `allowed_images` in `worker.json`. The host cannot change the list; only the worker's administrator can, by running the setup again.
 
-Allowed roots and their contents must remain controlled by the trusted target administrator. These launch checks are not isolation against an account with direct Docker access. An approved image also does not imply that arbitrary CV operations are qualified; the operation contract belongs to the Execution Controller.
+| Entry | Allows |
+| --- | --- |
+| A repository: `nvcr.io/nvidia/tao/tao-toolkit` | Every image in this repository, so a new version needs no new setup. |
+| One image with its digest: `nvcr.io/nvidia/tao/tao-toolkit@sha256:…` | This image only. |
+
+Setup always lists KHAI's own images (`KHAI_IMAGES` in `compute/workers/settings.py`) and adds those of `KHAI_ALLOWED_IMAGES`. Names are compared as they are written, so give a repository exactly as the site's image list has it; a tag in front of a digest does not count, and an entry with only a tag is refused at setup. For another image the readiness check says `image_not_allowed` and names the repository to add, and the worker refuses the Project or the Job before it records or pulls anything. Containers that already run can still be stopped after their image was taken off the list. A `worker.json` without a list allows no image. khai.core also requires every reference to carry a SHA-256 digest, so a tag alone is refused as `unpinned_container_image` before the request reaches the worker.
+
+**Mounts.** Worker configuration requires explicit `allowed_mount_roots`; empty roots permit no mounts. Its optional `data_dir` must lie inside one of them, so the data directory mount passes the same checks; a worker.json without it (written before the setting existed) still loads, but that worker refuses transfers and `data_dir_mount`. A mount root may not contain the worker's own target root or the source checkout it was installed from (setup refuses it as `mount_root_contains_worker_sources`), so an agent-requested container cannot reach the venv, `worker.json`, the journals or the installed sources. Resolve target paths to prevent symlink escape; reject host root, socket mounts and directories exposing the Docker socket. Check policy before admission and launch. Keep cancellation/status usable for accepted work after a policy change.
+
+Allowed roots and their contents must remain controlled by the trusted target administrator. These launch checks are not isolation against an account with direct Docker access. An allowed image also does not imply that arbitrary CV operations are qualified; the operation contract belongs to the Execution Controller.
 
 ## Verification
 

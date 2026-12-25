@@ -14,7 +14,7 @@ import signal
 import sqlite3
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
@@ -65,7 +65,7 @@ class WorkerConfiguration:
     worker logs in with, read again for each attempt; without one the host refuses it.
     ``data_dir`` is where transfers save and read files and what containers mount
     on request; it lies inside an approved mount root. A worker without one runs
-    no transfers.
+    no transfers. ``allowed_images`` are the only images that the worker starts.
     """
 
     scope: AccessScope
@@ -92,6 +92,7 @@ class WorkerConfiguration:
     # How long the worker journals keep a plan whose Projects have all ended (default three days).
     finished_plan_retention_seconds: float = DEFAULT_FINISHED_PLAN_RETENTION_SECONDS
     token_file: Path | None = None
+    allowed_images: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         resources = ResourceRequirements(gpu_devices=self.required_gpu_devices)
@@ -172,6 +173,7 @@ class WorkerConfiguration:
     def launch_policy(self) -> LaunchPolicy:
         """Return immutable admission rules without resolving target paths."""
         return LaunchPolicy(
+            allowed_images=self.allowed_images,
             allowed_mount_roots=self.allowed_mount_roots,
             docker_socket=Path(urlsplit(self.docker_endpoint).path),
             data_dir=self.data_dir,
@@ -232,7 +234,6 @@ class _Document(BaseModel):
     def configuration(self) -> WorkerConfiguration:
         """Return the runtime configuration this document describes, validating its rules."""
         return WorkerConfiguration(
-            token_file=self.login_token_file(),
             scope=self.scope,
             target_id=self.target_id,
             worker_id=self.worker_id,
@@ -256,35 +257,33 @@ class _Document(BaseModel):
         )
 
 
-    def login_token_file(self) -> Path | None:
-        """The file with the login token; None in the versions from before workers logged in. Such a worker
-        still looks after its containers, but the host refuses it until it is set up again."""
-        return None
-
-
 class WorkerDocument(_Document):
-    """worker.json version 3, which names the file with the token that the worker logs in with."""
+    """worker.json version 3. It names the file with the token that the worker logs in with, and the images
+    that it may start.
+
+    The earlier versions have neither. Such a worker still loads and looks after the containers
+    that it runs, but the host refuses its login and it starts no image until it is set up again.
+    """
 
     schema_version: Literal[3]
     token_file: Path
+    allowed_images: tuple[StrictStr, ...] = WorkerConfiguration.allowed_images
 
-    def login_token_file(self) -> Path:
-        return self.token_file
+    def configuration(self) -> WorkerConfiguration:
+        return replace(
+            super().configuration(), token_file=self.token_file, allowed_images=self.allowed_images
+        )
 
 
 class WorkerDocumentV2(_Document):
-    """worker.json version 2, without a login."""
+    """worker.json version 2."""
 
     schema_version: Literal[2]
 
 
 class WorkerDocumentV1(_Document):
-    """worker.json version 1, which also required an allowlist of approved image digests.
-
-    Version 2 removed the allowlist. It is still required and type-checked here, then
-    discarded, so a worker deployed before the upgrade keeps loading with the restriction
-    lifted.
-    """
+    """worker.json version 1. It required a list of images too, by digest only: the images of an earlier KHAI.
+    The list is type-checked here and then dropped."""
 
     schema_version: Literal[1]
     allowed_images: tuple[StrictStr, ...]
@@ -411,6 +410,8 @@ async def run_service(configuration: WorkerConfiguration) -> None:
         configuration.host,
         configuration.host_port,
     )
+    if not configuration.allowed_images:
+        _LOGGER.warning("This worker has no list of allowed images: it starts none until it is set up again")
     creation = asyncio.create_task(asyncio.to_thread(DockerRuntime, configuration.docker_endpoint))
     try:
         runtime = await asyncio.shield(creation)

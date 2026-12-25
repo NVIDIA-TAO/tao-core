@@ -1402,6 +1402,35 @@ def test_invalid_worker_identity_fails_before_anything_is_installed(machine, mon
     assert not (machine.root / "worker.json").exists()
 
 
+def test_the_administrators_images_reach_the_worker_and_a_new_list_restarts_it(machine, monkeypatch):
+    def allowed():
+        return json.loads((machine.root / "worker.json").read_bytes())["allowed_images"]
+
+    machine.install()
+    assert allowed() == list(worker_settings.KHAI_IMAGES)
+    machine.system.calls.clear()
+
+    monkeypatch.setenv("KHAI_ALLOWED_IMAGES", "nvcr.io/nvidia/tao/tao-toolkit")
+    machine.install()
+
+    assert allowed() == sorted([*worker_settings.KHAI_IMAGES, "nvcr.io/nvidia/tao/tao-toolkit"])
+    assert machine.system.commands_named("sudo", "-n", "systemctl", "stop", SERVICE_NAME)
+    assert machine.system.active
+
+
+def test_the_log_says_which_setting_is_wrong(machine, monkeypatch, capsys):
+    monkeypatch.setenv("KHAI_ALLOWED_IMAGES", "nvcr.io/nvidia/tao/tao-toolkit:latest")
+
+    with failing_with(capsys, "invalid_worker_settings"):
+        machine.install()
+
+    assert machine.system.calls == []
+    assert (
+        "KHAI_SETUP_ERROR:invalid_worker_settings (KHAI_ALLOWED_IMAGES cannot have"
+        " 'nvcr.io/nvidia/tao/tao-toolkit:latest': give a repository without a tag"
+    ) in machine.log.read_text()
+
+
 def test_missing_docker_socket_fails_before_anything_is_installed(machine, monkeypatch, capsys):
     monkeypatch.setenv("KHAI_DOCKER_ENDPOINT", f"unix://{machine.base}/absent.sock")
 

@@ -41,6 +41,7 @@ from khai.integrations.compute.workers.docker import DockerRuntime
 from khai.integrations.compute.workers.entrypoint import ExecutionWorker
 from khai.integrations.compute.workers.policy import LaunchPolicy
 from khai.integrations.compute.workers.service import WorkerService
+from khai.integrations.compute.workers.settings import allowed_image
 
 CV_IMAGE = os.environ.get("KHAI_TEST_CV_IMAGE", "")
 NO_CV_IMAGE = (
@@ -167,6 +168,7 @@ class ComputeJobs:
             state_dir=self.state / "worker",
             runtime=runtime,
             launch_policy=LaunchPolicy(
+                allowed_images=(allowed_image(CV_IMAGE),),
                 allowed_mount_roots=(self.root, self.state, *self.packs_outside()),
                 docker_socket=Path("/var/run/docker.sock"),
             ),

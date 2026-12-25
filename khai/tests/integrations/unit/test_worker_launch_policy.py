@@ -1,11 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Target mount admission is explicit and independent of Docker.
-
-Any image reference is launched: the approved-image allowlist was removed, and khai.core
-still requires a digest, so there is no image check left in this policy.
-"""
+"""Which images and mounts a worker starts is explicit and independent of Docker."""
 
 import os
 import socket
@@ -27,6 +23,7 @@ def policy(tmp_path):
     directory = tmp_path.resolve() / "data"
     directory.mkdir()
     return LaunchPolicy(
+        allowed_images=("registry.invalid/cv",),
         allowed_mount_roots=(directory,),
         docker_socket=tmp_path.resolve() / "engine" / "docker.sock",
     )
@@ -50,6 +47,7 @@ def test_constructor_performs_no_target_filesystem_access(monkeypatch):
     monkeypatch.setattr(Path, "resolve", forbidden)
     monkeypatch.setattr(Path, "stat", forbidden)
     policy = LaunchPolicy(
+        allowed_images=("registry.invalid/cv",),
         allowed_mount_roots=(Path("/remote-only/data"),),
         docker_socket=Path("/remote-only/docker.sock"),
     )
@@ -76,6 +74,14 @@ def test_constructor_performs_no_target_filesystem_access(monkeypatch):
         {"data_dir": Path("relative")},
         {"data_dir": Path("/elsewhere")},
         {"data_dir": Path("/data/../private")},
+        {"allowed_images": ["registry.invalid/cv"]},
+        {"allowed_images": "registry.invalid/cv"},
+        {"allowed_images": ("registry.invalid/cv:latest",)},  # a tag can be another image tomorrow
+        {"allowed_images": ("registry.invalid/cv:1@sha256:" + "a" * 64,)},
+        {"allowed_images": ("registry.invalid/*",)},
+        {"allowed_images": (" registry.invalid/cv",)},
+        {"allowed_images": ("",)},
+        {"allowed_images": (None,)},
     ],
 )
 def test_invalid_configurations_fail_safely(policy, change):
@@ -93,17 +99,53 @@ def test_regular_files_directories_and_root_itself_are_permitted(policy):
     policy.validate(container(root, file, directory))
 
 
+A, B = ("@sha256:" + digit * 64 for digit in "ab")
+
+
 @pytest.mark.parametrize(
-    "image",
+    "allowed, image",
     [
-        "registry.invalid/other@sha256:" + "a" * 64,
-        "registry.invalid/cv@sha256:" + "b" * 64,
-        "docker.io/library/ubuntu@sha256:" + "c" * 64,
+        ("registry.invalid/cv", "registry.invalid/cv" + A),
+        ("registry.invalid/cv", "registry.invalid/cv" + B),
+        ("registry.invalid/cv", "registry.invalid/cv:2.1" + B),
+        ("registry.invalid:5000/cv", "registry.invalid:5000/cv" + A),
+        ("registry.invalid:5000/cv", "registry.invalid:5000/cv:2.1" + A),
+        ("registry.invalid/cv" + A, "registry.invalid/cv" + A),
+        ("registry.invalid/cv" + A, "registry.invalid/cv:2.1" + A),
     ],
 )
-def test_any_repository_is_launched_now_that_the_allowlist_is_gone(policy, image):
-    """The worker runs whatever the host asks for, as long as khai.core's digest rule holds."""
-    policy.validate(container(image=image))
+def test_an_image_starts_when_its_repository_or_its_digest_is_listed(policy, allowed, image):
+    replace(policy, allowed_images=("registry.invalid/first", allowed)).validate(container(image=image))
+
+
+@pytest.mark.parametrize(
+    "allowed, image",
+    [
+        ("registry.invalid/cv", "registry.invalid/other" + A),
+        ("registry.invalid/cv", "registry.invalid/cv-other" + A),
+        ("registry.invalid/cv", "registry.invalid/cv/other" + A),
+        ("registry.invalid/cv", "registry.invalid/team/cv" + A),
+        ("registry.invalid/cv", "other.invalid/cv" + A),
+        ("registry.invalid/cv", "registry.invalid:5000/cv" + A),
+        ("registry.invalid/cv", "cv" + A),
+        ("ubuntu", "docker.io/library/ubuntu" + A),  # names are compared as they are written
+        ("registry.invalid/cv" + A, "registry.invalid/cv" + B),
+        ("registry.invalid/cv" + A, "registry.invalid/other" + A),
+    ],
+)
+def test_an_image_that_is_not_listed_is_refused(policy, allowed, image):
+    narrow = replace(policy, allowed_images=(allowed,))
+    with pytest.raises(ValidationError) as error:
+        narrow.validate(container(image=image))
+    assert error.value.code == "image_not_allowed"
+    repository = image.partition("@")[0]
+    assert f"set the worker up again with {repository} in KHAI_ALLOWED_IMAGES" in error.value.info.message
+
+
+def test_an_empty_list_allows_no_image(policy):
+    with pytest.raises(ValidationError) as error:
+        replace(policy, allowed_images=()).validate(container())
+    assert error.value.code == "image_not_allowed"
 
 
 def test_a_narrowed_mount_policy_refuses_a_source_the_previous_policy_allowed(policy, tmp_path):

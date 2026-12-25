@@ -239,15 +239,17 @@ def worker(tmp_path, project, runtime, **options):
         target_id=project.key.target_id,
         state_dir=tmp_path / "worker",
         runtime=runtime,
-        launch_policy=options.pop(
-            "launch_policy",
-            LaunchPolicy(
-                allowed_mount_roots=(tmp_path,),
-                docker_socket=tmp_path / "docker.sock",
-            ),
-        ),
+        launch_policy=options.pop("launch_policy", launch_policy(tmp_path)),
         **options,
     )
+
+
+def launch_policy(folder, **changes):
+    """The images of these tests, and mounts from ``folder``."""
+    policy = LaunchPolicy(
+        allowed_images=("cv",), allowed_mount_roots=(folder,), docker_socket=folder / "docker.sock"
+    )
+    return replace(policy, **changes)
 
 
 async def wait_for(predicate):
@@ -427,9 +429,7 @@ def test_a_project_that_asks_for_the_data_directory_gets_it_mounted(tmp_path, pr
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     runtime = RecordingRuntime()
-    policy = LaunchPolicy(
-        allowed_mount_roots=(tmp_path,), docker_socket=tmp_path / "docker.sock", data_dir=data_dir
-    )
+    policy = launch_policy(tmp_path, data_dir=data_dir)
     mounted = replace(project, container=replace(project.container, data_dir_mount="/khai/data"))
     executor = worker(tmp_path, mounted, runtime, launch_policy=policy)
     elsewhere = replace(
@@ -460,9 +460,7 @@ def test_a_project_that_names_folders_of_the_data_directory_gets_them_made_and_m
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     runtime = RecordingRuntime()
-    policy = LaunchPolicy(
-        allowed_mount_roots=(tmp_path,), docker_socket=tmp_path / "docker.sock", data_dir=data_dir
-    )
+    policy = launch_policy(tmp_path, data_dir=data_dir)
     own = (DataMount(folder="steps/a", target="/khai/data"),)
     mounted = replace(project, container=replace(project.container, data_mounts=own))
     executor = worker(tmp_path, mounted, runtime, launch_policy=policy)
@@ -486,9 +484,7 @@ def test_a_project_that_names_folders_of_the_data_directory_gets_them_made_and_m
 def test_the_folder_of_a_container_goes_with_it_unless_another_project_has_it(tmp_path, project):
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    policy = LaunchPolicy(
-        allowed_mount_roots=(tmp_path,), docker_socket=tmp_path / "docker.sock", data_dir=data_dir
-    )
+    policy = launch_policy(tmp_path, data_dir=data_dir)
     own = DataMount(folder="steps/a/job", target="/khai/jobs/a", read_only=False)
     first = replace(
         project, container=replace(project.container, data_mounts=(own,), data_scratch="steps/a")
@@ -1109,43 +1105,54 @@ def test_shutdown_and_cancelled_launch_retain_ownership_until_engine_call_settle
         release.set()
 
 
-def test_disallowed_mount_is_rejected_before_project_or_job_admission(tmp_path, project):
-    """Any image is admitted now; an escaping mount is still refused before admission."""
+def test_a_mount_or_an_image_that_is_not_allowed_is_refused_before_anything_is_recorded(tmp_path, project):
+    runtime = FakeRuntime()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    executor = worker(
+        tmp_path, project, runtime, launch_policy=launch_policy(tmp_path, data_dir=data_dir)
+    )
+    refused = {
+        "mount_source_not_allowed": {"mounts": (BindMount(source=str(outside), target="/input"),)},
+        "image_not_allowed": {
+            "image": "other@sha256:" + "a" * 64,
+            "data_mounts": (DataMount(folder="steps/a", target="/khai/data"),),
+        },
+    }
+
+    async def scenario():
+        await executor.start()
+        try:
+            for code, change in refused.items():
+                with pytest.raises(ValidationError) as error:
+                    await executor.prepare_project(
+                        replace(project, container=replace(project.container, **change))
+                    )
+                assert error.value.code == code
+            assert await executor.lookup_project(project.key) is None
+            assert count(runtime, "create_container") == count(runtime, "pull_image") == 0
+            assert list(data_dir.iterdir()) == []  # not even a folder for the container
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_an_image_that_is_no_longer_allowed_starts_nothing_new(tmp_path, project):
     runtime = FakeRuntime()
     executor = worker(tmp_path, project, runtime)
 
     async def scenario():
         await executor.start()
         try:
-            outside = tmp_path.parent / "outside-the-roots"
-            outside.mkdir(exist_ok=True)
-            denied = replace(
-                project,
-                container=replace(
-                    project.container,
-                    mounts=(BindMount(source=str(outside), target="/input"),),
-                ),
-            )
-            with pytest.raises(ValidationError):
-                await executor.prepare_project(denied)
-            assert await executor.lookup_project(project.key) is None
-            assert count(runtime, "create_container") == 0
-            # The image the allowlist used to refuse is now simply launched.
-            any_image = replace(
-                project, container=replace(project.container, image="other@sha256:" + "b" * 64)
-            )
-            assert await executor.prepare_project(any_image)
-            assert (await executor.close_project(await executor.lookup_project(any_image.key))).state
-            await executor.shutdown()
-            return
             owner = await executor.prepare_project(project)
-            executor.launch_policy = LaunchPolicy(
-                allowed_mount_roots=(),
-                docker_socket=tmp_path / "docker.sock",
-            )
+            executor.launch_policy = launch_policy(tmp_path, allowed_images=("another",))
             request = job(project)
             with pytest.raises(ValidationError) as error:
                 await executor.submit(request)
+            assert error.value.code == "image_not_allowed"
             assert error.value.info.details["job_admission"] == "rejected"
             assert await executor.lookup(request.key, request.submission_key) is None
             assert count(runtime, "create_exec") == 0
@@ -3462,6 +3469,19 @@ def test_readiness_check_reports_each_failed_check_and_the_free_space_and_change
         ("close", None),
     ]
     assert not executor.projects.entries()
+
+
+def test_readiness_names_an_image_that_the_worker_may_not_start_and_does_not_ask_for_it(tmp_path, project):
+    runtime = FakeRuntime()
+    other = replace(
+        project, container=replace(project.container, image="registry.example/other@sha256:" + "a" * 64)
+    )
+    ((errors, _),) = _checked(worker(tmp_path, project, runtime), other)
+    assert errors == {
+        "image": "image_not_allowed: This worker may not start images of registry.example/other. If they can"
+        " be trusted, set the worker up again with registry.example/other in KHAI_ALLOWED_IMAGES"
+    }
+    assert count(runtime, "check_pull_access") == 0
 
 
 def test_readiness_check_passes_with_no_reasons_and_checks_again_each_time(tmp_path, project):

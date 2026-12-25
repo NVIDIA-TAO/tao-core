@@ -147,7 +147,7 @@ A failure has a cause, and the card says with which causes a step is tried again
 | `bad_request` | An input or a setting does not fit |
 | `worker_lost` | The worker does not answer any more, or it cannot say what came of the program |
 | `worker_not_ready` | The worker cannot run steps now: its disk is full, it does not have the files, no GPU works |
-| `image_pull_failed` | The worker cannot pull the image |
+| `image_pull_failed` | The worker cannot pull the image, or may not start it: it is not on the worker's [list of images](../integrations/compute.md#launch-policy) (`image_not_allowed`) |
 | `cancelled` | KHAI had asked the program to end. It is a failure only when the gateway does not know of that stop any more |
 
 ## Container steps (`steps/docker.py`)

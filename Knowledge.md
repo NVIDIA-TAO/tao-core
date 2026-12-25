@@ -279,6 +279,7 @@ A Job can move objects before and after its container operation, or only move th
 - Settings: `KHAI_WORKER_LISTENER_ADDRESS` (an IP address, never a name; it replaced `KHAI_WORKER_LISTENER_HOST`, which is now refused with `retired_setting`), `KHAI_WORKER_LISTENER_PORT` (0 picks a free port) and `KHAI_WORKER_LISTENER_ENABLED` (`false` turns the listener off). `gateway serve` prints the configured address before starting; the real port, which differs when the port is 0, appears in the startup log.
 - The two wildcard addresses are single-stack, not dual-stack: `0.0.0.0` accepts IPv4 workers only and `::` accepts IPv6 workers only (verified on Linux against both loopback families). Choose the one your workers dial, and run two hosts if you need both.
 - **Login.** The gateway makes a token at its first start and keeps it in `KHAI_WORK_DIR/worker-token`. `khai worker token`, run on the gateway's machine as the gateway's account, prints it. Set each worker up with it (`KHAI_WORKER_TOKEN`; onboarding does it for a worker on the same machine). A peer without it is refused with HTTP status 401 before it can send a message. If the token leaked, `khai worker token --new` makes another one: the gateway takes it within seconds, and each worker needs a setup with the new one, which does not restart a worker that is otherwise unchanged. Workers that are connected stay connected; restart the gateway to end those connections.
+- **Images.** A worker starts only KHAI's own images and those that its administrator added at setup (`KHAI_ALLOWED_IMAGES`, repositories separated by commas), whatever the gateway asks for ([launch policy](docs/integrations/compute.md#launch-policy)).
 - **Workers of an earlier version** have no token: update their checkout and run the setup again with `KHAI_WORKER_TOKEN`. Until then they look after the containers they have, but the gateway refuses them.
 - The channel is not encrypted. Whoever can listen to it can read the token and what the gateway sends, and a machine with the token can register as any worker. Expose it only on a trusted network.
 - A port that cannot be bound stops startup rather than running without the listener.
@@ -385,6 +386,9 @@ gateway runs the gear sessions' Jobs through its worker listener when `KHAI_WORK
     the dataset layout ([Dataset layout](#dataset-layout)). A folder that fails fails the plan the same way
     as a worker check (below), before the worker is checked or any Job runs; once the folder is there,
     resume the plan.
+  - **Allowed images**: the worker's administrator allows its images. KHAI's own are always allowed; for
+    another one, set the worker up again with its repository in `KHAI_ALLOWED_IMAGES`
+    ([launch policy](docs/integrations/compute.md#launch-policy)).
   - **Registry login**, for each image the worker does not hold yet (an image it holds, by its pinned
     digest, needs no pull and no login): the worker's Docker can pull it with the registry login of
     the account the worker runs as (`worker.check_readiness` asks the image's registry for its

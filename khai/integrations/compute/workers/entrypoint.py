@@ -819,6 +819,7 @@ class ExecutionWorker:
         existing = await asyncio.to_thread(self.projects.lookup, spec.key)
         if existing is None:
             await self._require_budget(spec)
+            self.launch_policy.check_image(spec.container)
             await asyncio.to_thread(self.launch_policy.make_folders, spec.container)
             await asyncio.to_thread(self.launch_policy.validate, spec.container)
             active = await asyncio.to_thread(self.projects.active_entries)
@@ -1010,10 +1011,12 @@ class ExecutionWorker:
 
     async def check_readiness(self, spec: ProjectSpec) -> tuple[dict[str, str], int]:
         """Whether this worker could run ``spec``'s container now, by readiness check
-        (``READINESS_CHECKS``): its Docker holds the container's pinned image, or can pull it with the
-        registry login this account has (``check_pull_access``), and the NVIDIA driver, the GPUs the
-        container asks for and the NVIDIA Container Toolkit are ready (``check_prerequisites``). For a
-        Project with ``exclusive_gpus``, also whether nothing else uses those GPUs now.
+        (``READINESS_CHECKS``): it may start the container's image, and its Docker holds that pinned
+        image or can pull it with the registry login this account has (``check_pull_access``); the NVIDIA
+        driver, the GPUs the container asks for and the NVIDIA Container Toolkit are ready
+        (``check_prerequisites``).
+
+        For a Project with ``exclusive_gpus``, also whether nothing else uses those GPUs now.
 
         Returns each failed check's reason (its error code and message) and the bytes free on the disk
         holding this worker's state directory. Nothing is prepared, pulled or changed, and nothing is
@@ -1022,8 +1025,13 @@ class ExecutionWorker:
         self._scope(spec.key)
         self._ready()
         container = spec.container
+
+        def check_image() -> None:
+            self.launch_policy.check_image(container)
+            self.runtime.check_pull_access(container)
+
         checks = {
-            READINESS_IMAGE: lambda: self.runtime.check_pull_access(container),
+            READINESS_IMAGE: check_image,
             READINESS_GPU: lambda: self.runtime.check_prerequisites(container.resources.gpu_devices),
         }
         if spec.exclusive_gpus:

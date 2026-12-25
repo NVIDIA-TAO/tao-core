@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit target-side authorization for generic container images and mounts, and safe access to the files
-that an operation shares with the worker."""
+"""Explicit target-side authorization for container images and mounts, and safe access to the files that an
+operation shares with the worker."""
 
 import os
 import shutil
@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 
 from khai.core.contracts.jobs import BindMount, ContainerSpec
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.integrations.compute.workers.settings import SettingsError, allowed_image, untagged
 
 SET_ASIDE_FOLDER = ".khai-deleted"  # in the data directory: folders on their way to deletion
 # How the worker opens a file that an operation can replace with anything: no link is followed, and a
@@ -32,20 +33,28 @@ def _valid_path(path: Path) -> bool:
     )
 
 
+def _valid_image(image: object) -> bool:
+    try:
+        return type(image) is str and allowed_image(image) == image
+    except SettingsError:
+        return False
+
+
 @dataclass(frozen=True, kw_only=True)
 class LaunchPolicy:
-    """Configured target mount roots and Docker socket for container admission.
+    """Configured images, target mount roots and Docker socket for container admission.
 
-    Any image reference the host asks for is launched; this policy no longer
-    carries an approved-image allowlist. khai.core still requires every
-    reference to name a SHA-256 digest, so a tag is rejected before a request
-    reaches the worker, but the repository it names is not constrained here.
+    ``allowed_images`` are the only images that this worker starts: a repository
+    allows every image in it, an image with its digest only itself. Names are
+    compared as they are written, so ``ubuntu`` and ``docker.io/library/ubuntu``
+    are two entries. khai.core also requires each reference to name a SHA-256
+    digest, so a tag is rejected before a request reaches the worker.
 
     Construction performs no filesystem access, including when validating a
     remote deployment on the client. Call ``validate`` on the execution target
-    before creating a container or admitting a Job. Roots are trusted target
-    configuration, not values supplied by an agent or a container request.
-    Empty roots permit containers without mounts only. This is admission
+    before creating a container or admitting a Job. Images and roots are trusted
+    target configuration, not values supplied by an agent or a container request.
+    An empty list of images permits none. Empty roots permit containers without mounts only. This is admission
     validation, not protection against concurrent privileged host path changes.
 
     ``data_dir`` is the worker's data directory, where transfers save and read
@@ -56,11 +65,16 @@ class LaunchPolicy:
     other.
     """
 
+    allowed_images: tuple[str, ...]
     allowed_mount_roots: tuple[Path, ...]
     docker_socket: Path
     data_dir: Path | None = None
 
     def __post_init__(self) -> None:
+        if type(self.allowed_images) is not tuple or not all(map(_valid_image, self.allowed_images)):
+            raise ValidationError(
+                "invalid_launch_policy", "Allowed images must be repositories, or images with their digest"
+            )
         if (
             type(self.allowed_mount_roots) is not tuple
             or any(not _valid_path(root) for root in self.allowed_mount_roots)
@@ -198,11 +212,21 @@ class LaunchPolicy:
             )
         return self.data_dir
 
-    def validate(self, container: ContainerSpec) -> None:
-        """Reject unsupported Docker options, escaping mounts and socket exposure.
+    def check_image(self, container: ContainerSpec) -> None:
+        """Refuse a container whose image this worker may not start."""
+        image = untagged(container.image)
+        repository = image.partition("@")[0]
+        if image not in self.allowed_images and repository not in self.allowed_images:
+            raise ValidationError(
+                "image_not_allowed",
+                f"This worker may not start images of {repository}. If they can be trusted, set the worker up"
+                f" again with {repository} in KHAI_ALLOWED_IMAGES",
+            )
 
-        The image reference is not checked here. Existing roots and sources
-        resolve on the target. Only regular files and directories may be
+    def validate(self, container: ContainerSpec) -> None:
+        """Reject images that are not listed, unsupported Docker options, escaping mounts and socket exposure.
+
+        Existing roots and sources resolve on the target. Only regular files and directories may be
         mounted; special files, socket sources and any ancestor exposing the
         configured Docker socket are rejected. The data directory mount is
         checked like the others. Public errors intentionally omit private host
@@ -210,6 +234,7 @@ class LaunchPolicy:
         """
         if not isinstance(container, ContainerSpec):
             raise ValidationError("invalid_container_request", "Expected a ContainerSpec")
+        self.check_image(container)
         from khai.integrations.compute.workers.docker import docker_options
 
         container = self.mounted(container)

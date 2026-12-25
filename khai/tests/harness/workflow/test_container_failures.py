@@ -110,6 +110,32 @@ def test_an_image_that_cannot_be_pulled_ends_the_try_at_once(bench):
     assert site.docker().started() == [] and site.docker().open_containers() == []
 
 
+def test_a_step_goes_on_once_its_worker_may_start_the_image(bench):
+    site = bench()
+
+    def set_up_again(*images: str) -> None:
+        worker = site.machines["w1"]
+        worker.stop()
+        worker.allowed_images = images
+        worker.start()
+
+    set_up_again("registry.example/others")
+    writes = "json.dump(1, open(sys.argv[1] + '/report.json', 'w'))"
+    site.run(lock(program("train", writes, "${step.outputs}")))
+    error = site.error("train")
+    assert error["cause"] == "image_pull_failed"  # a cause outside KHAI, so the run can go on
+    assert error["message"] == (
+        "Worker w1: image_not_allowed: This worker may not start images of registry.example/tools. If they"
+        " can be trusted, set the worker up again with registry.example/tools in KHAI_ALLOWED_IMAGES"
+    )
+    assert site.docker().profiles == {} and site.docker().started() == []
+
+    set_up_again("registry.example/others", "registry.example/tools")
+    site.engine.retry("run-1", repair=False)  # as a plan does by itself after a while
+    assert site.engine.advance("run-1").state is RunState.ENDED
+    assert site.states() == {"train": "succeeded"}
+
+
 def test_the_user_sees_at_once_that_the_worker_pulls_the_image(bench, monkeypatch):
     monkeypatch.setattr(containers, "SLICE_SECONDS", 1000.0)
     site = bench()

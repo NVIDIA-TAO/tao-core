@@ -28,6 +28,7 @@ from khai.integrations.compute.workers.bootstrap import (
     worker_document,
     worker_gpus,
 )
+from khai.integrations.compute.workers.settings import KHAI_IMAGES
 
 GPUS = (GpuInfo(index=0, name="NVIDIA A100 80GB PCIe", memory_mib=81920),)
 
@@ -51,6 +52,7 @@ def configuration(tmp_path):
         allowed_mount_roots=(tmp_path / "target-data",),
         data_dir=tmp_path / "target-data" / "work",
         token_file=tmp_path / "worker-token",
+        allowed_images=("registry.invalid/cv",),
     )
 
 
@@ -66,6 +68,7 @@ def wire(configuration):
         "host_port": configuration.host_port,
         "allowed_mount_roots": [str(root) for root in configuration.allowed_mount_roots],
         "token_file": str(configuration.token_file),
+        "allowed_images": list(configuration.allowed_images),
     }
     if configuration.data_dir is not None:
         data["data_dir"] = str(configuration.data_dir)
@@ -110,7 +113,7 @@ def test_configuration_policy_uses_explicit_docker_endpoint_and_unresolved_targe
     assert policy.docker_socket == Path("/custom/engine.sock")
     assert policy.allowed_mount_roots == configuration.allowed_mount_roots
     assert policy.data_dir == configuration.data_dir
-    assert not hasattr(policy, "allowed_images")
+    assert policy.allowed_images == ("registry.invalid/cv",)
 
 
 @pytest.mark.parametrize(
@@ -188,8 +191,8 @@ def test_configuration_policy_uses_explicit_docker_endpoint_and_unresolved_targe
         ("data_dir", "/elsewhere/work"),
         ("data_dir", "/tmp/../work"),
         ("data_dir", 7),
-        ("allowed_images", []),
-        ("allowed_images", "registry.invalid/cv:latest"),
+        ("allowed_images", None),
+        ("allowed_images", "registry.invalid/cv"),
         ("allowed_images", ["registry.invalid/cv:latest"]),
         ("allowed_images", [1]),
     ],
@@ -717,9 +720,9 @@ def write(path, document):
 
 def before_logins(configuration, version, **extra):
     """worker.json as a setup from before workers logged in wrote it."""
-    document = {**wire(configuration), "schema_version": version, **extra}
-    del document["token_file"]
-    return document
+    document = {**wire(configuration), "schema_version": version}
+    del document["token_file"], document["allowed_images"]
+    return {**document, **extra}
 
 
 def test_schema_is_version_three(configuration):
@@ -727,25 +730,27 @@ def test_schema_is_version_three(configuration):
     assert wire(configuration)["schema_version"] == 3
 
 
-def test_a_version_two_document_still_loads_without_a_login(tmp_path, configuration):
+@pytest.mark.parametrize("version,extra", [(2, {}), (1, {"allowed_images": [V1_IMAGE]})])
+def test_an_earlier_document_still_loads_without_a_login_and_without_images(
+    tmp_path, configuration, version, extra
+):
     """The host refuses such a worker, but it goes on looking after the containers that it runs."""
-    loaded = load_configuration(write(tmp_path / "v2.json", before_logins(configuration, 2)))
-    assert loaded == replace(configuration, token_file=None)
+    loaded = load_configuration(
+        write(tmp_path / "earlier.json", before_logins(configuration, version, **extra))
+    )
+    assert loaded == replace(configuration, token_file=None, allowed_images=())
+
+
+def test_a_document_without_a_list_of_images_allows_none(tmp_path, configuration):
+    document = wire(configuration)
+    del document["allowed_images"]
+    assert load_configuration(write(tmp_path / "v3.json", document)).launch_policy().allowed_images == ()
 
 
 def test_a_version_two_document_may_not_name_a_token(tmp_path, configuration):
     document = before_logins(configuration, 2, token_file=str(configuration.token_file))
     with pytest.raises(ValidationError):
-        load_configuration(write(tmp_path / "v2-token.json", {**wire(configuration), **document}))
-
-
-def test_a_version_one_document_still_loads_and_loses_its_allowlist(tmp_path, configuration):
-    """A worker deployed before the allowlist was removed must keep starting after an upgrade."""
-    document = before_logins(configuration, 1, allowed_images=[V1_IMAGE])
-    loaded = load_configuration(write(tmp_path / "v1.json", document))
-    assert loaded == replace(configuration, token_file=None)
-    assert not hasattr(loaded, "allowed_images")
-    assert not hasattr(loaded.launch_policy(), "allowed_images")
+        load_configuration(write(tmp_path / "v2-token.json", document))
 
 
 def test_a_version_one_document_without_its_required_allowlist_is_rejected(tmp_path, configuration):
@@ -755,7 +760,7 @@ def test_a_version_one_document_without_its_required_allowlist_is_rejected(tmp_p
     assert error.value.code == "invalid_worker_configuration"
 
 
-def test_a_version_two_document_may_not_carry_the_removed_allowlist(tmp_path, configuration):
+def test_a_version_two_document_may_not_carry_a_list_of_images(tmp_path, configuration):
     document = before_logins(configuration, 2, allowed_images=[V1_IMAGE])
     with pytest.raises(ValidationError):
         load_configuration(write(tmp_path / "v2-extra.json", document))
@@ -819,7 +824,38 @@ def test_three_variables_produce_a_complete_document():
     assert document["docker_endpoint"] == "unix:///var/run/docker.sock"
     assert document["scope"]["user_id"] == "dummy-user"
     assert document["scope"]["workspace_id"] == "default"
-    assert "allowed_images" not in document
+    assert document["allowed_images"] == list(KHAI_IMAGES)
+
+
+OTHER_IMAGE = "registry.invalid:5000/team/sam@sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize(
+    "given, added",
+    [
+        ("", []),
+        (" , ", []),
+        ("nvcr.io/nvidia/tao/tao-toolkit", ["nvcr.io/nvidia/tao/tao-toolkit"]),
+        (f" nvcr.io/a ,{OTHER_IMAGE},nvcr.io/a", ["nvcr.io/a", OTHER_IMAGE]),
+        (OTHER_IMAGE.replace("@", ":2.1@"), [OTHER_IMAGE]),
+        (KHAI_IMAGES[0], []),
+    ],
+)
+def test_the_administrator_adds_images_to_those_of_khai(tmp_path, given, added):
+    document = worker_document({**ENV, "KHAI_ALLOWED_IMAGES": given}, hostname="h")
+    assert document["allowed_images"] == sorted([*KHAI_IMAGES, *added])
+    loaded = load_configuration(write(tmp_path / "worker.json", document))
+    assert loaded.launch_policy().allowed_images == tuple(sorted([*KHAI_IMAGES, *added]))
+
+
+@pytest.mark.parametrize(
+    "image",
+    ["nvcr.io/a:latest", "nvcr.io/*", "nvcr.io/a b", "nvcr.io/a@sha256:123", "*", "-a", "a@" + "b" * 64],
+)
+def test_what_is_no_image_is_refused_by_name(image):
+    with pytest.raises(ValidationError) as error:
+        worker_document({**ENV, "KHAI_ALLOWED_IMAGES": f"nvcr.io/good,{image}"}, hostname="h")
+    assert f"KHAI_ALLOWED_IMAGES cannot have {image!r}" in error.value.info.message
 
 
 def test_the_document_round_trips_through_load_configuration(tmp_path):

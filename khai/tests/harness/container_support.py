@@ -52,9 +52,14 @@ from khai.integrations.compute.workers.entrypoint import ExecutionWorker
 from khai.integrations.compute.workers.policy import LaunchPolicy
 from khai.integrations.compute.workers.runtime import ContainerObservation, ExecObservation
 from khai.integrations.compute.workers.service import WorkerService
+from khai.integrations.compute.workers.settings import KHAI_IMAGES
 from khai.integrations.compute.workers.transfers import WorkerTransfers
 
 IMAGE = "registry.example/tools@sha256:" + "a" * 64
+ALLOWED_IMAGES = (
+    *KHAI_IMAGES,
+    *(f"registry.example/{name}" for name in ("tools", "large", "missing", "broken")),
+)
 STORAGE_URL = "s3://khai-test/engine/"
 PATHS = "KHAI_TEST_PATHS"  # in a program's environment: container path -> path on this machine, as JSON
 GPUS = "KHAI_TEST_GPUS"  # ... and the names of the GPUs that the container sees, as JSON
@@ -397,6 +402,7 @@ class Machine:
     ) -> None:
         self.worker_id, self.gpus, self.shared, self.here = worker_id, gpus, shared, here
         self.runtime = runtime
+        self.allowed_images = ALLOWED_IMAGES  # a change counts from the next start on
         self.scope = AccessScope(user_id="user", workspace_id="workspace")
         self.worker: ExecutionWorker | None = None
 
@@ -425,6 +431,7 @@ class Machine:
             state_dir=self.folder / "state",
             runtime=self.docker,
             launch_policy=LaunchPolicy(
+                allowed_images=self.allowed_images,
                 allowed_mount_roots=roots,
                 docker_socket=self.folder / "docker.sock",
                 data_dir=self.folder / "data",

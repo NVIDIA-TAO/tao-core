@@ -31,9 +31,16 @@ DEFAULT_FINISHED_PLAN_RETENTION_SECONDS = 3 * 24 * 3600.0
 MIN_FINISHED_PLAN_RETENTION_SECONDS = 3600.0
 MAX_FINISHED_PLAN_RETENTION_SECONDS = 3650 * 24 * 3600.0
 REQUIRED_VARIABLES = ("KHAI_TARGET_ROOT", "KHAI_HOST", "KHAI_HOST_PORT")
+# KHAI's own images. Every worker may start them; a site's administrator adds others (KHAI_ALLOWED_IMAGES).
+KHAI_IMAGES = (
+    "ghcr.io/nvidia-tao/khai-data-services",
+    "ghcr.io/nvidia-tao/khai-deploy",
+    "ghcr.io/nvidia-tao/khai-pytorch",
+)
 
 _IPV4 = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{32,256}")
+_IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*(@sha256:[0-9a-f]{64})?")
 
 
 class SettingsError(ValueError):
@@ -50,6 +57,30 @@ def login_token(text: str) -> str:
             " 'khai worker token' prints it on the gateway's machine"
         )
     return token
+
+
+def untagged(image: str) -> str:
+    """``image`` without its tag: in front of a digest a tag says nothing about what is in the image."""
+    name, at, digest = image.partition("@")
+    repository, colon, tag = name.rpartition(":")  # a colon before the last "/" belongs to a port
+    return (repository if colon and "/" not in tag else name) + at + digest
+
+
+def allowed_image(text: str) -> str:
+    """An entry of the list of images that a worker may start: a repository, which stands for every image in
+    it, or one image with its digest."""
+    image = text.strip()
+    if _IMAGE.fullmatch(image) is None or ("@" not in image and untagged(image) != image):
+        raise SettingsError(
+            f"KHAI_ALLOWED_IMAGES cannot have {image!r}: give a repository without a tag"
+            " (nvcr.io/nvidia/tao/tao-toolkit), or one image with its digest (<repository>@sha256:<digest>)"
+        )
+    return untagged(image)
+
+
+def _allowed_images(value: str) -> list[str]:
+    """KHAI's own images and those of ``value``, a comma-separated list."""
+    return sorted({*KHAI_IMAGES, *(allowed_image(item) for item in value.split(",") if item.strip())})
 
 
 def _absolute(value: str, name: str) -> PurePosixPath:
@@ -144,7 +175,8 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
     ``KHAI_TARGET_ROOT``, ``KHAI_HOST`` and ``KHAI_HOST_PORT`` are required. Identities fall
     back to ``hostname``; the state directory, the file with the login token and the data
     directory (the one mount root, where containers may mount and transfers keep their files)
-    derive from the target root. The token itself is never part of the document.
+    derive from the target root. The token itself is never part of the document. The images that
+    the worker may start are KHAI's own and those of ``KHAI_ALLOWED_IMAGES``.
     Raises :class:`SettingsError` with a message naming the variable at fault.
     """
     missing = [name for name in REQUIRED_VARIABLES if not str(environment.get(name, "")).strip()]
@@ -173,6 +205,7 @@ def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
         "docker_endpoint": (
             environment.get("KHAI_DOCKER_ENDPOINT") or DEFAULT_DOCKER_ENDPOINT
         ).strip(),
+        "allowed_images": _allowed_images(environment.get("KHAI_ALLOWED_IMAGES") or ""),
         "allowed_mount_roots": [data_dir],
         "data_dir": data_dir,
         "host": _reachable_address(environment["KHAI_HOST"].strip()),

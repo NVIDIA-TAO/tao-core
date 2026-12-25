@@ -435,8 +435,8 @@ def worker_configuration(root):
     before any service is installed.
     """
     checkout = checkout_root()
+    settings = settings_module()
     try:
-        worker_document = settings_module().worker_document
         environment = dict(os.environ)
         environment["KHAI_TARGET_ROOT"] = str(root)
         # The Docker container name includes target_id. Two installs sharing a daemon must
@@ -447,9 +447,9 @@ def worker_configuration(root):
                 environment["KHAI_TARGET_ID"] = json.loads(previous.read_bytes())["target_id"]
             else:
                 environment["KHAI_TARGET_ID"] = f"{socket.gethostname()}-{pwd.getpwuid(os.getuid()).pw_name}"
-        configuration = worker_document(environment, hostname=socket.gethostname())
-    except SystemExit:
-        raise
+        configuration = settings.worker_document(environment, hostname=socket.gethostname())
+    except settings.SettingsError as error:  # it names the setting at fault
+        fail("invalid_worker_settings", str(error))
     except Exception as error:  # noqa: BLE001 - reported as a setup code, never as a stack
         log_setup_exception(error)
         fail("invalid_worker_settings")
