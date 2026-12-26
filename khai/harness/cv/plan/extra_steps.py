@@ -29,8 +29,8 @@ from khai.harness.workflow.compile import ApprovedStep, Offer, called, site_prob
 from khai.harness.workflow.values import value_problem
 from khai.harness.workflow.workers import no_worker
 
-_FROM_PLAN = frozenset({CHECKPOINT, FOLDER_FORMAT})  # inputs that the plan itself can give a step
-_TEST_SET = ((DATA,), (DATA, Role.BENCHMARK.value))  # what of the plan holds its folder
+FROM_PLAN = frozenset({CHECKPOINT, FOLDER_FORMAT})  # inputs that the plan itself can give a step
+TEST_SET = ((DATA,), (DATA, Role.BENCHMARK.value))  # what of the plan holds its folder
 _ON_CARD = ("type", "enum", "min", "max", "default", "description")  # what an agent hears of a setting
 
 
@@ -199,7 +199,14 @@ def _gpus(card: StepCard, of_plan: int) -> int:
 
 
 def _site_problems(card: StepCard, offer: Offer) -> list[str]:
-    return list(site_problems(card.type, card.body["task"], card.body["requirements"], offer))
+    """Why no plan of this site can have the step."""
+    found = list(site_problems(card.type, card.body["task"], card.body["requirements"], offer))
+    for what, rules in (("input", card.inputs), ("setting", card.params)):
+        for name, rule in rules.items():
+            if rule.get("added_by") and rule.get("required", True):
+                text = f"its {what} {name} is for KHAI to add"
+                found.append(f"{text}, but KHAI adds nothing to a step of the site")
+    return found
 
 
 def _unknown(cards: Collection[str]) -> str:
@@ -230,7 +237,7 @@ def _setting_problems(card: StepCard, given: Mapping[str, Any]) -> Iterator[str]
 # ---- its place in the work ---------------------------------------------------------------------------------
 def _place_problems(card: StepCard, others: Mapping[str, StepCard]) -> Iterator[str]:
     """What the step reads, or comes after, that no other step of the work can give."""
-    given = _kinds_of(others.values()) | _FROM_PLAN
+    given = kinds_of(others.values()) | FROM_PLAN
     for name, rule in card.inputs.items():
         if rule["required"] is True and "format" in rule and rule["format"] not in given:
             yield f"its input {name} takes {rule['format']}, but no other step of this work gives that"
@@ -239,7 +246,7 @@ def _place_problems(card: StepCard, others: Mapping[str, StepCard]) -> Iterator[
             yield f"it comes after a step that uses {uses}, but this work has no such step"
 
 
-def _kinds_of(cards: Iterable[StepCard]) -> set[str]:
+def kinds_of(cards: Iterable[StepCard]) -> set[str]:
     """The formats that the outputs of these steps have, or that a file can read inside them."""
     found: set[str] = set()
     left = [value_kind(rule) for card in cards for rule in card.outputs.values()]
@@ -256,7 +263,7 @@ def _plan_problems(card: StepCard, work: PlannedWork) -> Iterator[str]:
     for one in dict.fromkeys(references(card.body)):
         if one.source != "plan":
             continue
-        if one.path in _TEST_SET and Role.BENCHMARK.value in work.data:
+        if one.path in TEST_SET and Role.BENCHMARK.value in work.data:
             yield f"it reads the test set ({one}), which only the score at the end may do"
         elif not _is_there(one, work):
             yield f"it needs {one}, but the plan has no such value for it"
@@ -282,4 +289,13 @@ def _worker_problems(card: StepCard, work: PlannedWork, offer: Offer) -> Iterato
         yield f"it needs {missing}"
 
 
-__all__ = ["ExtraSteps", "approved_settings", "approved_steps", "servers_of", "to_add"]
+__all__ = [
+    "ExtraSteps",
+    "FROM_PLAN",
+    "TEST_SET",
+    "approved_settings",
+    "approved_steps",
+    "kinds_of",
+    "servers_of",
+    "to_add",
+]

@@ -22,6 +22,7 @@ through the CV service (`harness/cv/loop/`).
 | `plan/copies.py` (`SmallCopies`) | The Model Gear in that block: when a plan has it, at which precisions, or why KHAI cannot do it here |
 | `plan/extra_steps.py` (`ExtraSteps`) | The block `extra_steps` of a request: [steps of the site's own skills](#steps-of-the-sites-own-skills) |
 | `cv/site_skills.py` (`SiteSkills`) | The skills and the images of a site: KHAI's own, and what the site adds |
+| `cv/skill_check.py` (`check_skills`) | What is wrong with a skill of a site, for `khai workflow check` |
 | `plan/review.py` | [The review of a round](#the-review-of-a-round): when the rounds of a plan have one |
 | `plan/offers.py` (`Offers`) | Which gears may run next, on which model, and why |
 | `plan/choices.py` | Which ready workflow file a gear starts from, and what to change in it |
@@ -446,7 +447,7 @@ column `continues` is the ended plan that a plan goes on from, so a query can fo
   program runs, one that fails and is repaired, and an agent of the site.
 - `test_cv_plan_gateway.py`: the servers of a plan, the site's settings, and what is refused at the start.
 - `test_cv_site_skills.py`: the skills and images that a site adds. `tests/checks/test_example_skills.py`: the examples in
-  `khai/examples/skills/` fit KHAI's formats.
+  `khai/examples/skills/` fit KHAI's formats. `test_skill_check.py`: the mistakes that `khai workflow check` finds.
 - `test_how_plans_run.py`: the choice of the site, and plans of the other way that have not ended.
 - `tests/apps/test_workflow_plans.py`: a whole gateway with its HTTP API. One plan runs from the first word of the user to
   its results, and another conversation goes on from an ended plan; the language models and Docker are played.

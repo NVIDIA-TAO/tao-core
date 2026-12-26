@@ -236,6 +236,7 @@ SITE_SCHEMA = {
     },
 }
 _READ_BY_CONFIG = ("plans", "data_gear", "skills", "images")  # the sections that ``CvConfig`` reads
+DERIVED_DIR = "derived"  # beside the site file: the one folder that the scripts of agents may change
 
 
 @dataclass(frozen=True)
@@ -257,6 +258,11 @@ class CvConfig:
     plans: str = SEGMENTS
     skill_folders: tuple[Path, ...] = ()
     images: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def derived(self) -> Path:
+        """The one folder that the scripts of agents may change, with its links followed."""
+        return self.site.parent.resolve() / DERIVED_DIR
 
     @classmethod
     def load(cls, path: Path, base: Path | None = None) -> "CvConfig":
@@ -443,6 +449,7 @@ __all__ = [
     "COMPUTE_FOLDER",
     "CvConfig",
     "DECISION_OVERDUE_SECONDS",
+    "DERIVED_DIR",
     "GearExecution",
     "PRODUCTION_DOMAIN",
     "SCRIPTED_DOMAIN",

@@ -183,6 +183,11 @@ def load_skills(root: Path = SKILLS_ROOT, *more: Path) -> Skills:
     return Skills(skills=MappingProxyType(skills), digest=digest.hexdigest())
 
 
+def load_skill(folder: Path) -> Skill:
+    """The skill of a site in ``folder``. ``invalid_skill`` when it is not a valid one."""
+    return _load_skill(folder, hashlib.sha256(), hides_programs=True)
+
+
 def instructions_of(file: Path) -> str:
     """The instructions in a ``SKILL.md``: what comes after its front matter. ``invalid_skill`` for a file
     without one."""

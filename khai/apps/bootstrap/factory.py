@@ -57,7 +57,7 @@ from khai.harness.cv.loop.backend import CvPlanBackend
 from khai.harness.cv.loop.session import storage_paths
 from khai.harness.cv.loop.switch import refuse_unfinished
 from khai.harness.cv.plan.gateway import CvPlans, plan_paths
-from khai.harness.cv.site import WORKFLOWS, CvConfig, model_catalog
+from khai.harness.cv.site import DERIVED_DIR, WORKFLOWS, CvConfig, model_catalog
 from khai.harness.logs import log_event
 from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatService
@@ -93,7 +93,6 @@ if TYPE_CHECKING:
     from khai.integrations.compute.connections import HostWorkerListener
 
 _LOGGER = logging.getLogger(__name__)
-DERIVED_DIR = "derived"  # <KHAI_WORK_DIR>/derived: the one folder agents' scripts may change
 JOURNAL_DIR = "journal"  # <execution root>/journal: the compute controller's journal of its Projects and Jobs
 
 PROVIDER_NAME = "openai-compatible"
@@ -567,13 +566,6 @@ def _workflow_plans(
     refuse_unfinished(config)
     if config.plans != WORKFLOWS:
         return None
-    changeable = Path(cv.work_dir).resolve() / DERIVED_DIR
-    if open_to_agents := [one for one in config.skill_folders if one.resolve().is_relative_to(changeable)]:
-        raise ValidationError(
-            "invalid_config",
-            f"{config.site}: skills.extra names {open_to_agents[0]}, but agents' scripts may change what is in"
-            f" {changeable}. Put the skills into another folder",
-        )
     if listener is None:
         raise ValidationError(
             "worker_listener_disabled",

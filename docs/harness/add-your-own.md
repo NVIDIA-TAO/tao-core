@@ -149,12 +149,45 @@ It starts with the name and one sentence about the skill, at most 1,024 characte
 3. **Allow the image on each worker.** A worker starts only the images on its own list. Set it up again with the repository
    in `KHAI_ALLOWED_IMAGES` ([launch policy](../integrations/compute.md#launch-policy)):
    `KHAI_ALLOWED_IMAGES=registry.example.com/label-check`.
-4. **Start the gateway again.** It reads the site file and all skills only then. When something is wrong, it does not start,
-   and says which file and why.
 
-The plans that run at that moment go on.
+## 6. Check it, and start the gateway again
 
-## 6. Use it
+On the gateway's machine, this command checks the skill:
+
+```sh
+khai workflow check my-skills/label-check
+```
+
+```text
+ok     label-check/SKILL.md  an agent can read it
+ok     label-check           runs a program in the image label_check (min_score 0.25; 1 GPU)
+note   label-check           each worker has to allow its image: KHAI_ALLOWED_IMAGES=registry.example.com/label-check at its setup
+ok     site.json             the gateway loads this skill when it starts
+```
+
+- `ok`: this part is right.
+- `note`: something else that the step needs, and that the command cannot look at itself.
+- `error`: the gateway would not start with this skill, or no plan could use its step. The command then ends with exit
+  code 1.
+
+It finds a step card that does not fit its form, a format or a value of the plan that is spelled wrong, a missing image, a
+file that the skill does not have, and YAML in `SKILL.md` that does not fit the card. For example, with `khai.selecton` in
+the card:
+
+```text
+error  label-check           its input selection takes khai.selecton, but no step gives that. Do you mean khai.selection?
+```
+
+It only reads files. It starts no program, asks no worker and no registry, and changes nothing. So a mistake in the program
+shows only when the step runs.
+
+You can use it from step 3 on. Before the site file names the skill, it says what to write there. It also works on a machine
+without a gateway. `khai workflow check` with no folder checks every skill that the site file adds.
+
+Then **start the gateway again**. It reads the site file and all skills only at its start. When something is wrong, it does
+not start, and says which file and why. The plans that run at that moment go on.
+
+## 7. Use it
 
 The user asks for it in the chat, in their own words:
 
@@ -198,7 +231,7 @@ is lost. The plan supervisor reads the log of the program, and asks the user whe
 1. Look at `log.txt` in the folder of the step:
    `<KHAI_WORK_DIR>/state/work/<plan>/<number>-<gear>/steps/<step>/r<round>/`.
 2. Repair the program, or build a new image and write its digest into the site file.
-3. Start the gateway again.
+3. Check it again (step 6), and start the gateway again.
 4. Say in the chat that it is repaired. The plan supervisor compiles the file again, and the plan goes on with this step.
 
 If the plan has ended meanwhile, ask for a plan that goes on from it. What had ended well does not run again there either.

@@ -100,9 +100,10 @@ def test_a_site_whose_plans_run_as_segments_cannot_use_them(tmp_path, sections, 
 
 
 def test_everything_that_cannot_be_right_is_told_at_once(tmp_path):
-    config = site_config(
-        tmp_path, skills=[tmp_path / "gone", EXAMPLES / "label-check"], images={"pytorch": IMAGE}
-    )
+    (tmp_path / "derived" / "mine").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "derived" / "mine")
+    folders = [tmp_path / "gone", EXAMPLES / "label-check", tmp_path / "link"]
+    config = site_config(tmp_path, skills=folders, images={"pytorch": IMAGE})
     error = refused(lambda: SiteSkills.of(config))
     assert error.code == "invalid_config"
     file, *found = error.message.replace("; ", ": ").split(": ")
@@ -110,8 +111,20 @@ def test_everything_that_cannot_be_right_is_told_at_once(tmp_path):
     assert found == [
         f"skills.extra names {tmp_path / 'gone'}, but the gateway sees no such folder",
         f"skills.extra names {EXAMPLES / 'label-check'}, which is a skill. Name the folder that it is in",
+        f"skills.extra names {tmp_path / 'link'}, but agents' scripts may change what is in"
+        f" {tmp_path / 'derived'}. Put the skills into another folder",
         "images.pytorch has the name of an image of KHAI. Choose another name",
     ]
+
+
+def test_the_folder_for_scripts_is_known_through_a_link_too(tmp_path):
+    """The working folder of a gateway can be a link itself."""
+    (tmp_path / "disk" / "derived" / "mine").mkdir(parents=True)
+    (tmp_path / "work").symlink_to(tmp_path / "disk")
+    for folder in (tmp_path / "work", tmp_path / "disk"):
+        config = site_config(tmp_path / "work", skills=[folder / "derived" / "mine"])
+        error = refused(lambda config=config: SiteSkills.of(config))
+        assert "agents' scripts may change what is in" in error.message
 
 
 def test_a_skill_with_the_name_of_one_of_khai_keeps_the_gateway_from_starting(tmp_path):

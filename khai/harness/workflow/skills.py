@@ -26,20 +26,26 @@ class SkillFolders:
     def __init__(self, *roots: Path) -> None:
         self.roots = roots
 
-    def names(self) -> list[str]:
-        """The names of all skills. ``ValidationError`` (``invalid_step_card``) when two share one."""
-        return list(self._folders())
+    def folders(self) -> dict[str, Path]:
+        """The folder of each skill by its name. ``ValidationError`` (``invalid_step_card``) when two share
+        one."""
+        found: dict[str, Path] = {}
+        for root in self.roots:
+            for folder in sorted(
+                path for path in root.iterdir() if path.is_dir() and not _ignored(path.name)
+            ):
+                if folder.name in found:
+                    raise ValidationError(
+                        "invalid_step_card",
+                        f"Two skills have the name {folder.name}: {found[folder.name]} and {folder}",
+                    )
+                found[folder.name] = folder
+        return found
 
     def cards(self) -> dict[str, StepCard]:
         """Every step card by the name that a workflow uses, read anew. ``ValidationError``
         (``invalid_step_card``) for a wrong card or two skills with one name."""
-        found: dict[str, StepCard] = {}
-        for name, folder in self._folders().items():
-            file = folder / CARDS_FILE
-            if file.is_file():
-                document = read_yaml(_text(file, f"{name}/{CARDS_FILE}"), f"{name}/{CARDS_FILE}")
-                found.update({card.uses: card for card in parse_cards(document, name)})
-        return found
+        return {card.uses: card for folder in self.folders().values() for card in read_cards(folder)}
 
     def fingerprint(self, skill: str) -> str:
         """The fingerprint of all files of ``skill``."""
@@ -58,20 +64,6 @@ class SkillFolders:
             )
         return files
 
-    def _folders(self) -> dict[str, Path]:
-        found: dict[str, Path] = {}
-        for root in self.roots:
-            for folder in sorted(
-                path for path in root.iterdir() if path.is_dir() and not _ignored(path.name)
-            ):
-                if folder.name in found:
-                    raise ValidationError(
-                        "invalid_step_card",
-                        f"Two skills have the name {folder.name}: {found[folder.name]} and {folder}",
-                    )
-                found[folder.name] = folder
-        return found
-
     def _files(self, skill: str) -> dict[str, Path]:
         for root in self.roots:
             folder = root / skill
@@ -83,6 +75,13 @@ class SkillFolders:
                     if path.is_file() and not any(_ignored(part) for part in inside.parts)
                 }
         raise StepFailed(Cause.BAD_REQUEST, f"This site has no skill {skill}", {"skill": skill})
+
+
+def read_cards(folder: Path) -> tuple[StepCard, ...]:
+    """The step cards of the skill in ``folder``; none when it has no ``skill.yaml``. ``ValidationError``
+    (``invalid_step_card``) for a wrong one."""
+    file, name = folder / CARDS_FILE, f"{folder.name}/{CARDS_FILE}"
+    return parse_cards(read_yaml(_text(file, name), name), folder.name) if file.is_file() else ()
 
 
 def _text(file: Path, name: str) -> str:
@@ -100,4 +99,4 @@ def _ignored(name: str) -> bool:
     return name.startswith(".") or name == "__pycache__"
 
 
-__all__ = ["SkillFolders"]
+__all__ = ["SkillFolders", "read_cards"]

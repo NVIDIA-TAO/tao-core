@@ -208,6 +208,19 @@ def test_a_step_that_the_site_cannot_run_is_refused(desk, offer, why):
     assert problem.replace(" and ", ", ") == f"extra_steps/label-check: {why}"
 
 
+def test_a_step_of_the_site_gets_nothing_from_khai_by_itself(desk):
+    """KHAI fills in such a value only for its own steps, so the step would never get what it needs."""
+    changes = [
+        ("{format: khai.dataset.v1}", "{format: khai.dataset.v1, added_by: khai}"),
+        ("words: {type: string", "words: {added_by: khai, type: string"),
+    ]
+    nothing = "is for KHAI to add, but KHAI adds nothing to a step of the site"
+    assert with_card(desk, *changes).refused(extra_steps=[ASK]) == [
+        f"extra_steps/label-check: its input pool {nothing}",
+        f"extra_steps/label-check: its setting words {nothing}",
+    ]
+
+
 # ---- its place in the work ---------------------------------------------------------------------------------
 def test_a_step_needs_another_one_that_gives_what_it_reads(site):
     """The rows of a loop come from its mining. A plan that only scores a model mines nothing."""

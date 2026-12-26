@@ -17,6 +17,7 @@ from khai.core.errors import KhaiError
 from khai.apps.cli import knowledge as knowledge_cli
 from khai.apps.cli import telemetry as telemetry_cli
 from khai.apps.cli import worker as worker_cli
+from khai.apps.cli import workflow as workflow_cli
 from khai.apps.cli.client import GatewayClient, GatewayError
 from khai.apps.cli.render import Renderer, Waiting, live_lines
 from khai.apps.config.app import AppConfig
@@ -174,6 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
         "and estimated wait",
     ).add_argument("session_id", help="ID or unique prefix")
     worker_cli.add_commands(groups)
+    workflow_cli.add_commands(groups)
     knowledge_cli.add_commands(groups)
     telemetry_cli.add_commands(groups)
     return parser
@@ -228,6 +230,8 @@ def main(
             return knowledge_cli.run(arguments, environment, out)
         if arguments.group == "worker":
             return worker_cli.run(arguments, environment, out, err)
+        if arguments.group == "workflow":
+            return workflow_cli.run(arguments, environment, out, err)
         if (arguments.group, arguments.command) == ("gateway", "serve"):
             return _serve(environment, err)
         if (arguments.group, arguments.command) == ("storage", "check"):

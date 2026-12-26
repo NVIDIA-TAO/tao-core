@@ -90,7 +90,10 @@ def test_the_names_of_the_skills_of_several_folders(tmp_path):
     skill(tmp_path / "site", "label-check")
     (tmp_path / "site" / "README.md").write_text("what these are")
     (tmp_path / "site" / ".git").mkdir()
-    assert SkillFolders(tmp_path / "khai", tmp_path / "site").names() == ["deft-mine", "label-check"]
+    assert SkillFolders(tmp_path / "khai", tmp_path / "site").folders() == {
+        "deft-mine": tmp_path / "khai" / "deft-mine",
+        "label-check": tmp_path / "site" / "label-check",
+    }
 
 
 def test_a_step_card_that_is_no_text_is_refused(tmp_path):
