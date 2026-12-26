@@ -187,7 +187,7 @@ again.
    Data: <one location, or "<role>: <location>" for each role the user gave; name a role only when the user named it ("the proxy set at X"): a folder the user calls the data is one location>
    KPI: <metric> <target>, or "<metric>, no target" / "none" when the user gave no target
    DEFT loops: <number, or "none" when the plan is not DEFT>
-   Methods: <the gap analysis or mining method the user chose, or "default">
+   Methods: <the gap analysis or mining method the user chose, or "default">; with the most samples that a round may mine, when the user says it: a number, or "no limit"
    Model config: <the model preset the user chose (for example LoRA training), then each model setting the user changed and its new value, or "default">
 <!-- workflows -->
    Search: <"none", unless the user wants training settings to be tried out (HPO): then "yes", with how many trials, which settings, their ranges, and how long a trial is, as far as the user says it>
@@ -578,7 +578,9 @@ again.
      another one, also what was not done again (`taken_over`);
    - **where it is**: the folder, the model with its size, and the report;
    - **what KHAI did**, when they ask: `rounds` has a row for each round: what it `mined` and `generated`, its
-     `scores` and whether the new model was `kept`. After a search for better training settings, `trials` has
+     `scores` and whether the new model was `kept`. A `review` in it says how many rows an agent let the round
+     mine after a look at its failures (`max_samples`; null: no limit), and why (`note`, in that agent's own
+     words). After a search for better training settings, `trials` has
      a row for each trial: the `settings` that it tried (none: those of the plan), its `scores`, and whether it
      was `kept` or why it `failed`. `copies` has a row for each small copy: its `precision`, its `scores`, what
      was `measured` of its engine, and the targets that it `misses`. For more, `report.md` in the folder

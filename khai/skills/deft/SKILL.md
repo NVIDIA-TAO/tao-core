@@ -1,6 +1,6 @@
 ---
 name: deft
-description: DEFT, KHAI's data-gear loop, improves a computer-vision model on its own failures (the built-in model today is siglip2-pas, text-to-person retrieval). Explains what DEFT is, the purpose of each op in a round (evaluate, analyze, route, mine, generate/SDG, train, keep-best) and of the data setup before it (snapshot, check_disjoint), which gear container runs each op, and when the loop stops. In KHAI, it holds the ready workflow files of the Data Gear and says which steps to take out. Outside KHAI, scripts/deft.py runs the loop step by step in the pinned images. Use when asked to improve a model with mined or synthetic data, to write the workflow file of a Data Gear, to run, resume or judge a DEFT round, to decide whether to stop, or to find which op skill (deft-data, deft-evaluate, deft-analyze, deft-route, deft-mine, deft-generate, deft-train, deft-keep-best) covers a step.
+description: DEFT, KHAI's data-gear loop, improves a computer-vision model on its own failures (the built-in model today is siglip2-pas, text-to-person retrieval). Explains what DEFT is, the purpose of each op in a round (evaluate, analyze, route, review, mine, generate/SDG, train, keep-best) and of the data setup before it (snapshot, check_disjoint), which gear container runs each op, and when the loop stops. In KHAI, it holds the ready workflow files of the Data Gear and says which steps to take out. Outside KHAI, scripts/deft.py runs the loop step by step in the pinned images. Use when asked to improve a model with mined or synthetic data, to write the workflow file of a Data Gear, to run, resume or judge a DEFT round, to decide whether to stop, or to find which op skill (deft-data, deft-evaluate, deft-analyze, deft-route, deft-review, deft-mine, deft-generate, deft-train, deft-keep-best) covers a step.
 ---
 
 # DEFT: the data-gear loop
@@ -26,8 +26,9 @@ There are two ways to run it. They run the same ops with the same rules:
 SETUP    data proxy ─┐
          data mining_pool ├─ check-disjoint ─ evaluate @start ("baseline": the first kept evaluation)
          data benchmark ─┘
-ROUND n  analyze the kept evaluation ─ route ─┬─ mine      (real pool rows near the failures)
-                                              └─ generate  (SDG: synthetic rows; only if routed)
+ROUND n  analyze the kept evaluation ─ route ─┬─ review ─ mine  (real pool rows near the failures; the
+                                              │                  review says how many at most)
+                                              └─ generate       (SDG: synthetic rows; only if routed)
          train from @start on everything selected and generated so far ─ evaluate ─ keep-best
          ─ stop check (below) ─ round n+1
 ```
@@ -41,6 +42,7 @@ ROUND n  analyze the kept evaluation ─ route ─┬─ mine      (real pool ro
 | evaluate | component `evaluate.<model>` | pytorch | yes | no | Score a checkpoint on proxy (KPI metrics). Also writes the predictions, the embeddings and the analysis request | deft-evaluate |
 | analyze | component `analyze.<model>.<task>` | data_services | no | with `astra_attribute` (it calls its VLM only with `verify`) | Group the failed proxy queries into failure groups. `astra_attribute` also writes the root-cause ledger with its mine/generate advice | deft-analyze |
 | route | KHAI's `FailureRouter`, a host step | none in KHAI. deft.py runs it in the pytorch image, offline | no | no | Send each failure to mine or to generate. Stops the round when there is nothing to fix or a failure cannot be routed | deft-route |
+| review | a small agent with a counting script; optional | none in KHAI: a sandbox of the gateway. Outside KHAI, you | no | no | Look at the failures, and choose how many rows the round may mine at most (`max_samples`) | deft-review |
 | mine | component `mine.<model>` | pytorch (needs the model) | yes | no | Select mining-pool rows near the routed failure queries | deft-mine |
 | generate | component `generate.synthetic`, method `zimage_t2i_v2` | pytorch | no (CPU) | yes: the generator, the verifier and the optional VLM | SDG: synthetic training rows for the failure groups routed to it | deft-generate |
 | accumulate | KHAI's `AccumulatedSelection`, a host step | as for route | no | no | Join the rows already trained on with this round's mined rows | deft-train |
@@ -98,14 +100,14 @@ instead.)
 
 | The plan | File | Take out |
 |---|---|---|
-| improves a model in rounds | `workflow.yaml` | `generate`, when the plan has no method for synthetic data. `benchmark` and `final:`, when it has no test set |
+| improves a model in rounds | `workflow.yaml` | `generate`, when the plan has no method for synthetic data. `review`, when `leave_out` in the status names it (`deft-review` says why). `benchmark` and `final:`, when it has no test set |
 | only scores a model | `workflows/score-only.yaml` | |
 | only looks where a model fails | `workflows/gap-only.yaml` | |
 | only picks rows for the user | `workflows/mining-only.yaml` | `benchmark`, when it has no test set |
 | trains on a training set of the user | `workflows/train-only.yaml` | `benchmark` and `final:`, when it has no test set |
 
 When you take out a step, also take out every line that reads it, such as
-`generated: ${steps.generate.outputs.rows}`.
+`generated: ${steps.generate.outputs.rows}`, or the `with:` line of `mine` that reads `review`.
 
 **2. Keep what makes it DEFT.** Rules 1 to 5 above are the wiring of the ready file, so do not rewire
 it: `train` starts from `${plan.start_checkpoint}` with the rows of all rounds, `gap` and `mine` read
@@ -113,7 +115,8 @@ it: `train` starts from `${plan.start_checkpoint}` with the rows of all rounds, 
 and `generate` yourself: keep both steps, and the one that gets nothing is skipped.
 
 **3. Leave the settings out.** Methods, epochs, rounds and the mining settings come from the approved
-plan. KHAI refuses a file that changes them. It also connects the test set to the mining step.
+plan. KHAI refuses a file that changes them. It also connects the test set to the mining step. Only the
+number of rows that a round mines can come from a step: from `review`, when the user has not said it.
 
 **4. How the loop ends.** The run gives one of these reasons. The best model so far is always handed on.
 

@@ -194,7 +194,7 @@ def test_the_new_engine_gives_the_workers_the_same_jobs(tmp_path, monkeypatch):
     with benches(tmp_path, CvBench, machine) as make:
         site = make()
         plan = site.plan(chosen=site.methods("astra_attribute", generates=True))
-        site.drive(plan, workflow_file())
+        site.drive(plan, workflow_file("deft", "review"))  # the old way has none
         site.engine.score("run-1")
         client, history = old_way(site, plan, tmp_path / "old")
 

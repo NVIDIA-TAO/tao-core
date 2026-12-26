@@ -28,6 +28,7 @@ from khai.harness.cv.deft.steps import ACCUMULATE, KEEP_BEST, ROUTE
 from khai.harness.cv.hpo.propose import PROPOSE
 from khai.harness.cv.jobs import method_of
 from khai.harness.cv.model.ladder import JUDGE_PRECISION, NEXT_PRECISION, engine_numbers
+from khai.harness.cv.plan.review import MAX_ROWS, REVIEW_NOTE, REVIEW_SKILL
 from khai.harness.cv.report.steps import Tries, run_steps, settings_of, work_of
 from khai.harness.workflow.objects import ObjectStore, bare
 from khai.harness.workflow.plans.earlier import taken_from
@@ -65,6 +66,8 @@ class RoundParts:
     ``kept``: whether its model is the best one so far. ``failed``: why it failed, when the work went on
     without it. ``check``: why the rounds ended with it (``cause``, ``reasons``). ``cost``: what it used.
     ``taken_from``: the earlier plans that had done all of its work, so that this plan did not do it again.
+    ``review``: what an agent said before it mined: the most rows that it may take (``max_samples``; None: no
+    limit), and why (``note``). None without such an agent.
     ``decisions``: those that an agent took in it.
     """
 
@@ -88,13 +91,14 @@ class RoundParts:
     check: Mapping[str, Any] = field(default_factory=dict)
     cost: Mapping[str, Any] = field(default_factory=dict)
     taken_from: Sequence[str] = ()
+    review: Mapping[str, Any] | None = None
     decisions: Sequence[Mapping[str, Any]] = ()
 
 
 # ---- one round ---------------------------------------------------------------------------------------------
 def round_record(parts: RoundParts, read_json: ReadJson) -> dict[str, Any]:
-    """The record of one round: ``root_causes``, ``action``, ``effect``, ``cost``, ``taken_from`` and
-    ``decisions``. ``read_json`` reads a stored file, such as the results for each query."""
+    """The record of one round: ``root_causes``, ``action``, ``effect``, ``cost``, ``taken_from``, ``review``
+    and ``decisions``. ``read_json`` reads a stored file, such as the results for each query."""
     before, after = _queries(parts.before, read_json), _queries(parts.after, read_json)
     failures = parts.gaps.get("failures", [])
     analysis = parts.gaps.get("gap_report") or {}
@@ -154,6 +158,7 @@ def round_record(parts: RoundParts, read_json: ReadJson) -> dict[str, Any]:
         "copy": None if parts.copy is None else dict(parts.copy),  # only of a small copy
         "cost": dict(parts.cost),
         "taken_from": list(parts.taken_from),
+        "review": None if parts.review is None else dict(parts.review),
         "decisions": [dict(decision) for decision in parts.decisions],
     }
 
@@ -409,7 +414,13 @@ class _Round(Tries):
             failed=self._failure(),
             check={"cause": self.stop, "reasons": self._to_review()},
             cost={"gpu_hours": self._gpu_seconds(before, after) / SECONDS_PER_HOUR},
+            review=self._review(),
         )
+
+    def _review(self) -> dict[str, Any] | None:
+        """What an agent said about the rows of the round, before it mined."""
+        said = self.last(REVIEW_SKILL)
+        return None if said is None else {name: said.outputs.get(name) for name in (MAX_ROWS, REVIEW_NOTE)}
 
     def _failure(self) -> str | None:
         """Why the work went on without the round, in the words of the steps that failed."""

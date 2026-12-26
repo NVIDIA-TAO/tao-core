@@ -101,7 +101,7 @@ class ToyDomain:
         self.engine, self.site = engine, site
 
     # ---- a request
-    def draft(self, task: Any) -> dict[str, Any]:
+    def draft(self, task: Any, before: PlanFacts | None = None) -> dict[str, Any]:
         """The request with its defaults."""
         unknown = set(task) - set(DEFAULTS)
         if unknown:

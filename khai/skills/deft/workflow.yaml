@@ -63,6 +63,12 @@ steps:
         - id: route           # a fixed rule: mine, generate, or both
           uses: deft-route
           inputs: {gaps: "${steps.gap.outputs.gaps}"}
+        - id: review          # a small agent: how many rows to mine at most?
+          uses: deft-review
+          inputs:
+            gaps: ${steps.gap.outputs.gaps}
+            routing: ${steps.route.outputs.to_mine}
+            best: ${vars.best}
         - id: mine            # skipped when route sends it nothing
           uses: deft-mine
           inputs:
@@ -72,6 +78,7 @@ steps:
             gaps: ${steps.gap.outputs.gaps}
             routing: ${steps.route.outputs.to_mine}
             used: ${vars.rows}
+          with: {max_samples: "${steps.review.outputs.max_samples}"}
         - id: generate        # skipped when route sends it nothing
           uses: deft-generate
           inputs: {routing: "${steps.route.outputs.to_generate}"}

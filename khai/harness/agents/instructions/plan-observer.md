@@ -28,7 +28,9 @@ A JSON object `{"task": "observe.plan", "request": {...}}`:
     `mined`, the synthetic samples `generated`, the `added` total, the `training_set` size, for a
     round that generated the share of its generated images the verifier confirmed
     (`verifier_pass_rate`, of `verifier_judged`) and its generation step's `generation_seconds`, the
-    tuning-set `scores` after training, `kept`), `trial_count` (how many trainings it ran to search for
+    tuning-set `scores` after training, `kept`, and a `review` when an agent looked at the failures before the
+    round mined: the most samples that it allowed, `max_samples`, null for no limit, and its reason, `note`),
+    `trial_count` (how many trainings it ran to search for
     better training settings (HPO); such a trial is also listed among the rounds, with the `settings` that it
     tried), `training_settings` (what the search changed for the delivered model; null when no trial made
     it), `root_causes` (the failure groups the gap analyses found, each with its `status`),

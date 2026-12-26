@@ -20,7 +20,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import unquote, urlsplit
 
 from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKind
 from khai.core.errors import KhaiError
@@ -170,7 +169,7 @@ class StepTools:
 
     def _place(self, start: Path, path: str | None) -> Path:
         """The file or folder behind ``path``, links followed. ``_Refused`` unless it is one of the step's."""
-        named = unquote(urlsplit(path).path) if path and path.startswith("file://") else path
+        named = path and path.removeprefix("file://")  # as ``Exchange`` writes it: the path as it is
         wanted = start if named is None else (start if start.is_dir() else start.parent) / named
         real = wanted.resolve()
         closed = [Path(one).resolve() for one in self.closed()]

@@ -32,6 +32,7 @@ khai/skills/
   deft-evaluate/            evaluate                               pytorch image, GPU
   deft-analyze/             analyze (gap analysis, ledger)         data_services image
   deft-route/               route: mine or generate                host step (KHAI's router)
+  deft-review/              review: how many rows to mine at most  a small agent, with a counting script
   deft-mine/                mine                                   pytorch image, GPU
   deft-generate/            generate (SDG, zimage_t2i_v2)          pytorch image, CPU + network
   deft-train/               accumulate + train                     host step + pytorch image, GPU
@@ -57,7 +58,7 @@ An op skill's file is `deft-<op>/SKILL.md`, for example `deft-mine/SKILL.md` and
 
 ## Install
 
-Keep the nine folders together: the op skills run `../deft/scripts/deft.py` and link to
+Keep the ten folders together: the op skills run `../deft/scripts/deft.py` and link to
 `../deft/references/`. Name them one by one, because a `deft*` pattern also matches KHAI's
 `deft-loop`.
 
@@ -66,7 +67,7 @@ Keep the nine folders together: the op skills run `../deft/scripts/deft.py` and 
 
   ```
   mkdir -p ~/.claude/skills
-  for name in deft deft-data deft-evaluate deft-analyze deft-route deft-mine deft-generate deft-train deft-keep-best; do
+  for name in deft deft-data deft-evaluate deft-analyze deft-route deft-review deft-mine deft-generate deft-train deft-keep-best; do
     ln -s "$PWD/khai/skills/$name" ~/.claude/skills/
   done
   ```
@@ -138,3 +139,6 @@ That run used deft.py as one file. When the skills moved into `khai/skills/`, it
 `deft.py`, `jobs.py` and `in_image.py`. In the same work folder, the split scripts reran
 keep-best, route, check-disjoint and the round-2 evaluate. Each gave the same result document as
 the first run; the evaluate Job had the same job.json apart from its key, and the same metrics.
+
+`deft-review` came later and was no part of that run. Its script was tried on files with the fields and the
+sizes of that run's. No real language model has followed the skill yet, so nobody knows how good its limits are.

@@ -30,6 +30,7 @@ from khai.harness.cv.plan.data import folder
 from khai.harness.cv.plan.extra import SPACE
 from khai.harness.cv.plan.models import GearModel
 from khai.harness.cv.plan.prepare import MODELS, SKIPPED, WORKER
+from khai.harness.cv.plan.review import has_review
 from khai.harness.cv.plan.spec import EXTRA_GEARS, HPO_GEAR, MODEL_GEAR, PlannedWork
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.models import BindingRequest, ModelBinding
@@ -102,7 +103,12 @@ class GearValues:
             gears={
                 run.gear: _hands_on(self.store, run.run_id) for run in self.facts.runs if run.gear != gear
             },
-            skills=allowed_skills(work, test_set=Role.BENCHMARK in self.data, generates=model.generates),
+            skills=allowed_skills(
+                work,
+                test_set=Role.BENCHMARK in self.data,
+                generates=model.generates,
+                reviews=has_review(work, methods, self.facts.plan.settings),
+            ),
             gpus=work.gpus,
             rounds=ROUNDS if work.is_loop else None,
             settings=self.facts.plan.settings,

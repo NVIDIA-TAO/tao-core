@@ -125,9 +125,9 @@ class PlanService:
                 " Until then, the user can change the plan itself",
                 {"status": before.status.value},
             )
-        task = domain.changed(_as_draft(before.spec), task)
-        draft = domain.draft(task)
-        facts, warnings = domain.continued(self.parts.facts(before), draft)
+        task, earlier = domain.changed(_as_draft(before.spec), task), self.parts.facts(before)
+        draft = domain.draft(task, earlier)
+        facts, warnings = domain.continued(earlier, draft)
         about = {
             "plan_id": continues,
             "status": before.status.value,
@@ -251,7 +251,7 @@ class PlanService:
             domain, waiting = self.parts.domain(None), self.store.proposal(owner)
             on_top = waiting is not None and (waiting.replaces or {}).get("plan_id") == plan_id
             task = domain.changed(waiting.draft if on_top else _as_draft(plan.spec), change)
-            draft = domain.draft(task)
+            draft = domain.draft(task, self.parts.facts(plan))
             draft = _summary_with(draft, **{AGREED: domain.kept_settings(plan, draft)})
             why = list(domain.costs_more(plan.spec, draft))
             if plan.status.ended:

@@ -7,15 +7,17 @@ import asyncio
 import json
 import logging
 import re
+import shlex
 import sqlite3
 import tempfile
 from dataclasses import replace
 
 import pytest
 from container_support import fast_folder
+from cv_gateway_support import writes_the_next_file
 from cv_plan_support import IMAGES
 from cv_request_support import ANALYSIS, cv_request, write_site_data
-from script_support import call, writes_the_next_file
+from script_support import call
 from workflow_app_support import (
     VISION_URL,
     ModelServers,
@@ -38,6 +40,7 @@ from khai.integrations.sandbox import confine
 
 QUESTION, YES, PAST = "Where does my model fail?", "Yes, run it.", "What did my plans reach so far?"
 HOW_GOOD, MORE = "How good is my model?", "Go on from {} and find out where the model fails."
+BETTER = "Make my model better."
 SCORE = {"workflow": {"intent": {"evaluate": True}}}  # the quickest plan: it only scores the start model
 
 
@@ -54,7 +57,8 @@ def work(tmp_path):
 
 # ---- what the agents do ------------------------------------------------------------------------------------
 def intake(text):
-    """Intake has a plan proposed, creates it once the user says yes, and passes on what KHAI says."""
+    """Intake has a plan proposed, shows it with its limits, creates it once the user says yes, and passes on
+    what KHAI says."""
     if text.startswith(AUTOMATIC_PREFIX):
         return text.removeprefix(AUTOMATIC_PREFIX).strip()
     if text == YES:
@@ -65,14 +69,17 @@ def intake(text):
         return found["report"]
     proposed = yield from call("cv_agent", instruction="propose", intent=text)
     waiting = yield from call("plan_proposal")
-    return f"{proposed['report']} {'Do you approve this plan?' if waiting['proposal'] else ''}".strip()
+    if waiting["proposal"] is None:
+        return proposed["report"]
+    limits = waiting["proposal"]["summary"]["execution_disclosure"]
+    return f"{limits} {proposed['report']} Do you approve this plan?"
 
 
 def cv_agent(request):
     """The CV agent proposes this request, or says why it cannot."""
 
     def script(text):
-        assert json.loads(text)["intent"] in (QUESTION, HOW_GOOD)
+        assert json.loads(text)["intent"] in (QUESTION, HOW_GOOD, BETTER)
         draft = yield from call("task_draft", task=request)
         given = yield (
             "plan_propose",
@@ -97,6 +104,18 @@ def analyses_too(text):
 def supervisor(text):
     """The plan supervisor writes the workflow file of the plan and starts it."""
     return writes_the_next_file(json.loads(text)["plan_id"])
+
+
+def reviewer(text):
+    """The agent of the step ``review`` counts with the script of its skill, and allows 8 rows for each failed
+    query."""
+    task = json.loads(text)
+    files = [task["inputs"][name]["file"] for name in ("gaps", "routing", "best")]
+    command = ["python3", task["skill_files"]["scripts/failures.py"], *files]
+    printed = yield from call("exec_bash", script=shlex.join(command))
+    counted = json.loads(printed["stdout"])
+    note = f"{counted['to_mine']} failed queries, so 8 rows for each."
+    yield "submit_result", {"max_samples": counted["max_samples"]["8"], "note": note}
 
 
 def feedback(text):
@@ -191,6 +210,28 @@ def test_a_new_plan_goes_on_from_one_that_another_conversation_has_made(work):
         ran = re.findall(r"/(plan-[0-9a-f]{12})-1-data\.(\w+)\.", " ".join(jobs))
         # the images are read again, because the user may have changed them
         assert ran == [(first, "proxy"), (first, "baseline"), (second, "proxy"), (second, "gap")]
+
+
+@pytest.mark.skipif(not confine.supported(), reason="no Landlock: a gateway runs no scripts")
+def test_an_agent_decides_how_many_rows_a_round_mines(work, monkeypatch):
+    """The user reads before the approval that it may do so. It has the model of the plan supervisor, and
+    counts in a sandbox of its own, which is gone when it has answered."""
+    monkeypatch.setattr(tempfile, "tempdir", str(work))  # where the scripts have their folders
+    one_round = {"roles": ("proxy", "mining_pool"), "deft_mining": {"iterations": 1}}
+    servers = models(cv_request(work / "data", **one_round))
+    servers.scripts["step"] = reviewer
+    with serve(work, servers, KHAI_DEPLOY_MODE="openshell") as gateway:
+        assert "Before a round mines, an agent looks at the failures." in gateway.say(BETTER)
+        plan_id = re.search("plan-[0-9a-f]{12}", gateway.say(YES)).group()
+        told = until(lambda: len(gateway.told()) == 3 and gateway.told(), "the plan has ended")
+        assert "round 1 of 1 has trained a model on 12 rows" in told[1]  # without the agent: on 3
+        report = (work / "state" / "work" / plan_id / "delivery" / "report.md").read_text()
+        assert "- r1: at most 500 rows. 3 failed queries, so 8 rows for each." in report.splitlines()
+        assert "planning model: 8 calls" in report  # 2 of them by this agent, as the report says:
+        assert "(llm.call events tagged with the plan: the plan supervisor, the agents of its steps" in report
+        [own] = (work / "khai-exec").iterdir()
+        assert list(own.iterdir()) == []
+    assert servers.keys["step"] == servers.keys["supervisor"] == "Bearer vision-key"
 
 
 @pytest.mark.skipif(not confine.supported(), reason="no Landlock: a gateway runs no scripts")

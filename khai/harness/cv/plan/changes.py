@@ -166,6 +166,10 @@ def _other_work(before: PlannedWork, after: PlannedWork) -> Iterator[Difference]
     for path in sorted({*old, *new}):
         if old.get(path) != new.get(path):
             yield True, f"{path} changes from {_shown(old.get(path))} to {_shown(new.get(path))}"
+    if before.mined_rows is None and after.mined_rows is not None:
+        yield True, "an agent may limit how many rows a round mines"
+    elif before.mined_rows is not None and after.mined_rows is None:
+        yield False, "no agent limits how many rows a round mines any more"
     old, new = (work.constraints.get(SERVERS) or {} for work in (before, after))
     for name in sorted({*old, *new} if same_work else new):  # other work may need fewer servers
         if old.get(name) != new.get(name):

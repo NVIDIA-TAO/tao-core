@@ -5,7 +5,8 @@
 One record per plan, rebuilt from the loop and gear-session records each time a gear stage ends
 (``record_state`` ``running``) and when the plan ends (``final``). Every number is copied from the
 plan's records (Data Gear rounds, judged targets, budget, delivered model card) or computed here by a fixed
-rule; the plan supervisor's own words appear only as its labelled ``planner_note``. The stop case,
+rule; the plan supervisor's own words appear only as its labelled ``planner_note``, and those of an agent
+that reviewed a round only as the ``note`` of that ``review``. The stop case,
 each root cause's status and the next steps come from the rules in ``VOCABULARY``, never from a model.
 The KPI's change from the start checkpoint (the baseline) to the delivered model is given absolute and
 relative, for the plan and for each round. A plan that runs one workflow rather than the DEFT loop (an
@@ -27,6 +28,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from khai.core.cv.vocab import Operation
+from khai.harness.cv.plan.review import MAX_ROWS, REVIEW_NOTE, REVIEW_SKILL
 from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, MODEL_GEAR, kind_of
 
 # v0.3 adds the KPI's absolute and relative change and the outcome; v0.4 drops provenance.decision_provenance
@@ -46,8 +48,9 @@ from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, MODEL_GEAR, kind_of
 # model's score on the test set (``final.test.original``), and the stop cases ``no_fit`` and ``accuracy_met``;
 # v0.14 the plans that this one builds on (``header.parent_plan_id`` and ``continues``) and what it has taken
 # over from them (``taken_over``, an iteration's ``taken_from``), how often the test set was used
-# (``final.test.times_used``), and how to go on after the plan (``resume.new_plan``, ``header.replaced_by``)
-SCHEMA_VERSION = "khai.run-record.v0.14"
+# (``final.test.times_used``), and how to go on after the plan (``resume.new_plan``, ``header.replaced_by``);
+# v0.15 what an agent said about the rows of a round before it mined (an iteration's ``review``)
+SCHEMA_VERSION = "khai.run-record.v0.15"
 # the steps a round's router sends failures to
 MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
@@ -68,8 +71,8 @@ ROLES = {  # dataset role -> its data role and what KHAI may do with it
     "calibration": {"role": CALIBRATION, "may_train": False, "may_choose": False},
 }
 PLANNING_MODEL_COUNTED = (
-    "llm.call events tagged with the plan: the plan supervisor and Intake's turns about the plan; Intake's "
-    "turns before the plan existed are not counted"
+    "llm.call events tagged with the plan: the plan supervisor, the agents of its steps, and Intake's turns "
+    "about the plan; Intake's turns before the plan existed are not counted"
 )
 # What a CV method sends off the worker, by its module and name (methods not listed send nothing).
 SENT_BY_METHOD = {
@@ -85,6 +88,11 @@ SENT_BY_METHOD = {
     "to the PAS verifier and, for dress and cropped-jacket checks, to the DEFT VLM (no tuning-set or pool "
     "image)",
 }
+# The same for the agent that reviews a round (``khai.harness.cv.plan.review``), whichever method it uses.
+SENT_BY_REVIEW = (
+    "the failure groups with their sizes, and what it reads of the scores of single searches, to the "
+    "language model of KHAI's agents"
+)
 TEST_NOT_GIVEN = "not scored (no benchmark was given)"
 TEST_PENDING = "not scored yet: the benchmark scores the final checkpoint once, after it is chosen"
 TEST_SCORING = "being scored: the final checkpoint is chosen, and the benchmark scores it once"
@@ -193,6 +201,10 @@ VOCABULARY = {
     "advised to generate that the generator can make, when a generator is set (/model sdg), and searches the "
     "data pool for the failed searches of every other group, so it may do both (``actions``). Its share is "
     "the generated groups' part of the open failures",
+    "review": "what an agent (the skill deft-review) said before a round mined, after a look at its "
+    "failures: the most pool rows that the round may take (max_samples; none: no limit), and why, in its own "
+    "words (note). The plan that the user approved says that an agent may do this. None for a round without "
+    "such an agent",
     "added": "the samples (rows) a round added to training: the pool rows it mined plus the synthetic rows "
     "it generated (pas-sdg writes three captioned rows for each image it accepts)",
     "training_set": "the samples (rows) a round's training read, as its train Job counts them: every pool "
@@ -518,7 +530,8 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     many of those are ``synthetic``, for a round
     that generated its ``verifier_pass_rate`` (of the ``verifier_judged`` images) and how long its
     generation took (``generation_minutes``), its tuning-set ``scores`` after training and whether it was
-    ``kept`` (``failed``: why it failed instead; ``taken_from``: the earlier plans that had already done it).
+    ``kept`` (``failed``: why it failed instead; ``taken_from``: the earlier plans that had already done it;
+    ``review``: what an agent said about its rows).
     The trials of a search are not among them (``trials``). Empty for a plan that ran no round."""
     table: list[dict[str, Any]] = []
     attempt = None
@@ -542,7 +555,7 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "generation_minutes": _minutes(it.get("generation_seconds")),
                 "scores": it.get("scores") or {},
                 "kept": it.get("kept"),
-                **_only_if_any(it, "failed", "taken_from"),
+                **_only_if_any(it, "failed", "taken_from", "review"),
             }
         )
     return table
@@ -696,6 +709,7 @@ def render(record: Mapping[str, Any]) -> str:
             f"| {_fmt(it['gpu_hours'])} | {_kept(it)} |"
         )
     lines += _note_lines(_of_gear(record, DATA_GEAR))
+    lines += _review_lines(_of_gear(record, DATA_GEAR))
     chosen = {key: it["choice"] for key, it in record["iterations"].items() if it.get("choice")}
     if chosen:
         lines += [
@@ -779,14 +793,18 @@ def render(record: Mapping[str, Any]) -> str:
 
 
 def _sent_off_site(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
-    """What the attempts' CV methods send off the worker (``SENT_BY_METHOD``)."""
+    """What the attempts' CV methods send off the worker (``SENT_BY_METHOD``), and what an agent of a round
+    gets to see (``SENT_BY_REVIEW``)."""
     sent = {
         (module, method["name"]): SENT_BY_METHOD[(module, method["name"])]
         for attempt in attempts
         for module, method in (attempt.get("methods") or {}).items()
         if (module, method.get("name")) in SENT_BY_METHOD
     }
-    return [{"method": f"{module}.{name}", "sends": what} for (module, name), what in sorted(sent.items())]
+    found = [{"method": f"{module}.{name}", "sends": what} for (module, name), what in sorted(sent.items())]
+    if any(record.get("review") for attempt in attempts for record in attempt["rounds"]):
+        found.append({"method": REVIEW_SKILL, "sends": SENT_BY_REVIEW})
+    return found
 
 
 def _round_key(attempt: Mapping[str, Any], record: Mapping[str, Any], attempts: Sequence[Any]) -> str:
@@ -978,6 +996,7 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
         "kept": effect.get("kept"),
         "failed": effect.get("failed"),
         "taken_from": list(record.get("taken_from") or ()),
+        "review": record.get("review"),
     }
 
 
@@ -1706,6 +1725,24 @@ def _note_lines(iterations: Mapping[str, Mapping[str, Any]]) -> list[str]:
             done_in.setdefault(" and ".join(it["taken_from"]), []).append(key)
     lines += [f"- {', '.join(keys)}: done in {plans}, not again here" for plans, keys in done_in.items()]
     return ["", *lines] if lines else []
+
+
+def _review_lines(iterations: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Below the table of rounds: how many rows an agent let each one mine, and why."""
+    found = {key: it["review"] for key, it in iterations.items() if it.get("review")}
+    if not found:
+        return []
+    limits = {
+        key: "no limit" if said[MAX_ROWS] is None else f"at most {_fmt(said[MAX_ROWS])} rows"
+        for key, said in found.items()
+    }
+    return [
+        "",
+        "How many rows each round was allowed to mine. An agent looked at the failures and decided it, and "
+        "the reasons are its own words:",
+        "",
+        *(f"- {key}: {limits[key]}. {' '.join(said[REVIEW_NOTE].split())}" for key, said in found.items()),
+    ]
 
 
 def _outcome_lines(record: Mapping[str, Any]) -> list[str]:

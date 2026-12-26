@@ -22,7 +22,7 @@ from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.kit import CvKit
 from khai.harness.cv.objects import ObjectStore
-from khai.harness.cv.plan import texts
+from khai.harness.cv.plan import review, texts
 from khai.harness.cv.plan.choices import (
     MODEL_SKILL,
     SEARCH_SKILL,
@@ -51,13 +51,16 @@ from khai.harness.workflow.store import RoundRecord, RunRecord, WorkflowStore
 @dataclass(frozen=True)
 class CvSite:
     """What all CV plans of a gateway share. ``files``: the folder of model files and where they come from;
-    None on a site without one. ``workers``: the workers that are connected now."""
+    None on a site without one. ``workers``: the workers that are connected now. ``mined_rows``: between
+    which numbers (``min``, ``max``) an agent may limit how many rows a round mines; None: it cannot run here
+    now."""
 
     store: WorkflowStore
     objects: ObjectStore
     reports: PlanReports
     files: ModelFiles | None = None
     workers: Workers | None = None
+    mined_rows: Callable[[], Mapping[str, int] | None] = lambda: None
 
 
 class CvDomain:
@@ -89,9 +92,12 @@ class CvDomain:
         return CvModelCatalog(self.context).detail(model_id)
 
     # ---- a request, until it is a plan -------------------------------------------------------------------
-    def draft(self, task: Any) -> dict[str, Any]:
+    def draft(self, task: Any, before: PlanFacts | None = None) -> dict[str, Any]:
         """The request, complete and checked."""
-        return self.requests.draft(task)
+        rows = self.site.mined_rows()
+        if before is not None and not review.may_follow(self.site.store, before, self._work(before)):
+            rows = None
+        return self.requests.draft(task, rows)
 
     def stale(self, draft: Mapping[str, Any]) -> Mapping[str, Any] | None:
         """Why a draft cannot be approved any more."""
@@ -145,8 +151,10 @@ class CvDomain:
         elif kind == MODEL_GEAR:
             skill, file = MODEL_SKILL, copies_file(work, test_set=test_set, after=offer.after)
         else:
-            generates = self.models.model(work, offer.model).generates
-            skill, file = SKILL, ready_file(work, test_set=test_set, generates=generates)
+            model = self.models.model(work, offer.model)
+            reviews = review.has_review(work, model.methods, facts.plan.settings)
+            may = {"generates": model.generates, "reviews": reviews and self.site.mined_rows() is not None}
+            skill, file = SKILL, ready_file(work, test_set=test_set, **may)
         return GearChoice(offer.gear, skill, **file, why=offer.why)
 
     def prepare(self, facts: PlanFacts, report: Callable[[str], None]) -> Mapping[str, Any]:

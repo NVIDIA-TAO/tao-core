@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from khai.core.workflow.files import LockedStep, parse_lock
+from khai.core.workflow.names import StepType
 from khai.core.workflow.references import references
 from khai.harness.workflow.store import RunRecord, TryRecord, WorkflowStore
 
@@ -29,7 +30,10 @@ def gears_read(store: WorkflowStore, run: RunRecord) -> set[str]:
 
 
 def work_of(step: LockedStep) -> str | None:
-    """What a step does: the rule of KHAI that it calls, or the operation of its Job."""
+    """What a step does: the rule of KHAI that it calls, the operation of its Job, or the step card that its
+    agent follows."""
+    if step.type is StepType.AGENT:
+        return step.uses
     return step.task.get("function") or (step.task.get("job") or {}).get("operation")
 
 

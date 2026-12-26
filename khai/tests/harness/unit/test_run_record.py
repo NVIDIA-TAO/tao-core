@@ -371,6 +371,37 @@ def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_s
     assert f"| r2 | generate | 0 | 40 | 40 | 640 | 40 | {sdg_cells} | 0.610 | 0.710 | 0.920 | no |" in report
 
 
+def test_the_report_says_how_many_rows_an_agent_let_each_round_mine_and_why():
+    said = [
+        {"max_samples": 5700, "note": "480 failed queries in 30 groups.\nSo 12 rows for each of them."},
+        {"max_samples": None, "note": "The review did not finish: no limit."},
+    ]
+    rounds = [_round(number, [], 0.60, 0.62, execution_seconds=60.0) for number in (1, 2, 3)]
+    for one, review in zip(rounds, said):  # the third round had none
+        one["review"] = review
+
+    record = run_record.build(_plan(rounds), run_record.FINAL)
+
+    assert [record["iterations"][key]["review"] for key in ("r1", "r2", "r3")] == [*said, None]
+    assert [row.get("review", "-") for row in run_record.rounds(record)] == ["-", *said, "-"]
+    lines = run_record.render(record).splitlines()
+    first = "- r1: at most 5,700 rows. 480 failed queries in 30 groups. So 12 rows for each of them."
+    at = lines.index(first)
+    assert lines[at + 1 : at + 3] == ["- r2: no limit. The review did not finish: no limit.", ""]
+    assert "An agent looked at the failures" in lines[at - 2]
+    assert [one["method"] for one in record["constraints"]["data_sent_off_site"]] == [
+        "gap_analysis.astra_attribute",
+        "deft-review",
+    ]
+
+
+def test_a_report_of_rounds_that_no_agent_has_looked_at_names_none():
+    record = run_record.build(_plan([_round(1, [], 0.60, 0.62)]), run_record.FINAL)
+    del record["iterations"]["r1"]["review"]  # as in a record from before there were such agents
+    assert "agent looked at the failures" not in run_record.render(record)
+    assert "review" not in run_record.rounds(record)[1]
+
+
 def test_a_round_without_a_router_that_generated_rows_reports_its_verifier_and_generation_time():
     rounds = [_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)]
     sdg = {"generated": 30, "verifier_judged": 12, "verifier_pass_rate": 0.75, "generation_seconds": 90.0}
@@ -1059,7 +1090,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.14"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.15"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report

@@ -95,9 +95,10 @@ class PlanDomain(Protocol):
     domain with the site's servers that the plan was approved with."""
 
     # ---- a request, until it is a plan -------------------------------------------------------------------
-    def draft(self, task: Any) -> dict[str, Any]:
+    def draft(self, task: Any, before: PlanFacts | None = None) -> dict[str, Any]:
         """The request, complete and checked: ``task``, its ``digest``, and what the user is shown
-        (``summary``, with its ``warnings``)."""
+        (``summary``, with its ``warnings``). ``before``: the plan that the new one goes on from, or whose
+        place it takes."""
         ...
 
     def stale(self, draft: Mapping[str, Any]) -> Mapping[str, Any] | None:

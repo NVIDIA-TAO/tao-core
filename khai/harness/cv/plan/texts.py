@@ -17,6 +17,7 @@ from khai.harness.cv.plan.results import misses_text, number_text, target_text
 from khai.harness.cv.plan.spec import (
     EXTRA_GEARS,
     HPO_GEAR,
+    MINED_ROWS,
     MODEL_GEAR,
     TEST_SET_HOURS,
     WHY_NOT,
@@ -68,6 +69,12 @@ def limits_text(constraints: Mapping[str, Any]) -> str:
     ]
     if loops:
         text.append("It ends earlier when the target is met or when more rounds would bring nothing.")
+    if mined := rounds.get(MINED_ROWS):
+        text.append(
+            "Before a round mines, an agent looks at the failures. It may limit how many rows the round"
+            f" takes, to between {mined['min']:,} and {mined['max']:,}. It has no say when you give a number"
+            " yourself, or say that you want no limit."
+        )
     gears, deployment = constraints.get(EXTRA_GEARS) or {}, constraints.get("deployment")
     if search := gears.get(HPO_GEAR):
         text.append(_search_text(search, gpus))

@@ -31,13 +31,18 @@ WORKER = worker("w1", RTX, RTX)
 VISION = "vision_model"
 
 
+def loop():
+    """The whole loop for a plan that cannot generate, and whose rounds have no review."""
+    return workflow_file("deft", "generate", "review")
+
+
 class Site:
     """The files of a site, and the Jobs of one compiled workflow file (the loop, unless told otherwise)."""
 
     def __init__(self, folder, document=None, *, services=SERVERS, machine=None, **plan):
         self.folder, self.objects = folder, ObjectStore(folder / "objects")
         self.task = JobTask(self.objects, lambda plan_id: Services(services, machine), default_models())
-        locked = cv_plan(**plan).compile(document or workflow_file("deft", "generate")).workflow
+        locked = cv_plan(**plan).compile(document or loop()).workflow
         steps = [*locked.before_loop, *(locked.loop.steps if locked.loop else ()), *locked.final]
         self.steps = {step.id: step for step in steps}
         (folder / "data" / "proxy").mkdir(parents=True)
@@ -219,7 +224,7 @@ def test_only_a_final_score_may_open_the_test_set(site):
 
 
 def test_the_model_runs_on_the_gpus_of_the_step_with_its_runtime_settings(tmp_path):
-    document = workflow_file("deft", "generate")
+    document = loop()
     train = next(step for step in document["steps"][-1]["loop"]["steps"] if step["id"] == "train")
     train["with"] = {"runtime": {"dataset.train.num_workers": 3}}
     site = Site(tmp_path, document, gpus=2)

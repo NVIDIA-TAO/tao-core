@@ -27,6 +27,7 @@ from khai.core.errors import ConflictError, ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.methods import called_servers
+from khai.harness.cv.plan import review
 from khai.harness.cv.plan.changes import changed_task, costs_more, server_text
 from khai.harness.cv.plan.choices import problems
 from khai.harness.cv.plan.copies import ADDED
@@ -36,6 +37,7 @@ from khai.harness.cv.plan.models import GearModel, PlanModels
 from khai.harness.cv.plan.prepare import CHECKPOINT_CHANGED
 from khai.harness.cv.plan.spec import (
     EXTRA_GEARS,
+    MINED_ROWS,
     PATIENCE,
     SERVERS,
     TEST_SET_HOURS,
@@ -75,8 +77,10 @@ class Requests:
         self._as_shown = compiler(extra_gears=partial(self.extra.complete, as_shown=True))
 
     # ---- the proposal ------------------------------------------------------------------------------------
-    def draft(self, task: Any) -> dict[str, Any]:
-        """The request, complete and checked (``PlanDomain.draft``)."""
+    def draft(self, task: Any, rows: Mapping[str, int] | None = None) -> dict[str, Any]:
+        """The request, complete and checked (``PlanDomain.draft``). ``rows``: between which numbers an agent
+        may limit how many rows a round mines, unless the user has said it (``review``); None: no agent
+        may."""
         draft = self.compiler.draft(task)
         work = PlannedWork.of_draft(draft, self.context.workflows)
         found, summary = problems(work), draft["summary"]
@@ -93,6 +97,8 @@ class Requests:
         if work.scores_test_set:
             hours = self.context.defaults["planner"]["plan"]["final_benchmark_gpu_hours"]
             constraints["budget"] = {**constraints["budget"], TEST_SET_HOURS: hours}
+        if rows is not None and work.is_loop and review.is_open(model.methods, {}):
+            constraints["rounds"] = {**constraints["rounds"], MINED_ROWS: review.shown(rows)}
         why_not = self.extra.copies.why_not(work, model.host)
         if (deployment := constraints.get("deployment")) and not work.makes_copies:
             reasons = {WHY_NOT: why_not} if why_not else {}

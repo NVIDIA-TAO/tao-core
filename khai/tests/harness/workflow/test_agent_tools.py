@@ -114,17 +114,17 @@ def test_a_long_text_comes_in_parts_that_cut_no_character(tmp_path, monkeypatch)
 
 
 def test_a_stored_file_is_read_by_its_name_and_so_are_the_files_that_a_value_names(tmp_path):
-    store = ObjectStore(tmp_path / "objects")
-    source = tmp_path / "made.csv"
+    site = tmp_path / "run #1 at 50%25"  # an address on the web could not have this name
+    store, source = ObjectStore(site / "objects"), tmp_path / "made.csv"
     source.write_text("a,b\n1,2\n")
     table = {**store.put_file(source, "test.table"), "name": "table.csv"}
     more = {"unnamed": {**table, "name": None}, "odd": {**table, "name": "../.."}}
-    desk = Desk(tmp_path, {"table": table, "report": {"score": 0.5, "table": table}, **more})
+    desk = Desk(site, {"table": table, "report": {"score": 0.5, "table": table}, **more})
     whole = {"text": "a,b\n1,2\n", "offset": 0, "bytes": 8}
     assert [desk("read_input", name=name) for name in ("table", *more)] == [whole] * 3
     assert [desk.given[name].path.name for name in ("table", *more)] == ["table.csv", *[table["sha256"]] * 2]
     named = desk("read_input", name="report")["value"]["table"]["uri"]
-    assert named.startswith(f"file://{tmp_path}/steps/own/inputs/")
+    assert named.startswith(f"file://{site}/steps/own/inputs/")
     assert desk("read_input", name="report", path=named)["text"] == "a,b\n1,2\n"
     assert desk("read_input", name="report", path=named.removeprefix("file://"))["text"] == "a,b\n1,2\n"
 

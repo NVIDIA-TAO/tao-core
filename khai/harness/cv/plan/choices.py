@@ -19,6 +19,7 @@ from khai.core.cv.vocab import Role, Slot
 from khai.core.cv.workflows.steps import options
 from khai.core.workflow.names import READY_FILE
 from khai.harness.cv.handed_on import BASELINE, BEST, COLLECTED
+from khai.harness.cv.plan.review import REVIEW_SKILL, REVIEW_STEP
 from khai.harness.cv.plan.spec import CALIBRATION, DATA_GEAR, HPO_GEAR, MODEL_GEAR, PlannedWork
 
 # The skills with the ready files: of the Data Gear, of the search and of the Model Gear
@@ -126,14 +127,14 @@ def _fixed(kind: str, work: PlannedWork, ready: _Ready) -> dict[str, Any]:
     return fixed
 
 
-def ready_file(work: PlannedWork, *, test_set: bool, generates: bool) -> dict[str, Any]:
+def ready_file(work: PlannedWork, *, test_set: bool, generates: bool, reviews: bool) -> dict[str, Any]:
     """Where the file of a gear starts from, as a ``GearChoice`` has it: ``start_from``, the steps to
     ``leave_out`` and what else to ``change``. ``test_set``: the plan has one; ``generates``: it can make
-    synthetic data."""
+    synthetic data; ``reviews``: its rounds have a review, and it can run here now."""
     file = _ready(work).file
     leave_out, change = [], []
-    if file == LOOP and not generates:
-        leave_out.append("generate")
+    if file == LOOP:
+        leave_out += [step for step, used in ((REVIEW_STEP, reviews), ("generate", generates)) if not used]
     if not test_set:
         in_file = {LOOP: _TEST_SET, TRAINING: _TEST_SET, MINING: _TEST_SET[:1]}
         leave_out += in_file.get(file, ())
@@ -212,7 +213,7 @@ def read_later(work: PlannedWork) -> frozenset[str]:
     return frozenset(names)
 
 
-def allowed_skills(work: PlannedWork, *, test_set: bool, generates: bool) -> frozenset[str]:
+def allowed_skills(work: PlannedWork, *, test_set: bool, generates: bool, reviews: bool) -> frozenset[str]:
     """The skills whose steps a Data Gear may use: those of the work that the user has approved."""
     skills = {
         "deft-data": True,
@@ -220,6 +221,7 @@ def allowed_skills(work: PlannedWork, *, test_set: bool, generates: bool) -> fro
         "deft-keep-best": work.does("keep_best") or work.does("check"),
         "deft-analyze": work.does("analyze"),
         "deft-route": work.does("route"),
+        REVIEW_SKILL: work.is_loop and reviews,
         "deft-mine": work.does("mine"),
         "deft-generate": work.is_loop and generates,
         "deft-train": work.does("train"),

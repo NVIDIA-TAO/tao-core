@@ -18,7 +18,7 @@ from khai.core.workflow.names import RunState
 from khai.harness.cv.formats import COPY, TRIED, json_formats
 
 SMALL = ("proxy", "mining_pool")  # the data of a plan without a test set
-MINING_LOOP = ("deft", "benchmark", "generate")  # its workflow file
+MINING_LOOP = ("deft", "benchmark", "generate", "review")  # its workflow file
 
 
 def failures(site):
@@ -34,7 +34,7 @@ def score(evaluation):
 def test_the_whole_loop_mines_generates_and_trains_on_the_rows_of_all_rounds(cv_site):
     site = cv_site()
     plan = site.plan(chosen=site.methods("astra_attribute", generates=True))
-    run = site.drive(plan, workflow_file())
+    run = site.drive(plan, workflow_file("deft", "review"))  # test_cv_plans_review has loops with a review
     assert (run.state, run.reason) == (RunState.ENDED, "max_rounds"), failures(site)
 
     # the first round has no history, so it only mines; the second one does both

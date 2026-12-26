@@ -19,6 +19,7 @@ from khai.core.cv.defaults import load, with_methods
 from khai.core.cv.kpi import SYSTEM_TASK
 from khai.core.cv.vocab import ArtifactSchema, Method
 from khai.core.errors import ValidationError
+from khai.core.workflow.cards import GATEWAY_SANDBOX
 from khai.harness.cv.deft.steps import deft_rules
 from khai.harness.cv.formats import EVALUATION
 from khai.harness.cv.hpo.propose import hpo_rules
@@ -182,6 +183,7 @@ def cv_plan(
         images=IMAGES,
         servers=frozenset(SERVERS),
         rules=frozenset({**deft_rules(None), **hpo_rules(models), **ladder_rules()}),
+        sandboxes=frozenset({GATEWAY_SANDBOX}),
         workers=(worker("w1", *[RTX] * gpus),),
     )
     return CvPlan(
@@ -258,13 +260,19 @@ def inner(document: Mapping[str, Any], id: str) -> dict[str, Any]:
 
 
 def drop(document: Mapping[str, Any], *ids: str) -> None:
-    """Take steps out of a workflow file, and the input lines that read them."""
+    """Take steps out of a workflow file, and the lines of other steps that read them."""
+
+    def stays(value: Any) -> bool:
+        return not any(f"steps.{id}." in str(value) for id in ids)
+
     for steps in step_lists(document):
         steps[:] = [step for step in steps if step["id"] not in ids]
-        for inputs in (step["inputs"] for step in steps if "inputs" in step):
-            for name, value in list(inputs.items()):
-                if any(f"steps.{id}." in str(value) for id in ids):
-                    del inputs[name]
+        for step, block in ((step, block) for step in steps for block in ("inputs", "with") if block in step):
+            left = {name: value for name, value in step[block].items() if stays(value)}
+            if left or block == "inputs":
+                step[block] = left
+            else:
+                del step[block]
 
 
 __all__ = [

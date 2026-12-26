@@ -45,6 +45,7 @@ AGENTS = {
     "plan_propose": "cv_agent",
     "diagnose": "feedback",
     "workflow_run": "supervisor",
+    "submit_result": "step",
 }
 
 

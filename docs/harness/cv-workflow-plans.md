@@ -20,6 +20,7 @@ through the CV service (`harness/cv/loop/`).
 | `plan/spec.py` (`PlannedWork`) | What a request asks for: its steps, rounds, targets and limits |
 | `plan/extra.py` (`ExtraGears`) | The block `gears` of a request: what the plan may do after its Data Gear |
 | `plan/copies.py` (`SmallCopies`) | The Model Gear in that block: when a plan has it, at which precisions, or why KHAI cannot do it here |
+| `plan/review.py` | [The review of a round](#the-review-of-a-round): when the rounds of a plan have one |
 | `plan/offers.py` (`Offers`) | Which gears may run next, on which model, and why |
 | `plan/choices.py` | Which ready workflow file a gear starts from, and what to change in it |
 | `plan/models.py` (`PlanModels`) | Which model each gear works on, and with which methods |
@@ -62,6 +63,9 @@ What to know before:
   (`worker_listener_disabled`). What else a site must have is [below](#the-plans-of-a-gateway-plangatewaypy).
 - **HPO and small copies of a model are only there with `workflows`.** On the other sites a request with the block `gears`
   is refused. The Model Gear of the CV service cannot run to its end: its step `fit` is not built.
+- **To compare the two ways, say how many rows a round may mine**, or that there is no limit, and ask both sites for the same.
+  Only `workflows` has [the review of a round](#the-review-of-a-round). Without your word on the rows, an agent may limit
+  them there, and then the two plans train on other data.
 
 ## The plans of a gateway (`plan/gateway.py`)
 
@@ -119,8 +123,9 @@ counts as not met until somebody has measured it.
 **What the user reads about the limits** before the approval is one text made by code (`limits_text` in `plan/texts.py`): how
 many GPU-hours the plan may use and what counts, how much time it has, how many rounds at most and what ends them earlier, and
 how many GPU-hours the score of the test set may use on top of that (`execution_constraints.budget.test_set_gpu_hours`, from
-the site's `planner.plan.final_benchmark_gpu_hours`). It also says how many trials a search may have and what they change,
-and which small copies KHAI may make, and for which GPU. The plan is created with exactly these limits.
+the site's `planner.plan.final_benchmark_gpu_hours`). It also says when an agent may limit the rows of a round, how many
+trials a search may have and what they change, and which small copies KHAI may make, and for which GPU. The plan is created
+with exactly these limits.
 
 **What the agents know to write a request with** comes from the site: `catalog` gives the models and what a request can say
 (the kinds of work with their settings, the defaults, the values without a default), and `model` gives one model with all its
@@ -197,13 +202,48 @@ gears:
   and the proposal has the reasons (`execution_constraints.deployment.why_not`).
 - **An approval comes too late** when the GPU has gone meanwhile (`gpu_type_unavailable`): the plan has to be proposed again.
 
+## The review of a round
+
+A round of the DEFT loop mines the rows that look most like its failures, 25 for each failed query by default. With a large
+pool this can be many rows that hardly help. So an agent may look at the failures first, and limit how many rows the round
+takes. This is the step `review` of the loop, an [agent step](agent-steps.md) with the skill
+[`deft-review`](../../khai/skills/deft-review/SKILL.md). It gives one number and says why. Nothing else is its to decide.
+
+**The user knows before the approval that an agent decides this.** The limits of the plan say so, with the lowest and the
+highest number (`execution_constraints.rounds.mined_rows`), and only then the loop has the step:
+
+| What the user has said | What a round mines |
+| --- | --- |
+| Nothing about it | What the method picks. The agent may limit it |
+| A number: `methods.mining.params.max_samples: 4000` | At most this many rows. There is no review |
+| No limit: `max_samples: null` | What the method picks. There is no review |
+
+There is no review either
+
+- in a gateway that cannot run [scripts of agents](../integrations/code-sandbox.md). When the plan was approved with a review
+  and the scripts stop working later, `leave_out` names the step, and the rounds mine without a limit;
+- in a plan that [goes on from another loop](#going-on-from-an-ended-plan), or takes its place, when that loop had none. With
+  other rows, none of its finished rounds could be used;
+- in a plan that only mines. There the rows are what the user wants.
+
+**An agent that fails never stops the loop.** The round then mines without a limit (`on_error` on the card).
+
+**The user can take the decision back** while the plan runs. "No limit" counts at once, because the agent could have said the
+same. A number needs a new approval, as each new value of a method does. The other way round does not work: once a plan has a
+number, the review cannot come back, because `null` says that there is no limit.
+
+**What the user sees:** the report says for each round how many rows the agent allowed, and its reasons in its own words
+(`review` of an iteration). It also names the language model under what was sent off the worker. The messages in the chat have
+only numbers that KHAI has measured, so they do not repeat what the agent said.
+
 ## A change of a plan
 
 The user has to approve the changed plan when it can cost more or does something new: more GPU-hours (for the work or for the
 test set), time, rounds, models, epochs or GPUs, a harder target, other data, another model, method, workflow or server. So does
-a plan with a search that is new, has more trials, or tries out other settings, and one with small copies that are new,
-at one more precision, or made with other data. Everything that has no rule counts as new. Only a plan that gets smaller
-goes on at once: fewer rounds or trials, no search or no copies any more, a smaller budget, an easier target.
+a plan with a search that is new, has more trials, or tries out other settings, one with small copies that are new,
+at one more precision, or made with other data, and one whose rounds get a review. Everything that has no rule counts as new.
+Only a plan that gets smaller goes on at once: fewer rounds or trials, no search, no copies or no review any more, a smaller
+budget, an easier target.
 
 When KHAI has added the Model Gear itself, it decides about it again for the changed request. So the gear goes together
 with the limit that it was there for.
@@ -365,12 +405,14 @@ column `continues` is the ended plan that a plan goes on from, so a query can fo
   an engine that cannot be built, and a plan that only copies a model that the user has.
 - `test_cv_plans_continue.py`: whole plans that go on from an ended one: one more round, small copies of its best model, no
   better model for the test set, a plan that had failed, and settings that the user has agreed to.
+- `test_cv_plans_review.py`: whole plans with the review of a round, whose agent follows a script: a limit, no limit, an agent
+  that fails, a restart in the middle of a review, a number that the user gives later, a gateway without a sandbox.
 - `test_cv_plan_gateway.py`: the servers of a plan, the site's settings, and what is refused at the start.
 - `test_how_plans_run.py`: the choice of the site, and plans of the other way that have not ended.
 - `tests/apps/test_workflow_plans.py`: a whole gateway with its HTTP API. One plan runs from the first word of the user to
   its results, and another conversation goes on from an ended plan; the language models and Docker are played.
 - `test_cv_past_plans.py`: the search over past plans, with the plans of two conversations.
-- `test_cv_plan_request.py`, `test_cv_plan_extra.py`, `test_cv_plan_copies.py`, `test_cv_plan_changes.py`,
-  `test_cv_plan_continued.py`, `test_cv_plan_offers.py`, `test_cv_plan_choices.py`, `test_cv_plan_values.py`, `test_cv_plan_models.py`,
-  `test_cv_plan_prepare.py`, `test_cv_plan_results.py`, `test_cv_plan_texts.py`, `test_cv_report_rounds.py`: every rule on
-  this page.
+- `test_cv_plan_request.py`, `test_cv_plan_extra.py`, `test_cv_plan_copies.py`, `test_cv_plan_review.py`,
+  `test_cv_plan_changes.py`, `test_cv_plan_continued.py`, `test_cv_plan_offers.py`, `test_cv_plan_choices.py`,
+  `test_cv_plan_values.py`, `test_cv_plan_models.py`, `test_cv_plan_prepare.py`, `test_cv_plan_results.py`,
+  `test_cv_plan_texts.py`, `test_cv_report_rounds.py`: every rule on this page.

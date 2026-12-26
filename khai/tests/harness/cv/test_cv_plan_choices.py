@@ -86,7 +86,7 @@ def test_the_plan_reads_the_same_from_its_draft_and_from_its_record(desk):
 # ---- the ready file ----------------------------------------------------------------------------------------
 def test_each_kind_of_work_has_its_ready_file(desk):
     found = {
-        name: ready_file(desk.work(**one), test_set=False, generates=True)["start_from"]
+        name: ready_file(desk.work(**one), test_set=False, generates=True, reviews=True)["start_from"]
         for name, one in WORK.items()
     }
     trains = "workflows/train-only.yaml"
@@ -104,11 +104,13 @@ def test_each_kind_of_work_has_its_ready_file(desk):
 
 def test_a_plan_leaves_out_the_steps_that_it_has_no_use_for(desk):
     loop, train = desk.work(**WORK["loop"]), desk.work(**WORK["train"])
-    assert ready_file(loop, test_set=True, generates=True)["leave_out"] == ()
-    assert ready_file(loop, test_set=False, generates=False)["leave_out"] == ("generate", *TEST)
-    assert ready_file(desk.work(**WORK["mine"]), test_set=False, generates=False)["leave_out"] == TEST[:1]
+    nothing = {"test_set": False, "generates": False, "reviews": False}
+    assert ready_file(loop, test_set=True, generates=True, reviews=True)["leave_out"] == ()
+    assert ready_file(loop, **nothing)["leave_out"] == ("review", "generate", *TEST)
+    assert ready_file(loop, test_set=True, generates=False, reviews=True)["leave_out"] == ("generate",)
+    assert ready_file(desk.work(**WORK["mine"]), **nothing)["leave_out"] == TEST[:1]
 
-    alone = ready_file(train, test_set=True, generates=False)
+    alone = ready_file(train, **{**nothing, "test_set": True})
     assert alone["leave_out"] == ("keep", "evaluate", "baseline")
     assert alone["change"] == (
         f"Under deliver, best is {TRAINED}",
@@ -122,14 +124,15 @@ def test_a_file_that_is_changed_as_khai_says_is_a_right_one(desk, name, test_set
     """The plan supervisor does what ``start_from``, ``leave_out`` and ``change`` say; the compile step then
     takes the file."""
     work = desk.work(**WORK[name])
-    choice = ready_file(work, test_set=test_set, generates=work.is_loop)
+    may = {"test_set": test_set, "generates": work.is_loop, "reviews": test_set}  # a loop with and without it
+    choice = ready_file(work, **may)
     roles = [role for role in ("proxy", "mining_pool", "training") if role in work.workflow.dataset_roles]
     narrows = {"kinds": work.kinds, "only_kinds": work.only_kinds, "scores_model": work.scores_model}
     plan = cv_plan(
         chosen=methods("astra_attribute", generates=work.is_loop),
         roles=(*roles, *(["benchmark"] if test_set else [])),
         narrows=narrows,
-        skills=allowed_skills(work, test_set=test_set, generates=work.is_loop),
+        skills=allowed_skills(work, **may),
     )
     compiled = plan.compile(follow({"skill": SKILL, **choice}))
     assert ("best" in compiled.document["deliver"]) == work.trains
@@ -233,13 +236,15 @@ def test_a_data_gear_hands_on_what_the_next_gears_read(desk):
 
 def test_a_gear_may_only_use_the_skills_of_its_work(desk):
     loop, score = desk.work(**WORK["loop"]), desk.work(**WORK["score"])
-    everything = allowed_skills(loop, test_set=True, generates=True)
-    assert everything - allowed_skills(loop, test_set=True, generates=False) == {"deft-generate"}
-    assert allowed_skills(score, test_set=False, generates=False) == {"deft-data", "deft-evaluate"}
-    train = desk.work(**WORK["train"])
+    all_of_it = {"test_set": True, "generates": True, "reviews": True}
+    everything = allowed_skills(loop, **all_of_it)
+    assert everything - allowed_skills(loop, **{**all_of_it, "generates": False}) == {"deft-generate"}
+    assert everything - allowed_skills(loop, **{**all_of_it, "reviews": False}) == {"deft-review"}
+    assert allowed_skills(score, **all_of_it) == {"deft-data", "deft-evaluate"}
+    train, rest = desk.work(**WORK["train"]), {"generates": False, "reviews": False}
     # a plan that scores nothing itself still scores the test set
-    assert "deft-evaluate" in allowed_skills(train, test_set=True, generates=False)
-    assert "deft-evaluate" not in allowed_skills(train, test_set=False, generates=False)
+    assert "deft-evaluate" in allowed_skills(train, test_set=True, **rest)
+    assert "deft-evaluate" not in allowed_skills(train, test_set=False, **rest)
 
 
 MINES = ({"step": "analyze", "id": "gap"}, {"step": "route"}, {"step": "mine", "id": "select"})

@@ -590,9 +590,7 @@ class Bench(Site):
     def restart(self) -> None:
         """Stop the gateway and start it again: its engine, its computes and its listener. The workers connect
         again by themselves."""
-        self.engine.close()
-        until(lambda: not self.engine.driven(), "the engine lets go of its runs")
-        self.store.close()
+        self._stop_gateway()
         self.loop.run(self.listener.close())
         self._listen()
         until(lambda: len(self.connected()) == len(self.machines), "the workers connect again")
@@ -600,15 +598,22 @@ class Bench(Site):
 
     def close(self) -> None:
         """Stop everything."""
-        self.engine.close()
-        until(lambda: not self.engine.driven(), "the engine lets go of its runs")
+        self._stop_gateway()
         for machine in self.machines.values():
             machine.docker.may_pull.set()
             self.loop.run(machine._stop())
             machine.docker.kill()
-        self.store.close()
         self.loop.run(self.listener.close())
         self.loop.close()
+
+    def _stop_gateway(self) -> None:
+        self.engine.close()
+        until(lambda: not self.engine.driven(), "the engine lets go of its runs")
+        self._close_parts()
+
+    def _close_parts(self) -> None:
+        """Close what belongs to the engine."""
+        self.store.close()
 
     # ---- what a test asks
     def connected(self) -> list[str]:

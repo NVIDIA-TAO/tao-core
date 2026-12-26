@@ -25,8 +25,8 @@ SCRIPTS = SKILLS / "deft" / "scripts"
 PINS = SCRIPTS / "images.json"
 CV_CONFIG = KHAI / "apps" / "config" / "khai-cv.json"
 # The DEFT skill set. The folder's other skills, deft-loop among them, are KHAI's agents' own.
-DEFT = ("deft", "deft-data", "deft-evaluate", "deft-analyze", "deft-route", "deft-mine", "deft-generate",
-        "deft-train", "deft-keep-best")
+DEFT = ("deft", "deft-data", "deft-evaluate", "deft-analyze", "deft-route", "deft-review", "deft-mine",
+        "deft-generate", "deft-train", "deft-keep-best")
 # The ops each op skill documents; its "**Container:**" line must name their image.
 SKILL_OPERATIONS = {
     "deft-data": ("probe", "snapshot", "check_disjoint"),

@@ -7,7 +7,8 @@ such files, and what the user gets, is on [the page of the plans](cv-workflow-pl
 Status: implemented for the Data Gear (score, gap analysis, mining, generation, training, keep the best model), for the
 search for better training settings (HPO), and for small copies of a model (Model Gear: quantize, export, compile, measure).
 The files run from start to end in the tests with the real worker program (`khai-op`) and a made-up model. No GPU Job has run
-through them yet. Plans use them on a site that has [chosen the workflow engine](cv-workflow-plans.md#how-a-site-chooses).
+through them yet, and no real language model has done the review of a round. Plans use them on a site that has
+[chosen the workflow engine](cv-workflow-plans.md#how-a-site-chooses).
 
 | Where | What |
 | --- | --- |
@@ -32,6 +33,7 @@ through them yet. Plans use them on a site that has [chosen the workflow engine]
 | `deft-evaluate` | Scores a model on the proxy set, under `final:` on the test set | |
 | `deft-analyze` | Finds where the model fails | |
 | `deft-route` | Sends each failure to mining or to generation (a fixed rule) | `no_failures`, `needs_review` |
+| `deft-review` | Says how many rows the round may mine at most ([an agent](agent-steps.md) looks at the failures) | |
 | `deft-mine` | Picks rows of the mining pool that look like the failures | |
 | `deft-generate` | Makes new images | |
 | `deft-train/accumulate` | Adds the rows of this round to those of all rounds before (a fixed rule) | `no_data_left` |
@@ -53,7 +55,7 @@ Of the skill `deft`, for the Data Gear:
 
 | File | For a plan that | Steps to take out |
 | --- | --- | --- |
-| `workflow.yaml` | improves a model in rounds (the DEFT loop) | `generate` when the plan does not generate; `benchmark` and `final:` when it has no test set |
+| `workflow.yaml` | improves a model in rounds (the DEFT loop) | `review`, and the line in `mine` that reads it, when the plan has [no review](cv-workflow-plans.md#the-review-of-a-round); `generate` when the plan does not generate; `benchmark` and `final:` when it has no test set |
 | `workflows/score-only.yaml` | only scores a model | |
 | `workflows/gap-only.yaml` | only looks where a model fails | |
 | `workflows/mining-only.yaml` | only picks rows for the user | `benchmark` when it has no test set |
@@ -190,3 +192,4 @@ wrote them.
 - `test_cv_kit.py`, `test_cv_roles.py`, `test_cv_job_task.py`, `test_deft_steps.py`, `test_cv_hpo_space.py`,
   `test_cv_hpo_propose.py`, `test_cv_formats.py`: every rule on this page.
 - `tests/checks/test_deft_skills.py`, `test_gear_skills.py`: the skills say the same as the step cards and the files.
+  `test_deft_review_script.py`: the script with which the agent of `deft-review` counts.

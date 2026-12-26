@@ -50,6 +50,7 @@ from khai.harness.cv.plan.data import folder, held_out
 from khai.harness.cv.plan.domain import CvDomain, CvSite
 from khai.harness.cv.plan.past_plans import WorkflowPlans
 from khai.harness.cv.plan.prepare import ModelFiles
+from khai.harness.cv.plan.review import MAX_ROWS, REVIEW_SKILL
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.report.delivery import PlanReports, Usage
 from khai.harness.cv.report.plan_index import PastPlans, index_path
@@ -172,6 +173,7 @@ class CvPlans:
             PlanReports(self.store, self.engine_store, self.objects, usage, clock),
             model_store(self.stores.models, self.stores.sources) if model_store else None,
             computes.workers,
+            self._mined_rows,
         )
         self.parts = PlanParts(
             self.store,
@@ -241,6 +243,14 @@ class CvPlans:
             sandboxes=frozenset() if self._sandbox() is None else frozenset({GATEWAY_SANDBOX}),
             workers=tuple(self._computes.workers()),
         )
+
+    def _mined_rows(self) -> Mapping[str, int] | None:
+        """Between which numbers the review of a round may limit its rows, as its step card says. None: its
+        scripts cannot run here now."""
+        if self._sandbox() is None:
+            return None
+        rule = self._cards[REVIEW_SKILL].outputs[MAX_ROWS]
+        return {"min": rule["min"], "max": rule["max"]}
 
     def _without_agents(self, plan_id: str) -> bool:
         """Whether there is no language model for the agents of a plan's steps."""

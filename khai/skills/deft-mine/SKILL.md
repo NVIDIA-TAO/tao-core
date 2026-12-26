@@ -22,8 +22,9 @@ Step card (`skill.yaml`): `deft-mine`. It hands on `selection` and `count`.
 - In a loop, connect `best: ${vars.best}`, `proxy`, `pool`, `gaps`, `routing: ${steps.route.outputs.to_mine}`
   and `used: ${vars.rows}`: no row is picked twice. Outside a loop, leave `used` out.
 - Do not write `held_out`: KHAI connects the test set of the plan itself.
-- Leave the settings out. The method and `max_samples` come from the plan. Only a step of the file that
-  decides the number of rows may give `max_samples`, and only when the plan leaves it open.
+- Leave the settings out: the method and its settings come from the plan. The one line under `with:` in the
+  ready file is no setting of yours: there the agent of the step before (`deft-review`) says how many rows the
+  round may mine. Take it out together with that step, when `leave_out` in the status names `review`.
 - When route sends it nothing, the step is skipped and hands on nothing.
 
 ## Input: the request (`options.request`)
@@ -53,7 +54,7 @@ binding `config`, `options.embedding_space` and `scoring`.
 | `deterministic_v2` | PAS only. For each failed query, (n+1)//2 positive and n//2 contrast pool rows, nearest by caption | `neighbors_per_query` 25 (at least 2), `max_samples` null |
 
 `max_samples` is the main lever on round size and train time. For example
-`--params '{"max_samples": 4000}'`.
+`--params '{"max_samples": 4000}'`. `deft-review` says how to choose it.
 
 ## Output: the result document (Selection)
 

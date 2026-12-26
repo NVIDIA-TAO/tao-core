@@ -23,6 +23,7 @@ from cv_bench_support import CvBench
 from cv_plan_support import FILES, SITE_CONFIG, drop, endpoint, inner, workflow_file
 from cv_request_support import cv_request
 from plan_support import ANNA, PlanBench
+from script_support import Script, call
 
 from khai.core.errors import KhaiError
 from khai.harness.cv.context import CvContext
@@ -31,7 +32,7 @@ from khai.harness.cv.plan.data import VOCABULARY
 from khai.harness.cv.plan.gateway import CvPlans
 from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings
 from khai.harness.cv.site import CvConfig
-from khai.harness.workflow.documents import read_yaml
+from khai.harness.workflow.documents import read_yaml, write_yaml
 from khai.harness.workflow.engine import WorkflowEngine
 from khai.harness.workflow.plans.parts import PlanOptions
 
@@ -163,6 +164,9 @@ class GatewayBench(CvBench):
         self.store, self.steps, self.objects = plans.engine_store, plans.steps, plans.objects
         return plans.engine
 
+    def _close_parts(self) -> None:
+        self.plans.close()
+
 
 class CvGateway(PlanBench):
     """The plans of the gateway on ``site``. The clock runs, because the workers are real ones."""
@@ -267,12 +271,39 @@ def outputs(gateway: CvGateway, plan_id: str, step: str, round: int = 0) -> Mapp
 
 
 # ---- how the supervisor writes a file ----------------------------------------------------------------------
-def follow(choice: Mapping[str, Any]) -> dict[str, Any]:
-    """The workflow file that a choice of the next gear describes (``GearChoice``)."""
-    file = f"{choice['skill']}/{choice['start_from']}"
-    name = next(name for name, path in FILES.items() if str(path).endswith(file))
+def writes_the_next_file(plan_id: str) -> Script:
+    """The plan supervisor's way of the skills ``next-gear`` and ``workflow-yaml``: read how the plan stands,
+    load the skills and the ready file, change it as the status says, check it and start it. When an earlier
+    plan has run the gear, its file is the one to start, as it is."""
+    status = yield from call("status", plan_id=plan_id)
+    [choice] = status["next_gears"]
+    skills = ["next-gear", "workflow-yaml", choice["skill"]]
+    loaded = yield from call("skill_load", names=skills)
+    assert [one["skill"] for one in loaded["skills"]] == skills
+    if "earlier_file" in choice:
+        earlier = yield from call("workflow_file", plan_id=plan_id, gear=choice["gear"])
+        assert earlier["from_plan"] == choice["earlier_file"]["plan_id"]
+        text = earlier["workflow"]
+    else:
+        ready = yield from call("skill_load", name=choice["skill"], file=choice["start_from"])
+        document = follow(choice, read_yaml(ready["content"], choice["start_from"]))
+        document["metadata"] |= {"plan": plan_id, "gear": choice["gear"], "skill": choice["skill"]}
+        text = write_yaml(document)
+    checked = yield from call(
+        "workflow_compile", plan_id=plan_id, gear=choice["gear"], workflow=text, idempotency_key="check-1"
+    )
+    assert checked.get("problems") is None, checked
+    yield from call("workflow_run", plan_id=plan_id, version=checked["version"], idempotency_key="run-1")
+    return "Nothing had run yet, so I started the Data Gear."
+
+
+def follow(choice: Mapping[str, Any], document: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The workflow file that a choice of the next gear describes (``GearChoice``), made of its ready file.
+    ``document``: that file, when an agent has read it already."""
+    if document is None:
+        file = f"{choice['skill']}/{choice['start_from']}"
+        document = workflow_file(next(name for name, path in FILES.items() if str(path).endswith(file)))
     gone = choice["leave_out"]
-    document = workflow_file(name)
     drop(document, *gone)
     for line, value in list(document["deliver"].items()):
         if any(f"steps.{id}." in value for id in gone):
@@ -338,4 +369,5 @@ __all__ = [
     "outputs",
     "site_config",
     "train",
+    "writes_the_next_file",
 ]

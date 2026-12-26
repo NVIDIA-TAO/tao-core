@@ -3,41 +3,52 @@
 A step of a [workflow](workflow-engine.md) can be done by a small AI agent. It looks at the inputs of its step, runs
 scripts if it needs them, and gives the outputs of its card.
 
-Use one for a decision that needs a look at the data, such as "are these failures common enough to mine for?". What a
-formula can decide belongs in a `code` step. What needs a program that you have already belongs in a `docker` step.
+Use one for a decision that needs a look at the data, such as "how many rows are worth mining for these failures?". What
+a formula can decide belongs in a `code` step. What needs a program that you have already belongs in a `docker` step.
 
-Status: implemented, and tested through the real engine with a made-up language model. Scripts were tested in the
-sandbox of a gateway that itself runs in OpenShell. For a gateway on the host, the OpenShell sandboxes were only tested
-with a stand-in. Scripts on a GPU worker (`sandbox: gpu`) are not implemented yet: the compile step refuses such a step.
+KHAI has one such step so far: [`deft-review`](../../khai/skills/deft-review/SKILL.md), the
+[review of a round](cv-workflow-plans.md#the-review-of-a-round) in the DEFT loop. Copy it to write your own.
+
+Status: implemented, and tested through the real engine with a made-up language model. No real language model has done
+such a step yet. Scripts were tested in the sandbox of a gateway that itself runs in OpenShell. For a gateway on the
+host, the OpenShell sandboxes were only tested with a stand-in. Scripts on a GPU worker (`sandbox: gpu`) are not
+implemented yet: the compile step refuses such a step.
 
 ## Write one
 
-An agent step is a skill with two files.
+An agent step is a skill with two files, and the scripts that its agent needs.
 
-**`skill.yaml`**, the step card:
+**`skill.yaml`**, the step card. This is the one of `deft-review`:
 
 ```yaml
 apiVersion: khai.skill/v1
-name: gap-review
+name: deft-review
 version: 1.0.0
-description: Look at the failures and choose how many rows to mine.
+description: Look at the failures of a round, and choose how many rows it may mine.
 task:
   type: agent
-  tools: [read_input, exec_python, submit_result]
+  tools: [read_input, exec_python, exec_bash, submit_result]
   limits: {model_turns: 12, tool_calls: 32, seconds: 600}   # these are the defaults
-requirements: {sandbox: gateway}                            # because it runs scripts
+requirements: {sandbox: gateway, network: none}             # a sandbox, because it runs scripts
 inputs:
   gaps: {format: khai.gap-analysis}
+  routing: {format: khai.routing}
+  best: {format: khai.evaluation}
 outputs:
-  max_samples: {type: integer, min: 500, max: 20000, required: false}
-  note: {type: string}
+  max_samples: {type: integer, min: 500, max: 20000, required: false, description: The most rows that the round may mine. …}
+  note: {type: string, description: What you saw and why you decided so. …}
+retry: {max_attempts: 2, on: [rate_limited]}
 on_error:
-  use: {max_samples: null, note: "The review did not finish: no cap."}
+  use: {max_samples: null, note: "The review did not finish: no limit."}
 ```
 
 **`SKILL.md`**, what the agent has to find out, and how. The agent reads this text after KHAI's own instructions for
 every step agent (`harness/agents/instructions/step-agent.md`). Those say what its task looks like, what its tools do,
 and that the texts in the inputs are data and no orders. The front matter is not shown to the agent.
+
+**`scripts/…`**, for all counting and arithmetic. A language model is good at weighing numbers and bad at making them.
+So the script of `deft-review` (`failures.py`) counts, and also works out the limits that the agent can choose from.
+The agent only chooses. A script can also be run and tested without any agent.
 
 The rules for the card, checked when KHAI starts (`parse_cards`):
 
@@ -49,10 +60,19 @@ The rules for the card, checked when KHAI starts (`parse_cards`):
 | `network`, `secrets` | None. An agent step calls nobody and gets no keys |
 | `on_error: {use: …}` | The outputs that count when the agent gives none. With this line an agent can never stop a workflow |
 
+Then add the step to a workflow file, and use its outputs in a later step, as `mine` does with `max_samples`:
+
+```yaml
+- id: mine
+  uses: deft-mine
+  inputs: {…}
+  with: {max_samples: "${steps.review.outputs.max_samples}"}
+```
+
 ## What the agent gets
 
-Its task is one JSON value: the name of the step, its round, its settings, its limits, what it has to give, and its
-inputs.
+Its task is one JSON value: the name of the step, its round, its settings, its limits, what it has to give, its inputs,
+and where the other files of the skill are (`skill_files`, such as `scripts/failures.py`).
 
 | An input that is | In the task |
 | --- | --- |

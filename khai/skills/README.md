@@ -31,11 +31,12 @@ Two more files make a skill usable in the workflow files that KHAI's engine runs
   `skill.yaml` is for code. See `../../docs/harness/workflow-engine.md`.
 - `workflow.yaml` and `workflows/`: ready workflow files, which the plan supervisor copies.
 
-`deft` and its op skills (`deft-data`, `deft-evaluate`, `deft-analyze`, `deft-route`, `deft-mine`,
-`deft-generate`, `deft-train`, `deft-keep-best`) describe the DEFT loop for two kinds of reader. In KHAI,
-their step cards and ready files are what the workflow engine runs. Other agent harnesses, such as
+`deft` and its op skills (`deft-data`, `deft-evaluate`, `deft-analyze`, `deft-route`, `deft-review`,
+`deft-mine`, `deft-generate`, `deft-train`, `deft-keep-best`) describe the DEFT loop for two kinds of reader.
+In KHAI, their step cards and ready files are what the workflow engine runs. Other agent harnesses, such as
 Claude Code or Codex, run the same ops outside the gateway with `deft/scripts/deft.py`. See
-`deft/README.md`.
+`deft/README.md`. `deft-review` is the only one whose step is an agent: its `SKILL.md` is what that agent
+follows, so copy it when you write such a skill yourself.
 
 `hpo` is the gear that searches for better training settings, with the op skill `hpo-propose`. `model-gear` is the
 gear that makes a small copy of the best model, with `model-ladder`, `model-quantize`, `model-export`,

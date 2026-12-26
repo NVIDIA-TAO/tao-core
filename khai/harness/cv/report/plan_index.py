@@ -970,6 +970,7 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
                         "aimed_at",
                         "settings",
                         "copy",
+                        "review",
                         "mined",
                         "generated",
                         "added",

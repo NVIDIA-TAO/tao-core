@@ -150,6 +150,12 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   step, and after a restart that try starts again from the beginning, so nothing ever continues its
   private history. What it did is kept with the step (`log.txt`), where the plan's evidence is, and
   its answer is checked against the step's card in code. See [agent steps](agent-steps.md).
+- **An agent decides a part of a plan only when the user has approved that it does.** The review of a
+  round may choose how many rows are mined. So the limits that the user reads before the approval
+  say it, and a value that the user gives always takes its place. It chooses one number between two
+  fixed ones, and a script makes the numbers that it chooses from: an agent is good at weighing and
+  bad at counting. A review that fails means no limit, so it can never stop a plan. See
+  [the review of a round](cv-workflow-plans.md#the-review-of-a-round).
 - **Agent instructions are package data, not skills.** Each runtime agent's instructions are one
   Markdown file inside the package, without skill front matter and not named `SKILL.md`, so a
   developer's coding assistant does not load them as its own skills, and no directory has to be

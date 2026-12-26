@@ -34,6 +34,7 @@ PATIENCE = "no_gain_patience"  # under ``decisions``: how many rounds in a row m
 SERVERS = "servers"  # in the limits that the user sees: the servers that the work calls
 TEST_SET_HOURS = "test_set_gpu_hours"  # in their ``budget``: what the score of the test set has on top
 EXTRA_GEARS = "gears"  # in a request, and in the limits: what the plan may do after its Data Gear
+MINED_ROWS = "mined_rows"  # in the limits, under ``rounds``: an agent may limit the rows (``review``)
 CALIBRATION = "calibration"  # in the limits of the Model Gear: the role of the data for its INT8 copy
 WHY_NOT = "why_not"  # in the limits, under ``deployment``: why KHAI cannot build an engine for it here
 NEXT_MODEL = "propose"  # the action that only the DEFT loop has, in a plan profile (``Workflow.profile``)
@@ -168,6 +169,12 @@ class PlannedWork:
         return (self.gears.get("decisions") or {}).get(PATIENCE, 1)
 
     @property
+    def mined_rows(self) -> Mapping[str, Any] | None:
+        """Between which numbers an agent may limit how many rows a round mines
+        (``khai.harness.cv.plan.review``). None: no agent has a say in it."""
+        return self.constraints["rounds"].get(MINED_ROWS)
+
+    @property
     def extra_gears(self) -> Mapping[str, Mapping[str, Any]]:
         """What it may do after its Data Gear, each gear with all of its settings, as the user has seen them
         (``khai.harness.cv.plan.extra``)."""
@@ -213,6 +220,7 @@ __all__ = [
     "DATA_GEAR",
     "EXTRA_GEARS",
     "HPO_GEAR",
+    "MINED_ROWS",
     "MODEL_GEAR",
     "PATIENCE",
     "PlannedWork",

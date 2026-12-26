@@ -12,9 +12,10 @@ import json
 import re
 from types import SimpleNamespace
 
+from cv_gateway_support import writes_the_next_file
 from cv_plan_support import FILES, cv_plan, inner, methods, workflow_file
 from plan_support import ANNA
-from script_support import Scripted, call, writes_the_next_file
+from script_support import Scripted, call
 
 from khai.core.contracts.llm import AgentModelConfig, ModelCapabilities, ModelRef
 from khai.core.workflow.names import Cause, CommandKind
@@ -90,12 +91,14 @@ def test_the_examples_of_a_change_make_a_new_request(desk):
     assert after["another target"]["task"]["kpi"]["objectives"][0]["target"] == 0.8
     assert after["4 rounds"]["task"]["deft_mining"]["iterations"] == 4
     assert after["20 GPU-hours"]["task"]["budget"]["gpu_hours"] == 20
+    mining = after["at most 4,000 mined rows in a round"]["task"]["methods"]["mining"]
+    assert mining == {"name": "knn_embedding", "params": {"max_samples": 4000}}
     searches = after["a search for better training settings"]
     assert "gears" not in before["task"] and list(searches["task"]["gears"]) == ["hpo"]
     copies = after["small copies of the model"]
     for changed in (copies, after["a limit on the speed"]):
         assert changed["task"]["gears"] == {"model": {"precisions": ["fp16", "int8"]}}
-    assert len(after) == 6
+    assert len(after) == 7
     # Two of the rows say how to take a gear out again.
     out = re.findall(r"`(\{[^`]*null\}\})`", SKILLS.skills["plan-command"].instructions)
     for with_gear, leave_out in zip((searches, copies), out, strict=True):

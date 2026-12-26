@@ -26,6 +26,7 @@ change: that is your own decision.)
    | another target | `{"kpi": {"objectives": [{"metric": "retrieval_map", "target": 0.8}]}}` |
    | 4 rounds | `{"deft_mining": {"iterations": 4}}`, under the name of the plan's `workflow` |
    | 20 GPU-hours | `{"budget": {"gpu_hours": 20}}` |
+   | at most 4,000 mined rows in a round | `{"methods": {"mining": {"name": "knn_embedding", "params": {"max_samples": 4000}}}}`, with the mining method that the plan has (`plan_values` in the status) as the `name`. `null` in place of the number means that there is no limit. In both cases no agent limits the rows any more |
    | another training setting | the whole `model` block of the request, with the setting under its `config` |
    | a search for better training settings | `{"gears": {"hpo": {}}}`, with `trials` or a `space` in it when the user said so; `{"gears": {"hpo": null}}` takes the search out |
    | a limit on the speed | `{"kpi": {"guards": [{"task": "system", "metric": "latency_ms", "max": 5}]}}`. KHAI then adds small copies of the model by itself, when it can build an engine for the user's GPU |

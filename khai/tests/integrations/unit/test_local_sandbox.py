@@ -305,6 +305,20 @@ def test_a_private_sandbox_reads_only_the_folders_it_was_made_for(tmp_path, data
     assert list(settings.root.iterdir()) == []
 
 
+def test_a_private_sandbox_can_be_made_for_one_file_of_a_folder(tmp_path, data):
+    """The one that a step names: the others beside it are not for its scripts."""
+    model, other = write(data / "models" / "start.bin", "weights"), write(data / "models" / "other.bin", "no")
+    closed = []
+    settings = LocalSandboxSettings(closed=lambda: closed, root=tmp_path / "exec")
+    box = LocalSandbox(settings).private([str(model)])
+    result = run(box, f"cat {model} {other}")
+    assert result["stdout"] == "weights" and result["stderr"].count("Permission denied") == 1
+    closed.append(str(model.parent))
+    result = run(box, f"cat {model}")
+    assert result["stdout"] == "" and "Permission denied" in result["stderr"]
+    asyncio.run(box.close())
+
+
 def test_a_starting_gateway_deletes_the_private_sandboxes_of_the_one_before(tmp_path):
     settings = LocalSandboxSettings(root=tmp_path / "exec")
     before, now = LocalSandbox(settings), LocalSandbox(settings)

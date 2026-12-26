@@ -18,8 +18,8 @@ NO_TEST_SET = ("proxy", "mining_pool")
 
 
 def loop():
-    """The whole loop for a plan that cannot generate."""
-    return workflow_file("deft", "generate")
+    """The whole loop for a plan that cannot generate, and whose rounds have no review."""
+    return workflow_file("deft", "generate", "review")
 
 
 def changed(document, id, part="inputs", **lines):
@@ -395,7 +395,7 @@ def test_rows_that_a_later_gear_trains_on_are_handed_on():
 
 def test_a_loop_that_only_mines_hands_on_the_rows_of_all_rounds():
     plan = cv_plan(roles=NO_TEST_SET)
-    document = workflow_file("deft", "generate", "benchmark")
+    document = workflow_file("deft", "generate", "review", "benchmark")
     drop(document, "train", "evaluate", "keep")
     del document["steps"][-1]["loop"]["vars"]["best"], document["deliver"]["best"]
     changed(document, "gap", evaluation="${steps.baseline.outputs.evaluation}")

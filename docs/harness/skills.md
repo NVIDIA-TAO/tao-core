@@ -69,14 +69,17 @@ its limits and how to work in it. A long script result is summarized like any ot
 (below), so the skill tells the agent to keep long output in a file and print only what it needs.
 
 The bundle also holds the DEFT skill set: `deft` and its op skills `deft-data`, `deft-evaluate`,
-`deft-analyze`, `deft-route`, `deft-mine`, `deft-generate`, `deft-train` and `deft-keep-best`. It has two
-uses:
+`deft-analyze`, `deft-route`, `deft-review`, `deft-mine`, `deft-generate`, `deft-train` and `deft-keep-best`.
+It has two uses:
 
 - **In KHAI**, the `skill.yaml` of an op skill is its step card for the workflow engine, and `deft` has
   ready workflow files ([computer-vision steps](cv-workflow-steps.md)). The part "In KHAI" of each
   `SKILL.md` says how to use them.
 - **Outside the gateway**, other agent harnesses (Claude Code, Codex) run the DEFT loop with
   `deft/scripts/deft.py` (`khai/skills/deft/README.md`).
+
+`deft-review` is the one skill whose step is done by an agent of its own. Its whole `SKILL.md` is what that agent
+follows ([agent steps](agent-steps.md)). The plan supervisor reads it too, to write the step into a file.
 
 Two more gears have a skill set of their own, for KHAI alone: `hpo` with `hpo-propose` (a search for better training
 settings), and `model-gear` with `model-ladder`, `model-quantize`, `model-export`, `model-compile` and `model-measure`
