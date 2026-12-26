@@ -6,6 +6,7 @@ under real Landlock and seccomp limits, so they are skipped on a kernel without 
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import time
@@ -16,7 +17,8 @@ from unittest import mock
 import pytest
 
 from khai.core.errors import ProviderError, ValidationError
-from khai.integrations.sandbox import confine, local
+from khai.core.interfaces.sandbox import MAX_READ_BYTES
+from khai.integrations.sandbox import confine, local, openshell
 from khai.integrations.sandbox.local import LocalSandbox, LocalSandboxSettings
 
 pytestmark = pytest.mark.skipif(not confine.supported(), reason="no Landlock: a script cannot be narrowed")
@@ -246,7 +248,7 @@ def test_unknown_interpreters_and_overlong_scripts_are_refused(sandbox):
     with pytest.raises(ValidationError, match="ruby"):
         run(sandbox, "puts 1", "ruby")
     with pytest.raises(ValidationError) as caught:
-        run(sandbox, "#" * (local.MAX_SCRIPT_BYTES + 1))
+        run(sandbox, "#" * (openshell.MAX_SCRIPT_BYTES + 1))
     assert caught.value.code == "script_too_large"
 
 
@@ -259,6 +261,110 @@ def test_reap_deletes_what_earlier_gateways_left_and_close_what_this_one_made(tm
     assert [path.name for path in root.iterdir()] == [box._run]
     asyncio.run(box.close())
     assert list(root.iterdir()) == []
+
+
+# ---- a sandbox for one piece of work, and the files that come out of it ------------------------------------
+@pytest.fixture
+def inputs(tmp_path):
+    folder = tmp_path / "step" / "inputs"
+    write(folder / "gaps.json", "[3]")
+    return folder
+
+
+@pytest.fixture
+def private(sandbox, inputs):
+    box = sandbox.private([str(inputs)])
+    yield box
+    asyncio.run(box.close())
+
+
+def read(sandbox, path, offset=0, size=MAX_READ_BYTES, owner="alice"):
+    return asyncio.run(sandbox.read(owner, path, offset, size))
+
+
+def test_a_private_sandbox_reads_only_the_folders_it_was_made_for(tmp_path, data, inputs):
+    derived = data / "derived"
+    derived.mkdir()
+    settings = LocalSandboxSettings(
+        read_only=(str(data),), writable=(str(derived),), closed=lambda: [str(inputs / "later")],
+        root=tmp_path / "not" / "there yet",
+    )
+    shared = LocalSandbox(settings)
+    box = shared.private([str(inputs)])
+    write(inputs / "later" / "score.json", "0.9")
+    script = f"cat {inputs}/gaps.json; cat {data}/rows.txt {inputs}/later/score.json; echo x > {derived}/new"
+    result = run(box, script)
+    assert result["stdout"] == "[3]" and result["stderr"].count("Permission denied") == 3
+    assert box.writable == ()
+
+    run(shared, "echo kept > notes.txt")
+    asyncio.run(box.close())
+    assert run(shared, "cat notes.txt")["stdout"] == "kept\n"  # the others go on
+    assert len(list((settings.root / shared._run).iterdir())) == 1
+    asyncio.run(shared.close())
+    assert list(settings.root.iterdir()) == []
+
+
+def test_a_starting_gateway_deletes_the_private_sandboxes_of_the_one_before(tmp_path):
+    settings = LocalSandboxSettings(root=tmp_path / "exec")
+    before, now = LocalSandbox(settings), LocalSandbox(settings)
+    left, mine = before.private([]), now.private([])
+    run(left, "echo x > file")
+    run(mine, "echo y > file")
+    assert now.reap() == 1
+    assert run(mine, "cat file")["stdout"] == "y\n"
+    assert [path.name for path in settings.root.iterdir()] == [now._run]
+    asyncio.run(now.close())
+
+
+def test_a_private_sandbox_waits_for_no_script_of_the_gateway(sandbox, private):
+    """Its user may have an event loop of its own, so nothing that waits is shared."""
+
+    async def scenario():
+        long = [asyncio.ensure_future(sandbox.run("alice", "bash", "sleep 60", 90)) for _ in range(6)]
+        while len(sandbox._groups) < local.MAX_RUNNING:
+            await asyncio.sleep(0.02)
+        result = await asyncio.to_thread(run, private, "echo mine")
+        for call in long:
+            call.cancel()
+        await asyncio.gather(*long, return_exceptions=True)
+        return result
+
+    assert asyncio.run(scenario())["stdout"] == "mine\n"
+
+
+def test_a_file_that_a_script_has_written_is_read_in_parts(private):
+    run(private, "open('rows.bin', 'wb').write(bytes(range(256)) * 40)", "python")
+    whole = bytes(range(256)) * 40
+    assert read(private, "rows.bin") == whole
+    assert read(private, "rows.bin", 250, 10) == whole[250:260]
+    assert read(private, "rows.bin", len(whole) - 3, 10) == whole[-3:]
+    assert read(private, "rows.bin", len(whole)) == b""
+
+
+def test_only_what_a_script_can_read_comes_out(private, inputs, tmp_path):
+    """A script could leave a link to a file of the gateway in the place of its answer."""
+    key = write(tmp_path / "key.txt")
+    os.mkfifo(inputs / "pipe")
+    run(private, f"ln -s {key} answer.json; ln -s {inputs}/gaps.json input.json; mkdir folder")
+    assert read(private, "input.json") == read(private, str(inputs / "gaps.json")) == b"[3]"
+    for path, why in (
+        ("answer.json", "Permission denied"),
+        (str(key), "Permission denied"),
+        ("no.json", "No such file or directory"),
+        ("folder", "It is not a file"),
+        (str(inputs / "pipe"), "It is not a file"),
+    ):
+        with pytest.raises(ValidationError) as refused:
+            read(private, path)
+        assert refused.value.code == "file_unreadable"
+        assert refused.value.info.message == f"{path} cannot be read: {why}"
+
+
+def test_a_part_that_is_too_large_is_refused(private):
+    with pytest.raises(ValidationError) as refused:
+        read(private, "rows.bin", 0, MAX_READ_BYTES + 1)
+    assert refused.value.code == "invalid_read"
 
 
 def launch(rules, *command, cwd):

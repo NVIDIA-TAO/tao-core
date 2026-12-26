@@ -170,6 +170,7 @@ class Gateway:
     api: TestClient
     live: GatewayConfiguration
     worker: Machine
+    plans: CvPlans
     session: str = ""
 
     def __post_init__(self) -> None:
@@ -235,7 +236,7 @@ def serve(
             site, worker = Site(work, application), machine("w1", *gpus)
             worker.join(site)
             try:
-                yield Gateway(api, live, worker)
+                yield Gateway(api, live, worker, application.cv_plans)
             finally:
                 worker.docker.may_pull.set()
                 worker.stop()

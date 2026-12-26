@@ -16,6 +16,7 @@ from unittest import mock
 import httpx
 import pytest
 from apps_support import make_config
+from khai.core.contracts.llm import LLMRequest, Message, Role
 from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.agents.cv_agent import CV_AGENT
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
@@ -106,9 +107,18 @@ def test_supervisor_tools_and_inference_use_only_the_deft_profile(tmp_path, monk
         profile.base_url + "/responses", "Bearer vision-key" if keyed else None, profile.model,
     ) for url, key, body in requests)
 
+    requests.clear()  # the agents that do steps of a workflow have the supervisor's model
+    messages = (Message(role=Role.USER, content="check"),)
+    asked = LLMRequest(request_id="r1", model=agents.steps.config, messages=messages)
+    asyncio.run(agents.steps.llm.generate(asked))
+    [(url, key, body)] = requests
+    assert (url, key, body["model"]) == (
+        profile.base_url + "/responses", "Bearer vision-key" if keyed else None, profile.model,
+    )
+
     chat_only = _build_agents(replace(settings, llm=replace(llm, deft=None)), RetrievalPorts())
     assert chat_only.intake is not None
-    assert chat_only.supervisor is None
+    assert chat_only.supervisor is None and chat_only.steps is None
 
 
 def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scripts(tmp_path, monkeypatch):

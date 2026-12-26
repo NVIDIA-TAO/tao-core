@@ -103,6 +103,8 @@ class TryThread(threading.Thread):
             self._status = runner.poll(call)
         if self._status.state is StepState.WAITING:
             if call.stopping.is_set():
+                if self.resumed:
+                    self._release()  # files that a gateway which broke off had laid out
                 return Ended(call.key, StepState.CANCELLED, self._status)
             runner.start(call)
             self._status = runner.poll(call)

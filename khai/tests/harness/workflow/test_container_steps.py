@@ -351,7 +351,7 @@ json.dump({"pool": given["pool"], "rows": [rows], "count": 1}, open(out + "/sele
         ),
         (
             "json.dump({'path': 'x', 'schema': 's'}, open(sys.argv[1] + '/report.json', 'w'))",
-            "it names the file x, which the program did not write",
+            "it names the file x, which was not written",
         ),
         (
             "json.dump({'uri': '', 'sha256': 'ab', 'schema': 's'}, open(sys.argv[1] + '/report.json', 'w'))",

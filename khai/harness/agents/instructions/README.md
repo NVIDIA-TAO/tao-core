@@ -12,6 +12,7 @@ directory has to be configured.
 | `plan-supervisor.md` | plan supervisor of plans that run as segments | `agents/plan_supervisor.py` `plan_supervisor_definition` |
 | `plan-supervisor-workflows.md` | plan supervisor of plans that run as workflows | the same, with `workflows=True` |
 | `plan-observer.md` | plan observer (one observation of a past plan) | `agents/plan_observations.py` `plan_observations_binding` |
+| `step-agent.md` | the agent of a workflow step; the step's `SKILL.md` follows it | `agents/step_agent.py` `StepAgent` |
 
 ## Parts for one kind of site
 

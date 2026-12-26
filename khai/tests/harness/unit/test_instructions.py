@@ -12,6 +12,7 @@ import pytest
 import khai
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, ModelRef
+from khai.core.workflow.names import AgentTool
 from khai.harness.agents import instructions
 from khai.harness.agents.cv_agent import cv_agent_definition
 from khai.harness.agents.definitions import ExecutionLimits
@@ -22,11 +23,13 @@ from khai.harness.agents.instructions import (
     INTAKE,
     PLAN_OBSERVER,
     PLAN_SUPERVISOR,
+    STEP_AGENT,
     WORKFLOW_SUPERVISOR,
     agent_instructions,
 )
 from khai.harness.agents.intake import intake_definition
 from khai.harness.agents.plan_supervisor import PROCEDURES, plan_supervisor_definition
+from khai.harness.agents.step_agent import TASK_SCHEMA
 from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.skills import load_skills
 from khai.harness.tools.sandbox import SANDBOX_SKILL, SANDBOX_TOOL_REFS
@@ -78,7 +81,7 @@ def tools_in(text):
 
 @pytest.mark.parametrize("workflows", [False, True], ids=["segments", "workflows"])
 @pytest.mark.parametrize(
-    "agent", [INTAKE, CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, WORKFLOW_SUPERVISOR, PLAN_OBSERVER]
+    "agent", [INTAKE, CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, WORKFLOW_SUPERVISOR, PLAN_OBSERVER, STEP_AGENT]
 )
 def test_no_mark_of_a_part_reaches_an_agent(agent, workflows):
     text = agent_instructions(agent, workflows=workflows)
@@ -133,13 +136,21 @@ def test_the_supervisor_of_workflows_knows_its_tools_and_its_skills():
     assert f"- `{SANDBOX_SKILL}`: " in with_code.instructions
 
 
+def test_the_agent_of_a_step_knows_its_task_and_every_tool_that_a_card_can_list():
+    text = agent_instructions(STEP_AGENT)
+    assert tools_in(text) == {tool.value for tool in AgentTool}
+    inputs = text.partition("## Inputs")[2].partition("## Tools")[0]
+    for_the_log = {"plan_id"}
+    assert {name for name in TASK_SCHEMA["properties"] if f"`{name}`" not in inputs} == for_the_log
+
+
 def test_every_name_that_the_agents_read_is_one_that_khai_knows():
     """A name that KHAI does not have any more, or never had, would send an agent the wrong way."""
     root = Path(khai.__file__).parent
     sources = [path for part in ("core", "harness") for path in (root / part).rglob("*.*")]
     code = "\n".join(path.read_text() for path in sources if path.suffix in (".py", ".yaml"))
     known = set(re.findall(r"\b[a-z]+(?:_[a-z0-9]+)+\b", code))
-    agents = (INTAKE, CV_AGENT, FEEDBACK, WORKFLOW_SUPERVISOR, PLAN_OBSERVER)
+    agents = (INTAKE, CV_AGENT, FEEDBACK, WORKFLOW_SUPERVISOR, PLAN_OBSERVER, STEP_AGENT)
     texts = {name: agent_instructions(name, workflows=True) for name in agents}
     skills = load_skills().skills
     texts |= {name: skills[name].instructions for name in PROCEDURES}

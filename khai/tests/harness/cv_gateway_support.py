@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import worker_image
+from agent_support import Models, ScriptSandbox
 from container_support import STORAGE_URL, Machine
 from cv_bench_support import CvBench
 from cv_plan_support import FILES, SITE_CONFIG, drop, endpoint, inner, workflow_file
@@ -110,7 +111,8 @@ class GatewayBench(CvBench):
     """A site whose engine belongs to the plans of its gateway (``plans``). ``servers``: what the gateway's
     settings name now. ``used``: what a plan has used of the planning model. ``files``: where model files come
     from. ``bindings``: more models for the catalog. ``execution``: what the site file says about containers.
-    ``plan_options``: see ``PlanOptions``."""
+    ``plan_options``: see ``PlanOptions``. ``agents``: the language model for the agents of steps, and
+    ``sandbox`` where their scripts run (``agent_support``); None: the gateway has none."""
 
     STATE, JOBS = "gears", "steps"  # as KHAI's own configuration has it
 
@@ -121,9 +123,12 @@ class GatewayBench(CvBench):
         plan_options: PlanOptions = PlanOptions(),
         bindings: Sequence[Mapping[str, Any]] = (),
         execution: Mapping[str, Any] | None = None,
+        agents: Models | None = None,
+        sandbox: ScriptSandbox | None = None,
         **options: Any,
     ) -> None:
         self.plan_options, self.bindings, self.execution = plan_options, bindings, dict(execution or {})
+        self.agents, self.sandbox = agents, sandbox
         self.used: dict[str, int] | None = None
         self.files = ModelFolder(folder / "models")
         self.servers = SimpleNamespace(
@@ -147,6 +152,8 @@ class GatewayBench(CvBench):
             lambda: self.servers,
             lambda: self.keys,
             model_store=lambda root, sources: self.files,
+            agent_model=lambda plan_id: self.agents(plan_id) if self.agents else None,
+            sandbox=lambda: self.sandbox,
             usage=lambda plan_id: self.used,
             clock=self.clock,
             options=self.plan_options,

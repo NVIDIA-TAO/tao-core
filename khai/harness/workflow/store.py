@@ -343,12 +343,13 @@ class WorkflowStore:
 
     def saved_result(self, fingerprint: str, plan_ids: Iterable[str], own_plan: str) -> TryRecord | None:
         """The newest finished try of the same work: in ``own_plan``, or in another of ``plan_ids`` when its
-        card lets other plans use it."""
+        card lets other plans use it. What counted because a step failed (``on_error``) is no result."""
         plans = [own_plan, *(plan for plan in plan_ids if plan != own_plan)]
         with self.reading() as db:
             row = db.execute(
                 "SELECT t.* FROM step_tries t JOIN runs r USING (run_id) WHERE t.fingerprint = ?"
-                f" AND t.state = 'succeeded' AND r.plan_id IN ({', '.join('?' * len(plans))})"
+                f" AND r.plan_id IN ({', '.join('?' * len(plans))})"
+                " AND t.state = 'succeeded' AND t.error IS NULL"
                 " AND (r.plan_id = ? OR t.reuse = 'always') AND t.reuse != 'never'"
                 " ORDER BY r.plan_id = ? DESC, t.ended_at DESC LIMIT 1",
                 (fingerprint, *plans, own_plan, own_plan),
@@ -360,8 +361,9 @@ class WorkflowStore:
         with self.reading() as db:
             rows = db.execute(
                 "SELECT t.* FROM step_tries t JOIN runs r USING (run_id)"
-                f" WHERE r.plan_id IN ({', '.join('?' * len(plan_ids))}) AND t.state = 'succeeded'"
-                " AND t.reuse = 'always' AND t.reused_from IS NULL GROUP BY t.fingerprint",
+                f" WHERE r.plan_id IN ({', '.join('?' * len(plan_ids))})"
+                " AND t.state = 'succeeded' AND t.error IS NULL AND t.reuse = 'always'"
+                " AND t.reused_from IS NULL GROUP BY t.fingerprint",
                 tuple(plan_ids),
             )
             return [_try(row) for row in rows]

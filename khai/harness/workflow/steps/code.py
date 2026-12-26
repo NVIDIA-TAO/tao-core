@@ -54,7 +54,7 @@ class CodeSteps:
         try:
             outputs = rule(
                 RuleCall(
-                    inputs={name: call.inputs.get(name) for name in {**call.step.inputs, **call.inputs}},
+                    inputs=call.every_input,
                     settings=call.settings,
                     request=fill(call.step.task.get("request", {}), scope),
                     round=call.key.round,

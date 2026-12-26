@@ -7,7 +7,7 @@ import copy
 import pytest
 
 from khai.core.errors import ValidationError
-from khai.core.workflow.cards import parse_cards, seconds, value_kind
+from khai.core.workflow.cards import SANDBOX_SECONDS, parse_cards, seconds, value_kind
 from khai.core.workflow.names import StepType
 
 MINE = {
@@ -35,10 +35,29 @@ MINE = {
     "timeout": "2h",
     "retry": {"max_attempts": 2, "on": ["worker_lost", "image_pull_failed"]},
 }
+REVIEW = {
+    "apiVersion": "khai.skill/v1",
+    "name": "deft-review",
+    "version": "1.0.0",
+    "description": "Look at the rows, and choose how many to mine.",
+    "task": {"type": "agent", "tools": ["read_input", "exec_python", "write_output", "submit_result"]},
+    "requirements": {"sandbox": "gateway"},
+    "inputs": {"gaps": {"format": "khai.gap-analysis"}},
+    "outputs": {
+        "max_samples": {"type": "integer", "min": 500, "required": False},
+        "note": {"type": "string"},
+        "rows": {"format": "khai.rows"},
+    },
+}
+ON_GPU = {
+    **REVIEW,
+    "task": {**REVIEW["task"], "image": "gpu_tools"},
+    "requirements": {"sandbox": "gpu", "gpu": 1, "gpu_type": "RTX", "memory": "8g", "cpus": 4},
+}
 
 
-def changed(**fields):
-    card = copy.deepcopy(MINE)
+def changed(card=MINE, /, **fields):
+    card = copy.deepcopy(card)
     for path, value in fields.items():
         *way, last = path.split("__")
         target = card
@@ -168,6 +187,102 @@ def test_a_command_names_the_files_its_outputs_are_in():
     assert parse_cards(card, "deft-mine")[0].outputs["poses"]["path"] == "poses.json"
     card["outputs"]["poses"]["path"] = "../poses.json"
     assert any("must stay inside the step's output folder" in line for line in mistakes(card))
+
+
+def test_an_agent_has_limits_that_the_card_can_change():
+    (card,) = parse_cards(REVIEW, "deft-review")
+    assert card.type is StepType.AGENT
+    assert card.body["task"]["limits"] == {"model_turns": 12, "tool_calls": 32, "seconds": 600}
+    # making the sandbox takes time as well, which is not the agent's
+    assert card.body["timeout"] == 600 + SANDBOX_SECONDS
+
+    limits = {"model_turns": 4, "seconds": 90}
+    only_reads = changed(
+        REVIEW,
+        task={"type": "agent", "tools": ["read_input", "submit_result"], "limits": limits},
+        requirements=None,
+        outputs__rows=None,
+    )
+    (card,) = parse_cards(only_reads, "deft-review")
+    assert card.body["task"]["limits"] == {"model_turns": 4, "tool_calls": 32, "seconds": 90}
+    assert card.body["timeout"] == 90
+    assert parse_cards(ON_GPU, "deft-review")[0].body["requirements"]["gpu"] == 1
+
+
+@pytest.mark.parametrize(
+    "card, expected",
+    [
+        (
+            changed(REVIEW, task__tools=["submit_result", "plan_answer"]),
+            "task.tools.1: must be one of read_input, exec_python, exec_bash, write_output, submit_result,"
+            " not plan_answer",
+        ),
+        (
+            changed(REVIEW, task__tools=["exec_python", "write_output"]),
+            "task.tools: an agent answers with submit_result, so the list needs it",
+        ),
+        (
+            changed(REVIEW, requirements=None),
+            "requirements.sandbox: exec_python runs scripts in a sandbox, so say which one: gateway or gpu",
+        ),
+        (
+            changed(REVIEW, task__tools=["write_output", "submit_result"]),
+            "requirements.sandbox: only exec_python and exec_bash need a sandbox. Leave the line out",
+        ),
+        (
+            changed(REVIEW, requirements__gpu=1),
+            "requirements.gpu: a step with sandbox: gateway cannot have it",
+        ),
+        (
+            changed(REVIEW, requirements__memory="8g"),
+            "requirements.memory: a step with sandbox: gateway cannot have it",
+        ),
+        (
+            changed(REVIEW, requirements__network=["vision_model"]),
+            "requirements.network: an agent step has no network",
+        ),
+        (
+            changed(REVIEW, task__image="python"),
+            "task.image: the sandbox of the gateway has the site's image. Leave the line out",
+        ),
+        (changed(ON_GPU, requirements__gpu=None), "requirements.gpu: sandbox: gpu needs at least one GPU"),
+        (
+            changed(ON_GPU, requirements__shm="8g"),
+            "requirements.shm: a step with sandbox: gpu cannot have it",
+        ),
+        (changed(ON_GPU, task__image=None), "task.image: sandbox: gpu needs the image of the sandbox"),
+        (
+            changed(REVIEW, task__tools=["exec_python", "submit_result"]),
+            "outputs.rows: an agent saves an output with a format with write_output, so its tools must list"
+            " it",
+        ),
+        (
+            changed(REVIEW, outputs__rows=None),
+            "task.tools: write_output saves outputs with a format, and the card has none",
+        ),
+        (changed(REVIEW, inputs=None), "task.tools: read_input reads the inputs, and the card has none"),
+        (
+            changed(REVIEW, timeout="20m"),
+            "timeout: the time limit of an agent is under task.limits, as seconds",
+        ),
+        (changed(REVIEW, outputs__note={"type": "string", "from": "result"}), "only a docker step has from:"),
+        (changed(requirements__sandbox="gateway"), "requirements.sandbox: only an agent step has a sandbox"),
+    ],
+)
+def test_a_wrong_agent_card_says_what_to_change(card, expected):
+    found = mistakes(card, card["name"])
+    assert any(expected in line for line in found), found
+
+
+def test_a_fallback_has_every_output_that_the_step_must_give():
+    use = {"max_samples": None, "rows": None}
+    found = mistakes(changed(REVIEW, on_error={"use": use}), "deft-review")
+    assert found == [
+        "on_error.use: the step must always give note, so it needs a value here",
+        "on_error.use: the step must always give rows, so it needs a value here",
+    ]
+    optional = changed(REVIEW, outputs__rows__required=False, on_error={"use": {"note": "No review."}})
+    assert parse_cards(optional, "deft-review")[0].body["on_error"] == {"use": {"note": "No review."}}
 
 
 def test_the_settings_of_a_method_are_left_to_the_site():

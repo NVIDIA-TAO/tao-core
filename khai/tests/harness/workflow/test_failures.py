@@ -58,6 +58,18 @@ def test_a_fallback_on_the_card_takes_the_place_of_a_failed_step(tmp_path):
     assert (saved.outputs, saved.cause) == ({"rows": 300, "why": None}, Cause.AGENT_FAILED)
 
 
+def test_a_fallback_is_no_result_that_another_step_could_take(tmp_path):
+    """The next step that has the same work to do tries it itself."""
+    site = Site(tmp_path, advise=fails(Cause.AGENT_FAILED, "no answer", times=1))
+    advise = step("advise", on_error={"use": {"out": 300}}, reuse="always")
+    site.run(lock(advise))
+    assert site.outputs("advise") == {"out": 300} and site.store.finished(["plan-1"]) == []
+    site.run(lock(advise), run_id="run-2", number=2)
+    assert site.outputs("advise", "run-2") == {"out": "advise"}
+    site.run(lock(advise), run_id="run-3", number=3)  # this one takes the result of the second
+    assert site.programs.names() == ["advise", "advise"]
+
+
 def test_a_step_that_cannot_start_now_waits_and_uses_up_no_try(tmp_path):
     site = Site(tmp_path, train=defers(2))
     run = site.run(lock(step("train", gpu=1)))

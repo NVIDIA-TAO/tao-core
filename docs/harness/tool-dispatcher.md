@@ -23,4 +23,14 @@ calls (`tool_calls_exhausted`), `model_timeout_seconds` per model call (`model_t
 `tool_timeout_seconds` per tool call, `invocation_timeout_seconds` for the whole run
 (`run_timeout`), and a request that used more input tokens than the definition's input budget, as
 the provider reported them, stops the run before the next call (`context_budget_exceeded`). An
-agent without tools answers once. Intake, the CV agent and the plan supervisor all run on it.
+agent without tools answers once. Every agent runs on it.
+
+**An agent whose answer is a call** (`AgentDefinition.final_tool`, such as `submit_result` of an [agent
+step](agent-steps.md)) ends with the first call of that tool that succeeds. `ToolLoopResult.answer` is what the tool
+returned, and what the model asked for after it in the same turn is not run.
+
+- A refused call, and a turn without any call, go back to the model with the reason, `MAX_ANSWERS_SENT_BACK` (2) times.
+  The third one ends the run with `no_valid_answer`.
+- In the last turn that the limits leave, the model is told to answer now. This is only in the request, not in the
+  exchange that is kept.
+- Calls of the final tool do not count against `max_tool_calls`.

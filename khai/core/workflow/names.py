@@ -45,6 +45,22 @@ class StepType(_Name):
     AGENT = "agent"
 
 
+class AgentTool(_Name):
+    """What the agent of a step can call. The list is closed: none of them can start a Job, change the
+    workflow or read anything but the step's inputs."""
+
+    READ_INPUT = "read_input"
+    EXEC_PYTHON = "exec_python"
+    EXEC_BASH = "exec_bash"
+    WRITE_OUTPUT = "write_output"  # saves a file as an output with a format
+    SUBMIT_RESULT = "submit_result"  # gives the plain values, and ends the step
+
+    @property
+    def runs_scripts(self) -> bool:
+        """Whether the tool needs a sandbox."""
+        return self in (AgentTool.EXEC_PYTHON, AgentTool.EXEC_BASH)
+
+
 class StepState(_Name):
     """Where one step of one round is. ``WAITING`` covers a step that waits for others or for a GPU."""
 
@@ -166,6 +182,7 @@ class CommandKind(_Name):
 
 
 __all__ = [
+    "AgentTool",
     "CARDS_FILE",
     "CARD_NAME",
     "CARD_VERSION",

@@ -62,6 +62,11 @@ class StepCall:
     stopping: threading.Event = field(default_factory=threading.Event, compare=False)
     say: Callable[[str], None] = field(default=lambda waiting_for: None, compare=False)
 
+    @property
+    def every_input(self) -> dict[str, Any]:
+        """The inputs with those that are empty, as None. ``inputs`` leaves them out."""
+        return {name: self.inputs.get(name) for name in {**self.step.inputs, **self.inputs}}
+
 
 @dataclass(frozen=True)
 class StepStatus:

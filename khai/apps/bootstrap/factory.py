@@ -45,6 +45,7 @@ from khai.harness.agents.plan_supervisor import (
 )
 from khai.harness.agents.plan_tools import past_plan_facts, plan_tool_bindings
 from khai.harness.agents.retrieval import RetrievalPolicy
+from khai.harness.agents.step_agent import AgentModel
 from khai.harness.agents.task_agent import SubAgent
 from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.context import EstimatedTokenCounter
@@ -265,7 +266,18 @@ class ApplicationFactory:
                 current = live.profiles.current if live is not None else None
                 return config.cv if current is None else current[1]
 
-            cv_plans = await asyncio.to_thread(_workflow_plans, config.cv, worker_listener, cv_now)
+            built: _Agents | None = None  # the newest agents
+
+            def step_model(plan_id: str) -> AgentModel | None:
+                """The language model for the agents that do steps of a plan: the one of its supervisor."""
+                agents = built
+                if live is not None and live.profiles.current is not None:
+                    agents = live.profiles.for_plan(plan_id)[2]
+                return agents.steps if agents is not None else None
+
+            cv_plans = await asyncio.to_thread(
+                _workflow_plans, config.cv, worker_listener, cv_now, step_model, lambda: sandbox
+            )
             _log_paths(config, execution)
             sandbox = _code_sandbox(config, cv_plans)
             if worker_listener is not None:
@@ -321,7 +333,8 @@ class ApplicationFactory:
                 )
 
                 def activate():
-                    nonlocal chat, plans
+                    nonlocal chat, plans, built
+                    built = agents
                     if live is not None:
                         live.profiles.install(llm, cv, agents, build, workspace)
                     plans = runtime
@@ -542,9 +555,12 @@ def _workflow_plans(
     cv: KhaiCvToolSettings | None,
     listener: "HostWorkerListener | None",
     settings: Callable[[], KhaiCvToolSettings],
+    agent_model: Callable[[str], AgentModel | None],
+    sandbox: Callable[[], "CodeSandbox | None"],
 ) -> CvPlans | None:
     """The plans of a site that runs them as workflows (``CvConfig.plans``), or None. ``settings``: the CV
-    settings as they are now. No gateway starts while plans of the other way have not ended."""
+    settings as they are now. ``agent_model`` and ``sandbox``: for the agents that do steps (``CvPlans``). No
+    gateway starts while plans of the other way have not ended."""
     if cv is None or not Path(cv.config_path).is_file():
         return None
     config = CvConfig.load(Path(cv.config_path), cv.work_dir)
@@ -565,6 +581,8 @@ def _workflow_plans(
         settings,
         lambda: listener.credentials,
         model_store=cv.model_store,
+        agent_model=agent_model,
+        sandbox=sandbox,
         usage=partial(recorder.sink.model_usage, recorder.scope) if counts else None,
         log_dir=cv.log_dir,
     )
@@ -627,8 +645,11 @@ async def _get_object(storage: Any, key: str, path: Path) -> None:
 
 @dataclass(frozen=True)
 class _Agents:
+    """``steps``: the language model for the agents that do steps of a workflow."""
+
     intake: IntakeAgent
     supervisor: PlanSupervisor | None = None
+    steps: AgentModel | None = None
 
 
 def _plan_runtime(
@@ -848,7 +869,16 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     if policy is not None:
         definition = replace(definition, compaction=policy)
     supervisor = PlanSupervisor(definition, plan_provider, builder)
-    return _Agents(intake=intake, supervisor=supervisor)
+    steps = AgentModel(
+        llm=plan_provider,
+        config=plan_model,
+        capabilities=capabilities,
+        context_reserve_tokens=llm.context_reserve_tokens,
+        timeout_seconds=llm.timeout_seconds,
+        retries=retries,
+        telemetry=settings.telemetry,
+    )
+    return _Agents(intake=intake, supervisor=supervisor, steps=steps)
 
 
 def _gear_execution(cv: Any) -> Any:

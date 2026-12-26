@@ -123,6 +123,9 @@ class AgentDefinition:
     ``task_name`` names the agent's invocations (default: the agent's name). Only the ``gateway``
     agent (Intake) sees the public conversation (its last ``history_messages``) and user memory;
     internal agents get their structured task only, checked against ``input_schema``.
+
+    An agent answers with a text, unless it has a ``final_tool`` (one of its ``allowed_tools``): then a
+    successful call of that tool is its answer, and no text is.
     """
 
     ref: AgentRef
@@ -139,6 +142,7 @@ class AgentDefinition:
     gateway: bool = False
     history_messages: int = 0
     compaction: CompactionPolicy | None = None
+    final_tool: str | None = None
 
     def __post_init__(self) -> None:
         _require_instance("ref", self.ref, AgentRef)
@@ -165,6 +169,10 @@ class AgentDefinition:
         if len(names) != len(set(names)):
             raise ValidationError(
                 "duplicate_tool_name", "An agent may expose only one version of each tool"
+            )
+        if self.final_tool is not None and self.final_tool not in names:
+            raise ValidationError(
+                "invalid_final_tool", "The final tool must be one of the tools that the agent may call"
             )
         if len(self.handoff_targets) != len(set(self.handoff_targets)):
             raise ValidationError(
@@ -237,6 +245,8 @@ class AgentDefinition:
                 "retrieval": None
                 if self.retrieval is None
                 else asdict(self.retrieval, dict_factory=_plain),
+                # left out when there is none: the agents of older checkpoints had no such field
+                **({} if self.final_tool is None else {"final_tool": self.final_tool}),
             }
         )
 

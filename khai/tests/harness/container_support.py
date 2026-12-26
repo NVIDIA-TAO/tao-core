@@ -44,6 +44,7 @@ from khai.harness.workflow.services import Services
 from khai.harness.workflow.skills import SkillFolders
 from khai.harness.workflow.steps.command import CommandTask
 from khai.harness.workflow.steps.docker import ContainerSite, DockerSteps
+from khai.harness.workflow.steps.exchange import Exchange
 from khai.harness.workflow.store import WorkflowStore
 from khai.integrations.compute.backends.registered import JOBS_JOURNAL, ComputeTimings, WorkerComputes
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
@@ -579,7 +580,8 @@ class Bench(Site):
     def tasks(self) -> dict[str, Any]:
         """What the containers of this site can run, by the word on a step card."""
         services = lambda plan_id: self.services  # noqa: E731
-        return {"command": CommandTask(self.objects, SkillFolders(self.skills), services, self.formats)}
+        exchange = Exchange(self.objects, self.formats)
+        return {"command": CommandTask(exchange, SkillFolders(self.skills), services)}
 
     def runners(self) -> dict[StepType, Any]:
         """The runner of each type of step."""

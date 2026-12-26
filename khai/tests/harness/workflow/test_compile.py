@@ -96,14 +96,22 @@ def test_a_value_that_a_step_gives_is_checked_when_it_is_there():
     }
 
 
-def test_a_fixed_rule_gets_every_input_of_its_card():
-    """It finds an input empty that the file leaves out. A program is not told about it."""
+def test_a_fixed_rule_and_an_agent_get_every_input_of_their_card():
+    """They find an input empty that the file leaves out. A program is not told about it."""
     document = workflow()
     del inner(document, "collect")["inputs"]["found"]
+    del inner(document, "advice")["inputs"]["rows"]
     del inner(document, "compare")["inputs"]["other"]
     steps = steps_of(compiled(document))
     assert steps["rounds.collect"].inputs == {"before": "${vars.rows}", "found": None}
+    assert steps["rounds.advice"].inputs == {"score": "${vars.best}", "rows": None}
     assert steps["compare"].inputs == {"one": "${steps.train_set.outputs.data}"}
+
+
+def test_the_same_question_to_an_agent_is_not_asked_twice():
+    """Its answer can be used again, like the result of a program."""
+    steps = steps_of(compiled(workflow()))
+    assert (steps["rounds.advice"].reuse, steps["rounds.collect"].reuse) == ("always", "never")
 
 
 def test_a_kit_sees_what_the_file_says_for_each_line_of_a_card():

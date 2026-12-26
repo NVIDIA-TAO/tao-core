@@ -10,7 +10,8 @@ folders (what is ``closed`` in them it can only list), writes only its owner's w
 network, cannot read other processes' memory or environment, and its own environment holds no
 credentials. Each owner's working folder
 (``root/<the gateway's run id>/<a hash of the owner>``) is kept for its next scripts until the
-gateway restarts, and one owner's scripts cannot read another's.
+gateway restarts, and one owner's scripts cannot read another's. A ``private`` sandbox keeps its folders in
+the gateway's (``root/<the gateway's run id>/<its own run id>``), so a restart deletes them as well.
 
 A script runs in a process group of its own. Its processes are killed when it passes its timeout,
 prints more than ``MAX_OUTPUT_BYTES`` or its tool call is cancelled: one by one, twice, since an
@@ -31,14 +32,22 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from khai.core.errors import ProviderError, ValidationError
-from khai.core.interfaces.sandbox import INTERPRETERS
+from khai.core.errors import ProviderError
 from khai.integrations.sandbox import confine
-from khai.integrations.sandbox.openshell import MAX_OUTPUT_BYTES, MAX_SCRIPT_BYTES, OutputCapture
+from khai.integrations.sandbox.openshell import (
+    MAX_OUTPUT_BYTES,
+    READ_SECONDS,
+    OutputCapture,
+    WholeOutput,
+    read_result,
+    reading_source,
+    script_result,
+    script_source,
+)
 
 SYSTEM_READ = ("/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev")
 COMMANDS = {"bash": ("bash", "-s", "--"), "python": ("python3", "-")}
@@ -74,13 +83,31 @@ class LocalSandbox:
     async def run(
         self, owner: str, interpreter: str, script: str, timeout_seconds: int
     ) -> Mapping[str, Any]:
-        if interpreter not in INTERPRETERS:
-            raise ValidationError("invalid_interpreter", f"No interpreter is named {interpreter!r}")
-        source = script.encode()
-        if len(source) > MAX_SCRIPT_BYTES:
-            raise ValidationError(
-                "script_too_large", f"A script is at most {MAX_SCRIPT_BYTES} bytes; write a long one in parts"
-            )
+        source = script_source(interpreter, script)
+        streams = OutputCapture(), OutputCapture()
+        code, stopped = await self._execute(owner, interpreter, source, timeout_seconds, *streams)
+        return script_result(code, stopped, *streams)
+
+    async def read(self, owner: str, path: str, offset: int, size: int) -> bytes:
+        data, errors = WholeOutput(), OutputCapture()
+        source = reading_source(path, offset, size)
+        code, stopped = await self._execute(owner, "python", source, READ_SECONDS, data, errors)
+        return read_result(path, code, stopped, data, errors)
+
+    def private(self, read_only: Sequence[str]) -> LocalSandbox:
+        root = self._settings.root / self._run
+        return LocalSandbox(replace(self._settings, read_only=tuple(read_only), writable=(), root=root))
+
+    async def _execute(
+        self,
+        owner: str,
+        interpreter: str,
+        source: bytes,
+        timeout_seconds: int,
+        stdout: OutputCapture | WholeOutput,
+        stderr: OutputCapture,
+    ) -> tuple[int | None, str | None]:
+        """Run one script in ``owner``'s folder. Its exit code, and why it was stopped."""
         folder = await asyncio.to_thread(self._folder, owner)
         rules = {
             "read": [*SYSTEM_READ, *self._settings.read_only],
@@ -103,7 +130,7 @@ class LocalSandbox:
                 raise ProviderError("sandbox_failed", f"The script could not be started: {error}") from None
             self._groups.add(process.pid)
             try:
-                return await _finish(process, source, timeout_seconds)
+                return await _finish(process, source, timeout_seconds, stdout, stderr)
             finally:
                 self._groups.discard(process.pid)
 
@@ -121,17 +148,22 @@ class LocalSandbox:
         return len(left)
 
     def _folder(self, owner: str) -> Path:
-        run = self._settings.root / self._run
-        folder = run / hashlib.sha256(owner.encode()).hexdigest()[:16]
-        self._settings.root.mkdir(mode=0o700, exist_ok=True)
-        run.mkdir(mode=0o700, exist_ok=True)
-        folder.mkdir(mode=0o700, exist_ok=True)
+        folder = self._settings.root / self._run / hashlib.sha256(owner.encode()).hexdigest()[:16]
+        for path in reversed([folder, *folder.parents]):  # none is made for others to read
+            if not path.is_dir():
+                path.mkdir(mode=0o700, exist_ok=True)
         return folder
 
 
-async def _finish(process: asyncio.subprocess.Process, source: bytes, timeout_seconds: int) -> dict[str, Any]:
-    """Feed the script its source, read its output and wait for its end, within its limits."""
-    outputs = {"stdout": OutputCapture(), "stderr": OutputCapture()}
+async def _finish(
+    process: asyncio.subprocess.Process,
+    source: bytes,
+    timeout_seconds: int,
+    stdout: OutputCapture | WholeOutput,
+    stderr: OutputCapture,
+) -> tuple[int | None, str | None]:
+    """Feed the script its source, read its output and wait for its end, within its limits. Its exit code, and
+    why it was stopped."""
     received, stopped = 0, None
 
     def stop(reason: str) -> None:
@@ -146,7 +178,7 @@ async def _finish(process: asyncio.subprocess.Process, source: bytes, timeout_se
             await process.stdin.drain()
         process.stdin.close()
 
-    async def read(stream: asyncio.StreamReader, output: OutputCapture) -> None:
+    async def read(stream: asyncio.StreamReader, output: OutputCapture | WholeOutput) -> None:
         nonlocal received
         while data := await stream.read(1 << 16):
             output.add(data)
@@ -156,9 +188,7 @@ async def _finish(process: asyncio.subprocess.Process, source: bytes, timeout_se
                 return
 
     async def communicate() -> int:
-        await asyncio.gather(
-            feed(), read(process.stdout, outputs["stdout"]), read(process.stderr, outputs["stderr"])
-        )
+        await asyncio.gather(feed(), read(process.stdout, stdout), read(process.stderr, stderr))
         return await process.wait()
 
     task = asyncio.ensure_future(communicate())
@@ -174,14 +204,7 @@ async def _finish(process: asyncio.subprocess.Process, source: bytes, timeout_se
         stop("cancelled")
         task.cancel()
         raise
-    stdout, stderr = outputs["stdout"], outputs["stderr"]
-    return {
-        "exit_code": None if stopped else code,
-        "stopped": stopped,
-        "stdout": stdout.text(),
-        "stderr": stderr.text(),
-        "truncated": stopped == "output_limit" or bool(stdout.omitted or stderr.omitted),
-    }
+    return None if stopped else code, stopped
 
 
 def _kill(group: int) -> None:

@@ -146,6 +146,10 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   `KnowledgePort`. Memory can be retrieved only by the gateway agent; nothing writes memories.
 - **Guarantees live in the service, guidance in the agent instructions.** The service refuses
   illegal moves; the agent instructions (`agents/instructions/`) only describe good ones.
+- **The agent of a workflow step leaves a log, not an invocation.** It works for one try of one
+  step, and after a restart that try starts again from the beginning, so nothing ever continues its
+  private history. What it did is kept with the step (`log.txt`), where the plan's evidence is, and
+  its answer is checked against the step's card in code. See [agent steps](agent-steps.md).
 - **Agent instructions are package data, not skills.** Each runtime agent's instructions are one
   Markdown file inside the package, without skill front matter and not named `SKILL.md`, so a
   developer's coding assistant does not load them as its own skills, and no directory has to be

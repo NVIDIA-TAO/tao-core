@@ -4,9 +4,10 @@ The engine runs a **workflow file**: steps, at most one loop, stop rules and the
 other. Each step uses a **step card**, a `skill.yaml` file in a skill's folder. One workflow run is one gear of
 a plan.
 
-Status: the formats (`khai.core.workflow`), the compile step, the engine and its container steps
-(`khai.harness.workflow`) are implemented. They are tested with KHAI's real worker service, but with local processes in
-place of Docker and a stand-in for object storage: no GPU program has run through them yet. Plans use the engine on a
+Status: the formats (`khai.core.workflow`), the compile step, the engine, its container steps and its
+[agent steps](agent-steps.md) (`khai.harness.workflow`) are implemented. They are tested with KHAI's real worker
+service, but with local processes in place of Docker, a stand-in for object storage and made-up language models: no GPU
+program has run through them yet. Plans use the engine on a
 site that has [chosen it](cv-workflow-plans.md#how-a-site-chooses); on all others they run through the CV service
 (`harness/cv/loop/`).
 
@@ -17,7 +18,7 @@ The step cards and the rules of computer vision have [a page of their own](cv-wo
 
 | File | Who writes it | What it is |
 | --- | --- | --- |
-| `skill.yaml` (`khai.skill/v1`) | A skill's developer | One or more step cards: what runs (`job:`, `command:`, `code` or `agent`), inputs, settings, outputs, time limit, retries, stop rules. Read with `parse_cards` |
+| `skill.yaml` (`khai.skill/v1`) | A skill's developer | One or more step cards: what runs (`job:`, `command:`, `code` or `agent`), inputs, settings, outputs, time limit, retries, stop rules, and what counts when the step fails (`on_error`). Read with `parse_cards` |
 | `workflow.yaml` (`khai.workflow/v1`) | The plan supervisor | Which steps, and how they connect: `steps` (one of them may be a `loop`), `final` (the test set), `deliver`. Read with `parse_workflow` |
 | `workflow.lock.yaml` (`khai.workflow.lock/v1`) | The compile step | The same workflow with every image, command, limit and setting filled in. The engine reads only this one, with `parse_lock` |
 
@@ -45,7 +46,7 @@ It gets three things besides the file:
 | What | What is in it |
 | --- | --- |
 | `Approved` | What the approved plan allows this file: the values behind `${plan.…}`, the skills, the GPUs, what earlier gears handed on |
-| `Offer` | What the site has for the plan: the step cards, the pinned images, the plan's servers, the rules of `code` steps, the workers |
+| `Offer` | What the site has for the plan: the step cards, the pinned images, the plan's servers, the rules of `code` steps, whether agents and their scripts can run, the workers |
 | `Kit` | The rules of one field of work. The compile step itself knows no computer vision |
 
 **Settings (`with:`).** Each setting has an expected value: the one the user approved, else the default of the card or of
@@ -65,7 +66,7 @@ waits for every earlier step that has a stop rule. What the steps of the loop ne
 **What it fills in:** the pinned image, every setting, the GPU count, the GPU type and the worker of the plan, time
 limits, retries, stop rules, the skill's fingerprint, the kind of each delivered value (`delivers`), and what the kit
 connects itself. A card marks such an input or setting with `added_by: khai`, and a file cannot write it. A `code` step
-also gets the inputs that the file leaves out, as empty values.
+and an `agent` step also get the inputs that the file leaves out, as empty values.
 
 **What a kit does** (`Kit`): `settings` gives the settings of the method that the card chose, `fields` says what can be
 read inside a format (`${vars.best.checkpoint}`), and `finish` looks at the whole file: it connects what KHAI adds,
@@ -120,8 +121,9 @@ A run is `ready`, `running`, `attention` (it stands still until someone decides)
   changed. Files count by their content, not by their address; a file that lists other files, such as a data set, is
   stored with KHAI's own addresses in it for that (`ObjectStore.located`). The result may also come from a plan that
   this one builds on (`DriverParts.earlier_plans`): the one whose place it took, or the ended one that it goes on from.
-  `TryRecord.reused_from` names the try that has done the work. A card can limit this to the same plan or switch it
-  off (`reuse`): a step that reads a folder of the user is limited to the same plan.
+  `TryRecord.reused_from` names the try that has done the work. A step that reads a folder of the user is limited to
+  the same plan, and a `code` step always runs again (`reuse`). What only counted because a step failed (`on_error`) is
+  never used again.
 - **One driver for each run**, by a file lock.
 
 The database (`store.py` and `schema.py`, SQLite, schema version 2) has the runs, the versions of their files, every try
@@ -134,7 +136,7 @@ A step type is one class with four calls: `start`, `poll`, `cancel` and `outputs
 
 - `code` (`steps/code.py`): a fixed rule inside KHAI, a Python function that the site registers by name.
 - `docker` (`steps/docker.py`): a program in a container on a worker. See the next section.
-- `agent` steps are not implemented yet.
+- `agent` (`steps/agent.py`): a small AI agent with a sandbox for its scripts. See [agent steps](agent-steps.md).
 
 A failure has a cause, and the card says with which causes a step is tried again (`retry: {on: [...]}`):
 
@@ -148,7 +150,12 @@ A failure has a cause, and the card says with which causes a step is tried again
 | `worker_lost` | The worker does not answer any more, or it cannot say what came of the program |
 | `worker_not_ready` | The worker cannot run steps now: its disk is full, it does not have the files, no GPU works |
 | `image_pull_failed` | The worker cannot pull the image, or may not start it: it is not on the worker's [list of images](../integrations/compute.md#launch-policy) (`image_not_allowed`) |
+| `agent_failed` | The agent of the step gave no valid answer within its limits, or its language model could not be used |
+| `rate_limited` | The language model takes no more requests for now. The next try waits a minute |
 | `cancelled` | KHAI had asked the program to end. It is a failure only when the gateway does not know of that stop any more |
+
+When no try is left, a card can say what counts instead of the outputs (`on_error: {use: {…}}`). The workflow then goes
+on, and the step's record keeps both: these outputs and the error.
 
 ## Container steps (`steps/docker.py`)
 

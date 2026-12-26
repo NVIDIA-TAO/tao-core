@@ -92,8 +92,10 @@ def try_name(call: StepCall) -> str:
     """The name of a try's container, of its program and of its folder. A step that waited may start on
     another worker or on other GPUs without using up a try, so these are part of the name."""
     key, place = call.key, call.placement
-    where = digest({"worker": place.worker_id, "gpus": list(place.gpus)})[:8]
-    return f"{key.run_id}.{key.step}.r{key.round}.t{key.attempt}.{where}"
+    name = f"{key.run_id}.{key.step}.r{key.round}.t{key.attempt}"
+    if place is None:  # it runs here, on no worker
+        return name
+    return f"{name}.{digest({'worker': place.worker_id, 'gpus': list(place.gpus)})[:8]}"
 
 
 @dataclass(frozen=True)

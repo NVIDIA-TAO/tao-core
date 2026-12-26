@@ -313,7 +313,8 @@ class RunningClock:
 
 class Site:
     """A gateway with an engine: its folder, its workers and its programs. ``restart`` closes the engine and
-    starts a new one on the same folder, workers and programs."""
+    starts a new one on the same folder, workers and programs. ``agents`` makes what runs its agent steps
+    (``agent_support``), a new one for each engine."""
 
     def __init__(
         self,
@@ -323,9 +324,10 @@ class Site:
         programs: Programs | None = None,
         options: DriverOptions = FAST,
         clock: Callable[[], float] = time.time,
+        agents: Callable[[], Any] | None = None,
         **plays: Play,
     ) -> None:
-        self.folder = folder
+        self.folder, self.new_agents = folder, agents
         self.fleet = Workers(*(workers or (worker("w1", RTX),)))
         self.programs = programs or Programs(**plays)
         self.rules, self.options, self.clock = dict(rules or {}), options, clock
@@ -334,9 +336,14 @@ class Site:
 
     def _engine(self) -> WorkflowEngine:
         self.store = WorkflowStore(self.folder / "engine.sqlite")
+        self.agents = self.new_agents() if self.new_agents else None
         return WorkflowEngine(
             self.store,
-            {StepType.DOCKER: self.programs, StepType.CODE: CodeSteps(self.rules)},
+            {
+                StepType.DOCKER: self.programs,
+                StepType.CODE: CodeSteps(self.rules),
+                **({StepType.AGENT: self.agents} if self.agents else {}),
+            },
             self.fleet,
             options=self.options,
             clock=self.clock,
@@ -346,6 +353,8 @@ class Site:
     def restart(self) -> None:
         """Close the engine, as a gateway that stops does, and start it again."""
         self.engine.close()
+        if self.agents:
+            self.agents.close()
         until(lambda: not self.engine.driven(), "the engine lets go of its runs")
         self.store.close()
         self.engine = self._engine()

@@ -7,12 +7,14 @@ Agents run the scripts they write (the harness `exec_bash` and `exec_python` too
 
 In both, the launcher `confine.py` narrows each script before it starts ([The launcher](#the-launcher)). Both return the same results (`exit_code`, `stopped`, `stdout`, `stderr`, `truncated`), keep each owner's files between scripts and keep only the start and end of each output stream.
 
+The agents that talk about plans (Intake, the CV agent and the plan supervisor) share these sandboxes, one for each owner. The agent of a [workflow step](../harness/agent-steps.md) gets [one of its own](#a-sandbox-for-one-piece-of-work).
+
 ## Turn it on for a gateway on the host
 
 Without these steps the gateway runs as before, and its agents have no `exec_bash`, `exec_python` or `run-code` skill. It says at start what is missing: `Agents run no scripts: ...`.
 
 1. Install OpenShell on the gateway's machine, for the account that runs the gateway: `khai/scripts/install_openshell.sh` (release 0.1.6; it needs Docker, and `sudo` for the package).
-2. Let OpenShell mount host folders into sandboxes: `allow_driver_config` and `enable_bind_mounts` in `~/.config/openshell/gateway.toml`, as in step 1 of [Gear-session Jobs under OpenShell](../../Knowledge.md#gear-session-jobs-under-openshell). The agents' sandboxes mount the datasets and the plans' folders read-only. OpenShell calls this an unsafe operator override, because every sandbox of that OpenShell gateway may then mount host folders.
+2. Let OpenShell mount host folders into sandboxes: write `~/.config/openshell/gateway.toml` exactly as in step 1 of [Gear-session Jobs under OpenShell](../../Knowledge.md#gear-session-jobs-under-openshell) (`allow_driver_config`, `enable_bind_mounts`, and `resource_admission` off). The agents' sandboxes mount the datasets and the plans' folders read-only. OpenShell calls this an unsafe operator override, because every sandbox of that OpenShell gateway may then mount host folders.
 3. Install the SDK, the extra `sandbox`, into the gateway's environment (Python 3.11 or later). In `khai/`: `uv sync --locked --inexact --extra apps --extra sandbox`, or `.venv/bin/python -m pip install -e '.[apps,sandbox]'`.
 4. Restart the gateway.
 
@@ -24,8 +26,9 @@ The SDK is pinned to one version, that of `scripts/install_openshell.sh`, becaus
 
 - **One per owner.** An owner's first script creates its sandbox from `OpenShellSandboxSettings.image` (`KHAI_EXEC_IMAGE`, default `python:3.12-slim-bookworm`), and its next scripts reuse it, so files in `/sandbox` (the working folder) and `/tmp` persist between scripts and between the owner's agents. A sandbox lives until the gateway closes it.
 - **Policy.** No network policy, so no egress. It reads the system folders (`/bin`, `/usr`, `/lib`, `/proc`, `/etc`, ...) and the `read_only` folders, which are bind-mounted read-only at their host paths. It writes only `/sandbox`, `/tmp`, `/dev/shm` and `/dev/null`. Landlock is `best_effort`. Each sandbox is limited to `cpu` (2) and `memory` (4Gi).
+- **The user.** Scripts run with the user and group number of the gateway (`process.run_as_user`, `run_as_group`), because the gateway keeps many files for itself alone, such as the inputs of a workflow step. OpenShell runs nothing as root, so for a gateway of root the image says who the user is.
 - **The image** must have bash and python3, and a WORKDIR the sandbox user can use: an image whose WORKDIR is a root-owned folder fails with `WorkspaceValidationFailed`. The gear images (`tao-pytorch`, `tao-deploy`, `tao-data-services`) do not qualify as they are.
-- **Labels.** Each sandbox is labelled `app=khai-exec`, its site (`site`, a hash of `KHAI_WORK_DIR`), the gateway's run id (`gateway`) and a hash of its owner (`owner`, never the owner's id itself). At start the gateway deletes, in a background thread, the sandboxes that an earlier gateway of the same site left (`reap`); `close` deletes its own. So several KHAI gateways can share one OpenShell.
+- **Labels.** Each sandbox is labelled `app=khai-exec`, its site (`site`, a hash of `KHAI_WORK_DIR`), the gateway's run id (`gateway`) and a hash of its owner (`owner`, never the owner's id itself). At start the gateway deletes, in a background thread, the sandboxes that an earlier gateway of the same site left (`reap`); `close` deletes its own, and one that is still being made as soon as it is there. So several KHAI gateways can share one OpenShell.
 - **What it reads.** The read-only folders are the CV service's `datasets` and `plans` folders. The SDK finds the active OpenShell gateway, its endpoint and mTLS bundle, in `~/.config/openshell`.
 
 ## Scripts
@@ -36,6 +39,12 @@ The SDK is pinned to one version, that of `scripts/install_openshell.sh`, becaus
 - **Stopping.** OpenShell stops waiting at the timeout (exit code 124) but leaves the script running, and the SDK keeps all it reads in memory. So a script is killed when it passes its timeout (`stopped: "timeout"`; a script's own exit 124 before its timeout is not one), when it prints more than 16 MiB (`stopped: "output_limit"`, `exit_code` None; reading stops at once) and when its tool call is cancelled. The kill runs a second command in the sandbox that finds the run's process group (its leader's command line carries the run id) and kills each process in it, twice: the sandbox refuses a signal to a process group.
 - **Threads.** The SDK is synchronous. Scripts run in the sandbox's own threads (`MAX_RUNNING`, 16 at a time; more wait), so a long script holds none of the threads the rest of the gateway uses for its databases; the other SDK calls run in `asyncio.to_thread`.
 - **Failures.** A machine without an OpenShell gateway, and a sandbox that cannot be started (it is deleted), are reported as `sandbox_unavailable`, with OpenShell's reason. A script whose call fails (the sandbox was deleted, the connection dropped) is reported as `sandbox_failed`, and the owner's sandbox is replaced on its next script. The harness tools turn both into tool errors the agent reads.
+
+## A sandbox for one piece of work
+
+`private(read_only)` gives a sandbox of the same kind with folders of its own: its scripts read `read_only` and nothing else of the gateway's files, and change only their working folder, not the derived one. What is closed to every script stays closed. Whoever asks for it closes it, and it may be used in another event loop. If the gateway breaks off, the next one deletes it with the others (`reap`).
+
+`read(owner, path, offset, size)` gets a part of a file out of a sandbox (at most 8 MiB, `MAX_READ_BYTES`). It is a script like any other, so it can read only what a script of that owner can read, whatever links there are. The agent of a workflow step saves its files this way.
 
 ## In place
 
@@ -69,7 +78,7 @@ Besides an owner's working folder, scripts may read and change one folder, `<KHA
 ## Limitations
 
 - A gateway in a container (`KHAI_DEPLOY_MODE=docker`) has no `exec_bash` or `exec_python`.
-- The OpenShell sandboxes of a gateway on the host were checked with a real OpenShell 0.1.6 before scripts started through the launcher. Since then they are tested with stand-ins only: the launcher and the kill run for real on a Linux machine, but not inside an OpenShell sandbox of that kind. The launcher itself is verified inside an OpenShell sandbox ([In place](#in-place)).
+- The OpenShell sandboxes of a gateway on the host were checked with a real OpenShell 0.1.6 before scripts started through the launcher. Since then they are tested with stand-ins only: the launcher and the kill run for real on a Linux machine, but not inside an OpenShell sandbox of that kind, and neither do scripts with the gateway's user number. The launcher itself is verified inside an OpenShell sandbox ([In place](#in-place)).
 - In place, a script runs as the gateway's user. Landlock on this kernel (ABI 4) cannot stop it signalling the gateway's processes; that needs Landlock's signal scoping (ABI 6, Linux 6.12). Its CPU and disk use are those of the gateway's sandbox, limited only by its timeout.
 - In place, a script cannot list `/` or read anything outside the folders above, so tools that walk the whole file system fail.
 - A closed folder is closed by its path. A test set stays readable where its files also have another name (hard links, or images that it shares with other sets through links), in the `derived` folder, which scripts may change, and for a script that was started before its plan was approved. In a site that runs its plans as segments, nothing is closed.

@@ -8,8 +8,10 @@ tool implementation, select a CV recipe, or deliver a user response.
   references, permitted handoff references, optional JSON input/output schemas
   and optional immutable retrieval policy. Also: `task_name` (the invocations'
   task, default the agent's name), `gateway` (the one agent that talks with the
-  user) and `history_messages` (how much public conversation the gateway agent
-  receives; an internal agent receives none). `input_budget` is the context less
+  user), `history_messages` (how much public conversation the gateway agent
+  receives; an internal agent receives none) and `final_tool` (the tool whose
+  successful call is the agent's answer; None: it answers with a text, see the
+  [tool loop](tool-dispatcher.md#tool-loop)). `input_budget` is the context less
   the output and the reserve; `fingerprint(dispatcher)` identifies the definition
   and its tool bindings for each invocation.
 - **ToolRef**: exact name/version pair. One definition exposes at most one version
@@ -79,6 +81,10 @@ gateway, handing off to the CV agent), `cv_agent_definition` and
 their instructions are in `agents/instructions/`. An agent with skills has its
 instructions end with the index of its own skills, and the `skill_load` tool ([skills](skills.md)). The application registers them
 in one `AgentCatalog` and resolves each by its exact reference.
+
+The agent of a workflow step (`StepAgent`, `agents/step_agent.py`) is made for one try of one step: its instructions
+are those of the step's skill, and its tools and limits those on the step's card. It is in no catalog. See
+[agent steps](agent-steps.md).
 
 A site runs its plans as segments (the CV service) or as [workflows](workflow-plans.md). The definitions of Intake, the
 CV agent, the plan supervisor and the Feedback agent take `workflows=True` for the second way: the agent then has the instructions and the tools for it (`agents/plan_tools.py`). An

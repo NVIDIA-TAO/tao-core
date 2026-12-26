@@ -217,6 +217,16 @@ def test_no_script_of_an_agent_reads_the_test_set_of_a_plan(work, monkeypatch):
         assert gateway.say(look) == "['proxy'] 1"
 
 
+@pytest.mark.skipif(not confine.supported(), reason="no Landlock: a gateway runs no scripts")
+def test_the_agents_of_steps_have_the_supervisors_model_and_the_gateways_sandbox(work):
+    with made_up(work):
+        application, _ = open_application(settings(work, KHAI_DEPLOY_MODE="openshell"))
+        agents = application.cv_plans.agents
+        assert agents.model("plan-1").config.model.name == "vision"
+        assert agents.sandbox() is application.sandbox and application.sandbox is not None
+        asyncio.run(application.close_resources())
+
+
 def test_the_user_sets_the_model_of_the_plan_supervisor_while_the_gateway_runs(work):
     """Without one, no plan can be proposed. An approved plan keeps the one that it was approved with."""
     servers = models(cv_request(work / "data", roles=("proxy",), kpi=None, deployment=None, **SCORE))
@@ -240,6 +250,9 @@ def test_the_user_sets_the_model_of_the_plan_supervisor_while_the_gateway_runs(w
         profiles = gateway.live.profiles
         assert profiles.current[0].deft.model == "another-model"
         assert profiles.for_plan(plan["plan_id"])[0].deft.model == "vision"
+        of_steps = gateway.plans.agents.model  # what the agents of its steps would get
+        names = [of_steps(one).config.model.name for one in (plan["plan_id"], "plan-new")]
+        assert names == ["vision", "another-model"]
 
 
 # ---- when a gateway does not start, and what it leaves -----------------------------------------------------

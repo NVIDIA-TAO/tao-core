@@ -22,6 +22,7 @@ from khai.core.workflow.names import (
     SKILL_NAME,
     STEP_NAME,
     VALUE_NAME,
+    AgentTool,
     Cause,
     StepType,
 )
@@ -41,7 +42,10 @@ RETRY_CAUSES = tuple(
     if cause.outside or cause in (Cause.PROGRAM_ERROR, Cause.KILLED, Cause.BAD_OUTPUT, Cause.AGENT_FAILED)
 )
 MAX_ATTEMPTS = 5
-DEFAULT_TIMEOUT = {StepType.DOCKER: "24h", StepType.CODE: "10m", StepType.AGENT: "10m"}
+DEFAULT_TIMEOUT = {StepType.DOCKER: "24h", StepType.CODE: "10m"}
+GATEWAY_SANDBOX, GPU_SANDBOX = "gateway", "gpu"  # where the scripts of an agent run
+AGENT_LIMITS = {"model_turns": 12, "tool_calls": 32, "seconds": 600}
+SANDBOX_SECONDS = 300  # what a step may take to make and to delete its sandbox, besides the agent's time
 
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _DURATION = re.compile(r"([1-9][0-9]*)([smhd])")
@@ -138,7 +142,12 @@ _TASKS = {
         {
             "type": {"const": StepType.AGENT.value},
             "image": _TEXT,
-            "tools": {"type": "array", "items": _TEXT, "minItems": 1, "uniqueItems": True},
+            "tools": {
+                "type": "array",
+                "items": {"enum": [tool.value for tool in AgentTool]},
+                "minItems": 1,
+                "uniqueItems": True,
+            },
             "limits": _mapping(
                 {
                     "model_turns": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -167,7 +176,7 @@ _REQUIREMENTS = _mapping(
             "description": "must be none, or a list of the services the step calls",
         },
         "secrets": _NAMES,
-        "sandbox": {"enum": ["gateway", "gpu"]},
+        "sandbox": {"enum": [GATEWAY_SANDBOX, GPU_SANDBOX]},
     }
 )
 _STOP = _mapping(
@@ -313,12 +322,8 @@ def _body_problems(body: Mapping[str, Any], where: str) -> list[str]:
                 found.append(f"{prefix}{side}.{key}: must have either a format or a type")
     found += _output_problems(body, prefix)
     found += _reference_problems(body, prefix)
-    network = body.get("requirements", {}).get("network", NO_NETWORK)
-    found += [
-        f"{prefix}requirements.secrets: the step gets the key of {name}, so its network must list {name}"
-        for name in body.get("requirements", {}).get("secrets", [])
-        if network == NO_NETWORK or name not in network
-    ]
+    more_problems = _agent_problems if task["type"] == StepType.AGENT else _place_problems
+    found += more_problems(body, prefix)
     for key, rule in body.get("params", {}).items():
         # a value of the plan can be empty, so a setting that takes it may be optional
         if not rule.get("required", True) and "default" in rule and not has_reference(rule["default"]):
@@ -326,11 +331,85 @@ def _body_problems(body: Mapping[str, Any], where: str) -> list[str]:
         if key == RUNTIME:
             found.append(f"{prefix}params.{key}: a setting cannot have the name {RUNTIME}")
     if body.get("on_error") is not None:
+        use = body["on_error"]["use"]
         found += [
             f"{prefix}on_error.use.{key}: the step has no such output"
-            for key in body["on_error"]["use"]
+            for key in use
             if key not in body["outputs"]
         ]
+        found += [
+            f"{prefix}on_error.use: the step must always give {key}, so it needs a value here"
+            for key, rule in body["outputs"].items()
+            if rule.get("required", True) and use.get(key) is None
+        ]
+    return found
+
+
+def _place_problems(body: Mapping[str, Any], prefix: str) -> list[str]:
+    """What a program or a rule of KHAI cannot ask of the place it runs in."""
+    requirements, found = body.get("requirements", {}), []
+    network = requirements.get("network", NO_NETWORK)
+    found += [
+        f"{prefix}requirements.secrets: the step gets the key of {name}, so its network must list {name}"
+        for name in requirements.get("secrets", [])
+        if network == NO_NETWORK or name not in network
+    ]
+    if "sandbox" in requirements:
+        found.append(f"{prefix}requirements.sandbox: only an agent step has a sandbox")
+    return found
+
+
+def _agent_problems(body: Mapping[str, Any], prefix: str) -> list[str]:
+    """The tools of an agent, what it gives out and the place its scripts run in must fit together."""
+    task, requirements = body["task"], body.get("requirements", {})
+    tools = [AgentTool(name) for name in task["tools"]]
+    scripts = [tool for tool in tools if tool.runs_scripts]
+    files = [name for name, rule in body["outputs"].items() if "format" in rule]
+    sandbox = requirements.get("sandbox")
+    found = []
+    if AgentTool.SUBMIT_RESULT not in tools:
+        found.append(f"{prefix}task.tools: an agent answers with submit_result, so the list needs it")
+    if files and AgentTool.WRITE_OUTPUT not in tools:
+        found += [
+            f"{prefix}outputs.{name}: an agent saves an output with a format with write_output, so its tools"
+            " must list it"
+            for name in files
+        ]
+    if AgentTool.READ_INPUT in tools and not body.get("inputs"):
+        found.append(f"{prefix}task.tools: read_input reads the inputs, and the card has none")
+    if AgentTool.WRITE_OUTPUT in tools and not files:
+        found.append(f"{prefix}task.tools: write_output saves outputs with a format, and the card has none")
+    if scripts and sandbox is None:
+        found.append(
+            f"{prefix}requirements.sandbox: {scripts[0]} runs scripts in a sandbox, so say which one:"
+            f" {GATEWAY_SANDBOX} or {GPU_SANDBOX}"
+        )
+    if sandbox is not None and not scripts:
+        found.append(
+            f"{prefix}requirements.sandbox: only exec_python and exec_bash need a sandbox. Leave the line out"
+        )
+    if (requirements.get("network") or NO_NETWORK) != NO_NETWORK:
+        found.append(f"{prefix}requirements.network: an agent step has no network")
+    if requirements.get("secrets"):
+        found.append(f"{prefix}requirements.secrets: an agent step gets no keys")
+    where = f"a step with sandbox: {sandbox}" if sandbox else "a step without a sandbox"
+    allowed = ("gpu", "gpu_type", "memory", "cpus") if sandbox == GPU_SANDBOX else ()
+    found += [
+        f"{prefix}requirements.{name}: {where} cannot have it"
+        for name in ("gpu", "gpu_type", "shm", "memory", "cpus")
+        if requirements.get(name) and name not in allowed
+    ]
+    if sandbox == GPU_SANDBOX:
+        if not requirements.get("gpu"):
+            found.append(f"{prefix}requirements.gpu: sandbox: {GPU_SANDBOX} needs at least one GPU")
+        if "image" not in task:
+            found.append(f"{prefix}task.image: sandbox: {GPU_SANDBOX} needs the image of the sandbox")
+    elif "image" in task:
+        found.append(
+            f"{prefix}task.image: the sandbox of the gateway has the site's image. Leave the line out"
+        )
+    if "timeout" in body:
+        found.append(f"{prefix}timeout: the time limit of an agent is under task.limits, as seconds")
     return found
 
 
@@ -389,10 +468,14 @@ def _reference_problems(body: Mapping[str, Any], prefix: str) -> list[str]:
 
 
 def _with_defaults(body: Mapping[str, Any]) -> dict[str, Any]:
-    kind = StepType(body["task"]["type"])
-    requirements = body.get("requirements", {})
+    task, requirements = body["task"], body.get("requirements", {})
+    if task["type"] == StepType.AGENT:
+        task = {**task, "limits": {**AGENT_LIMITS, **task.get("limits", {})}}
+        timeout = task["limits"]["seconds"] + (SANDBOX_SECONDS if "sandbox" in requirements else 0)
+    else:
+        timeout = seconds(body.get("timeout", DEFAULT_TIMEOUT[StepType(task["type"])]))
     return {
-        "task": body["task"],
+        "task": task,
         "requirements": {"gpu": 0, "network": NO_NETWORK, "secrets": [], **requirements},
         "after": list(body.get("after", [])),
         "inputs": {name: {"required": True, **rule} for name, rule in body.get("inputs", {}).items()},
@@ -400,7 +483,7 @@ def _with_defaults(body: Mapping[str, Any]) -> dict[str, Any]:
         "params_from": body.get("params_from"),
         "outputs": {name: {"required": True, **rule} for name, rule in body["outputs"].items()},
         "stop_if": list(body.get("stop_if", [])),
-        "timeout": seconds(body.get("timeout", DEFAULT_TIMEOUT[kind])),
+        "timeout": timeout,
         "retry": dict(body.get("retry", {"max_attempts": 1, "on": []})),
         "on_error": body.get("on_error"),
     }
@@ -408,11 +491,15 @@ def _with_defaults(body: Mapping[str, Any]) -> dict[str, Any]:
 
 __all__ = [
     "ADDED_BY_KHAI",
+    "AGENT_LIMITS",
     "FOLDER_FORMAT",
+    "GATEWAY_SANDBOX",
     "GPUS_OF_PLAN",
+    "GPU_SANDBOX",
     "IN_LOOP",
     "NO_NETWORK",
     "RUNTIME",
+    "SANDBOX_SECONDS",
     "StepCard",
     "VALUE_TYPES",
     "parse_cards",

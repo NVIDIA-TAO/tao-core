@@ -31,6 +31,7 @@ from typing import Any
 
 from khai.core.cv.validation import atomic_json
 from khai.core.errors import KhaiError, ValidationError
+from khai.core.workflow.cards import GPU_SANDBOX
 from khai.core.workflow.files import REUSE_NEVER, LockedLoop, LockedStep, LockedWorkflow
 from khai.core.workflow.names import Cause, Reason, RunState, StepState, StepType
 from khai.core.workflow.references import fill
@@ -568,7 +569,7 @@ class Driver:
         thread.start()
 
     def _needs_worker(self, step: LockedStep) -> bool:
-        return step.type is StepType.DOCKER or step.requirements.get("sandbox") == "gpu"
+        return step.type is StepType.DOCKER or step.requirements.get("sandbox") == GPU_SANDBOX
 
     def _near(self, step: LockedStep, round: int) -> list[str]:
         """The workers that ran the steps this one needs, the nearest first: the files are there already."""

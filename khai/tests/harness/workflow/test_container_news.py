@@ -14,6 +14,7 @@ from khai.core.workflow.names import RunState, StepState
 from khai.harness.workflow import containers
 from khai.harness.workflow.skills import SkillFolders
 from khai.harness.workflow.steps.command import CommandTask
+from khai.harness.workflow.steps.exchange import Exchange
 
 # Says how far it is in its step's own folder, and then does what the files in the folder ``desk`` tell it.
 TALKS = """
@@ -53,7 +54,9 @@ class Talks(CommandTask):
 
 class TalkingBench(Bench):
     def tasks(self):
-        return {"command": Talks(self.objects, SkillFolders(self.skills), lambda plan_id: self.services)}
+        return {
+            "command": Talks(Exchange(self.objects), SkillFolders(self.skills), lambda plan_id: self.services)
+        }
 
 
 @pytest.fixture

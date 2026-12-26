@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 
 import pytest
+from agent_support import Models, ScriptSandbox
 from cv_gateway_support import site_config
 from cv_plan_support import IMAGES, SERVERS
 from cv_request_support import ANALYSIS
@@ -15,7 +16,7 @@ from worker_image import OPEN_SERVER
 from workflow_support import RTX, Workers, until, worker
 
 from khai.core.errors import ValidationError
-from khai.core.workflow.names import CommandKind
+from khai.core.workflow.names import CommandKind, StepType
 from khai.harness.cv.jobs import JOB_FOLDER
 from khai.harness.cv.methods import VISION_MODEL
 from khai.harness.cv.plan.gateway import CvPlans
@@ -84,6 +85,34 @@ def test_plans_go_on_by_themselves_once_the_driver_runs(cv_gateway):
     finally:
         gateway.plans.driver.stop(timeout=10)
     assert [event for event, _ in gateway.told(plan_id)][-1] == "ended"
+
+
+# ---- agents of steps ---------------------------------------------------------------------------------------
+def test_a_gateway_offers_agents_when_it_has_a_model_and_a_sandbox_for_them(cv_gateway):
+    gateway = cv_gateway()
+    plan_id = gateway.start()
+
+    def offered():
+        offer = gateway.plans.offer(plan_id)
+        return StepType.AGENT in offer.runs, offer.sandboxes
+
+    assert offered() == (False, frozenset())
+    gateway.site.agents = Models(iter)
+    assert offered() == (True, frozenset())
+    gateway.site.sandbox = ScriptSandbox(gateway.site.folder)
+    assert offered() == (True, frozenset({"gateway"}))
+    # the step that needs the model says what is wrong with it. The plan can still be looked at
+    gateway.site.agents.error = ValidationError("deft_profile_unavailable", "Its key is gone")
+    assert offered() == (True, frozenset({"gateway"}))
+
+
+def test_an_agent_reads_the_sites_folders_and_nothing_that_is_closed(cv_gateway):
+    gateway = cv_gateway()
+    gateway.start()
+    agents, folder = gateway.plans.agents, gateway.site.folder
+    assert [one.source for one in agents.folders] == [folder / "data", folder / "models"]
+    assert agents.way.jobs == folder / "gears" / "steps"
+    assert agents.closed() == gateway.plans.closed_folders() != []
 
 
 # ---- what an agent's script may not read -------------------------------------------------------------------

@@ -47,16 +47,23 @@ CUT_OFF = ToolFailure(
 )
 
 
-def _definition(name: str, language: str, writable: tuple[str, ...] = ()) -> ToolDefinition:
+def _own_sandbox(writable: tuple[str, ...]) -> str:
+    """The sandbox of an agent that talks with a user, in the words of its tools."""
     kept = "the datasets read-only, "
     if writable:
         kept = f"the datasets read-only except {', '.join(writable)}, which the script may change, "
+    return (
+        f"your sandbox (load the `{SANDBOX_SKILL}` skill first): no network, {kept}the files in your working "
+        "folder kept between calls"
+    )
+
+
+def _definition(name: str, language: str, place: str) -> ToolDefinition:
     return ToolDefinition(
         name=name,
         version="1",
         description=(
-            f"Run a {language} script in your sandbox (load the `{SANDBOX_SKILL}` skill first): no "
-            f"network, {kept}the files in your working folder kept between calls. "
+            f"Run a {language} script in {place}. "
             "Returns its exit code and the start and end of its stdout and stderr."
         ),
         input_schema={
@@ -83,8 +90,9 @@ def _definition(name: str, language: str, writable: tuple[str, ...] = ()) -> Too
     )
 
 
-def sandbox_bindings(sandbox: CodeSandbox) -> tuple[BoundTool, ...]:
-    """``exec_bash`` and ``exec_python`` over ``sandbox``, for the owner of each agent turn."""
+def sandbox_bindings(sandbox: CodeSandbox, place: str | None = None) -> tuple[BoundTool, ...]:
+    """``exec_bash`` and ``exec_python`` over ``sandbox``, for the owner of each agent turn. ``place``: what
+    the agent hears about the sandbox, when it is not the one of a user."""
 
     def bind(name: str, language: str, interpreter: str) -> BoundTool:
         async def run(
@@ -103,7 +111,7 @@ def sandbox_bindings(sandbox: CodeSandbox) -> tuple[BoundTool, ...]:
             return result
 
         return BoundTool(
-            definition=_definition(name, language, sandbox.writable),
+            definition=_definition(name, language, place or _own_sandbox(sandbox.writable)),
             handler=run,
             effect=ToolEffect.SIDE_EFFECTING,
             timeout_seconds=MAX_TIMEOUT_SECONDS + 60,  # the script's own timeout, then the kill

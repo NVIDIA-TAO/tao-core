@@ -26,6 +26,7 @@ from khai.core.contracts.worker_channels import WorkerRegistration, gpu_indexes
 from khai.core.errors import ValidationError
 from khai.core.workflow.cards import (
     FOLDER_FORMAT,
+    GPU_SANDBOX,
     GPUS_OF_PLAN,
     IN_LOOP,
     NO_NETWORK,
@@ -57,7 +58,8 @@ from khai.core.workflow.references import (
     references,
     whole,
 )
-from khai.harness.workflow.values import value_problem
+from khai.harness.workflow.steps import StepFailed
+from khai.harness.workflow.values import check_outputs, value_problem
 
 _ANY = "any"  # the kind of a value whose step has a problem of its own already
 _PLAIN = frozenset(VALUE_TYPES) - {"json"}
@@ -96,7 +98,8 @@ class Approved:
 class Offer:
     """What the site has: the step ``cards`` by the name that a file uses, the ``fingerprint`` of a skill's
     files, the ``images`` (name to pinned reference), the ``servers`` that steps may call, the ``rules`` of
-    ``code`` steps, the types of step that it ``runs``, and the ``workers`` connected now."""
+    ``code`` steps, the types of step that it ``runs``, the ``sandboxes`` for the scripts of agents (as a
+    card names them), and the ``workers`` connected now."""
 
     cards: Mapping[str, StepCard]
     fingerprint: Callable[[str], str]
@@ -104,6 +107,7 @@ class Offer:
     servers: frozenset[str] = frozenset()
     rules: frozenset[str] = frozenset()
     runs: frozenset[StepType] = frozenset(StepType)
+    sandboxes: frozenset[str] = frozenset()
     workers: Sequence[WorkerRegistration] = ()
 
 
@@ -459,10 +463,21 @@ class _Compiler:
                 task=task,
                 requirements=self._requirements(card),
                 stop_if=fill_known(body["stop_if"], self.scope),
-                on_error=fill_known(body["on_error"], self.scope),
+                on_error=self._on_error(card, place),
                 checks=checks,
             )
         )
+
+    def _on_error(self, card: StepCard, place: str) -> dict[str, Any] | None:
+        """What counts when the step fails, with the plan's values. It has to fit the outputs of the card."""
+        rule = fill_known(card.body["on_error"], self.scope)
+        if rule is not None:
+            try:
+                check_outputs(rule["use"], card.outputs)
+            except StepFailed as error:
+                wrong = "; ".join(error.details["problems"])
+                self._add(place, f"on_error of the card {card.uses}: {wrong}")
+        return rule
 
     def _card(self, step: FileStep, place: str) -> StepCard | None:
         """The card that a step uses, if the plan and the site have it."""
@@ -781,7 +796,7 @@ class _Compiler:
         wanted = {name: value for name, value in wanted.items() if value is not None}
         if wanted["gpu"] == GPUS_OF_PLAN:
             wanted["gpu"] = self.approved.gpus
-        if card.type is not StepType.DOCKER and wanted.get("sandbox") != "gpu":
+        if card.type is not StepType.DOCKER and wanted.get("sandbox") != GPU_SANDBOX:
             return wanted
         if wanted["gpu"] and self.approved.gpu_type:
             wanted.setdefault("gpu_type", self.approved.gpu_type)
@@ -809,9 +824,14 @@ class _Compiler:
 
     def _check_site(self, step: DraftStep) -> None:
         """Whether the site can run the step at all, and whether KHAI set all that it sets itself."""
-        kind, task = step.card.type, step.task
+        kind, task, sandbox = step.card.type, step.task, step.requirements.get("sandbox")
         if kind not in self.offer.runs:
             self._add(step.name, f"this site cannot run {kind.value} steps. Leave the step out")
+        elif sandbox is not None and sandbox not in self.offer.sandboxes:
+            self._add(
+                step.name,
+                f"this site has no {sandbox} sandbox for the scripts of its agent. Leave the step out",
+            )
         if "image" in task:
             pinned = self.offer.images.get(task["image"])
             if pinned is None:
@@ -915,8 +935,9 @@ class _Compiler:
             self.fingerprints[card.skill] = self.offer.fingerprint(card.skill)
         folders = [name for name in step.inputs if rules[name].get("format") == FOLDER_FORMAT]
         inputs = fill_known(step.inputs, self.scope)
-        if card.type is StepType.CODE:
+        if card.type is not StepType.DOCKER:
             inputs = {name: inputs.get(name) for name in rules}  # also the ones that the file leaves out
+        if card.type is StepType.CODE:
             reuse = REUSE_NEVER  # it takes no time, and it may write a file that belongs to its plan
         else:
             reuse = REUSE_SAME_PLAN if folders else REUSE_ALWAYS

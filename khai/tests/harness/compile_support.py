@@ -109,9 +109,10 @@ steps:
     "toy-advice": """
 name: toy-advice
 description: Look at a score, and choose how many rows to find.
-task: {type: agent, tools: [read_input, submit_result]}
-inputs: {score: {format: toy.score}}
-outputs: {max_rows: {type: integer, required: false}, note: {type: string}}
+task: {type: agent, tools: [read_input, exec_python, submit_result]}
+requirements: {sandbox: gateway}
+inputs: {score: {format: toy.score}, rows: {format: toy.rows, required: false}}
+outputs: {max_rows: {type: integer, min: 1, required: false}, note: {type: string}}
 on_error: {use: {max_rows: null, note: none}}
 """,
     "toy-draw": """
@@ -153,7 +154,7 @@ steps:
         best: {start: "${steps.baseline.outputs.score}", next: "${steps.keep.outputs.best}"}
         rows: {start: null, next: "${steps.collect.outputs.rows}"}
       steps:
-        - {id: advice, uses: toy-advice, inputs: {score: "${vars.best}"}}
+        - {id: advice, uses: toy-advice, inputs: {score: "${vars.best}", rows: "${vars.rows}"}}
         - id: find
           uses: toy-find
           inputs: {score: "${vars.best}", used: "${vars.rows}"}
@@ -218,6 +219,7 @@ OFFER = Offer(
     servers=frozenset({"painter"}),
     rules=frozenset({"toy.collect", "toy.check", "toy.keep"}),
     runs=frozenset(StepType),
+    sandboxes=frozenset({"gateway"}),
     workers=(worker("w1", RTX, RTX),),
 )
 

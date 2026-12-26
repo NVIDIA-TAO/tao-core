@@ -174,6 +174,12 @@ def load_skills(root: Path = SKILLS_ROOT) -> Skills:
     return Skills(skills=MappingProxyType(skills), digest=digest.hexdigest())
 
 
+def instructions_of(file: Path) -> str:
+    """The instructions in a ``SKILL.md``: what comes after its front matter. ``invalid_skill`` for a file
+    without one."""
+    return _front_matter(file.parent, file.read_text(encoding="utf-8"))[1].strip()
+
+
 def _load_skill(folder: Path, digest: Any) -> Skill:
     files: dict[str, str] = {}
     for path in sorted(folder.rglob("*")):

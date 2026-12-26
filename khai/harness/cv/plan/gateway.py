@@ -4,7 +4,8 @@
 
 ``CvPlans`` puts the parts together: the database, the file store, the steps, the engine, the CV domain and
 the plans on top of them. What the site is like is in its configuration (``khai.harness.cv.site``). The rest
-only the gateway knows, so it hands that in: its workers, its settings, and where model files come from.
+only the gateway knows, so it hands that in: its workers, its settings, where model files come from, and the
+language model and the sandboxes of the agents that do steps.
 
     <folder of db>/plans.sqlite       the plans, their runs and every step
     <folder of db>/plans.plan-index.sqlite
@@ -12,7 +13,8 @@ only the gateway knows, so it hands that in: its workers, its settings, and wher
     <workspace>/<plan>/               a plan's own folder: its record, its workflow files, its steps, and what
                                       the user gets
     <data_gear root>/objects/         what the steps have made, by checksum
-    <data_gear root>/steps/           the folders of the steps that run now, as their containers see them
+    <data_gear root>/steps/           the folders of the steps that run now, as their containers and
+                                      sandboxes see them
     <data_gear root>/files.sqlite     which files the object storage and the workers have
 
 The site's folders stay as they are until the gateway starts again. Its servers can change at any time
@@ -30,8 +32,11 @@ from typing import Any, Protocol
 from khai.core.contracts.worker_channels import machine_identity
 from khai.core.cv.container import Root
 from khai.core.cv.defaults import load as load_cv_defaults
-from khai.core.errors import ValidationError
+from khai.core.errors import KhaiError, ValidationError
+from khai.core.interfaces.sandbox import CodeSandbox
+from khai.core.workflow.cards import GATEWAY_SANDBOX
 from khai.core.workflow.names import StepType
+from khai.harness.agents.step_agent import AgentModel
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.deft.steps import deft_rules
@@ -66,9 +71,11 @@ from khai.harness.workflow.plans.store import PlanStore
 from khai.harness.workflow.plans.work import PlanWork
 from khai.harness.workflow.services import Services
 from khai.harness.workflow.skills import SkillFolders
+from khai.harness.workflow.steps.agent import AgentSteps
 from khai.harness.workflow.steps.code import CodeSteps
 from khai.harness.workflow.steps.command import CommandTask
 from khai.harness.workflow.steps.docker import ContainerSite, DockerSteps
+from khai.harness.workflow.steps.exchange import Exchange
 from khai.harness.workflow.store import WorkflowStore
 
 DATABASE = "plans.sqlite"
@@ -93,9 +100,11 @@ class CvPlans:
 
     ``computes``: the gateway's workers. ``settings``: its servers now. ``keys``: the environment variables
     whose values it gives to workers; a server whose key is not among them is called without one.
-    ``model_store``: makes the folder of model files, with the places where they come from. ``usage``: what a
-    plan has used of the planning model. ``log_dir``: the gateway's log files; None: it keeps none.
-    ``driver``: how often the engine looks at what runs.
+    ``model_store``: makes the folder of model files, with the places where they come from. ``agent_model``:
+    the language model for the agents that do steps of a plan, by its id; None: it has none. ``sandbox``:
+    where the scripts of these agents run, as far as it is known; None: nowhere. ``usage``: what a plan has
+    used of the language model. ``log_dir``: the gateway's log files; None: it keeps none. ``driver``: how
+    often the engine looks at what runs.
 
     ``service`` is what one can do with the plans, and ``backend`` what the plan threads see of them.
     ``evidence`` explains what went wrong with one, and ``past_plans`` searches and compares all.
@@ -109,6 +118,8 @@ class CvPlans:
         keys: Callable[[], Collection[str]],
         *,
         model_store: ModelStore | None = None,
+        agent_model: Callable[[str], AgentModel | None] = lambda plan_id: None,
+        sandbox: Callable[[], CodeSandbox | None] = lambda: None,
         usage: Usage | None = None,
         log_dir: Path | None = None,
         clock: Callable[[], float] = time.time,
@@ -117,6 +128,7 @@ class CvPlans:
     ) -> None:
         self.stores, self._defaults = _checked(config)
         self._computes, self._settings, self._keys = computes, settings, keys
+        self._agent_model, self._sandbox = agent_model, sandbox
         self._images, self._machine_id = config.gear_execution.images, machine_identity()
         self._domains: dict[str, CvDomain] = {}  # of the plans, by the servers that they were approved with
         self._test_sets: dict[str, list[str]] = {}  # the folders of each plan's, which never change
@@ -126,14 +138,28 @@ class CvPlans:
 
         database = config.db.with_name(DATABASE)
         self.objects = ObjectStore(config.data_gear_root / OBJECTS_FOLDER)
+        self._exchange = Exchange(self.objects, json_formats())
         self.engine_store = WorkflowStore(database, clock=clock)
         self.store = PlanStore(self.engine_store)
         models = ModelRegistry(catalog_specs(), defaults=load_cv_defaults())
         self._rules = {**deft_rules(self.objects), **hpo_rules(models), **ladder_rules()}
         self.steps = DockerSteps(computes, _container_site(config, self.stores), self._tasks(models))
+        self.agents = AgentSteps(
+            config.data_gear_root / STEPS_FOLDER,
+            (self.stores.data, self.stores.models),
+            self._exchange,
+            self._skills,
+            agent_model,
+            sandbox,
+            self.closed_folders,
+        )
         self.engine = WorkflowEngine(
             self.engine_store,
-            {StepType.DOCKER: self.steps, StepType.CODE: CodeSteps(self._rules)},
+            {
+                StepType.DOCKER: self.steps,
+                StepType.CODE: CodeSteps(self._rules),
+                StepType.AGENT: self.agents,
+            },
             computes,
             options=driver,
             clock=clock,
@@ -164,8 +190,10 @@ class CvPlans:
         self.past_plans = PastPlans(WorkflowPlans(self.store), config.workspace, index_path(database), clock)
 
     def close(self) -> None:
-        """Let go of the runs and close the database. Nothing may use the plans any more."""
+        """Let go of the runs, stop the agents that do steps, and close the database. Nothing may use the
+        plans any more."""
         self.engine.close()
+        self.agents.close()
         self.engine_store.close()
 
     # ---- the site, for a request or for a plan -------------------------------------------------------------
@@ -209,8 +237,17 @@ class CvPlans:
             images=self._images,
             servers=frozenset(site_servers(self.domain(plan_id).context)),
             rules=frozenset(self._rules),
+            runs=frozenset(StepType) - ({StepType.AGENT} if self._without_agents(plan_id) else set()),
+            sandboxes=frozenset() if self._sandbox() is None else frozenset({GATEWAY_SANDBOX}),
             workers=tuple(self._computes.workers()),
         )
+
+    def _without_agents(self, plan_id: str) -> bool:
+        """Whether there is no language model for the agents of a plan's steps."""
+        try:
+            return self._agent_model(plan_id) is None
+        except KhaiError:  # there is one that cannot be used now. The step that needs it says why
+            return False
 
     def closed_folders(self) -> list[str]:
         """What no script of an agent may read, because no decision may depend on it: the test sets of all
@@ -226,7 +263,7 @@ class CvPlans:
     def _tasks(self, models: ModelRegistry) -> dict[str, Any]:
         """What runs in the containers, by the word on a step card."""
         return {
-            "command": CommandTask(self.objects, self._skills, self.services, json_formats()),
+            "command": CommandTask(self._exchange, self._skills, self.services),
             "job": JobTask(self.objects, self.services, models),
         }
 

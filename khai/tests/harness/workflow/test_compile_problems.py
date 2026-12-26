@@ -394,10 +394,32 @@ def test_no_step_replaces_a_value_that_the_user_approved():
             {"runs": frozenset({StepType.DOCKER, StepType.CODE})},
             "rounds.advice: this site cannot run agent steps. Leave the step out",
         ),
+        (
+            {"sandboxes": frozenset({"gpu"})},
+            "rounds.advice: this site has no gateway sandbox for the scripts of its agent. Leave the step"
+            " out",
+        ),
     ],
 )
 def test_the_site_lacks_something(lacks, text):
     assert text in problems(workflow(), offer=replace(OFFER, **lacks))
+
+
+def test_what_counts_when_a_step_fails_must_fit_its_card():
+    """The values may come from the plan, so they are known only now."""
+    advice = OFFER.cards["toy-advice"]
+
+    def used(**use):
+        on_error = {"use": {"max_rows": None, "note": "none", **use}}
+        card = replace(advice, body={**advice.body, "on_error": on_error})
+        return replace(OFFER, cards={**OFFER.cards, "toy-advice": card})
+
+    place = "rounds.advice: on_error of the card toy-advice: "
+    assert problems(workflow(), offer=used(max_rows=0)) == [f"{place}max_rows must be at least 1, not 0"]
+    assert problems(workflow(), offer=used(note="${plan.rounds}")) == [f"{place}note must be text, not 2"]
+    steps = compiled(workflow(), offer=used(max_rows="${plan.rounds}", note="${plan.words}")).workflow
+    [advice] = [step for step in steps.every_step if step.id == "advice"]
+    assert advice.on_error == {"use": {"max_rows": 2, "note": "some text"}}
 
 
 def test_the_site_lacks_a_server():

@@ -45,6 +45,7 @@ class FakeClient:
         self.listed, self.conditions = [], ()
         self.consumed = 0
         self.not_ready = None
+        self.starting = None  # what happens while a sandbox gets ready
         self.killed = threading.Event()
         self.closed = False
 
@@ -53,6 +54,8 @@ class FakeClient:
         self.created.append(SimpleNamespace(name=name, labels=dict(labels), workspace=workspace))
 
     def wait_ready(self, name, *, workspace, timeout_seconds):
+        if self.starting is not None:
+            self.starting(name)
         if self.not_ready is not None:
             raise self.not_ready
 
@@ -290,6 +293,145 @@ def test_close_deletes_its_sandboxes_and_closes_the_client():
     assert client.closed
 
 
+def test_scripts_that_come_together_wait_for_one_sandbox():
+    client = FakeClient([done(0)], [done(0)])
+    client.starting = lambda name: time.sleep(0.2)
+    sandbox = sandbox_with(client)
+
+    async def scenario():
+        await asyncio.gather(*(sandbox.run("alice", "bash", "true", 30) for _ in range(2)))
+
+    asyncio.run(scenario())
+    (made,) = client.created
+    assert [run.name for run in client.runs] == [made.name] * 2
+
+
+class Starting:
+    """A client whose sandboxes get ready when the test says so, or never once they are deleted."""
+
+    def __init__(self, *replies):
+        self.client = FakeClient(*replies)
+        self.client.starting = self.wait
+        self.waiting, self.ready = threading.Event(), threading.Event()
+
+    def wait(self, name):
+        self.waiting.set()
+        deadline = time.monotonic() + 10
+        while not self.ready.is_set() and time.monotonic() < deadline:
+            if name in self.client.deleted:
+                raise RuntimeError("sandbox not found")
+            time.sleep(0.01)
+
+    async def cancelled(self, sandbox, script="true"):
+        """A script is asked for, and cancelled while its sandbox is being made."""
+        call = asyncio.ensure_future(sandbox.run("alice", "bash", script, 30))
+        await asyncio.to_thread(self.waiting.wait, 10)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+
+def test_a_sandbox_that_is_still_being_made_is_deleted_as_well():
+    starting = Starting()
+    client, sandbox = starting.client, sandbox_with(starting.client)
+
+    async def scenario():
+        await starting.cancelled(sandbox)
+        started = time.monotonic()
+        await sandbox.close()
+        return time.monotonic() - started
+
+    assert asyncio.run(scenario()) < 5
+    (made,) = client.created
+    assert set(client.deleted) == {made.name}
+    assert client.closed and not client.runs
+
+
+def test_a_sandbox_that_is_made_after_all_when_everything_is_closed_is_deleted():
+    """OpenShell may make it after it was asked to delete it, since it did not have it yet."""
+    client = FakeClient()
+    asked, go_on = threading.Event(), threading.Event()
+    create, close, waited, made_before = client.create, client.close, [], []
+
+    def slow_create(**options):
+        asked.set()
+        go_on.wait(10)
+        client.deleted.clear()
+        create(**options)
+
+    def last():
+        made_before.extend(client.created)
+        close()
+
+    client.create, client.starting, client.close = slow_create, waited.append, last
+    sandbox = sandbox_with(client)
+
+    async def scenario():
+        call = asyncio.ensure_future(sandbox.run("alice", "bash", "true", 30))
+        await asyncio.to_thread(asked.wait, 10)
+        closing = asyncio.ensure_future(sandbox.close())
+        while not client.deleted:
+            await asyncio.sleep(0.01)
+        go_on.set()
+        await closing
+        with pytest.raises(ProviderError):
+            await call
+
+    asyncio.run(scenario())
+    assert client.deleted == [client.created[0].name]
+    assert made_before == client.created  # the connection stays open for as long as it is needed
+    assert waited == [] and client.closed
+
+
+def test_the_sandbox_of_a_cancelled_script_is_there_for_the_next_one():
+    starting = Starting([done(0)])
+    client, sandbox = starting.client, sandbox_with(starting.client)
+
+    async def scenario():
+        await starting.cancelled(sandbox)
+        starting.ready.set()
+        await sandbox.run("alice", "bash", "true", 30)
+
+    asyncio.run(scenario())
+    (made,) = client.created
+    assert [run.name for run in client.runs] == [made.name] and client.deleted == []
+
+
+# ---- a sandbox for one piece of work, and the files that come out of it ------------------------------------
+def test_a_private_sandbox_has_only_the_folders_it_was_made_for():
+    shared, own = FakeClient([done(0)]), FakeClient([done(0)])
+    clients = [shared, own]
+    settings = OpenShellSandboxSettings(
+        read_only=("/data",), writable=("/derived",), closed=lambda: ["/step/inputs/test"], site="ours",
+        cpu="4",
+    )
+    sandbox = OpenShellSandbox(settings, client_factory=lambda: clients.pop(0))
+
+    async def scenario():
+        await sandbox.run("alice", "bash", "true", 30)
+        private = sandbox.private(["/step/inputs"])
+        await private.run("alice", "bash", "true", 30)
+        spec = private._spec()
+        await private.close()
+        return private.writable, spec
+
+    writable, spec = asyncio.run(scenario())
+    policy = spec.policy.filesystem
+    assert writable == () and policy.read_only[-1] == "/step/inputs"
+    assert "/data" not in policy.read_only and "/derived" not in policy.read_write
+    (run,) = own.runs
+    assert rules(run) == {
+        "read": list(policy.read_only),
+        "closed": ["/step/inputs/test"],
+        "write": ["/sandbox", *policy.read_write],
+        "memory_bytes": None,
+    }
+    # it is a sandbox of this gateway and of its site, so the next gateway deletes it when it is left
+    assert own.created[0].labels == shared.created[0].labels
+    assert own.deleted == [own.created[0].name] and own.closed
+    assert shared.deleted == [] and not shared.closed
+
+
 def test_without_an_openshell_gateway_a_script_says_so():
     def no_gateway():
         raise RuntimeError("gateway 'openshell' not found")
@@ -434,6 +576,31 @@ def test_a_script_reads_the_mounted_folders_but_not_what_is_closed_in_them(here,
     assert run("bash", f"cat {data}/test/rows.json")["stdout"] == "the rows of test"
 
 
+def test_a_file_comes_out_of_a_sandbox_in_parts_as_a_script_could_read_it(here, tmp_path):
+    key = tmp_path / "key.txt"
+    key.write_text("secret")
+    sandbox = sandbox_with(here).private([])
+
+    def read(path, offset=0, size=1000):
+        return asyncio.run(sandbox.read("alice", path, offset, size))
+
+    asyncio.run(sandbox.run("alice", "bash", f"printf 'a\\0b\\377c' > rows; ln -s {key} answer", 30))
+    assert read("rows") == b"a\0b\xffc"
+    assert read("rows", 1, 3) == b"\0b\xff"
+    assert read("rows", 5) == b""
+    for path, why in (("answer", "Permission denied"), ("none", "No such file or directory")):
+        with pytest.raises(ValidationError) as refused:
+            read(path)
+        assert refused.value.info.message == f"{path} cannot be read: {why}"
+
+
+def test_a_file_that_cannot_be_asked_for_says_so():
+    client = FakeClient([chunk("stderr", b"no Landlock: was not run\n"), done(125)])
+    with pytest.raises(ProviderError) as failed:
+        asyncio.run(sandbox_with(client).read("alice", "rows", 0, 10))
+    assert failed.value.code == "sandbox_failed" and "no Landlock" in failed.value.info.message
+
+
 @pytest.mark.parametrize("interpreter, script", [
     ("bash", "sleep 300 & echo $! > child; wait"),
     ("python", "import subprocess\np = subprocess.Popen(['sleep', '300'])\n"
@@ -486,6 +653,16 @@ def test_a_writable_folder_is_mounted_read_write_and_the_policy_lets_the_sandbox
         {"type": "bind", "source": "/data/plans", "target": "/data/plans", "read_only": True},
         {"type": "bind", "source": "/data/datasets", "target": "/data/datasets", "read_only": False},
     ]
+
+
+@pytest.mark.parametrize("user, group, told", [(4321, 987, ("4321", "987")), (0, 0, ("", ""))])
+def test_scripts_run_as_the_user_of_the_gateway(monkeypatch, user, group, told):
+    """The gateway keeps many of its files for itself alone, and what a script writes in a mounted folder is
+    the gateway's. OpenShell runs nothing as root: then the image says who it is."""
+    monkeypatch.setattr(os, "getuid", lambda: user)
+    monkeypatch.setattr(os, "getgid", lambda: group)
+    process = OpenShellSandbox(OpenShellSandboxSettings())._spec().policy.process
+    assert (process.run_as_user, process.run_as_group) == told
 
 
 def test_the_spec_has_no_network_and_mounts_the_read_only_folders():

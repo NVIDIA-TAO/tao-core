@@ -190,6 +190,10 @@ class SharedFolders:
             mounts[str(target)] = BindMount(source=str(source), target=str(target))
         return {"mounts": tuple(mounts[target] for target in sorted(mounts))}
 
+    def readable(self, files: StepFiles) -> list[Path]:
+        """What a step reads here: its own folder, and the site's files and folders that it names."""
+        return [self.jobs / files.name, *(source for source, _ in _site_mounts(files))]
+
     def prepare(self, files: StepFiles) -> None:
         """Write the step's own folder: its documents, its inputs as hard links and an empty ``outputs/``."""
         folder = self.jobs / files.name
