@@ -270,20 +270,25 @@ khai storage endpoint remove --endpoint http://10.86.83.44:8333
 
 These call `PUT`, `GET` and `DELETE /v1/storage/endpoints` (`DELETE` takes `?endpoint_url=`). The first endpoint added becomes the default, and `--default` moves it; `s3://<bucket>/<key>` object URLs resolve to the default endpoint, while `http(s)://<endpoint>/<bucket>/<key>` (path style) names its endpoint directly. Endpoints are normalized to `scheme://host[:port]`. Invalid settings are refused with `invalid_storage_config` naming the field, never its value.
 
-A Job can move objects before and after its container operation, or only move them (`JobSpec.pre_transfers` and `post_transfers`, see khai.integrations). A transfer names only its object URL; each worker keeps the file in its own data directory at the path the object key names, so the gateway never needs a worker's directory layout. While the Job runs, the worker asks the gateway over the worker channel (`worker.resolve_object_url`) for a presigned URL for each object, and the gateway signs it with the credentials of the endpoint the URL names (`s3://` URLs use the default endpoint at that moment). The gateway does not check the object against the Job's transfers: **any registered worker can get a URL to read, list or write any object the gateway's credentials reach**, and with open enrollment any machine that reaches the listener port can register. An object whose endpoint has no credentials is refused, and that transfer fails. Signing is local: the gateway contacts no S3 endpoint to sign, also under OpenShell. The URLs expire after `KHAI_OBJECT_URL_EXPIRY_SECONDS` (default 900, 60 to 604800). They travel over the plaintext worker channel, so keep it on a trusted network; anyone holding one can use it until it expires.
+A Job can move objects before and after its container operation, or only move them (`JobSpec.pre_transfers` and `post_transfers`, see khai.integrations). A transfer names only its object URL; each worker keeps the file in its own data directory at the path the object key names, so the gateway never needs a worker's directory layout. While the Job runs, the worker asks the gateway over the worker channel (`worker.resolve_object_url`) for a presigned URL for each object, and the gateway signs it with the credentials of the endpoint the URL names (`s3://` URLs use the default endpoint at that moment). A worker gets URLs only for the objects that a running Job of its own names, and the values of keys likewise ([rules](docs/integrations/README.md#what-a-worker-may-ask-for)). An object whose endpoint has no credentials is refused, and that transfer fails. Signing is local: the gateway contacts no S3 endpoint to sign, also under OpenShell. The URLs expire after `KHAI_OBJECT_URL_EXPIRY_SECONDS` (default 900, 60 to 604800). They travel over the worker channel, as plain text unless it is [encrypted](#worker-listener); anyone holding one can use it until it expires.
 
 ## Worker listener
 
-`khai gateway serve` also starts a worker listener (khai.integrations `HostWorkerListener`) with **open enrollment**: it accepts the registration of any worker that connects, without configuring worker names, scopes or targets first. It listens on `0.0.0.0:2333` by default, so local and remote workers alike connect out to `ws://<this host's address>:2333`. It is a second socket that serves no HTTP route; the REST gateway stays on loopback, and only this listener uses the wildcard address.
+`khai gateway serve` also starts a worker listener (khai.integrations `HostWorkerListener`) with **open enrollment**: it accepts the registration of any worker that logs in, without configuring worker names, scopes or targets first. It listens on `0.0.0.0:2333` by default, so local and remote workers alike connect out to `ws://<this host's address>:2333` (`wss://` when the channel is encrypted). It is a second socket that serves no HTTP route; the REST gateway stays on loopback, and only this listener uses the wildcard address.
 
 - Settings: `KHAI_WORKER_LISTENER_ADDRESS` (an IP address, never a name; it replaced `KHAI_WORKER_LISTENER_HOST`, which is now refused with `retired_setting`), `KHAI_WORKER_LISTENER_PORT` (0 picks a free port) and `KHAI_WORKER_LISTENER_ENABLED` (`false` turns the listener off). `gateway serve` prints the configured address before starting; the real port, which differs when the port is 0, appears in the startup log.
 - The two wildcard addresses are single-stack, not dual-stack: `0.0.0.0` accepts IPv4 workers only and `::` accepts IPv6 workers only (verified on Linux against both loopback families). Choose the one your workers dial, and run two hosts if you need both.
-- The channel is plaintext and unauthenticated. Anything that can reach the port can register as any worker, take a worker name away from a legitimate worker, or fill the connection limit. Expose it only on a trusted network.
+- **Login on a plain channel** (the default). The gateway makes a token at its first start and keeps it in `KHAI_WORK_DIR/worker-token`. `khai worker token`, run on the gateway's machine as the gateway's account, prints it. Set each worker up with it (`KHAI_WORKER_TOKEN`; onboarding does it for a worker on the same machine). A peer without it is refused with HTTP status 401 before it can send a message. If the token leaked, `khai worker token --new` makes another one: the gateway takes it within seconds, and each worker needs a setup with the new one, which does not restart a worker that is otherwise unchanged. Workers that are connected stay connected; restart the gateway to end those connections.
+- **Images.** A worker starts only KHAI's own images and those that its administrator added at setup (`KHAI_ALLOWED_IMAGES`, repositories separated by commas), whatever the gateway asks for ([launch policy](docs/integrations/compute.md#launch-policy)).
+- **Workers of an earlier version** have no token: update their checkout and run the setup again with `KHAI_WORKER_TOKEN`. Until then they look after the containers they have, but the gateway refuses them.
+- **What a worker gets.** Keys and signed object URLs only for a Job that the gateway sent to it and that has not ended, and only those that the Job names.
+- **A plain channel is for a trusted network only.** Whoever can listen to it can read the token and what the gateway sends, and a machine with the token can register as any worker that is not connected.
+- **Encrypted channel**, for every other network. Give the gateway a certificate and its private key (`KHAI_WORKER_LISTENER_CERTIFICATE` and `KHAI_WORKER_LISTENER_KEY` in `.env`) and each worker a key of its own (`khai worker add <worker ID>`; also `khai worker list` and `khai worker remove`). The gateway then accepts neither a plain connection nor the shared token, and a worker can only be the one that its key was made for. Follow the steps in [Encrypted channel](docs/integrations/compute.md#encrypted-channel).
 - A port that cannot be bound stops startup rather than running without the listener.
-- Worker side: a person prepares each worker machine by cloning the tao-khai repository onto it and running, from inside that checkout, `bash khai/integrations/compute/scripts/setup_worker.sh` with `KHAI_TARGET_ROOT`, `KHAI_HOST` and `KHAI_HOST_PORT` exported. The script installs the worker service on that machine from the checkout; this application does not provision workers remotely. **`KHAI_HOST` and `KHAI_HOST_PORT` on the worker must equal the address this application is reachable at and `KHAI_WORKER_LISTENER_PORT`.** This is the most common misconfiguration and nothing validates it at install time: a mismatched worker installs successfully and then reconnects in a loop without registering. A worker on the same machine as the gateway shares its `<KHAI_TARGET_ROOT>/data` folder as the gateway's [working folder](Architecture.md#working-folder); onboarding sets that up. See `.env.example` for the commands and the khai.integrations documentation for the installer's prerequisites.
+- Worker side: a person prepares each worker machine by cloning the tao-khai repository onto it and running, from inside that checkout, `bash khai/integrations/compute/scripts/setup_worker.sh` with `KHAI_TARGET_ROOT`, `KHAI_HOST`, `KHAI_HOST_PORT` and `KHAI_WORKER_TOKEN` exported (for an encrypted channel also `KHAI_WORKER_ID` and `KHAI_HOST_CA_FILE`). The script installs the worker service on that machine from the checkout; this application does not provision workers remotely. **`KHAI_HOST` and `KHAI_HOST_PORT` on the worker must equal the address this application is reachable at and `KHAI_WORKER_LISTENER_PORT`.** This is the most common misconfiguration and nothing validates it at install time: a mismatched worker installs successfully and then reconnects in a loop without registering. A worker on the same machine as the gateway shares its `<KHAI_TARGET_ROOT>/data` folder as the gateway's [working folder](Architecture.md#working-folder); onboarding sets that up. See `.env.example` for the commands and the khai.integrations documentation for the installer's prerequisites.
 - Registering a worker does not start any work. Gear sessions and the GPU smoke test below, run on request, send execution requests to a registered worker.
 - The listener needs `websockets`, so `pyproject.toml` now requires `khai[compute]` (in the `apps` extra) and `uv.lock` carries it. Verified by building a fresh environment with `uv sync --locked --no-dev --extra apps` and starting `khai gateway serve` in it. In an environment that predates this change, reinstall or set `KHAI_WORKER_LISTENER_ENABLED=false`; otherwise startup fails with `missing_compute_dependency`.
-- Deployment: under OpenShell, `scripts/sandbox.sh` forwards `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (default `0.0.0.0:2333`) into the sandbox, so workers on this machine dial `127.0.0.1:2333` and workers on other machines dial `<this host's address>:2333`; the gateway forward stays on loopback. With Docker, `scripts/container.sh` uses the host network, so the listener binds that address on this machine directly. Open enrollment has no worker authentication, so restrict the port to trusted networks with a firewall.
+- Deployment: under OpenShell, `scripts/sandbox.sh` forwards `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (default `0.0.0.0:2333`) into the sandbox, so workers on this machine dial `127.0.0.1:2333` and workers on other machines dial `<this host's address>:2333`; the gateway forward stays on loopback. With Docker, `scripts/container.sh` uses the host network, so the listener binds that address on this machine directly. Restrict the port of a plain channel to trusted networks with a firewall.
 - The gateway installs no GPU operation code or dependencies: GPU operations run in the worker image and the host reads only the shared contracts in `khai.core`.
 
 ## Workers and GPU types
@@ -344,7 +349,8 @@ the number of its `gpu_devices`, else every GPU of the worker the session runs o
 allowance (`execution_budget_seconds`) is the session's GPU-hours over those GPUs, in wall seconds. The
 proposal's `execution_constraints.budget` says so (`multiplied_by_gpu_count`, `gpu_count`,
 `gpu_count_basis`), and the plan's status, run record (`constraints.budget`) and each round's GPU-hours
-count the same way. A plan approved before the budget counted GPUs (its constraints say
+count the same way. The workflow segments of a plan share its allowance, also when they ran on several
+workers: the gateway adds up what each one used and stops the plan's running segment once it is spent. A plan approved before the budget counted GPUs (its constraints say
 `multiplied_by_gpu_count: false`, or have none) and a session saved before keep counting wall time.
 
 Each site bounds what a request may ask for in the CV defaults' `limits`: `max_gpu_hours` (10000
@@ -352,15 +358,21 @@ GPU-hours) and `max_wall_clock_s` (2592000 s, 30 days). A larger, or a non-posit
 runtime is refused (`invalid_task`). `budget.max_model_operations` is refused too: no plan counts model
 operations. KHAI has no cost (money) limit: it has no pricing to enforce one.
 
-The worker registration carries the GPUs since its version 2, and the worker's machine since version 3
-(a digest of `/etc/machine-id`, by which the gateway tells a worker on its own machine): upgrade the
-gateway and its workers together, since each refuses the other's version.
+The worker registration carries the GPUs since its version 2, the worker's machine since version 3
+(a digest of `/etc/machine-id`, by which the gateway tells a worker on its own machine), and why the worker
+cannot run the scripts of agents since version 4: upgrade the gateway and its workers together, since each
+refuses the other's version.
 
 ## Gear-session Jobs on a worker
 
+This is about plans that run as segments, the default. When `site.json` says `"plans": "workflows"`, there are no gear
+sessions: each step gets a container of its own on a worker that has the GPUs it needs, so the steps of one plan can run
+on several workers. See [how a site chooses](docs/harness/cv-workflow-plans.md#how-a-site-chooses) and
+[container steps](docs/harness/workflow-engine.md#container-steps-stepsdockerpy).
+
 Every gear-session Job runs in a compute Project on a registered worker, through ComputeController;
 the harness never starts a process for a Job. The built-in khai-cv config's `data_gear.execution`
-names the images and which one each operation uses (khai.harness `cv/loop/session.py`). The working
+names the images and which one each operation uses (khai.harness `cv/site.py`). The working
 folder's `site.json` (`data_gear.execution`, see [Working folder](Architecture.md#working-folder)) may also name
 the one worker the gateway runs plans on (`worker_id`; by default every registered worker, each plan on
 one with a GPU of its type: see [Workers and GPU types](#workers-and-gpu-types)),
@@ -377,6 +389,9 @@ gateway runs the gear sessions' Jobs through its worker listener when `KHAI_WORK
     the dataset layout ([Dataset layout](#dataset-layout)). A folder that fails fails the plan the same way
     as a worker check (below), before the worker is checked or any Job runs; once the folder is there,
     resume the plan.
+  - **Allowed images**: the worker's administrator allows its images. KHAI's own are always allowed; for
+    another one, set the worker up again with its repository in `KHAI_ALLOWED_IMAGES`
+    ([launch policy](docs/integrations/compute.md#launch-policy)).
   - **Registry login**, for each image the worker does not hold yet (an image it holds, by its pinned
     digest, needs no pull and no login): the worker's Docker can pull it with the registry login of
     the account the worker runs as (`worker.check_readiness` asks the image's registry for its
@@ -558,8 +573,8 @@ The command prints `passed: ...` and exits 0, or prints `error [<code>]: ...` an
 - `KHAI_GPU_SMOKE_TEST` and `KHAI_GPU_SMOKE_WORKER_DATA_ROOT` are gone; the gateway refuses to start with them set (`retired_setting`).
 
 Limits:
-- **The secret stays on the gateway.** The S3 access key and secret travel in the request to the gateway (loopback) and stay in its memory; the worker only gets a presigned URL for the probe object, over the plaintext worker channel. The secret is visible in the CLI's shell history and process list, so prefer a key limited to the test bucket.
-- **Host and workers upgrade together.** Worker messages are at schema version 5 (a Job's credentials); a worker running an earlier version rejects every request.
+- **The secret stays on the gateway.** The S3 access key and secret travel in the request to the gateway (loopback) and stay in its memory; the worker only gets a presigned URL for the probe object, over the worker channel. The secret is visible in the CLI's shell history and process list, so prefer a key limited to the test bucket.
+- **Host and workers upgrade together.** Worker messages are at schema version 8 (a sandbox on the worker for the scripts of agents); a worker running an earlier version rejects every request.
 - **Files stay.** Each run leaves its PNG in the Job folders, the model in the models store, a `.khai-mount-check` file in each gear folder and its probe object under `khai-gpu-smoke/` in the bucket (in transfers mode also the model and the PNG under `transfers_url` and in the worker's data directory); nothing deletes them.
 
 ### GPU smoke test in an OpenShell sandbox

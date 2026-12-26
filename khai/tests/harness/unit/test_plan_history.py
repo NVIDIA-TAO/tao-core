@@ -31,9 +31,9 @@ from khai.harness.agents.feedback_agent import FEEDBACK_DELEGATE_RULES, feedback
 from khai.harness.agents.instructions import INTAKE, PLAN_OBSERVER, agent_instructions
 from khai.harness.agents.khai_cv_tool import (
     FEEDBACK_ROLE,
-    KhaiCvToolSettings,
     khai_cv_bindings,
     khai_cv_instructions,
+    plan_facts_reader,
 )
 from khai.harness.agents.plan_observations import (
     MISSING,
@@ -42,10 +42,12 @@ from khai.harness.agents.plan_observations import (
     fallback_observation,
     plan_observations_binding,
 )
-from khai.harness.cv.loop import plan_index, run_record
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.cv.loop.actions import run_action
-from khai.harness.cv.loop.plan_index import PlanDocuments, PlanIndex, index_path, plan_facts, run_query
 from khai.harness.cv.loop.store import LoopStore
+from khai.harness.cv.report import plan_index
+from khai.harness.cv.report import record as run_record
+from khai.harness.cv.report.plan_index import PlanDocuments, PlanIndex, index_path, plan_facts, run_query
 from khai.harness.tools.registry import ToolContext, ToolEffect
 
 SQL_TIME = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
@@ -310,8 +312,7 @@ def test_a_single_workflow_is_told_apart_from_a_deft_loop(tmp_path):
 
     assert row == {"workflow_kind": "single_workflow"}
     facts = plan_facts(
-        LoopStore(tmp_path / "loop.sqlite").plan(plan_id),
-        [],
+        LoopStore(tmp_path / "loop.sqlite").past_plan(plan_id),
         plan_index.read_documents(tmp_path / "work" / plan_id),
     )
     assert facts["workflow"]["kind"] == "single_workflow"
@@ -511,7 +512,7 @@ def test_a_plan_whose_record_or_run_record_cannot_be_read_has_no_facts(tmp_path)
 def test_an_approved_plans_facts_use_its_summary_and_mask_secrets(tmp_path):
     harness = Harness(tmp_path)
     plan_id = harness.create()
-    plan = LoopStore(tmp_path / "loop.sqlite").plan(plan_id)
+    plan = LoopStore(tmp_path / "loop.sqlite").past_plan(plan_id)
     summary = {
         "teacher": "siglip2-pas",
         "model_config": {"train.optim": {"vision_lr": 0.0001}},
@@ -528,7 +529,7 @@ def test_an_approved_plans_facts_use_its_summary_and_mask_secrets(tmp_path):
     }
     documents = PlanDocuments({}, {"approved": {"summary": summary}, "resolved": resolved}, {}, {})
 
-    facts = plan_facts(plan, [], documents)
+    facts = plan_facts(plan, documents)
     row = plan_index.index_row(facts, plan.owner)
 
     assert (facts["teacher"], facts["model_config"]) == ("siglip2-pas", summary["model_config"])
@@ -539,7 +540,7 @@ def test_an_approved_plans_facts_use_its_summary_and_mask_secrets(tmp_path):
 
 def test_a_run_record_older_than_v0_3_gets_its_change_by_the_same_rule(tmp_path):
     harness = Harness(tmp_path)
-    plan = LoopStore(tmp_path / "loop.sqlite").plan(harness.create())
+    plan = LoopStore(tmp_path / "loop.sqlite").past_plan(harness.create())
     header = {
         "schema_version": "khai.run-record.v0.1",
         "headline": {"metric": "miou", "start": 0.70, "end": 0.77},
@@ -552,9 +553,9 @@ def test_a_run_record_older_than_v0_3_gets_its_change_by_the_same_rule(tmp_path)
         {},
     )
 
-    assert plan_facts(plan, [], trained)["kpi"]["absolute_change"] == pytest.approx(0.07)
-    assert plan_facts(plan, [], trained)["kpi"]["relative_change"] == pytest.approx(0.10)
-    assert plan_facts(plan, [], nothing)["kpi"]["absolute_change"] is None
+    assert plan_facts(plan, trained)["kpi"]["absolute_change"] == pytest.approx(0.07)
+    assert plan_facts(plan, trained)["kpi"]["relative_change"] == pytest.approx(0.10)
+    assert plan_facts(plan, nothing)["kpi"]["absolute_change"] is None
 
 
 # --- the plan_observations tool
@@ -629,8 +630,9 @@ USER = {"message_id": "request:r1", "text": "Compare the mAP of my plans of the 
 
 
 def _observe(config, llm, arguments, context=None):
+    settings = KhaiCvToolSettings(config_path=config)
     binding = plan_observations_binding(
-        KhaiCvToolSettings(config_path=config), llm, MODEL, timeout_seconds=5.0
+        plan_facts_reader(settings), settings.tool_timeout_seconds, llm, MODEL, timeout_seconds=5.0
     )
     context = context or ToolContext(
         owner="s2", user_prompts=(USER,), handoff={"question": "Compare the mAP"}
@@ -693,7 +695,8 @@ def test_observations_run_at_most_a_few_at_a_time(cv_config):
     plan_ids = [_ran(cv_config, owner=f"s{number}") for number in range(1, 4)]
     llm = FakeLlm(*(json.dumps({"observation": f"plan {n}"}) for n in range(3)), delay=0.05)
     tasks = LlmAgentTasks(llm, MODEL, "observe", 5.0)
-    handler = PlanObservationsHandler(KhaiCvToolSettings(config_path=cv_config), tasks, max_concurrent=2)
+    facts = plan_facts_reader(KhaiCvToolSettings(config_path=cv_config))
+    handler = PlanObservationsHandler(facts, tasks, tool_timeout_seconds=60.0, max_concurrent=2)
 
     result = asyncio.run(handler({"plan_ids": plan_ids}, ToolContext(owner="s9")))
 
@@ -716,10 +719,11 @@ def test_each_observation_gets_its_share_of_the_tools_deadline(cv_config, monkey
 
     monkeypatch.setattr(LlmAgentTasks, "answer", answer)
     plan_ids = [_ran(cv_config, owner=f"s{number}") for number in range(1, 4)]
-    settings = KhaiCvToolSettings(config_path=cv_config, tool_timeout_seconds=10.0)
-    handler = PlanObservationsHandler(
-        settings, LlmAgentTasks(FakeLlm(), MODEL, "observe", 120.0), max_concurrent=1
+    facts, tasks = (
+        plan_facts_reader(KhaiCvToolSettings(config_path=cv_config)),
+        LlmAgentTasks(FakeLlm(), MODEL, "observe", 120.0),
     )
+    handler = PlanObservationsHandler(facts, tasks, tool_timeout_seconds=10.0, max_concurrent=1)
 
     asyncio.run(handler({"plan_ids": plan_ids}, ToolContext(owner="s9")))
 

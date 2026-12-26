@@ -13,19 +13,21 @@ from harness_cv_support import local_defaults
 
 from khai.core.cv.container import JobState, JobStatus, Stage
 from khai.harness.cv.runner.operations import (
-    LOGGED_LIST_ITEMS,
-    LOGGED_STRING_CHARS,
-    LOGGED_VALUE_CHARS,
     Job,
     OperationClient,
     OperationScope,
     RevisionOperations,
     Submission,
     job_id,
-    loggable,
 )
 from khai.harness.cv.runner.results import ResultScope, run_result
 from khai.harness.cv.runner.workspace import WorkspaceProviders
+from khai.harness.masking import (
+    LOGGED_LIST_ITEMS,
+    LOGGED_STRING_CHARS,
+    LOGGED_VALUE_CHARS,
+    loggable,
+)
 
 SLEEPER_PAYLOAD = {
     "contract_version": 1,

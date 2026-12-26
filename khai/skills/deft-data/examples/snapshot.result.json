@@ -1,0 +1,16 @@
+{
+ "dataset": {
+  "schema": "khai.dataset.v1",
+  "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+  "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3"
+ },
+ "profile": {
+  "classes": [],
+  "embedding_count": 0,
+  "embedding_spaces": [],
+  "format": "retrieval.identities",
+  "image_count": 560,
+  "role": "proxy",
+  "sample_count": 2240
+ }
+}

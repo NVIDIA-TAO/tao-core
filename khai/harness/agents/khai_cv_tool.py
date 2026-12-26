@@ -20,33 +20,30 @@ call runs the action as a function call in this process (``run_action``), on a w
 """
 
 import asyncio
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from pathlib import Path
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from khai.core.contracts.tools import ToolDefinition, ToolFailure, ToolFailureKind
-from khai.core.errors import KhaiError, ValidationError
-from khai.core.telemetry import TelemetryRecorder
-from khai.harness.agents.definitions import ExecutionLimits, ToolRef
+from khai.core.contracts.tools import ToolDefinition, ToolFailure
+from khai.core.errors import KhaiError
+from khai.harness.agents.definitions import ToolRef
 from khai.harness.agents.instructions import CV_AGENT, FEEDBACK, PLAN_SUPERVISOR, agent_instructions
-from khai.harness.cv.approval import CREATED_NOTICE, PROPOSAL_NOTICES, created_notice, proposal_notices
+from khai.harness.agents.plan_observations import HISTORY_RULES, PlanFacts
+from khai.harness.agents.tool_support import (
+    MAX_OUTPUT_BYTES,
+    TEXT_SCHEMA,
+    KhaiCvToolSettings,
+    approval_refused,
+    not_configured,
+    origin,
+    refused,
+    show_proposal,
+)
+from khai.harness.cv.approval import CREATED_NOTICE, created_notice
 from khai.harness.cv.loop.actions import ACTIONS, ORIGIN, USER_PROMPTS, Action, Kind, Param, run_action
-from khai.harness.cv.loop.plan_index import MAX_ROWS, columns_help
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect
 
-DEFAULT_CV_MAX_TOOL_ROUNDS = 12
-DEFAULT_CV_MAX_TOOL_CALLS = 32
-DEFAULT_CV_TOOL_TIMEOUT_SECONDS = 900.0
-DEFAULT_CV_RUN_TIMEOUT_SECONDS = 600.0
-DEFAULT_TURN_TIMEOUT_SECONDS = 1200.0
-DEFAULT_MAX_HANDOFFS = 2
-MAX_OUTPUT_BYTES = 200_000
-
 TOOL_VERSION = "1"
-TEXT_SCHEMA = {"type": "string", "pattern": r"\S"}
-# An agent task's ``earlier_reports``: the agent's earlier reports, oldest first.
-REPORTS_SCHEMA = {"type": "array", "items": {"type": "string"}}
 
 TOOL_RULES = """\
 ## khai-cv tools
@@ -92,6 +89,7 @@ READ_ACTIONS = frozenset({"status", "plan", "attempt", "runs"})
 DIAGNOSIS_ACTIONS = frozenset({"diagnose", "plan-history", "read-file", "search-logs"})
 # What finds and compares past plans, of every conversation on the gateway: the plan index's search.
 HISTORY_ACTIONS = frozenset({"plan-search"})
+FACTS_ACTION = "plan-facts"  # no tool: ``plan_observations`` reads the plans that it is given with it
 # What checks a plan's next workflow segment and reads its segments, their steps' results and Jobs.
 WORKFLOW_READ_ACTIONS = frozenset({"workflow-validate", "workflow-status", "step-result", "step-logs"})
 # What checks a draft or shows a model binding, storing nothing.
@@ -107,9 +105,6 @@ READ_ONLY_ACTIONS = (
     | CHECK_ACTIONS
     | {PROPOSAL_ACTION, CATALOG_ACTION}
 )
-APPROVAL_PENDING = "approval_pending"
-# The CV agent's name (``cv_agent.CV_AGENT``): only its run in a turn proposed the plan of that turn.
-CV_AGENT_NAME = "khai-cv-agent"
 DIAGNOSIS_RULES = (
     "- When a plan, a stage or a step failed, call `diagnose` with the `plan_id` (and the `attempt`)"
     " before you explain it. It returns each failed step's `error`, `error_code` and `error_details`"
@@ -136,20 +131,6 @@ DIAGNOSIS_RULES = (
     " conversation's plans (`text`, `plan_id`, `since`, `until`); `plan_history` lists every attempt,"
     " stage and step of a plan with their errors, and its plan commands. They read nothing else, and"
     " secrets come back masked.\n"
-)
-
-HISTORY_RULES = (
-    "- Past plans: `plan_search` and `plan_observations` see every plan this gateway ran, in every"
-    " conversation (the other tools see only this conversation's plans). `plan_search` runs one"
-    " SQLite `SELECT` (or `WITH` ... `SELECT`) over the table `plans`, one row per plan, and returns"
-    f" at most {MAX_ROWS} rows: select the columns you compare, filter with `WHERE`, order with"
-    " `ORDER BY`. Times are UTC text in SQLite's form (`created_at >= datetime('now', '-2 days')`);"
-    " JSON columns are read with `json_extract` (`json_extract(mining, '$.params.top_k')`), their"
-    " elements with `json_each` and their paths with `json_tree`; a configuration without a column is"
-    " in `plan_config`. `workflow_kind` tells a full DEFT loop from a single workflow. A refused"
-    " query (`invalid_query`) says why and lists the columns: fix it and run it again. Its columns:\n"
-    + columns_help()
-    + "\n"
 )
 
 # The CV agent proposes plans; it never creates one (only the user's approval does).
@@ -214,83 +195,6 @@ INTAKE_ROLE = KhaiCvRole(
 )
 
 
-@dataclass(frozen=True, kw_only=True)
-class KhaiCvToolSettings:
-    """Where the khai.cv config is, and the agents' tool limits.
-
-    ``config_path`` is every action's config; ``work_dir`` (absolute) is the folder its relative paths
-    resolve against, default the config file's own folder. ``max_tool_rounds`` limits the model calls of one
-    agent run, ``max_tool_calls`` its tool calls, and ``tool_timeout_seconds`` is each tool call's
-    deadline (``cv_agent`` runs a whole CV agent within it). A chat turn lasts at most
-    ``turn_timeout_seconds`` and starts at most ``max_handoffs`` CV agent runs; a CV agent or plan
-    supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations ``RegisteredCompute``) and
-    ``model_store`` are the composition root's injected providers. The gateway supplies its DEFT
-    profile in ``vlm_endpoint``, its synthetic-data services in ``sdg_endpoint`` (``/model sdg``) and only
-    those profiles' key references and base URLs in ``credentials``.
-    Standalone callers may use the older ``llm_endpoint``. ``vlm_check`` is an optional probe, and
-    ``log_dir`` (absolute) is the gateway's log folder, which
-    ``diagnose`` and ``search_logs`` read; None: no log.
-    """
-
-    config_path: Path
-    plans_enabled: bool = True
-    work_dir: Path | None = None
-    log_dir: Path | None = None
-    max_tool_rounds: int = DEFAULT_CV_MAX_TOOL_ROUNDS
-    max_tool_calls: int = DEFAULT_CV_MAX_TOOL_CALLS
-    tool_timeout_seconds: float = DEFAULT_CV_TOOL_TIMEOUT_SECONDS
-    run_timeout_seconds: float = DEFAULT_CV_RUN_TIMEOUT_SECONDS
-    turn_timeout_seconds: float = DEFAULT_TURN_TIMEOUT_SECONDS
-    max_handoffs: int = DEFAULT_MAX_HANDOFFS
-    compute: Any = field(default=None, compare=False, repr=False)
-    model_store: Any = field(default=None, compare=False, repr=False)
-    telemetry: TelemetryRecorder | None = field(default=None, compare=False, repr=False)
-    llm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
-    vlm_endpoint: Mapping[str, str] | None = field(default=None, compare=False)
-    sdg_endpoint: Mapping[str, Any] | None = field(default=None, compare=False)
-    credentials: Mapping[str, str] = field(default_factory=dict, compare=False)
-    current_settings: Callable | None = field(default=None, compare=False, repr=False)
-    vlm_check: Callable[[str, str], None] | None = field(default=None, compare=False, repr=False)
-
-    def __post_init__(self) -> None:
-        for name in ("work_dir", "log_dir"):
-            value = getattr(self, name)
-            if value is not None and not Path(value).is_absolute():
-                raise ValidationError("invalid_cv_setting", f"{name} must be an absolute path")
-        for name in ("max_tool_rounds", "max_tool_calls"):
-            value = getattr(self, name)
-            if type(value) is not int or value <= 0:
-                raise ValidationError("invalid_cv_setting", f"{name} must be a positive integer")
-        if type(self.max_handoffs) is not int or self.max_handoffs < 0:
-            raise ValidationError("invalid_cv_setting", "max_handoffs must be zero or more")
-        for name in ("tool_timeout_seconds", "run_timeout_seconds", "turn_timeout_seconds"):
-            value = getattr(self, name)
-            if type(value) not in (int, float) or value <= 0:
-                raise ValidationError("invalid_cv_setting", f"{name} must be positive")
-
-    def limits(
-        self,
-        max_context_tokens: int,
-        context_reserve_tokens: int,
-        model_timeout_seconds: float,
-        *,
-        gateway: bool = False,
-    ) -> ExecutionLimits:
-        """An agent's limits with these tool settings: Intake's (``gateway``) invocation is a whole
-        chat turn and may hand work to the CV agent ``max_handoffs`` times; the CV agent's and the
-        plan supervisor's are ``run_timeout_seconds`` long and hand nothing off."""
-        return ExecutionLimits(
-            max_model_turns=self.max_tool_rounds,
-            max_tool_calls=self.max_tool_calls,
-            max_handoffs=self.max_handoffs if gateway else 0,
-            max_context_tokens=max_context_tokens,
-            context_reserve_tokens=context_reserve_tokens,
-            model_timeout_seconds=model_timeout_seconds,
-            tool_timeout_seconds=float(self.tool_timeout_seconds),
-            invocation_timeout_seconds=(self.turn_timeout_seconds if gateway else self.run_timeout_seconds),
-        )
-
-
 def tool_name(action: str) -> str:
     """The tool name of a khai.cv action: ``task-draft`` is ``task_draft``."""
     return action.replace("-", "_")
@@ -334,11 +238,11 @@ class KhaiCvActionHandler:
     a definite failure carrying the error, so the model can correct itself. A plan the action
     creates is recorded as ``context.created_plan_id``, and an action that keeps the user's prompts
     (``USER_PROMPTS``: ``plan-create``, ``plan-approve``) gets ``context.user_prompts``; one that keeps
-    what it came from (``ORIGIN``: ``plan-propose``, ``plan-command``) gets ``_origin``: the turn's user
+    what it came from (``ORIGIN``: ``plan-propose``, ``plan-command``) gets ``origin``: the turn's user
     request and the CV agent's intent. A posted plan command or a resumed plan sets
     ``context.posted_command`` (both wake the plan scheduler).
-    ``plan-approve`` is refused (``approval_pending``) in a turn that ran the CV agent: the proposal
-    it made has not been shown to the user yet.
+    ``plan-approve`` is refused (``approval_pending``) in a turn that ran the CV agent, whose proposal
+    the user has not seen yet, and in one that no message of the user has started.
     """
 
     def __init__(self, settings: KhaiCvToolSettings, action: str) -> None:
@@ -354,69 +258,31 @@ class KhaiCvActionHandler:
         ):
             settings = settings.current_settings()
         if not settings.plans_enabled and self._action in EXECUTABLE_PLAN_ACTIONS:
-            return ToolFailure(
-                kind=ToolFailureKind.TOOL_ERROR,
-                message="Use /model (deft vlm) to set KHAI_DEFT_MODEL and KHAI_DEFT_BASE_URL.",
-                details={"error": {"code": "deft_not_configured"}},
-            )
-        if self._action == APPROVE_ACTION and any(
-            run.agent.name == CV_AGENT_NAME for run in context.agent_runs
-        ):
-            return ToolFailure(
-                kind=ToolFailureKind.TOOL_ERROR,
-                message=(
-                    "The plan was proposed in this turn: show it to the user and wait for their approval"
-                ),
-                details={"error": {"code": APPROVAL_PENDING}},
-            )
+            return not_configured()
+        pending = approval_refused(context) if self._action == APPROVE_ACTION else None
+        if pending is not None:
+            return pending
         if USER_PROMPTS in ACTIONS[self._action].params:
             arguments = {**arguments, USER_PROMPTS.name: list(context.user_prompts)}
         if ORIGIN in ACTIONS[self._action].params:
-            arguments = {**arguments, ORIGIN.name: _origin(context)}
+            arguments = {**arguments, ORIGIN.name: origin(context)}
         try:
             output = await run_action_async(settings, context.owner, self._action, arguments)
         except KhaiError as error:
-            info = error.info
-            return ToolFailure(
-                kind=ToolFailureKind.TOOL_ERROR, message=info.message, details={"error": info.to_dict()}
-            )
+            return refused(error)
         if self._action in PLAN_CREATING_ACTIONS:
             context.created_plan_id = output["plan_id"]
         if self._action in (PLAN_COMMAND_ACTION, RESUME_ACTION):
             context.posted_command = True
         if self._action == PROPOSE_ACTION:
-            _show_proposal(context, output)
+            show_proposal(context, output)
         elif self._action == PROPOSAL_ACTION and context.parent_invocation_id is None:
             # A Feedback agent may inspect the proposal privately while investigating a failure.
-            _show_proposal(context, output["proposal"])
+            show_proposal(context, output["proposal"])
         elif self._action == APPROVE_ACTION:
-            _show_proposal(context, None)
+            show_proposal(context, None)
             context.reply_notices[CREATED_NOTICE] = created_notice(output)
         return {"result": output}
-
-
-def _origin(context: ToolContext) -> dict[str, Any]:
-    """What an action of this turn comes from (``ORIGIN``): the user's request of the turn (``request``:
-    the last of ``context.user_prompts``, ``{message_id, text}``) and, in a sub-agent's run, the intent
-    it was handed (``intent``: the request Intake wrote for the CV agent); each only when known."""
-    origin: dict[str, Any] = {}
-    if context.user_prompts:
-        prompt = context.user_prompts[-1]
-        origin["request"] = {"message_id": str(prompt["message_id"]), "text": str(prompt["text"])}
-    intent = (context.handoff or {}).get("intent")
-    if isinstance(intent, str):
-        origin["intent"] = intent
-    return origin
-
-
-def _show_proposal(context: ToolContext, proposal: Mapping[str, Any] | None) -> None:
-    """Replace the turn's proposal notices with those of ``proposal`` (``proposal_notices``: its
-    recorded DEFT model, whether it uses synthetic data generation and its warnings); none when there is
-    no proposal."""
-    for name in PROPOSAL_NOTICES:
-        context.reply_notices.pop(name, None)
-    if proposal:
-        context.reply_notices.update(proposal_notices(proposal))
 
 
 async def run_action_async(
@@ -437,6 +303,15 @@ async def run_action_async(
         "log_dir": settings.log_dir,
     }
     return await asyncio.to_thread(run_action, settings.config_path, owner, action, values, **providers)
+
+
+def plan_facts_reader(settings: KhaiCvToolSettings) -> PlanFacts:
+    """How ``plan_observations`` reads the facts of past plans."""
+
+    async def read(owner: str, plan_ids: Sequence[str]) -> Mapping[str, Any]:
+        return await run_action_async(settings, owner, FACTS_ACTION, {"plan_ids": list(plan_ids)})
+
+    return read
 
 
 def _definition(action: str) -> ToolDefinition:

@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 
 from khai.core.contracts.jobs import BindMount, ContainerSpec, ResourceRequirements
-from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.errors import CapabilityError, ConflictError, ProviderError, ValidationError
 from khai.integrations.compute.workers.docker import DockerRuntime, image_registry
 
 IMAGE = "registry.example.invalid/team/cv@sha256:" + "a" * 64
@@ -669,6 +669,16 @@ def test_docker_options_cannot_bypass_ownership_or_mount_confinement(option):
         {"network_mode": " bad network "},
         {"network_mode": "container:other"},
         {"ulimits": [{"name": "nofile", "soft": 100, "hard": 10}]},
+        {"cap_drop": ["CHOWN"]},
+        {"cap_drop": "ALL"},
+        {"cap_add": ["CHOWN"]},  # only given back to a container that drops them all
+        {"cap_drop": ["ALL"], "cap_add": ["SYS_ADMIN"]},
+        {"cap_drop": ["ALL"], "cap_add": ["CHOWN", "CHOWN"]},
+        {"security_opt": ["seccomp=unconfined"]},
+        {"security_opt": ["no-new-privileges:true", "apparmor=unconfined"]},
+        {"pids_limit": 0},
+        {"pids_limit": -1},
+        {"pids_limit": True},
     ],
 )
 def test_invalid_sdk_option_values_are_rejected(options):
@@ -676,6 +686,37 @@ def test_invalid_sdk_option_values_are_rejected(options):
     with pytest.raises(ValidationError):
         runtime(engine).create_container(replace(profile(), docker_options=options), "project", {})
     assert not any(name == "create_container" for name, _, _ in engine.calls)
+
+
+def test_a_container_can_ask_for_fewer_rights_never_for_more():
+    engine = Engine()
+    options = {
+        "cap_drop": ["ALL"],
+        "cap_add": ["CHOWN", "SETUID"],
+        "security_opt": ["no-new-privileges:true"],
+        "pids_limit": 16384,
+    }
+    runtime(engine).create_container(replace(profile(), docker_options=options), "project", {})
+    host = next(kwargs for method, _, kwargs in engine.calls if method == "create_host_config")
+    assert {name: host[name] for name in options} == options
+
+
+def test_the_free_gpu_check_reads_the_memory_in_use_and_touches_no_container():
+    engine, calls = Engine(), []
+
+    def probe(argv):
+        calls.append(argv)
+        return "0, GPU-123, 40000\n1, GPU-456, 15\n"
+
+    adapter = DockerRuntime(ENDPOINT, client=engine, gpu_probe=probe)
+    before = list(engine.calls)
+    adapter.check_gpus_free(("1",))
+    with pytest.raises(ConflictError) as error:
+        adapter.check_gpus_free(("0",))
+    assert error.value.code == "gpu_in_use"
+    adapter.check_gpus_free(())
+    assert len(calls) == 2
+    assert engine.calls == before
 
 
 def test_container_cleanup_uses_sdk_without_force_or_image_pruning():

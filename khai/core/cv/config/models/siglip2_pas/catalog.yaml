@@ -48,6 +48,7 @@ runtime_config:
 - dataset.val.num_workers
 - evaluate.num_workers
 - inference.num_workers
+- export.on_cpu
 license: Apache-2.0; see the SigLIP2/PAS pack's LICENSE and NOTICE
 family: siglip2
 variants:

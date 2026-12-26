@@ -21,6 +21,10 @@ and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one
     budget: {gpu_hours: 20, wall_clock_s: 172800}
     gpu_devices: [0, 1]       # optional: the worker GPUs (host indexes) the gears use; all when left out
     # gpu_count: 2            # ... or how many GPUs of the worker they use (with gpu_devices: as many)
+    gears: {hpo: {trials: 8}, model: {precisions: [fp16]}}   # optional: what the plan may do after its Data
+                              # Gear (``ExtraGears``)
+    extra_steps:              # optional: steps of the site's own skills, run too (``ExtraStep``)
+      - {uses: label-check, purpose: Check the captions of the mined rows before training}
 
 Your own workflow: put its config (``khai.cv.workflow.v1``) under ``workflow:`` and its settings under a block
 named after its ``id``; it must not reuse a predefined id. Role names other documents use (``validation``,
@@ -37,10 +41,30 @@ import yaml
 from pydantic import Field, model_validator
 
 from khai.core.cv import kpi as M
-from khai.core.cv.schema.common import Document, Object, OpenDocument, RequestBudget, Text
+from khai.core.cv.schema.common import (
+    Count,
+    Document,
+    HyperparameterSpace,
+    Object,
+    OpenDocument,
+    Positive,
+    RequestBudget,
+    Text,
+)
 from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.workflow import Deployment
-from khai.core.cv.vocab import ROLE_ALIASES, Answerer, Gear, Module, Orientation, PoolSource, Role, TargetKind
+from khai.core.cv.vocab import (
+    ROLE_ALIASES,
+    Answerer,
+    Gear,
+    HpoMethod,
+    Module,
+    Orientation,
+    PoolSource,
+    QuantizedPrecision,
+    Role,
+    TargetKind,
+)
 
 _WORKFLOWS_DIR = Path(__file__).resolve().parent.parent / "workflows"
 
@@ -164,6 +188,62 @@ class Decisions(OpenDocument):
     answerer: Answerer = Answerer.AGENT
 
 
+MAX_TRIALS = 50
+
+
+class HpoGear(Document):
+    """The search for better training settings (HPO). Each trial trains the start model on the same data, with
+    other settings, and the best model of all trials is kept. What is left out is filled in from the site's
+    defaults (``planner.gears.hpo``)."""
+
+    trials: Optional[int] = Field(None, ge=1, le=MAX_TRIALS)
+    method: Optional[HpoMethod] = None  # how the settings of a trial are chosen
+    seed: Optional[Count] = None  # the same seed always gives the same trials
+    default_first: Optional[bool] = None  # the first trial has the settings of the plan, unchanged
+    # changes of the model's own search space: which settings are searched, and between which values
+    space: Optional[HyperparameterSpace] = None
+    gpus_per_trial: Optional[GpuCount] = None  # left out: as many as the plan's other steps get
+    epochs: Optional[Positive] = None  # left out: as many as in the Data Gear, unless the search has them
+
+
+class ModelGear(Document):
+    """Small copies of the best model (the Model Gear): one for each precision, from the most accurate one on.
+    Each copy is built as an engine for the request's ``deployment`` and measured on that GPU. The first copy
+    that meets the target and every limit is the result. What is left out is filled in from the site's
+    defaults (``planner.gears.model``)."""
+
+    precisions: Optional[Annotated[list[QuantizedPrecision], Field(min_length=1)]] = None
+
+    @model_validator(mode="after")
+    def _each_once(self):
+        """A precision is named once; ``ValueError`` otherwise."""
+        if self.precisions is not None and len(set(self.precisions)) != len(self.precisions):
+            raise ValueError("precisions must name each precision once")
+        return self
+
+
+class ExtraGears(Document):
+    """What a plan may do after its Data Gear, each gear with its settings (``{}``: the defaults). The plan
+    supervisor looks at the results and decides whether a gear is worth it.
+
+    A plan with a limit on the speed or the memory of the model gets the Model Gear by itself, because only a
+    copy that is built for its GPU can be measured. ``model: null`` says that the user does not want it."""
+
+    hpo: Optional[HpoGear] = None
+    model: Optional[ModelGear] = None
+
+
+class ExtraStep(Document):
+    """A step of the site's own skills that the plan also runs, because the user asks for it. The user
+    approves it with the plan: what it is for, and every setting. A setting that is left out gets the default
+    of its step card."""
+
+    uses: Text  # its step card: ``label-check``, or ``<skill>/<step>`` when the skill has several
+    # what the user wants it for, and when: "Check the captions of the mined rows before training"
+    purpose: Annotated[str, Field(min_length=1, max_length=500)]
+    settings: Optional[Object] = None
+
+
 class Requirements(Document):
     """What a user asked for so far: every field of a CV request, each optional (a partial request; the
     harness planner's input determination completes it). A settings block named after the workflow (or
@@ -198,6 +278,9 @@ class Requirements(Document):
     # draft refuses a count no registered worker has of the plan's type. Left out: ``gpu_devices``' count,
     # else every GPU of the worker. The GPU-hour budget counts each of these GPUs (GPUs x hours).
     gpu_count: Optional[GpuCount] = None
+    # Only for a site that runs its plans as workflows (``khai.harness.cv.plan``)
+    gears: Optional[ExtraGears] = None
+    extra_steps: Optional[list[ExtraStep]] = None  # an empty list: none
     target: Optional[Target] = None
     preferences: Optional[Object] = None
     decisions: Optional[Decisions] = None
@@ -225,6 +308,9 @@ class Requirements(Document):
                 raise ValueError(f"settings block {key!r} must be a mapping")
         if self.gpu_devices is not None and len(set(self.gpu_devices)) != len(self.gpu_devices):
             raise ValueError("gpu_devices must name each GPU once")
+        steps = [step.uses for step in self.extra_steps or ()]
+        if len(set(steps)) != len(steps):
+            raise ValueError("extra_steps must name each step once")
         named = len(self.gpu_devices) if self.gpu_devices is not None else None
         if named is not None and self.gpu_count is not None and named != self.gpu_count:
             raise ValueError(

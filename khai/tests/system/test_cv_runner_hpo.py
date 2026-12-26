@@ -11,13 +11,8 @@ import unittest
 from pathlib import Path
 
 from cv_support import local_defaults, mgd_fixture
+from khai.harness.cv.hpo.sampler import check_values, draw, grid_at, grid_size
 from khai.harness.cv.runner.gears.hpo_gear.decisions.propose import propose
-from khai.harness.cv.runner.gears.hpo_gear.decisions.sampler import (
-    check_values,
-    draw,
-    grid_at,
-    grid_size,
-)
 from test_cv_runner_workflows import training_snapshot
 
 from khai.core.errors import KhaiError

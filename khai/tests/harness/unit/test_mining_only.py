@@ -16,8 +16,7 @@ from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.cv.vocab import Answerer
 from khai.core.errors import KhaiError, ValidationError
 from khai.core.validation import validate_json
-from khai.harness.cv.data_gear import MINED_SAMPLES, _mined, mined_by_kind
-from khai.harness.cv.loop import run_record
+from khai.harness.cv.data_gear import MINED_SAMPLES, _mined
 from khai.harness.cv.loop.service import _deliver_files, _mined_summary
 from khai.harness.cv.planner.compose import compose
 from khai.harness.cv.registries.workflows import (
@@ -27,6 +26,8 @@ from khai.harness.cv.registries.workflows import (
     resolve,
     resolve_workflow,
 )
+from khai.harness.cv.report import record as run_record
+from khai.harness.cv.report.rounds import mined_by_kind
 from khai.harness.cv.runner import ComponentDescriptor, DecisionRequired, default_registry
 from khai.harness.cv.runner.gears import builder as step_builder
 from khai.harness.cv.runner.gears.common.base import StepPlan

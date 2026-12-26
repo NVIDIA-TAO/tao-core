@@ -11,8 +11,8 @@ from khai.core.cv.schema.workflow import HyperparameterSpace
 from khai.core.cv.vocab import ComponentId, ErrorCode, HpoMethod, Operation, Slot
 from khai.harness.cv.documents import SCHEMA_VERSION
 from khai.harness.cv.errors import fail
+from khai.harness.cv.hpo.sampler import grid_size
 from khai.harness.cv.runner.engine import output_of
-from khai.harness.cv.runner.gears.hpo_gear.decisions.sampler import grid_size
 
 
 def _null_ref(step_id, *path):

@@ -14,7 +14,7 @@ from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import ValidationError
 from khai.harness.agents.intake import INTAKE_AGENT
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 
 from khai.apps.config.cv import (
     PlanRuntimeSettings,
@@ -68,8 +68,8 @@ class AppConfig:
     logging: LogSettings = field(default_factory=LogSettings)
     knowledge: KnowledgeSettings | None = None
     telemetry: TelemetrySettings = field(default_factory=TelemetrySettings)
-    # The image of the OpenShell sandboxes agents run their scripts in; None: no such sandbox. Read but
-    # unused for now: those sandboxes are disabled (``khai.apps.bootstrap.factory._code_sandbox``).
+    # The image of the OpenShell sandboxes agents run their scripts in, for a gateway on the host with the
+    # OpenShell SDK (the extra ``sandbox``); None: no such sandbox.
     exec_image: str | None = None
     # Agents run their scripts in place, narrowed, in the gateway's own OpenShell sandbox.
     exec_in_place: bool = False
@@ -146,8 +146,8 @@ class AppConfig:
 def exec_image(environment: Mapping[str, str]) -> str | None:
     """The image of agents' code sandboxes, ``KHAI_EXEC_IMAGE`` (default ``DEFAULT_EXEC_IMAGE``), for a
     gateway on the host (``KHAI_DEPLOY_MODE`` unset or ``host``): it creates them with the OpenShell
-    SDK. None in a container or an OpenShell sandbox (see ``exec_in_place``). Disabled for now: the
-    gateway makes no such sandbox until the openshell SDK is an approved dependency."""
+    SDK, when that is installed (the extra ``sandbox``). None in a container or an OpenShell sandbox (see
+    ``exec_in_place``)."""
     if (environment.get("KHAI_DEPLOY_MODE") or "host") != "host":
         return None
     return environment.get("KHAI_EXEC_IMAGE", "").strip() or DEFAULT_EXEC_IMAGE

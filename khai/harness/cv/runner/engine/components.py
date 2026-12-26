@@ -8,7 +8,6 @@ Graphs name components; nothing else runs. The components that do work run as Jo
 components are pure decisions (routing, checkpoint choice, the NAS controller).
 """
 
-import json
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from threading import RLock
@@ -18,10 +17,9 @@ from jsonschema import Draft202012Validator
 
 from khai.core.cv.schema import KINDS, Component, ComponentDescriptor, kind_schemas
 from khai.core.cv.schema.components import ComponentSchemas
-from khai.core.cv.validation import canonical_json, digest
+from khai.core.cv.validation import digest
 from khai.core.cv.vocab import COMPONENT_VERSION
-from khai.core.errors import ValidationError
-from khai.core.validation import validate_json
+from khai.harness.cv.contracts import check_json
 
 __all__ = ["Component", "ComponentDescriptor", "ComponentRegistry", "ComponentSchemas", "check_json"]
 
@@ -39,16 +37,6 @@ def _check_schema(schema: Mapping[str, Any]) -> None:
     if key not in _VALID_SCHEMAS:
         Draft202012Validator.check_schema(schema)
         _VALID_SCHEMAS.add(key)
-
-
-def check_json(value: Any, schema: Mapping[str, Any], name: str) -> None:
-    """``value`` (as the JSON it travels as) against ``schema``; a ``ValidationError`` naming ``name``
-    otherwise.
-    """
-    try:
-        validate_json(json.loads(canonical_json(value)), schema)
-    except ValidationError as error:
-        raise ValidationError(error.code, f"Invalid {name}: {error.message}", error.detail) from error
 
 
 class ComponentRegistry:

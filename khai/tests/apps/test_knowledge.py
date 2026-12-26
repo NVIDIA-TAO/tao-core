@@ -18,7 +18,7 @@ from khai.core.errors import ProviderError, ValidationError
 from khai.harness.agents.cv_agent import DELEGATE_TOOL
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT, FEEDBACK_TOOL
 from khai.harness.agents.plan_observations import PLAN_OBSERVATIONS_TOOL
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.agents.retrieval import (
     KnowledgeRetrieval,
     RetrievalFailureMode,
@@ -651,7 +651,7 @@ def test_factory_closes_rag_when_worker_composition_fails_before_chat(tmp_path):
             gateway_agent=AgentRef(name="intake", version="1"),
             database=DatabaseConfig(path=tmp_path / "chat.db"),
             knowledge=KnowledgeSettings(collections=("docs",)),
-            worker_listener=WorkerListenerConfig(),
+            worker_listener=WorkerListenerConfig(token_file=tmp_path / "worker-token"),
             llm=LLMSettings(
                 model_name="fake",
                 max_context_tokens=8000,

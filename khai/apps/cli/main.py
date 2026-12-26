@@ -16,12 +16,15 @@ from khai.core.errors import KhaiError
 
 from khai.apps.cli import knowledge as knowledge_cli
 from khai.apps.cli import telemetry as telemetry_cli
+from khai.apps.cli import worker as worker_cli
+from khai.apps.cli import workflow as workflow_cli
 from khai.apps.cli.client import GatewayClient, GatewayError
 from khai.apps.cli.render import Renderer, Waiting, live_lines
 from khai.apps.config.app import AppConfig
-from khai.apps.config.dotenv import load_dotenv_file
+from khai.apps.config.dotenv import load_dotenv_file, load_settings_file
 from khai.apps.config.server import ServerConfig
 from khai.apps.config.storage import OPTIONAL_S3_FIELDS, REQUIRED_S3_FIELDS
+from khai.apps.config.workspace import RETIRED, WorkspaceConfig, workspace_directory
 from khai.apps.host.gpu_smoke import DEFAULT_MODEL_URI, DEFAULT_WAIT_SECONDS
 
 ClientFactory = Callable[[ServerConfig], GatewayClient]
@@ -171,6 +174,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="show a session's running and queued plans, with each queued plan's place in the queue "
         "and estimated wait",
     ).add_argument("session_id", help="ID or unique prefix")
+    worker_cli.add_commands(groups)
+    workflow_cli.add_commands(groups)
     knowledge_cli.add_commands(groups)
     telemetry_cli.add_commands(groups)
     return parser
@@ -223,6 +228,10 @@ def main(
     try:
         if arguments.group == "knowledge":
             return knowledge_cli.run(arguments, environment, out)
+        if arguments.group == "worker":
+            return worker_cli.run(arguments, environment, out, err)
+        if arguments.group == "workflow":
+            return workflow_cli.run(arguments, environment, out, err)
         if (arguments.group, arguments.command) == ("gateway", "serve"):
             return _serve(environment, err)
         if (arguments.group, arguments.command) == ("storage", "check"):
@@ -261,12 +270,9 @@ def _with_gateway_address_from_env_file(
     Before its first startup, use the launcher address. The running gateway publishes its port
     so clients also work with a stale launcher environment after a restart.
     """
-    env_file = Path(environment.get("KHAI_ENV_FILE", ".env"))
-    dotenv = load_dotenv_file(env_file) if env_file.is_file() else {}
-    directory = environment.get("KHAI_WORK_DIR") or dotenv.get("KHAI_WORK_DIR") or (
-        Path(environment.get("HOME", Path.home())) / ".khai" / "working_directory"
-    )
-    active = Path(directory) / ".gateway-address.env"
+    dotenv = load_settings_file(environment)
+    work_dir = environment.get("KHAI_WORK_DIR") or dotenv.get("KHAI_WORK_DIR", "")
+    active = workspace_directory({**environment, "KHAI_WORK_DIR": work_dir}) / ".gateway-address.env"
     try:
         address = load_dotenv_file(active) if active.is_file() else {}
     except (OSError, KhaiError):  # a workspace this account cannot read: the launcher address
@@ -300,14 +306,11 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
     from khai.apps.gateway.app import create_app
     from khai.apps.gateway.service import SessionService
 
-    from khai.apps.config.workspace import RETIRED, WorkspaceConfig
     from khai.apps.gateway.configuration import GatewayConfiguration
 
-    env_file = Path(environment.get("KHAI_ENV_FILE", ".env"))
-    dotenv = load_dotenv_file(env_file) if env_file.is_file() else {}
+    dotenv = load_settings_file(environment)
     startup = {**dotenv, **environment}
-    directory = startup.get("KHAI_WORK_DIR") or str(Path(startup.get("HOME", Path.home())) / ".khai" / "working_directory")
-    store = WorkspaceConfig(directory)
+    store = WorkspaceConfig(workspace_directory(startup))
     credential_file = startup.get("KHAI_MODEL_CREDENTIALS_FILE")
     if credential_file and (not store.path.exists() or Path(credential_file).is_file()):
         names = {startup.get("KHAI_LLM_API_KEY_ENV") or "KHAI_LLM_API_KEY",
@@ -346,11 +349,14 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
         port = (
             str(listener.port) if listener.port else "<free port, see the startup log>"
         )
-        print(
-            f"info: worker listener on {listener.host}:{port} "
-            "accepts any worker without authentication; set KHAI_WORKER_LISTENER_ENABLED=false to disable",
-            file=err,
+        login = (
+            "the channel is encrypted, and each worker logs in with a key of its own, which"
+            " 'khai worker add <worker ID>' prints"
+            if listener.certificate is not None
+            else "workers log in with the token that 'khai worker token' prints. The channel is not encrypted:"
+            " use it on a trusted network only, or set KHAI_WORKER_LISTENER_ENABLED=false"
         )
+        print(f"info: worker listener on {listener.host}:{port}; {login}", file=err)
     application = asyncio.run(ApplicationFactory(config, live).open())
     try:
         app = create_app(

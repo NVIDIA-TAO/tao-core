@@ -21,6 +21,7 @@ import unittest
 from pathlib import Path
 
 from khai.apps.config.dotenv import parse_dotenv
+from khai.integrations.compute.workers.settings import login_token
 
 ROOT = Path(__file__).resolve().parents[2]  # khai/: the folder onboarding.sh and scripts/ live in
 # The uid of the image's user and the gear containers (lib/common.sh GATEWAY_UID): this account's, 1000 for root.
@@ -29,7 +30,7 @@ GATEWAY_UID = os.geteuid() or 1000
 # openshell on this machine is never reached.
 SYSTEM_TOOLS = (
     "awk", "bash", "basename", "env", "cat", "chgrp", "chmod", "chown", "cp", "date", "dirname", "grep", "head", "id",
-    "mkdir", "mktemp", "mv", "rm", "seq", "sleep", "stat", "tail", "tee",
+    "mkdir", "mktemp", "mv", "od", "rm", "seq", "sleep", "stat", "tail", "tee", "tr",
 )
 # Each stub logs one line per call: its name and arguments, separated by tabs.
 STUB = """#!/bin/bash
@@ -119,10 +120,11 @@ esac
 """
 API_KEY = "sk-onboarding-secret"
 # Stands in for integrations/compute/scripts/setup_worker.sh: records the settings it was run with
-# (one per line) and exits with the status in its exit-status file, 0 when there is none.
+# (one per line, those of the last run) and exits with the status in its exit-status file, 0 when there is none.
 SETUP_WORKER = """#!/bin/bash
 printf 'setup_worker\\n' >> "$STUB_LOG"
-for name in KHAI_TARGET_ROOT KHAI_HOST KHAI_HOST_PORT KHAI_ALLOWED_MOUNT_ROOTS; do
+: > "$STUB_LOG.worker"
+for name in KHAI_TARGET_ROOT KHAI_HOST KHAI_HOST_PORT KHAI_WORKER_TOKEN KHAI_ALLOWED_MOUNT_ROOTS; do
   printf '%s=%s\\n' "$name" "${!name}" >> "$STUB_LOG.worker"
 done
 status_file="$(dirname "$0")/exit-status"
@@ -389,12 +391,17 @@ class OnboardingTests(unittest.TestCase):
             "assert sys.argv[1] == '--claim-root'\n"
             "root = Path(sys.argv[2])\nroot.mkdir()\n(root / '.khai-setup-owner').touch()\n"
         )
+        # The gateway makes the token of the workers when it starts.
+        self.stub("systemctl", STUB + 'case "$2" in\n  show) echo 123 ;;\n'
+                  '  restart) echo the-token-of-the-gateway > "$HOME/khai-worker/data/worker-token" ;;\nesac\n')
         result = self.onboard("host", "y", "", "", "", "")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((worker / "data/site.json").is_file())
         self.assertTrue(self.khai_command().is_file())
         self.assertIn("KHAI_HOST_PORT=12333", Path(f"{self.log}.worker").read_text())
         self.assertIn("KHAI_HOST=::1", Path(f"{self.log}.worker").read_text())
+        self.assertEqual(self.worker_settings()["KHAI_WORKER_TOKEN"], "the-token-of-the-gateway")
+        self.assertEqual((worker / "data/worker-token").read_text(), "the-token-of-the-gateway\n")
         log = self.log.read_text()
         self.assertLess(log.index("systemctl\t--user\tenable"), log.index("setup_worker"))
 
@@ -654,6 +661,7 @@ class OnboardingTests(unittest.TestCase):
                 "KHAI_TARGET_ROOT": str(worker),  # the worker's working directory
                 "KHAI_HOST": "10.1.2.3",  # the forward of the sandbox's worker listener
                 "KHAI_HOST_PORT": "2333",
+                "KHAI_WORKER_TOKEN": self.gateway_token(),
                 "KHAI_ALLOWED_MOUNT_ROOTS": "",
             },
         )
@@ -668,6 +676,114 @@ class OnboardingTests(unittest.TestCase):
         self.assertLess(order.index(["setup_worker"]), order.index(["openshell", "sandbox", "create"]))
         self.assertIn(f"GPU worker:  installed in {worker}, sharing {shared} with the gateway.", result.stdout)
         self.assertNotIn("another machine", result.stdout)
+
+    def gateway_token(self):
+        """The token in the gateway's file, which only the gateway's account can read."""
+        file = self.home / "khai-worker" / "data" / "worker-token"
+        self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
+        self.assertEqual(file.stat().st_uid, GATEWAY_UID)
+        return file.read_text(encoding="ascii").strip()
+
+    def test_a_worker_on_this_machine_logs_in_with_the_token_of_the_gateway(self):
+        self.install_stubs(openshell=False)
+        answers = ("n", "y", "", "gpt-test", API_KEY, "n")
+
+        first = self.onboard(*answers)
+
+        self.assertEqual(first.returncode, 0, first.stderr)
+        token = self.worker_settings()["KHAI_WORKER_TOKEN"]
+        self.assertEqual(login_token(token), token)  # one that the worker and the gateway accept
+        self.assertEqual(self.gateway_token(), token)
+        # The gateway takes the token over: it makes one only when its folder has none.
+        run = [line.split("\t")[:2] for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertLess(run.index(["setup_worker"]), run.index(["docker", "run"]))
+
+        again = self.onboard(*answers)
+
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.worker_settings()["KHAI_WORKER_TOKEN"], token)
+        self.assertEqual(self.gateway_token(), token)
+        shown = first.stdout + first.stderr + again.stdout + again.stderr
+        written = self.log.read_text(encoding="utf-8") + (self.root / ".env").read_text(encoding="utf-8")
+        self.assertNotIn(token, shown + written)
+        self.assertEqual([file.name for file in (self.home / "khai-worker/data").glob("*token*")], ["worker-token"])
+
+    def test_two_sites_get_two_tokens(self):
+        self.install_stubs(openshell=False)
+        tokens = set()
+        for site in ("one", "two"):
+            self.home = self.root.parent / site
+            self.home.mkdir()
+            result = self.onboard("n", "y", "", "gpt-test", API_KEY, "n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            tokens.add(self.gateway_token())
+        self.assertEqual(len(tokens), 2)
+
+    def test_a_token_that_this_account_cannot_read_stops_the_setup(self):
+        self.install_stubs(openshell=False)
+        (self.home / "khai-worker" / "data" / "worker-token").mkdir(parents=True)  # `cat` fails for root too
+
+        result = self.onboard("n", "y", "", "gpt-test", API_KEY, "n")
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("data/worker-token, the token that workers log in with", result.stderr)
+        self.assertFalse(Path(f"{self.log}.worker").exists())
+
+    def encrypted_channel(self):
+        self.network_defaults(
+            KHAI_WORKER_LISTENER_CERTIFICATE="channel.pem", KHAI_WORKER_LISTENER_KEY="channel.key"
+        )
+
+    def test_on_an_encrypted_channel_the_worker_here_keeps_the_key_that_it_has(self):
+        self.install_stubs(openshell=False)
+        self.encrypted_channel()
+        worker = self.home / "khai-worker"
+        worker.mkdir()
+        key = "khai-worker-key-" + "k" * 43
+        (worker / "worker-token").write_text(key + "\n", encoding="ascii")
+
+        result = self.onboard("n", "y", "", "gpt-test", API_KEY, "n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.worker_settings()["KHAI_WORKER_TOKEN"], "")  # the setup keeps the one it has
+        self.assertFalse((worker / "data" / "worker-token").exists())  # no token for all workers
+        self.assertEqual((worker / "worker-token").read_text(encoding="ascii"), key + "\n")
+        self.assertNotIn(key, result.stdout + result.stderr + self.log.read_text(encoding="utf-8"))
+        settings = self.settings()
+        self.assertEqual(settings["KHAI_WORKER_LISTENER_CERTIFICATE"], "channel.pem")
+        self.assertEqual(settings["KHAI_WORKER_LISTENER_KEY"], "channel.key")
+        gateway = parse_dotenv(Path(f"{self.log}.env-file").read_text(encoding="utf-8"))
+        self.assertEqual(gateway["KHAI_WORKER_LISTENER_CERTIFICATE"], "channel.pem")
+
+    def test_on_an_encrypted_channel_a_worker_here_without_a_key_is_told_how_to_get_one(self):
+        self.install_stubs(openshell=False)
+        self.encrypted_channel()
+        for token in (None, "the-token-of-the-plain-channel-0000"):
+            with self.subTest(token=token):
+                if token is not None:
+                    (self.home / "khai-worker").mkdir()
+                    (self.home / "khai-worker" / "worker-token").write_text(token, encoding="ascii")
+                result = self.onboard("n", "y", "", "gpt-test", API_KEY, "n")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("khai worker add <worker ID>", result.stdout)
+                self.assertIn("KHAI_HOST=127.0.0.1 KHAI_HOST_PORT=2333 KHAI_WORKER_ID=<worker ID>", result.stdout)
+                self.assertIn("has no key of its own yet", result.stderr)
+                self.assertFalse(Path(f"{self.log}.worker").exists())
+
+    def test_on_an_encrypted_channel_the_command_for_another_machine_needs_a_key_and_a_certificate(self):
+        self.install_stubs(openshell=False)
+        self.encrypted_channel()
+
+        result = self.onboard("n", "n", "", "gpt-test", API_KEY, "", "n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "KHAI_HOST_PORT=2333 KHAI_WORKER_ID=<worker ID> KHAI_WORKER_TOKEN=<key> KHAI_HOST_CA_FILE=<certificate>"
+            " bash khai/integrations/compute/scripts/setup_worker.sh",
+            result.stdout,
+        )
+        self.assertIn("the key that 'khai worker add <worker ID>' prints on this machine", result.stdout)
+        self.assertNotIn("worker token'", result.stdout)
 
     def test_a_worker_on_a_listener_of_every_interface_dials_loopback(self):
         self.install_stubs(openshell=False)
@@ -702,9 +818,10 @@ class OnboardingTests(unittest.TestCase):
         self.assertFalse(Path(f"{self.log}.worker").exists())
         self.assertIn(
             "KHAI_TARGET_ROOT=$HOME/khai-worker KHAI_HOST=<address of this machine> KHAI_HOST_PORT=2333"
-            " bash khai/integrations/compute/scripts/setup_worker.sh",
+            " KHAI_WORKER_TOKEN=<token> bash khai/integrations/compute/scripts/setup_worker.sh",
             result.stdout,
         )
+        self.assertIn("the token that 'khai worker token' prints on this machine", result.stdout)
         self.assertIn("gear files reach it over S3", result.stdout)
 
     def test_the_working_folder_must_be_absolute_and_outside_this_checkout(self):

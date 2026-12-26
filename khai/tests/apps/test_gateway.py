@@ -280,6 +280,15 @@ class PlanProgressTests(unittest.TestCase):
             ("staging the data", None, [], []),
         )
 
+    def test_a_running_plan_without_a_stage_says_why_it_runs(self):
+        waits = {**RUNNING, "active": None, "reason": "KHAI gets what the next gear needs"}
+        decides = {**waits, "plan_id": "plan-8a2b", "status": "awaiting_decision"}
+        seen = [{"status": one, "read_at": 0.0} for one in (waits, decides)]
+        view, _ = self.view({"executing": seen}, now=0.0)
+        self.assertEqual(
+            [plan["phase"] for plan in view["plans"]], ["KHAI gets what the next gear needs", None]
+        )
+
     def test_the_route_serves_the_plan_runtimes_view_and_nothing_without_one(self):
         from fastapi.testclient import TestClient
 

@@ -119,20 +119,16 @@ from urllib.parse import urlparse
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.cv.container import ExecutionPort, JobState
 from khai.core.cv.schema import workflow_id
-from khai.core.cv.validation import atomic_json, inline_refs
+from khai.core.cv.validation import atomic_json
 from khai.core.cv.vocab import ErrorCode, Module
 from khai.core.errors import BudgetExceeded, ConflictError, KhaiError, NotFoundError, ValidationError
 from khai.core.interfaces.telemetry import ModelUsageReader
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.cv.approval import execution_disclosure
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
-from khai.harness.cv.documents import plain
-from khai.harness.cv.errors import fail
+from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.extract import extract
 from khai.harness.cv.gears import DRAFT_SCHEMA, GearsContext, Teachers
-from khai.harness.cv.loop import plan_index, request_trace, root_cause_report, run_record
-from khai.harness.cv.loop.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
 from khai.harness.cv.loop.records import (
     DEFAULT_OWNER,
     SECONDS_PER_HOUR,
@@ -149,14 +145,28 @@ from khai.harness.cv.loop.records import (
     StepStatus,
 )
 from khai.harness.cv.loop.store import LoopStore, Proposal, StoredResponse
+from khai.harness.cv.methods import plan_methods
+from khai.harness.cv.plan.changes import changed_task
+from khai.harness.cv.plan.request import (
+    DEFT_PROFILE_CHANGED,
+    deft_change,
+    deft_change_text,
+    refuse_changed_checkpoint,
+    with_proposed_gpu,
+)
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.recipes import RECIPE_VERSION, STAGES, StageInputs, Step
 from khai.harness.cv.registries.workflows import CHECKPOINT, PlanProfile, Workflow, resolve_workflow
+from khai.harness.cv.report import record as run_record
+from khai.harness.cv.report import root_causes as root_cause_report
+from khai.harness.cv.report.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
+from khai.harness.cv.report.plan_index import PastPlans
 from khai.harness.cv.runner.mining import mining_method
-from khai.harness.cv.runner.operations import killed_job, loggable, mask_secrets, masked_json
+from khai.harness.cv.runner.operations import killed_job
 from khai.harness.cv.schema import TEXT_SCHEMA, digest, merged, require_schema
-from khai.harness.cv.segment_session import SegmentSessions, plan_methods, segment_job_id
+from khai.harness.cv.segment_session import SegmentSessions, segment_job_id
 from khai.harness.cv.segments import BUILTINS, OP_MODULES, OPS
+from khai.harness.cv.site import DECISION_OVERDUE_SECONDS
 from khai.harness.cv.targets import ACCURACY, JUDGED_GEARS, PERFORMANCE, Gear, bound, meets, targets
 from khai.harness.cv.task import (
     FROM_DEFAULT,
@@ -168,6 +178,8 @@ from khai.harness.cv.task import (
     Replan,
 )
 from khai.harness.logs import log_event
+from khai.harness.masking import loggable, masked_json
+from khai.harness.readers import LogReader, read_page
 from khai.harness.runs.bridge import StageRunner
 from khai.harness.runs.supervisor import (
     WALL_TIME_REASON,
@@ -175,29 +187,14 @@ from khai.harness.runs.supervisor import (
     gpu_stop_reason,
     past_deadline,
 )
+from khai.harness.workflow.plans import trace as request_trace
 
 QUEUED_REASON = "waiting for the plan executor"
-# A proposal made with another DEFT VLM than /model deft names now: refused at approval, flagged when shown.
-DEFT_PROFILE_CHANGED = "deft_profile_changed"
-# A proposal whose own checkpoint file changed since it was shown (another sha256): refused at approval.
-CHECKPOINT_CHANGED = "checkpoint_changed"
 # How many of the plans that most recently ran to their end give the typical run time a queued plan is
 # expected to take (their median), for the queue's wait estimates.
 TYPICAL_PLAN_SAMPLE = 20
 _RAN_TO_END = (LoopStatus.CANDIDATE_FOUND, LoopStatus.EXHAUSTED, LoopStatus.COMPLETED)
-# The diagnosis reads' bounds (``diagnose``, ``read_file``, ``search_logs``).
-READ_LINES, READ_BYTES = 400, 64 * 1024  # most lines and bytes one read_file call returns
-READ_LINE_BYTES = 4096  # a longer line comes back in pieces
-READ_SCAN_BYTES = 64 * 1024 * 1024  # most bytes read_file passes over to reach its start line
-TEXT_PROBE_BYTES = 8192  # a file with a NUL byte in its first bytes is binary
-LOG_FILES = 10  # how many of the newest gateway logs a search reads
-LOG_SCAN_BYTES = 64 * 1024 * 1024  # most log bytes a search reads, the newest
-LOG_LINE_CHARS = 600
-DEFAULT_LOG_LINES, MAX_LOG_LINES = 50, 200
 GEAR_LOG_LINES = 40  # a diagnosed gear session's last log lines
-TRACEBACK_LINES = 30  # unstamped lines kept after a kept log line (its traceback)
-LOG_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}(?::\d{2})?)?")  # a search's since / until
-LOG_STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")  # how a gateway log line starts
 # The CV service's evidence lines, which ``diagnose`` reads back from the gateway log: each drafted task
 # (``draft_task``) and each refused call, with why (``_logged_refusal``, ``validate_revision``).
 DRAFTED_EVENT = "task.drafted"
@@ -324,6 +321,7 @@ WORKER_STOPPED = ErrorCode.WORKER_ACCOUNTING_UNAVAILABLE.value
 # the failed steps resume_plan runs again
 RESUMABLE_CODES = (PREFLIGHT_FAILED, RATE_LIMITED, JOB_KILLED, WORKER_STOPPED)
 SEGMENT_OPS = (*OPS, *BUILTINS)  # the op and builtin kinds a plan's segments may use
+SEGMENT_GPU_FIELDS = ("gpu_count", "budget_counts_gpus")  # an attempt's segments all have its first one's
 FIRST_SEGMENT = "attempt {attempt} started: run its baseline segment"  # the reason it waits at first
 _SEGMENT_STATUS = {
     JobState.SUCCEEDED: StepStatus.SUCCEEDED,
@@ -333,9 +331,6 @@ _SEGMENT_STATUS = {
 RATE_LIMIT_RESUME_SECONDS = 600.0
 WORKER_STOPPED_RESUME_SECONDS = 300.0
 MAX_AUTO_RESUMES = 3
-# How long a plan may wait for the plan supervisor's decision after a stage ended before the user is
-# told (once per stage).
-DECISION_OVERDUE_SECONDS = 600.0
 MAX_AGENT_RUNS = 50
 _LOGGER = logging.getLogger(__name__)
 VALUE_TOLERANCE = 1e-6
@@ -352,23 +347,11 @@ DELIVERY_FILES = {
 }
 
 _REASON = {"type": "string", "minLength": 1, "maxLength": 1000}
-MAX_FACTS_PLANS = 20  # plans one ``plan_facts`` call reads
-PLAN_IDS_SCHEMA = {
-    "type": "array",
-    "minItems": 1,
-    "maxItems": MAX_FACTS_PLANS,
-    "uniqueItems": True,
-    "items": {"type": "string", "minLength": 1},
-}
 _STAGE_REF = {
     "attempt": {"type": "integer", "minimum": 1},
     "stage": {"enum": [gear.value for gear in JUDGED_GEARS]},
 }
 ARGUMENTS_MESSAGE = "The arguments do not match the tool schema"
-# A partial TaskSpec: only the fields the user changed. The new task is checked in full later.
-CHANGE_SCHEMA = {"type": "object", "minProperties": 1}
-# A change that gives one of these request blocks replaces it whole; any other block is merged.
-REPLACED_BLOCKS = ("data", "model", "task", "workflow")
 
 JUDGMENT_SCHEMA = {
     "type": "object",
@@ -556,46 +539,23 @@ class CvService:
         self._run_seconds: dict[str, float] = {}  # by plan that ran to its end: how long it ran
 
     def catalog(self, task_profile: str | None = None) -> dict[str, Any]:
-        """The site's catalog: its model rows (of ``task_profile`` when given), the recipes and the
-        planning inputs; ``unknown_task`` for a task profile the site does not have, naming the ones it
-        has (``details.task_profiles``: each id and category), so a filter never reads as an empty
-        catalog (QAB-070)."""
-        if task_profile is not None and task_profile not in self._context.tasks.ids():
-            known = [
-                {"id": key, "category": self._context.tasks.describe(key)["category"]}
-                for key in self._context.tasks.ids()
-            ]
-            fail(
-                ErrorCode.UNKNOWN_TASK,
-                f"No task profile {task_profile!r}; the site's task profiles: "
-                + ", ".join(f"{t['id']} ({t['category']})" for t in known)
-                + ". Ask again with one of them, or without a task profile for every model",
-                details={"task_profiles": known},
-            )
+        """The site's catalog: its model rows (of ``task_profile`` when given; ``unknown_task`` for one the
+        site does not have), the recipes and the planning inputs."""
+        models = self._catalog.for_agent(task_profile)
         recipes = {
             gear.value: [{"step": step.name, "operation": step.operation} for step in steps]
             for gear, steps in self._stages.items()
         }
         return {
-            "models": self._catalog.summaries(task_profile),
+            "models": models,
             "recipe_version": RECIPE_VERSION,
             "recipes": recipes,
             "planning": self._compiler.input_requirements(task_profile),
         }
 
     def model(self, model_id: str) -> dict[str, Any]:
-        """A site binding's catalog row, its configuration, its named ``presets`` (each a description and
-        the settings it sets) and the configuration schema, with its ``$defs`` references inlined (model
-        providers reject ``$ref`` inside tool results)."""
-        host = self._catalog.get(model_id)
-        row = next(row for row in self._catalog.summaries() if row["id"] == host.id)
-        return {
-            **row,
-            "config": host.binding.config,
-            "presets": host.binding.spec.manifest.get("presets") or {},
-            "config_schema": inline_refs(plain(host.binding.spec.manifest.get("config_schema", {}))),
-            "supports_epochs": bool(host.binding.spec.manifest.get("supports_epochs")),
-        }
+        """A site binding, whole (``CvModelCatalog.detail``)."""
+        return self._catalog.detail(model_id)
 
     def draft_task(self, task: Any) -> dict[str, Any]:
         """Complete and check ``task`` (``PlanCompiler.draft``). The gateway log gets the task as given
@@ -844,7 +804,7 @@ class CvService:
                 continue
             sessions = self._runner.evidence(stage)
             for session in sessions:
-                session["log"] = self._log_lines([f"[khai-gear-{session['job_id']}]"], last=GEAR_LOG_LINES)
+                session["log"] = self._logs.lines([f"[khai-gear-{session['job_id']}]"], last=GEAR_LOG_LINES)
             stages.append({**self._stage_detail(stage), "sessions": sessions})
         attempt_facts = {"attempt": number, "revision": chosen.revision, "attempt_reason": chosen.reason}
         return masked_json({**found, **attempt_facts, "stages": stages})
@@ -873,48 +833,16 @@ class CvService:
         )
 
     def search_plans(self, sql: str) -> dict[str, Any]:
-        """Find past plans: run ``sql``, one SQLite query a model wrote, over the plan index's ``plans``
-        table (``plan_index.QUERY_COLUMNS``): one row per plan this gateway has, of every conversation,
-        ``this_conversation`` 1 for this owner's. The index is brought up to date first. Returns
-        ``plan_index.run_query``'s result; ``invalid_query`` for a query it refuses."""
-        with self._plan_index() as index:
-            rows = index.rows(config=plan_index.names_config(sql))
-        visible = [{**row, "this_conversation": int(row["session_id"] == self._owner)} for row in rows]
-        return plan_index.run_query(visible, sql)
+        """Find past plans (``PastPlans.search``), of every conversation."""
+        return self._past_plans.search(self._owner, sql)
 
     def plan_facts(self, plan_ids: Any) -> dict[str, Any]:
-        """The facts of each plan of ``plan_ids`` (``plan_index.plan_facts``), of any conversation, for an
-        observation of it: ``{"plans": [{plan_id, found, facts}]}`` in the order given. ``found`` is false,
-        with no facts, for a plan this gateway does not have or whose record (``plan.json``) or run record
-        (``report.json``) cannot be read."""
-        require_schema(PLAN_IDS_SCHEMA, plan_ids, "invalid_arguments", ARGUMENTS_MESSAGE)
-        found = []
-        for plan_id in plan_ids:
-            try:
-                plan = self._store.plan(plan_id)
-            except NotFoundError:
-                found.append({"plan_id": plan_id, "found": False, "facts": None})
-                continue
-            documents = plan_index.read_documents(self._workspace / plan_id)
-            if not (documents.record and documents.report):
-                found.append({"plan_id": plan_id, "found": False, "facts": None})
-                continue
-            facts = plan_index.plan_facts(plan, self._store.stages(plan_id), documents)
-            found.append({"plan_id": plan_id, "found": True, "facts": facts})
-        return {"plans": found}
+        """The facts of some past plans, for an observation of each (``PastPlans.facts``)."""
+        return self._past_plans.facts(plan_ids)
 
-    @contextmanager
-    def _plan_index(self) -> Iterator[plan_index.PlanIndex]:
-        """The plan index, brought up to date with the loop store and the plans' folders."""
-        path = self._ports.plan_index
-        if path is None:
-            raise ValidationError("plan_search_unavailable", "This gateway keeps no plan index")
-        index = plan_index.PlanIndex(path)
-        try:
-            index.sync(self._store, self._workspace, self._ports.clock())
-            yield index
-        finally:
-            index.close()
+    @property
+    def _past_plans(self) -> PastPlans:
+        return PastPlans(self._store, self._workspace, self._ports.plan_index, self._ports.clock)
 
     def plan_history(self, plan_id: str) -> dict[str, Any]:
         """The plan store's record of the plan: every attempt with its stages and steps (errors, codes,
@@ -956,30 +884,9 @@ class CvService:
         """Lines of one text file a diagnosis may read, from line ``start`` (1-based): a file in one of
         this owner's plan folders, a gear session record of one of its plans, or a text file of the
         models store (a release's listing, a model's training spec). ``path`` is absolute, as a tool
-        result names it; links are followed only within those places. At most ``READ_LINES`` lines and
-        ``READ_BYTES`` bytes a call (``next_start``: where the next call continues, None at the end);
-        secrets are masked. ``unknown_file`` for any other path, ``binary_file`` for a binary file."""
-        target = self._readable(path)
-        lines: list[str] = []
-        size, scanned, number, next_start = 0, 0, 0, None
-        with target.open("rb") as stream:
-            if b"\0" in stream.read(TEXT_PROBE_BYTES):
-                raise ValidationError("binary_file", f"{path} is not a text file", {"path": path})
-            stream.seek(0)
-            while raw := stream.readline(READ_LINE_BYTES):
-                number += 1
-                scanned += len(raw)
-                if number < start:
-                    if scanned > READ_SCAN_BYTES:
-                        break
-                    continue
-                if len(lines) >= READ_LINES or size >= READ_BYTES:
-                    next_start = number
-                    break
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                lines.append(mask_secrets(line))
-                size += len(raw)
-        return {"path": str(target), "start": start, "lines": lines, "next_start": next_start}
+        result names it; links are followed only within those places. A page a call (``read_page``);
+        ``unknown_file`` for any other path, ``binary_file`` for a binary file."""
+        return read_page(self._readable(path), start)
 
     def search_logs(
         self,
@@ -989,13 +896,8 @@ class CvService:
         until: str | None = None,
         last: int | None = None,
     ) -> dict[str, Any]:
-        """The gateway log's latest lines about this conversation: lines naming one of its plans
-        (``plan_id``: only that one) or the conversation itself, with ``text`` in them (any case) when
-        given, logged from ``since`` to ``until`` when given (``YYYY-MM-DD[ HH:MM[:SS]]``, the log's
-        own clock); the ``last`` ones (default ``DEFAULT_LOG_LINES``, at most ``MAX_LOG_LINES``), oldest
-        first, with the traceback lines that follow them, each cut to ``LOG_LINE_CHARS`` and its secrets
-        masked. Only the newest ``LOG_FILES`` logs are read. ``log_dir`` is None when this gateway keeps
-        no log folder."""
+        """The gateway log's latest lines about this conversation (``LogReader.search``): lines naming one
+        of its plans (``plan_id``: only that one) or the conversation itself."""
         if plan_id is not None:
             self._owned_plan(plan_id)
             scope = [plan_id]
@@ -1003,17 +905,11 @@ class CvService:
             scope = [plan.plan_id for plan in self._store.plans(self._owner)]
             if self._owner != DEFAULT_OWNER:
                 scope.append(self._owner)
-        for limit in (since, until):
-            if limit is not None and LOG_TIME.fullmatch(limit) is None:
-                raise ValidationError(
-                    "invalid_arguments",
-                    f"{limit!r} is not a log time: use YYYY-MM-DD, YYYY-MM-DD HH:MM or YYYY-MM-DD HH:MM:SS",
-                    {"value": limit},
-                )
-        count = DEFAULT_LOG_LINES if last is None else max(1, min(last, MAX_LOG_LINES))
-        log_dir = self._ports.log_dir
-        lines = self._log_lines(scope, text=text, since=since, until=until, last=count) if scope else []
-        return {"log_dir": None if log_dir is None else str(log_dir), "lines": lines}
+        return self._logs.search(scope, text=text, since=since, until=until, last=last)
+
+    @property
+    def _logs(self) -> LogReader:
+        return LogReader(self._ports.log_dir)
 
     def _readable(self, path: str) -> Path:
         """``path`` resolved, when ``read_file`` may read it (see there); ``unknown_file`` otherwise."""
@@ -1054,66 +950,15 @@ class CvService:
             return target
         raise unknown
 
-    def _log_lines(
-        self,
-        tokens: list[str],
-        *,
-        text: str | None = None,
-        since: str | None = None,
-        until: str | None = None,
-        last: int,
-    ) -> list[str]:
-        """The ``last`` gateway log lines naming one of ``tokens`` (see ``search_logs``)."""
-        wanted = text.lower() if text else None
-        # A token is not part of a longer id: plan-2 does not match plan-21.
-        naming = re.compile("|".join(f"{re.escape(token)}(?![\\w-])" for token in tokens))
-        kept: deque[str] = deque(maxlen=last)
-        for log, offset in self._chosen_logs():
-            follow = 0  # traceback lines still kept after a kept line
-            for line in _log_file_lines(log, offset):
-                if LOG_STAMP.match(line) is None:
-                    if follow and line.strip():
-                        kept.append(mask_secrets(line[:LOG_LINE_CHARS]))
-                        follow -= 1
-                    continue
-                follow = 0
-                stamp = line[:19]
-                if (since and stamp[: len(since)] < since) or (until and stamp[: len(until)] > until):
-                    continue
-                if naming.search(line) is None:
-                    continue
-                if wanted is not None and wanted not in line.lower():
-                    continue
-                kept.append(mask_secrets(line[:LOG_LINE_CHARS]))
-                follow = TRACEBACK_LINES
-        return list(kept)
-
-    def _chosen_logs(self) -> list[tuple[Path, int]]:
-        """The gateway logs a search reads, oldest first, each with the byte its reading starts at: the
-        newest ``LOG_FILES`` logs, together their newest ``LOG_SCAN_BYTES``. None without a log folder."""
-        log_dir = self._ports.log_dir
-        if log_dir is None or not log_dir.is_dir():
-            return []
-        logs = sorted(path for path in log_dir.glob("*.log") if path.is_file())[-LOG_FILES:]
-        chosen, budget = [], LOG_SCAN_BYTES
-        for log in reversed(logs):  # the newest bytes first, within the budget
-            if budget <= 0:
-                break
-            size = log.stat().st_size
-            chosen.append((log, max(0, size - budget)))
-            budget -= size
-        return chosen[::-1]
-
     def _log_records(self, events: frozenset[str]) -> Iterator[dict[str, Any]]:
         """The gateway log's records of ``events``, oldest first, each parsed (``_log_record``): its
         ``time``, ``level``, ``logger``, ``event`` and ``fields``. Whole lines, not cut."""
-        for log, offset in self._chosen_logs():
-            for line in _log_file_lines(log, offset):
-                if not any(event in line for event in events):
-                    continue
-                record = _log_record(line)
-                if record is not None and record["event"] in events:
-                    yield record
+        for line in self._logs.all_lines():
+            if not any(event in line for event in events):
+                continue
+            record = _log_record(line)
+            if record is not None and record["event"] in events:
+                yield record
 
     def _execution_events(self, plan_id: str) -> list[dict[str, Any]]:
         """The plan's latest execution facts in the gateway log (``EXECUTION_EVENTS``, at most
@@ -1201,17 +1046,17 @@ class CvService:
     def proposal(self) -> dict[str, Any]:
         """This owner's plan proposal waiting for approval (its draft and when it was proposed),
         or ``{"proposal": None}``. A proposal made with another DEFT profile than the gateway's now
-        (``/model`` → ``deft vlm``, ``_deft_profile_change``) gets a ``deft_profile_changed`` warning in
+        (``/model`` → ``deft vlm``, ``deft_change``) gets a ``deft_profile_changed`` warning in
         its ``summary.warnings``, naming both: it cannot be approved until it is proposed again."""
         stored = self._store.proposal(self._owner)
         if stored is None:
             return {"proposal": None}
         draft = stored.draft
-        change = self._deft_profile_change(draft["summary"])
+        change = deft_change(self._ports.context, draft["summary"])
         if change is not None:
             # Made before /model deft changed: show it as stale, so it is proposed again before approval.
             summary = draft["summary"]
-            stale = {"code": DEFT_PROFILE_CHANGED, "message": _deft_change_text(change), "details": change}
+            stale = {"code": DEFT_PROFILE_CHANGED, "message": deft_change_text(change), "details": change}
             draft = {**draft, "summary": {**summary, "warnings": [*(summary.get("warnings") or ()), stale]}}
         return {"proposal": {**draft, "proposed_at": _timestamp(stored.created_at)}}
 
@@ -1432,7 +1277,7 @@ class CvService:
         header = PlanHeader(plan_id=plan_id, compiled_at=_timestamp(now), replan=replan, trace=trace)
         spec = self._compiler.compile(task, expected_digest, header)
         if approved is not None:
-            _refuse_changed_checkpoint(approved.draft, spec)
+            refuse_changed_checkpoint(approved.draft, spec)
         plan = Plan(
             plan_id=header.plan_id,
             spec=spec,
@@ -1584,28 +1429,17 @@ class CvService:
         stored = self._store.proposal(self._owner)
         if stored is None:
             raise NotFoundError("no_proposal", "There is no plan proposal to approve", {})
-        change = self._deft_profile_change(stored.draft["summary"])
+        change = deft_change(self._ports.context, stored.draft["summary"])
         if change is not None:
-            raise ConflictError(DEFT_PROFILE_CHANGED, _deft_change_text(change), change)
+            raise ConflictError(DEFT_PROFILE_CHANGED, deft_change_text(change), change)
         created = self._create_plan(
-            _with_proposed_gpu(stored), stored.digest, approved=stored, user_prompts=user_prompts
+            with_proposed_gpu(stored.task, stored.draft),
+            stored.digest,
+            approved=stored,
+            user_prompts=user_prompts,
         )
         self._store.delete_proposal(self._owner)
         return created
-
-    def _deft_profile_change(self, summary: Mapping[str, Any]) -> dict[str, Any] | None:
-        """The DEFT VLM a proposal was made with (``summary.deft_model``, ``summary.deft_base_url``) and the
-        gateway's now (``CvContext.vlm_endpoint``: ``/model`` → ``deft vlm``), ``{"proposed", "current"}``
-        each ``{model, base_url}``, when they differ (a trailing slash of the URL does not count); else
-        None."""
-        current = self._ports.context.vlm_endpoint or {}
-        proposed = {"model": summary.get("deft_model"), "base_url": summary.get("deft_base_url")}
-        now = {"model": current.get("model"), "base_url": current.get("base_url")}
-        if proposed["model"] == now["model"] and (
-            str(proposed["base_url"] or "").rstrip("/") == str(now["base_url"] or "").rstrip("/")
-        ):
-            return None
-        return {"proposed": proposed, "current": now}
 
     def _start(self, plan: Plan, executor: str) -> dict[str, Any]:
         if plan.status is not LoopStatus.QUEUED:
@@ -1883,7 +1717,6 @@ class CvService:
             ) from None
 
     def _replan(self, old: Plan, change: Any, reason: str) -> dict[str, Any]:
-        require_schema(CHANGE_SCHEMA, change, "invalid_change", ARGUMENTS_MESSAGE)
         replaced_by = self._store.replaced_by(old.plan_id)
         if replaced_by is not None:
             raise ConflictError(
@@ -1891,19 +1724,11 @@ class CvService:
                 f"Plan {old.plan_id} was already replaced by {replaced_by}",
                 {"replaced_by": replaced_by},
             )
-        task = dict(old.spec["source_task"])
-        budget = change.get("budget")
-        if _default_runtime(old) and not (isinstance(budget, Mapping) and "wall_clock_s" in budget):
-            # a default maximum runtime stays a default: the new plan gets the one configured now
-            task["budget"] = {key: value for key, value in task["budget"].items() if key != "wall_clock_s"}
-        if "workflow" in change:
-            task.pop(workflow_id(task))  # the old workflow's settings go with it
-        for block in REPLACED_BLOCKS:
-            if block in change:
-                task.pop(block, None)
-        if DATA_ROOT_FIELD in change:
-            task.pop("data")  # new data replaces every dataset
-        created = self._create_plan(merged(task, change), None, Replan(old.plan_id, reason))
+        if change == {}:
+            raise ValidationError("invalid_change", "The change says nothing", {"issues": ["it is empty"]})
+        # a default maximum runtime stays a default: the new plan gets the one configured now
+        task = changed_task(old.spec["source_task"], change, _default_runtime(old))
+        created = self._create_plan(task, None, Replan(old.plan_id, reason))
         parent_status = old.status
         if not old.status.terminal or _waits_to_resume(old):
             stopped = self._stop(old, f"replanned as {created['plan_id']}: {reason}")
@@ -2518,7 +2343,7 @@ class CvService:
     def _segment_request(self, plan: Plan, attempt: Attempt, segment: Mapping[str, Any]) -> dict[str, Any]:
         """The session request of ``segment`` in ``attempt`` (``segment_session.SEGMENT_JOB_SCHEMA``): the
         attempt's teacher, data, KPI, methods and configuration, its earlier segments, its GPU allowance,
-        the plan's round limit and GPUs."""
+        the plan's round limit and GPUs, and whether its budget counts each of them (``_segment_gpus``)."""
         gears = attempt.gears
         chosen = ((gears.get("methods") or {}).get(Module.MINING.value) or {}).get("name")
         mining = chosen or mining_method(self._context.defaults)
@@ -2545,6 +2370,20 @@ class CvService:
             "workflow": task["workflow"],
             **({"gpu_type": task["gpu_type"]} if task.get("gpu_type") else {}),
             **({"gpu_devices": list(devices)} if devices else {}),
+            **self._segment_gpus(plan, earlier),
+        }
+
+    def _segment_gpus(self, plan: Plan, earlier: Sequence[Segment]) -> dict[str, Any]:
+        """How many GPUs the plan's containers get (``gpu_count``, when the plan gives it) and whether its
+        GPU-hours count each of them (``budget_counts_gpus``), as its gear stages get them (``_inputs``).
+        An attempt's later segments go on as its first one started: its open containers have those GPUs
+        and that allowance (a first segment from before segments counted GPUs has neither)."""
+        if earlier:
+            return {key: earlier[0].job[key] for key in SEGMENT_GPU_FIELDS if key in earlier[0].job}
+        count = plan.spec["source_task"].get("gpu_count")
+        return {
+            **({"gpu_count": count} if count else {}),
+            **({"budget_counts_gpus": True} if _budget_counts_gpus(plan) else {}),
         }
 
     def _attempt_allowance(self, plan: Plan, attempt: Attempt) -> float:
@@ -2731,24 +2570,26 @@ class CvService:
         )
 
     def _close_segments(self, plan_id: str) -> None:
-        """Once a plan run in segments stopped (once no segment runs): close its open containers and keep
-        what its segments made, the partial artifacts of its completed Jobs (US-064)."""
+        """Once a plan run in segments stopped (once no segment runs): close its open containers, on every
+        worker its segments ran on, and keep what its segments made, the partial artifacts of its completed
+        Jobs (US-064)."""
         segments = self._store.segments(plan_id)
         if segments:
-            self._segment_sessions().close(segments[-1].job_id)
+            self._segment_sessions().close([segment.job_id for segment in segments])
 
     def _end_segments(self, plan_id: str) -> None:
         """Once a plan run in segments ended for good (``finish``, or a failed plan a replan replaced): close
-        its open containers and remove the large files its segments made (``SegmentSessions.clean``, which
-        keeps every file up to the CV defaults' ``planner.plan.clean_keep_bytes`` as the evidence of what
-        ran), keeping each attempt's kept checkpoint. The checkpoint ``finish`` copied into the delivery
+        its open containers, as ``_close_segments`` does, and remove the large files its segments made
+        (``SegmentSessions.clean``, which keeps every file up to the CV defaults'
+        ``planner.plan.clean_keep_bytes`` as the evidence of what ran), keeping each attempt's kept
+        checkpoint. The checkpoint ``finish`` copied into the delivery
         folder is not kept in the runner's cache: the cache names an object by its sha256, which the model
         card records for the delivered file."""
         segments = self._store.segments(plan_id)
         if not segments:
             return
         sessions = self._segment_sessions()
-        sessions.close(segments[-1].job_id)
+        sessions.close([segment.job_id for segment in segments])
         directory = self._workspace / plan_id / DELIVERY_DIR
         card = _delivered_json(directory, MODEL_CARD) or {}
         delivered = card.get("sha256") if card.get("file") and (directory / card["file"]).is_file() else None
@@ -3583,16 +3424,6 @@ def _reason(error: KhaiError) -> dict[str, Any]:
     }
 
 
-def _log_file_lines(log: Path, offset: int) -> Iterator[str]:
-    """The lines of the gateway log ``log`` from byte ``offset`` on (a partial first line skipped)."""
-    with log.open("rb") as stream:
-        if offset:
-            stream.seek(offset)
-            stream.readline()  # a partial line
-        for raw in stream:
-            yield raw.decode("utf-8", "replace").rstrip("\r\n")
-
-
 # A gateway log line as ``harness/logs.py`` writes it: ``TextFormatter``'s ``time level logger [thread]
 # event key=value…`` (each value bare, or JSON when it has a space or a quote, or is not a string), or
 # ``JsonFormatter``'s one object (``message``: the event, its fields beside it).
@@ -3720,33 +3551,6 @@ def _gpu_devices(task: Mapping[str, Any]) -> tuple[int, ...] | None:
     """The GPUs (host indexes) the task's gear containers get; None: every GPU."""
     devices = task.get("gpu_devices")
     return tuple(devices) if devices else None
-
-
-def _refuse_changed_checkpoint(draft: Mapping[str, Any], spec: Mapping[str, Any]) -> None:
-    """Refuse to create an approved plan whose own checkpoint file (``summary.start_checkpoint``) is no
-    longer the one its proposal showed: its sha256 changed since (``checkpoint_changed``; propose again).
-    """
-    shown = (draft.get("summary") or {}).get("start_checkpoint")
-    pinned = spec["gears"]["model"]["checkpoint"]
-    if shown is not None and shown["sha256"] != pinned["sha256"]:
-        now = {"uri": pinned["uri"], "sha256": pinned["sha256"]}
-        raise ConflictError(
-            CHECKPOINT_CHANGED,
-            f"The checkpoint {pinned['uri']} changed since the plan was proposed (its sha256 was"
-            f" {shown['sha256']}, it is {pinned['sha256']}); propose the plan again",
-            {"proposed": dict(shown), "now": now},
-        )
-
-
-def _with_proposed_gpu(proposal: Proposal) -> Any:
-    """The proposal's task with the GPU type its draft gave it (``PlanCompiler``'s default: the first
-    registered worker's), so the plan runs on the GPU the user approved even when the workers registered
-    since changed which one is first. Compiling it checks that a registered worker still has it
-    (``gpu_type_unavailable`` otherwise)."""
-    task, proposed = proposal.task, (proposal.draft.get("task") or {}).get("gpu_type")
-    if isinstance(task, Mapping) and proposed is not None and task.get("gpu_type") is None:
-        return {**task, "gpu_type": proposed}
-    return task
 
 
 def _draft_tasks(draft: Mapping[str, Any]) -> tuple[Any, Any]:
@@ -4008,21 +3812,6 @@ def _killed_failure(steps: list[StepRecord]) -> str | None:
 def _waits_to_resume(plan: Plan) -> bool:
     """Whether ``plan`` failed and the plan scheduler resumes it by itself."""
     return plan.status is LoopStatus.FAILED and plan.auto_resume_at is not None
-
-
-def _deft_change_text(change: Mapping[str, Mapping[str, Any]]) -> str:
-    """Why a proposal cannot be approved as it is (``CvService._deft_profile_change``)."""
-
-    def named(profile: Mapping[str, Any]) -> str:
-        if not profile.get("model"):
-            return "none"
-        return f"{profile['model']} at {profile.get('base_url') or 'no URL'}"
-
-    return (
-        f"The DEFT VLM changed since this plan was proposed (proposed with {named(change['proposed'])};"
-        f" /model deft is now {named(change['current'])}). Propose the plan again, so it uses the"
-        " current DEFT VLM, and show the new proposal before approval."
-    )
 
 
 def _same_profile(recorded: Mapping[str, Any], current: Mapping[str, Any]) -> bool:

@@ -18,12 +18,12 @@ from khai.harness.cv.context import CvContext
 from khai.harness.cv.data_gear import DataGearSessions
 from khai.harness.cv.gear_models import prepare_models
 from khai.harness.cv.gear_session import GearSite, _preparation_phase
-from khai.harness.cv.loop.session import GearExecution
 from khai.harness.cv.planner.feasibility import teacher_issues
 from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings, starting_checkpoint
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.runner.operations import OPERATIONS_DIR, job_id
 from khai.harness.cv.runner.workspace import WorkspaceProviders
+from khai.harness.cv.site import GearExecution
 from khai.harness.cv.stores import ContainerPaths, Stores
 from khai.integrations.model_sources.base import Release, ReleaseFile
 from khai.integrations.model_sources.ngc import NgcSource

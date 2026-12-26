@@ -105,8 +105,9 @@ class GatewayConfiguration:
         PAS verifier's URL, model (empty: a PAS verify service; else a chat VLM asked for the attributes) and
         key; a key may be empty, and both URLs empty remove the profile) and apply
         them at once: the agents are rebuilt with them from the current model settings, so the next
-        segment's generate step uses them. The services are not called here: a generate Job checks them
-        before it spends anything."""
+        segment's generate step uses them. A plan that runs as workflows keeps the services that it was
+        approved with. The services are not called here: a generate Job checks them before it spends
+        anything."""
         if set(body) != set(SDG_KEYS) or any(type(v) is not str for v in body.values()):
             raise ValidationError("invalid_config", "Supply all fields for this configuration group")
         body = {k: v.strip() for k, v in body.items()}
@@ -117,14 +118,15 @@ class GatewayConfiguration:
         patch = {SDG_KEYS[name]: value for name, value in body.items()}
         candidate = {**self.active, **patch}
         sdg = SdgSettings.from_environment(candidate)
-        activate = llm = None
+        activate = llm = history = None
         if self.profiles.current is not None and self.prepare is not None:
             llm = self.profiles.bind(replace(self.profiles.current[0], sdg=sdg))
             activate = await self.prepare(llm)
+            history = self.profiles.archive_credentials(llm, candidate)
         self.store.update("userconfig", patch)
         self.active.update(patch)
         if activate:
-            self.profiles.publish_credentials(llm, candidate, self.profiles.history)
+            self.profiles.publish_credentials(llm, candidate, history)
             activate()
 
     async def _update_user(self, kind, body):

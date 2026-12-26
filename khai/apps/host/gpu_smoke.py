@@ -58,7 +58,7 @@ from khai.harness.cv.runner.operations import DatasetOperations, OperationScope
 from khai.apps.config.gpu_smoke import GpuSmokeConfig
 
 if TYPE_CHECKING:
-    from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+    from khai.harness.agents.tool_support import KhaiCvToolSettings
     from khai.integrations.compute.backends.registered import ObjectMoves
     from khai.integrations.compute.connections import HostWorkerListener
     from khai.integrations.storage.s3_config import S3StorageConfig
@@ -246,7 +246,7 @@ class GpuSmokeRunner:
     objects between files and object URLs with the gateway's credentials (the transfers checks, the
     files of a worker that shares no folders). A run with an S3 bucket adds (or replaces) its
     storage's credentials in ``endpoints``, which the listener signs workers' object URLs with.
-    ``state_dir`` from ``config`` holds the journals of the runs' ComputeController.
+    ``config`` names the folder of the journals of the runs' ComputeController.
     """
 
     def __init__(
@@ -262,7 +262,7 @@ class GpuSmokeRunner:
     ) -> None:
         self._listener = listener
         self._endpoints = endpoints
-        self._state_dir = config.state_dir
+        self._journals = config.journals
         self._cv = cv
         self._uploads = uploads
         self._downloads = downloads
@@ -314,8 +314,9 @@ class GpuSmokeRunner:
         self, registration: WorkerRegistration, wait_seconds: float, loop: asyncio.AbstractEventLoop
     ) -> GearSite:
         """The gear site of the khai-cv config, over a ComputeController of the registered worker on
-        ``loop``, whose journals are in ``state_dir``. Blocking file I/O: run it in a thread."""
-        from khai.harness.cv.loop.session import SessionConfig, gear_site, load_site
+        ``loop``, with the smoke test's own journals. Blocking file I/O: run it in a thread."""
+        from khai.harness.cv.loop.session import gear_site
+        from khai.harness.cv.site import CvConfig, load_site
         from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
 
         if self._cv is None or not Path(self._cv.config_path).is_file():
@@ -324,7 +325,7 @@ class GpuSmokeRunner:
                 "The GPU smoke test opens the gear containers: set KHAI_WORK_DIR to the working folder"
                 " whose site.json declares the stores",
             )
-        config = SessionConfig.load(Path(self._cv.config_path), self._cv.work_dir)
+        config = CvConfig.load(Path(self._cv.config_path), self._cv.work_dir)
         timings = ComputeTimings(
             poll_seconds=self._timings.poll_seconds,
             project_ready_seconds=self._timings.project_ready_seconds,
@@ -333,7 +334,7 @@ class GpuSmokeRunner:
         )
         compute = RegisteredCompute.on_listener(
             self._listener,
-            self._state_dir / "journal",
+            self._journals,
             registration.worker_id,
             timings,
             self._uploads,

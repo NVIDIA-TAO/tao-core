@@ -33,7 +33,7 @@ from khai.core.cv.container import JOB_FILE
 from khai.core.cv.defaults import load as load_defaults
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.gear_session import GearSite
-from khai.harness.cv.loop.session import GearExecution
+from khai.harness.cv.site import GearExecution
 from khai.harness.cv.stores import ContainerPaths, Stores
 from khai.integrations.compute.backends.registered import ComputeTimings, RegisteredCompute
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
@@ -41,6 +41,7 @@ from khai.integrations.compute.workers.docker import DockerRuntime
 from khai.integrations.compute.workers.entrypoint import ExecutionWorker
 from khai.integrations.compute.workers.policy import LaunchPolicy
 from khai.integrations.compute.workers.service import WorkerService
+from khai.integrations.compute.workers.settings import allowed_image
 
 CV_IMAGE = os.environ.get("KHAI_TEST_CV_IMAGE", "")
 NO_CV_IMAGE = (
@@ -167,6 +168,7 @@ class ComputeJobs:
             state_dir=self.state / "worker",
             runtime=runtime,
             launch_policy=LaunchPolicy(
+                allowed_images=(allowed_image(CV_IMAGE),),
                 allowed_mount_roots=(self.root, self.state, *self.packs_outside()),
                 docker_socket=Path("/var/run/docker.sock"),
             ),

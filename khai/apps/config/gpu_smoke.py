@@ -25,6 +25,11 @@ class GpuSmokeConfig:
         if not isinstance(self.state_dir, Path) or not self.state_dir.is_absolute():
             raise ValidationError("invalid_config", "KHAI_GPU_SMOKE_DIR must be an absolute path")
 
+    @property
+    def journals(self) -> Path:
+        """The folder of the journals of its Jobs and Projects."""
+        return self.state_dir / "journal"
+
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "GpuSmokeConfig":
         """Read KHAI_GPU_SMOKE_DIR; ``~`` is expanded."""

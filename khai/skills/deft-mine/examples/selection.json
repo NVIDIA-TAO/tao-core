@@ -1,0 +1,39 @@
+{
+ "embedding_space": "siglip2.siglip2-so400m-patch16-256.image_text.v2",
+ "excluded_sample_ids": [
+  "train-1000098",
+  "train-1000099",
+  "train-1000692",
+  "... 5903 more, 5906 in all"
+ ],
+ "matches": [
+  {
+   "query_sample_id": "val-query-1003",
+   "sample_id": "train-815310",
+   "similarity": 0.22556507481855068
+  },
+  {
+   "query_sample_id": "val-query-1003",
+   "sample_id": "train-815311",
+   "similarity": 0.22556507481855068
+  },
+  {
+   "query_sample_id": "val-query-1003",
+   "sample_id": "train-1061352",
+   "similarity": 0.21963994572585838
+  },
+  "... 5422 more, 5425 in all"
+ ],
+ "policy": {
+  "chunk_size": 512,
+  "max_samples": null,
+  "similarity_threshold": -1.0,
+  "top_k": 25
+ },
+ "query_sample_ids": [
+  "val-query-1003",
+  "val-query-10189",
+  "val-query-10190",
+  "... 611 more, 614 in all"
+ ]
+}

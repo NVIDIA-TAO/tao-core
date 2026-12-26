@@ -139,13 +139,14 @@ def plan_progress(runtime: "PlanRuntime | None", session_id: str, now: float | N
 def _executing_view(status: Mapping[str, Any], read_at: float, now: float) -> dict[str, Any]:
     """An executing plan's progress from the status the plan executor last read (``read_at``):
     ``elapsed_seconds`` since it started, the ``attempt`` of ``max_attempts`` (teachers) and the
-    gear ``stage`` running; while its run is prepared, the ``phase``; once it runs, ``steps_done`` of
-    ``steps_total``, every step with its status and attempt (``steps``), the ``running`` steps, the
-    ``next_step`` and the DEFT ``round``."""
+    gear ``stage`` running; while its run is prepared, the ``phase`` (without a stage, why the plan runs);
+    once it runs, ``steps_done`` of ``steps_total``, every step with its status and attempt (``steps``), the
+    ``running`` steps, the ``next_step`` and the DEFT ``round``."""
     active = status.get("active") or {}
     progress = active.get("progress") or {}
     budget = status.get("budget") or {}
     started = _epoch(status.get("started_at"))
+    why = status.get("reason") if status["status"] == "running" and not active else None
     return {
         "plan_id": status["plan_id"],
         "status": status["status"],
@@ -154,7 +155,7 @@ def _executing_view(status: Mapping[str, Any], read_at: float, now: float) -> di
         "attempt": active.get("attempt"),
         "max_attempts": budget.get("max_teachers"),
         "stage": active.get("stage"),
-        "phase": progress.get("phase"),
+        "phase": progress.get("phase") or why,
         "steps_done": progress.get("steps_done"),
         "steps_total": progress.get("steps_total"),
         "steps": [dict(step) for step in progress.get("steps") or ()],

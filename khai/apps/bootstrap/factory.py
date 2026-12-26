@@ -4,6 +4,7 @@
 """ApplicationFactory: compose core contracts, harness and integration providers."""
 
 import asyncio
+import hashlib
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Mapping
@@ -15,12 +16,15 @@ from typing import TYPE_CHECKING, Any
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, ModelCapabilities, ModelRef
 from khai.core.contracts.scope import AccessScope
-from khai.core.errors import KhaiError, ProviderError
+from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
+from khai.integrations.compute.job_access import JournaledJobs, SentJobs
+from khai.integrations.compute.logins import SharedToken, WorkerKeys, WorkerLogins
 from khai.integrations.telemetry.resource_monitoring import SystemHealth
 from khai.integrations.telemetry.store import SQLiteTelemetryStore
 from khai.core.interfaces.knowledge import KnowledgePort
+from khai.core.interfaces.telemetry import ModelUsageReader
 from khai.harness.agents.cv_agent import (
     CV_AGENT,
     cv_agent_binding,
@@ -33,21 +37,27 @@ from khai.harness.agents.feedback_agent import (
     feedback_agent_definition,
 )
 from khai.harness.agents.intake import IntakeAgent, intake_definition
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings, khai_cv_bindings
+from khai.harness.agents.khai_cv_tool import khai_cv_bindings, plan_facts_reader
 from khai.harness.agents.plan_observations import plan_observations_binding
 from khai.harness.agents.plan_supervisor import (
     PlanSupervisor,
     plan_supervisor_definition,
 )
+from khai.harness.agents.plan_tools import past_plan_facts, plan_tool_bindings
 from khai.harness.agents.retrieval import RetrievalPolicy
+from khai.harness.agents.step_agent import AgentModel
 from khai.harness.agents.task_agent import SubAgent
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.context import EstimatedTokenCounter
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.context.retrieval import RetrievalPorts
 from khai.harness.cv.knowledge import catalog_policy, ingest_catalog
 from khai.harness.cv.loop.actions import run_action
 from khai.harness.cv.loop.backend import CvPlanBackend
-from khai.harness.cv.loop.session import SessionConfig, model_catalog, storage_paths
+from khai.harness.cv.loop.session import storage_paths
+from khai.harness.cv.loop.switch import refuse_unfinished
+from khai.harness.cv.plan.gateway import CvPlans, plan_paths
+from khai.harness.cv.site import DERIVED_DIR, WORKFLOWS, CvConfig, model_catalog
 from khai.harness.logs import log_event
 from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatService
@@ -78,12 +88,11 @@ from khai.apps.config.workspace import RESTART
 from khai.apps.host.gpu_smoke import GpuSmokeRunner
 
 if TYPE_CHECKING:
-    from khai.core.interfaces.sandbox import CodeSandbox
+    from khai.core.interfaces.sandbox import GatewaySandbox
     from khai.integrations.compute.backends.registered import WorkerComputes
     from khai.integrations.compute.connections import HostWorkerListener
 
 _LOGGER = logging.getLogger(__name__)
-DERIVED_DIR = "derived"  # <KHAI_WORK_DIR>/derived: the one folder agents' scripts may change
 JOURNAL_DIR = "journal"  # <execution root>/journal: the compute controller's journal of its Projects and Jobs
 
 PROVIDER_NAME = "openai-compatible"
@@ -103,7 +112,7 @@ class Application:
     runs smoke tests on that listener's workers and exists exactly when the listener does.
     ``cv_compute`` runs the gear sessions' Jobs on those workers when the khai-cv config has a
     ``data_gear.execution`` section (each plan on a worker with a GPU of its type; ``WorkerComputes``);
-    it is started on the event loop too.
+    it is started on the event loop too. ``cv_plans``: the plans of a site that runs them as workflows.
     """
 
     config: AppConfig
@@ -114,6 +123,7 @@ class Application:
     worker_listener: "HostWorkerListener | None" = None
     gpu_smoke: GpuSmokeRunner | None = None
     cv_compute: "WorkerComputes | None" = None
+    cv_plans: CvPlans | None = None
     plans: PlanRuntime | None = None
     knowledge: KnowledgeResources | None = None
     telemetry_store: SQLiteTelemetryStore | None = None
@@ -121,11 +131,14 @@ class Application:
     # The gateway's system health check (its probe file in the work folder), run by the app's lifespan.
     health: SystemHealth | None = None
     # The sandboxes agents run their scripts in (exec_bash, exec_python); None: agents have no sandbox.
-    sandbox: "CodeSandbox | None" = None
+    sandbox: "GatewaySandbox | None" = None
 
     async def close_resources(self) -> None:
-        """Close application-owned RAG resources and agents' sandboxes after chat/plan work has stopped."""
+        """Close application-owned plans, RAG resources and agents' sandboxes after chat/plan work has
+        stopped."""
         try:
+            if self.cv_plans is not None:
+                await asyncio.to_thread(self.cv_plans.close)
             if self.knowledge is not None:
                 await self.knowledge.close()
             if self.sandbox is not None:
@@ -200,6 +213,7 @@ class ApplicationFactory:
         resources = None
         chat = None
         sandbox = None
+        cv_plans = None
         storage_endpoints = S3EndpointRegistry(telemetry=recorder)
         uploads = partial(_move_objects, storage_endpoints, _put_object, telemetry=recorder)
         downloads = partial(_move_objects, storage_endpoints, _get_object, telemetry=recorder)
@@ -208,6 +222,7 @@ class ApplicationFactory:
                 resources = await open_knowledge(config.knowledge, config.scope, telemetry=recorder)
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
+            execution = _gear_execution(config.cv) if config.worker_listener is not None else None
             if config.worker_listener is not None:
                 # Only gear Jobs in a configured workspace can receive the DEFT credential.
                 worker_listener = _build_worker_listener(
@@ -215,6 +230,8 @@ class ApplicationFactory:
                     storage_endpoints,
                     telemetry_store,
                     config.llm if config.cv is not None else None,
+                    jobs=_sent_jobs(config, execution),
+                    logins=await _worker_logins(config.worker_listener),
                 )
             if config.cv is not None:  # the site's model files come from its catalog sources
                 from khai.integrations.model_sources import model_store
@@ -230,7 +247,6 @@ class ApplicationFactory:
                     vlm_check=vlm_check(config.llm),
                 )
                 config = replace(config, cv=cv)
-            execution = _gear_execution(config.cv) if worker_listener is not None else None
             if execution is not None:
                 from khai.integrations.compute.backends.registered import WorkerComputes
 
@@ -243,8 +259,26 @@ class ApplicationFactory:
                     telemetry=recorder,
                 )
                 config = replace(config, cv=replace(config.cv, compute=cv_compute))
+
+            def cv_now() -> KhaiCvToolSettings:
+                """The CV settings as they are now: the user may change the servers while the gateway runs."""
+                current = live.profiles.current if live is not None else None
+                return config.cv if current is None else current[1]
+
+            built: _Agents | None = None  # the newest agents
+
+            def step_model(plan_id: str) -> AgentModel | None:
+                """The language model for the agents that do steps of a plan: the one of its supervisor."""
+                agents = built
+                if live is not None and live.profiles.current is not None:
+                    agents = live.profiles.for_plan(plan_id)[2]
+                return agents.steps if agents is not None else None
+
+            cv_plans = await asyncio.to_thread(
+                _workflow_plans, config.cv, worker_listener, cv_now, step_model, lambda: sandbox
+            )
             _log_paths(config, execution)
-            sandbox = _code_sandbox(config)
+            sandbox = _code_sandbox(config, cv_plans)
             if worker_listener is not None:
                 gpu_smoke = GpuSmokeRunner(
                     worker_listener,
@@ -286,16 +320,20 @@ class ApplicationFactory:
                         llm=model_settings, cv=cv_settings, gateway=config.gateway_agent,
                         knowledge=catalog, rag=config.knowledge, telemetry=recorder,
                         restart_command=RESTART[live.mode] if live else "", sandbox=sandbox,
+                        plans=cv_plans, supervised=lambda: cv_now().plans_enabled,
                     ), retrieval)
 
                 agents = await asyncio.to_thread(build, llm, cv)
 
-                workspace = SessionConfig.load(Path(cv.config_path), cv.work_dir).workspace if live and cv else None
+                workspace = CvConfig.load(Path(cv.config_path), cv.work_dir).workspace if live and cv else None
                 first_runtime = plans is None
-                runtime = plans or _plan_runtime(cv, agents, config.plans, recorder, live.profiles if live else None)
+                runtime = plans or _plan_runtime(
+                    cv, agents, config.plans, recorder, live.profiles if live else None, cv_plans
+                )
 
                 def activate():
-                    nonlocal chat, plans
+                    nonlocal chat, plans, built
+                    built = agents
                     if live is not None:
                         live.profiles.install(llm, cv, agents, build, workspace)
                     plans = runtime
@@ -331,6 +369,7 @@ class ApplicationFactory:
                 worker_listener=worker_listener,
                 gpu_smoke=gpu_smoke,
                 cv_compute=cv_compute,
+                cv_plans=cv_plans,
                 chat=chat,
                 plans=plans,
                 knowledge=resources,
@@ -345,6 +384,8 @@ class ApplicationFactory:
                     await chat.close()
                 if sandbox is not None:
                     await sandbox.close()
+                if cv_plans is not None:
+                    cv_plans.close()
             finally:
                 try:
                     if resources is not None:
@@ -358,15 +399,43 @@ class ApplicationFactory:
             raise
 
 
+async def _worker_logins(settings: WorkerListenerConfig) -> WorkerLogins:
+    """How workers log in: on an encrypted channel each with a key of its own, on a plain one with the site's
+    token, which the gateway makes at its first start. Files that cannot be used stop the start here."""
+    if settings.certificate is not None:
+        await asyncio.to_thread(settings.certificate.context)
+        keys = WorkerKeys(settings.keys_file)
+        if not await asyncio.to_thread(keys.workers):
+            _LOGGER.warning("No worker can connect yet: 'khai worker add <worker ID>' gives one its key")
+        return keys
+    token = SharedToken(settings.token_file)
+    if await asyncio.to_thread(token.ensure):
+        _LOGGER.info("Made the token that workers log in with: %s", token.path)
+    return token
+
+
+def _sent_jobs(config: AppConfig, execution: Any) -> SentJobs:
+    """The Jobs that this gateway has sent to workers: those of its plans (``execution``, the khai-cv config's
+    ``data_gear.execution``) and those of the GPU smoke test."""
+    from khai.integrations.compute.backends.registered import JOBS_JOURNAL
+
+    plans = [] if execution is None else [execution.root / JOURNAL_DIR]
+    return JournaledJobs(*(folder / JOBS_JOURNAL for folder in (*plans, config.gpu_smoke.journals)))
+
+
 def _build_worker_listener(
     settings: WorkerListenerConfig,
     endpoints: S3EndpointRegistry,
     telemetry_store: SQLiteTelemetryStore | None = None,
     llm: LLMSettings | None = None,
+    *,
+    jobs: SentJobs,
+    logins: WorkerLogins,
 ) -> "HostWorkerListener":
-    """Create the worker listener with open enrollment; constructing it opens no socket.
+    """Create the worker listener with open enrollment for the workers that log in (``logins``);
+    constructing it opens no socket.
 
-    It signs object URLs for worker transfers. Inference jobs can request the DEFT credential
+    It signs object URLs for the transfers of ``jobs``. Inference jobs can request the DEFT credential
     through ``ContainerSpec.credentials`` when the plan endpoint requires authentication.
     """
     from khai.integrations.compute.connections import HostWorkerListener
@@ -379,6 +448,9 @@ def _build_worker_listener(
         object_urls=signer,
         telemetry_store=telemetry_store,
         credentials=tuple(_job_credentials(llm)) if llm is not None else (),
+        jobs=jobs,
+        logins=logins,
+        certificate=settings.certificate,
     )
 
 
@@ -390,37 +462,41 @@ def _job_credentials(llm: LLMSettings) -> dict[str, str]:
     return {**sdg, **({profile.api_key_env_var: profile.base_url} if profile and profile.api_key_set else {})}
 
 
-def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
+def _code_sandbox(config: AppConfig, cv_plans: CvPlans | None = None) -> "GatewaySandbox | None":
     """Where agents run their scripts, with the CV service: the site's datasets and the plans'
-    folders readable, nothing else of the host. For a gateway in an OpenShell sandbox
-    (``config.exec_in_place``) on a kernel with Landlock, in place, each script narrowed first. What
-    another gateway left is deleted in the background. None otherwise: agents then have no
-    ``exec_bash`` or ``exec_python``. A gateway on the host (``config.exec_image``) runs none for now:
-    its OpenShell sandboxes (``OpenShellSandbox``, made with the openshell SDK) are disabled until that
-    SDK is an approved dependency."""
-    if config.cv is None:
+    folders readable, nothing else of the host. What no decision may depend on stays closed in them
+    (``CvPlans.closed_folders``). For a gateway in an OpenShell sandbox
+    (``config.exec_in_place``) on a kernel with Landlock, in place, each script narrowed first. For a
+    gateway on the host (``config.exec_image``), in OpenShell sandboxes, when the SDK (the extra
+    ``sandbox``) and an OpenShell gateway are there; whether it answers is seen when a script runs. What
+    another gateway left is deleted in the background. None otherwise: agents then have no ``exec_bash`` or
+    ``exec_python``."""
+    if config.cv is None or not (config.exec_in_place or config.exec_image):
         return None
-    if not config.exec_in_place:
-        if config.exec_image is not None:
-            _LOGGER.warning(
-                "Agents run no scripts: OpenShell sandboxes for a gateway on the host are disabled until "
-                "the openshell SDK is an approved dependency"
-            )
-        return None
-    from khai.integrations.sandbox import confine
+    from khai.integrations.sandbox import confine, local, openshell
 
-    if not confine.supported():
-        _LOGGER.warning("Agents run no scripts: this kernel has no Landlock to narrow them with")
+    if config.exec_in_place:
+        missing = None if confine.supported() else "this kernel has no Landlock to narrow them with"
+    else:
+        missing = openshell.missing()
+    if missing is not None:
+        _LOGGER.warning("Agents run no scripts: %s", missing)
         return None
-    from khai.integrations.sandbox import LocalSandbox, LocalSandboxSettings
-
     try:
-        paths = storage_paths(SessionConfig.load(config.cv.config_path, config.cv.work_dir))
+        paths = _cv_paths(config.cv)
     except KhaiError:  # the CV service reports it where it loads its config
         paths = {}
-    writable = _derived_folder(Path(config.cv.work_dir))
-    read_only = tuple(paths[name] for name in ("datasets", "plans") if name in paths)
-    sandbox = LocalSandbox(LocalSandboxSettings(read_only=read_only, writable=writable))
+    folders = {
+        "read_only": tuple(paths[name] for name in ("datasets", "plans") if name in paths),
+        "closed": cv_plans.closed_folders if cv_plans is not None else tuple,
+        "writable": _derived_folder(Path(config.cv.work_dir)),
+    }
+    if config.exec_in_place:
+        sandbox: Any = local.LocalSandbox(local.LocalSandboxSettings(**folders))
+    else:
+        site = hashlib.sha256(str(Path(config.cv.work_dir).resolve()).encode()).hexdigest()[:16]
+        settings = openshell.OpenShellSandboxSettings(image=config.exec_image, site=site, **folders)
+        sandbox = openshell.OpenShellSandbox(settings)
     threading.Thread(target=_reap_sandboxes, args=(sandbox,), name="sandbox-reaper", daemon=True).start()
     return sandbox
 
@@ -441,7 +517,7 @@ def _reap_sandboxes(sandbox: Any) -> None:
     try:
         if reaped := sandbox.reap():
             _LOGGER.info("Deleted %d agents' sandboxes or working folders that earlier gateways left", reaped)
-    except Exception as error:  # OpenShell unreachable: the first script reports it
+    except Exception as error:  # OpenShell does not answer: so no script can run either, and each says so
         _LOGGER.warning("Could not delete the agents' sandboxes earlier gateways left: %s", error)
 
 
@@ -449,9 +525,8 @@ def _log_paths(config: AppConfig, execution: Any) -> None:
     """Log where the gateway keeps its state (``gateway.paths``), once at start: the conversation
     database (sessions, requests, invocations, memory), the telemetry and knowledge databases when they
     are on and, with the CV service, its work folder (``KHAI_WORK_DIR``), the gateway's logs, the
-    khai-cv config, the CV service's state (``storage_paths``: its database, the plans' records and
-    deliveries, the Job folders, the runner's artifacts, the gear sessions, the site's stores) and the
-    compute journal."""
+    khai-cv config, the CV service's state (``_cv_paths``: its database, the plans' records and
+    deliveries, the Job folders, what the Jobs made, the site's stores) and the compute journal."""
     paths: dict[str, Any] = {"database": config.database.path}
     if config.telemetry.enabled:
         paths["telemetry"] = config.telemetry.database_path(config.database.path)
@@ -461,12 +536,55 @@ def _log_paths(config: AppConfig, execution: Any) -> None:
     if cv is not None:
         paths |= {"work_dir": cv.work_dir, "logs": cv.log_dir, "cv_config": cv.config_path}
         try:
-            paths |= storage_paths(SessionConfig.load(cv.config_path, cv.work_dir))
+            paths |= _cv_paths(cv)
         except KhaiError as error:  # the CV service reports it where it loads its config
             paths["cv_state"] = f"unknown ({error.code})"
         if execution is not None:
             paths["compute_journal"] = execution.root / JOURNAL_DIR
     log_event(_LOGGER, "gateway.paths", **{name: str(path) for name, path in paths.items()})
+
+
+def _cv_paths(cv: KhaiCvToolSettings) -> dict[str, str]:
+    """Where the plans keep their things, by name, for either way to run them."""
+    config = CvConfig.load(Path(cv.config_path), cv.work_dir)
+    return plan_paths(config) if config.plans == WORKFLOWS else storage_paths(config)
+
+
+def _workflow_plans(
+    cv: KhaiCvToolSettings | None,
+    listener: "HostWorkerListener | None",
+    settings: Callable[[], KhaiCvToolSettings],
+    agent_model: Callable[[str], AgentModel | None],
+    sandbox: Callable[[], "GatewaySandbox | None"],
+) -> CvPlans | None:
+    """The plans of a site that runs them as workflows (``CvConfig.plans``), or None. ``settings``: the CV
+    settings as they are now. ``agent_model`` and ``sandbox``: for the agents that do steps (``CvPlans``). No
+    gateway starts while plans of the other way have not ended."""
+    if cv is None or not Path(cv.config_path).is_file():
+        return None
+    config = CvConfig.load(Path(cv.config_path), cv.work_dir)
+    refuse_unfinished(config)
+    if config.plans != WORKFLOWS:
+        return None
+    if listener is None:
+        raise ValidationError(
+            "worker_listener_disabled",
+            f"{config.site} says that plans run as workflows, and those need workers. Set"
+            " KHAI_WORKER_LISTENER_ENABLED to true",
+        )
+    recorder = cv.telemetry
+    counts = recorder is not None and isinstance(recorder.sink, ModelUsageReader)
+    return CvPlans(
+        config,
+        cv.compute,
+        settings,
+        lambda: listener.credentials,
+        model_store=cv.model_store,
+        agent_model=agent_model,
+        sandbox=sandbox,
+        usage=partial(recorder.sink.model_usage, recorder.scope) if counts else None,
+        log_dir=cv.log_dir,
+    )
 
 
 async def _move_objects(
@@ -526,8 +644,11 @@ async def _get_object(storage: Any, key: str, path: Path) -> None:
 
 @dataclass(frozen=True)
 class _Agents:
+    """``steps``: the language model for the agents that do steps of a workflow."""
+
     intake: IntakeAgent
     supervisor: PlanSupervisor | None = None
+    steps: AgentModel | None = None
 
 
 def _plan_runtime(
@@ -536,8 +657,10 @@ def _plan_runtime(
     settings: PlanRuntimeSettings,
     telemetry: TelemetryRecorder | None = None,
     profiles=None,
+    plans: CvPlans | None = None,
 ) -> PlanRuntime | None:
-    """The plan scheduler and executor threads, with the CV settings and an enabled runtime."""
+    """The plan scheduler and executor threads, with the CV settings and an enabled runtime. ``plans``: those
+    of a site that runs them as workflows."""
     if cv is None or agents.supervisor is None or not settings.enabled:
         return None
     def run(path, owner, action, arguments):
@@ -549,11 +672,12 @@ def _plan_runtime(
                           vlm_check=selected.vlm_check, sdg_endpoint=selected.sdg_endpoint)
 
     runtime = PlanRuntime(
-        CvPlanBackend(cv.config_path, run),
+        CvPlanBackend(cv.config_path, run) if plans is None else plans.backend,
         agents.supervisor,
         settings.poll_seconds,
         settings.max_executing_plans,
         telemetry=telemetry,
+        driver=None if plans is None else plans.driver,
     )
     if profiles:
         runtime.executor.select_agent = lambda plan_id: profiles.for_plan(plan_id)[2].supervisor
@@ -562,6 +686,9 @@ def _plan_runtime(
 
 @dataclass(frozen=True, kw_only=True)
 class _AgentSettings:
+    """``plans``: those of a site that runs them as workflows. ``supervised``: whether the plan supervisor has
+    a model now."""
+
     llm: LLMSettings
     cv: KhaiCvToolSettings | None
     gateway: AgentRef
@@ -569,7 +696,9 @@ class _AgentSettings:
     restart_command: str = ""
     rag: KnowledgeSettings | None = None
     telemetry: TelemetryRecorder | None = None
-    sandbox: "CodeSandbox | None" = None
+    sandbox: "GatewaySandbox | None" = None
+    plans: CvPlans | None = None
+    supervised: Callable[[], bool] = lambda: True
 
 
 async def _catalog_knowledge(
@@ -601,7 +730,8 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         OutputTokenParameter,
     )
 
-    llm, cv = settings.llm, settings.cv
+    llm, cv, plans = settings.llm, settings.cv, settings.plans
+    workflows = plans is not None
     model = ModelRef(provider=PROVIDER_NAME, name=llm.model_name)
     capabilities = ModelCapabilities(
         max_context_tokens=llm.max_context_tokens,
@@ -620,7 +750,10 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     )
     provider = OpenAICompatibleProvider(chat_config, telemetry=settings.telemetry)
     agent_model = AgentModelConfig(model=model, max_output_tokens=llm.max_output_tokens)
-    registry = ToolRegistry(khai_cv_bindings(cv) if cv is not None else ())
+    if workflows:
+        registry = ToolRegistry(plan_tool_bindings(plans, settings.supervised))
+    else:
+        registry = ToolRegistry(khai_cv_bindings(cv) if cv is not None else ())
     counter = None
     policy = None
     if llm.compaction is not None:
@@ -671,10 +804,14 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             definition = replace(definition, compaction=policy)
         return _Agents(intake=intake_agent(definition))
     internal = cv.limits(*context)
-    skills = load_skills()  # khai/skills/: an invalid skill stops start-up
+    # khai/skills/, and the site's own skills: an invalid one stops start-up
+    skills = load_skills(*(plans.skills.folders.roots if workflows else ()))
     registry.register(skills.binding())
     cv_definition = cv_agent_definition(
-        agent_model, internal, agent_knowledge_policy(settings.rag, settings.knowledge, "intent")
+        agent_model,
+        internal,
+        agent_knowledge_policy(settings.rag, settings.knowledge, "intent"),
+        workflows=workflows,
     )
     gateway_definition = intake_definition(
         settings.gateway,
@@ -684,6 +821,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         cv,
         agent_knowledge_policy(settings.rag, None, "text"),  # the catalog: its `catalog` tool
         effort=llm.effort,
+        workflows=workflows,
     )
     if settings.sandbox is not None:  # Intake, the CV agent and the plan supervisor may run scripts
         for binding in sandbox_bindings(settings.sandbox):
@@ -694,9 +832,8 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             return skills.add_to(replace(definition, allowed_tools=tools), (SANDBOX_SKILL,))
 
         cv_definition, gateway_definition = with_scripts(cv_definition), with_scripts(gateway_definition)
-    definitions = AgentCatalog(
-        definitions=(cv_definition, feedback_agent_definition(agent_model, internal), gateway_definition)
-    )
+    feedback = feedback_agent_definition(agent_model, internal, workflows=workflows)
+    definitions = AgentCatalog(definitions=(cv_definition, feedback, gateway_definition))
     if policy is not None:
         definitions = AgentCatalog(
             definitions=tuple(replace(item, compaction=policy) for item in definitions.definitions)
@@ -706,7 +843,13 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     # agent, whose tools must all be
     registry.register(
         plan_observations_binding(
-            cv, provider, agent_model, llm.timeout_seconds, telemetry=settings.telemetry, retries=retries
+            past_plan_facts(plans) if workflows else plan_facts_reader(cv),
+            cv.tool_timeout_seconds,
+            provider,
+            agent_model,
+            llm.timeout_seconds,
+            telemetry=settings.telemetry,
+            retries=retries,
         )
     )
     registry.register(feedback_agent_binding(SubAgent(definitions.resolve(FEEDBACK_AGENT), provider, builder)))
@@ -720,17 +863,26 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         api_key_env_var=profile.api_key_env_var if profile.api_key_set else None, use_responses=True,
     )
     plan_provider = OpenAICompatibleProvider(plan_config, telemetry=settings.telemetry)
-    definition = plan_supervisor_definition(plan_model, internal, skills, sandbox=settings.sandbox is not None)
+    definition = plan_supervisor_definition(
+        plan_model, internal, skills, sandbox=settings.sandbox is not None, workflows=workflows
+    )
     if policy is not None:
         definition = replace(definition, compaction=policy)
     supervisor = PlanSupervisor(definition, plan_provider, builder)
-    return _Agents(intake=intake, supervisor=supervisor)
+    steps = AgentModel(
+        llm=plan_provider,
+        config=plan_model,
+        capabilities=capabilities,
+        context_reserve_tokens=llm.context_reserve_tokens,
+        timeout_seconds=llm.timeout_seconds,
+        retries=retries,
+        telemetry=settings.telemetry,
+    )
+    return _Agents(intake=intake, supervisor=supervisor, steps=steps)
 
 
 def _gear_execution(cv: Any) -> Any:
     """The khai-cv config's ``data_gear.execution`` (``GearExecution``); None without one."""
     if cv is None or not Path(cv.config_path).is_file():
         return None
-    from khai.harness.cv.loop.session import SessionConfig
-
-    return SessionConfig.load(Path(cv.config_path), cv.work_dir).gear_execution
+    return CvConfig.load(Path(cv.config_path), cv.work_dir).gear_execution

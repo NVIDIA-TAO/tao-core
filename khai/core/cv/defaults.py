@@ -17,10 +17,19 @@ from typing import Any, Literal, Optional
 import yaml
 from pydantic import Field, field_validator
 
-from khai.core.cv.schema.common import Document, Fraction, Positive, PositiveFloat, Text
+from khai.core.cv.schema.common import Count, Document, Fraction, Positive, PositiveFloat, Text
 from khai.core.cv.schema.methods import PARAMS, params_model
 from khai.core.cv.schema.packs import Requirements
-from khai.core.cv.vocab import BudgetPart, Gear, Module, Orientation, Role
+from khai.core.cv.schema.request import MAX_TRIALS
+from khai.core.cv.vocab import (
+    BudgetPart,
+    Gear,
+    HpoMethod,
+    Module,
+    Orientation,
+    QuantizedPrecision,
+    Role,
+)
 
 # Read workflow identities only when validating a supplied configuration.
 WORKFLOWS = Path(__file__).resolve().parent / "workflows"
@@ -141,10 +150,39 @@ class PlanBudget(Document):
     wall_clock_s: PositiveFloat
 
 
+class HpoPlan(Document):
+    """The ``planner.gears.hpo`` section: the search for better training settings of a plan whose request asks
+    for one and does not say these values (``schema.request.HpoGear``). ``grid_points``: how many values a
+    grid has for each range. ``sample_attempts``: how many draws in a row may be nothing new."""
+
+    trials: int = Field(8, ge=1, le=MAX_TRIALS)
+    method: HpoMethod = HpoMethod.RANDOM
+    seed: Count = 0
+    default_first: bool = True
+    grid_points: int = Field(3, ge=2, le=1000)
+    sample_attempts: int = Field(20, ge=1, le=100)
+
+
+class ModelPlan(Document):
+    """The ``planner.gears.model`` section: the small copies of a plan that does not say their
+    ``precisions`` (``schema.request.ModelGear``)."""
+
+    precisions: list[QuantizedPrecision] = Field(
+        [QuantizedPrecision.FP16, QuantizedPrecision.INT8], min_length=1
+    )
+
+
+class ExtraGears(Document):
+    """The ``planner.gears`` section: the gears that a plan may run after its Data Gear."""
+
+    hpo: HpoPlan = HpoPlan()
+    model: ModelPlan = ModelPlan()
+
+
 class Planner(Document):
     """The ``planner`` section: the values the host's planner and runner plan with: model selection, the
     catalog view, the plan's selection policy, binding requirements and identity, dataset probing, each
-    gear's workflow and budget split, and the default plan budget.
+    gear's workflow and budget split, the default plan budget, and the extra gears of a plan.
     """
 
     selection: Selection
@@ -155,6 +193,7 @@ class Planner(Document):
     workflows: GearWorkflows
     deployment: DeploymentPlanning
     budget: PlanBudget
+    gears: ExtraGears = ExtraGears()
 
 
 class Environment(Document):
@@ -509,6 +548,17 @@ def default_values() -> dict[str, Any]:
             # a plan's GPU-hour budget and maximum runtime (100 hours) when neither the request nor the
             # site's task defaults give them
             "budget": {"gpu_hours": 200, "wall_clock_s": 360000},
+            "gears": {
+                "hpo": {
+                    "trials": 8,
+                    "method": "random",
+                    "seed": 0,
+                    "default_first": True,
+                    "grid_points": 3,
+                    "sample_attempts": 20,
+                },
+                "model": {"precisions": ["fp16", "int8"]},
+            },
             "deployment": {
                 "budget_splits": {
                     "data_gear": {"teacher": 0.9, "reserve": 0.1},

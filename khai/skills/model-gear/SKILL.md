@@ -1,0 +1,72 @@
+---
+name: model-gear
+description: >-
+  The Model Gear of a plan: small copies of the best model, FP16 first and then INT8. Each copy is scored, built
+  as a TensorRT engine and measured on the GPU that the model will run on. The first copy that meets the target
+  and every limit is the result. Holds the ready workflow file of the gear. Load it to write or repair the
+  workflow file of a gear model, or to explain which copies were tried and what each one missed.
+---
+
+# The Model Gear: a copy that is small and fast enough
+
+The other gears make a model more accurate. The Model Gear takes the best model and makes a copy of it at a
+lower precision. The copy is smaller and faster, and it loses some accuracy. One copy is one round of the loop:
+
+```
+ROUND n  pick (FP16, then INT8) ─ quantize ─┬─ evaluate on proxy ─────────┬─ judge (take it, go on, or stop)
+                                            └─ export ─ compile ─ measure ─┘
+```
+
+**What it starts from:** the best model so far, `${gears.data.best.checkpoint}`.
+**What it gives:** `best`, the first copy that meets everything, with its score, its ONNX graphs, its engines and
+what was measured. When no copy does, `best` is empty and the plan keeps the model that it had. `tried` lists
+every copy with its numbers and with what it misses.
+
+Nothing is trained, so a round costs less than one of the Data Gear: one evaluation, and the time to build and
+measure the engines.
+
+## Write the file
+
+**1. Copy `workflow.yaml`.** Without a test set, take out `benchmark`, `final:` and every line that reads
+`steps.benchmark.`. The status lists under `leave_out` what this plan does not need.
+
+**2. Read the right gear.** The file says `${gears.data.best.checkpoint}`. When the best model comes from another
+gear, such as `hpo`, the status says so under `change`: write that name instead, in both places.
+
+**3. Leave the settings out.** The precisions, the GPU and the batch of the deployment and every limit are in the
+approved plan (`plan_values.model`), and KHAI refuses a file that changes them.
+
+**4. Keep the wiring.** The calibration data goes to `pick`, and `quantize` reads it from there, because only an
+INT8 copy takes any. `judge` reads the results of this round alone.
+
+**5. Where it runs.** `compile` and `measure` need the type of GPU that the model will run on: an engine built on
+another one does not run there. The other steps run where the plan runs. When no worker with that GPU is
+connected, these two steps wait for one.
+
+## How the gear ends
+
+| Reason | Meaning |
+|---|---|
+| `target_met` | A copy meets the target and every limit of the plan. It is `best` |
+| `no_fit` | No copy does. Either no precision is left, or a copy was not accurate enough: one at a lower precision would lose even more. `tried` says what each copy misses |
+| `max_rounds` | Every precision of the plan has run. (The last one ends with a reason above) |
+| `budget`, `wall_clock` | The GPU-hours or the time of the plan are used up |
+
+## When a step has failed
+
+See the skill `workflow-yaml`, "When a step has failed". Two errors have a cure of their own:
+
+- **`export` of an INT8 copy: "needs ModelOpt's CUDA extension".** Write the graphs on the CPU: add
+  `runtime: {export.on_cpu: true}` under `with:` of `export`. It takes longer and changes nothing in the result.
+- **`quantize`: "already quantized".** The file makes a copy of a copy. Read the best model of an earlier gear.
+
+A copy that misses a limit is no failure. Do not repair it.
+
+## What to say in the report
+
+- For each copy: its precision, its score beside the score of the model that it was made from, and what was
+  measured on which GPU.
+- When no copy fits, which number was missed and by how much. The user can then relax the limit, allow another
+  model, or ask for more data.
+- The score is the one of the PyTorch copy. KHAI cannot score an engine yet, and its answers can differ a little
+  from those of the copy. Say this when the score is close to the target.

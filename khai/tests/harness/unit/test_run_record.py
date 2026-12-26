@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 from harness_support import LATENCY_GUARD, MODEL_A, Harness, judgment, scenario, task
 
-from khai.harness.cv.loop import run_record
 from khai.harness.cv.loop.store import LoopStore
+from khai.harness.cv.report import record as run_record
 
 DATA = {
     "proxy": {"uri": "/data/pas/proxy/"},
@@ -371,6 +371,37 @@ def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_s
     assert f"| r2 | generate | 0 | 40 | 40 | 640 | 40 | {sdg_cells} | 0.610 | 0.710 | 0.920 | no |" in report
 
 
+def test_the_report_says_how_many_rows_an_agent_let_each_round_mine_and_why():
+    said = [
+        {"max_samples": 5700, "note": "480 failed queries in 30 groups.\nSo 12 rows for each of them."},
+        {"max_samples": None, "note": "The review did not finish: no limit."},
+    ]
+    rounds = [_round(number, [], 0.60, 0.62, execution_seconds=60.0) for number in (1, 2, 3)]
+    for one, review in zip(rounds, said):  # the third round had none
+        one["review"] = review
+
+    record = run_record.build(_plan(rounds), run_record.FINAL)
+
+    assert [record["iterations"][key]["review"] for key in ("r1", "r2", "r3")] == [*said, None]
+    assert [row.get("review", "-") for row in run_record.rounds(record)] == ["-", *said, "-"]
+    lines = run_record.render(record).splitlines()
+    first = "- r1: at most 5,700 rows. 480 failed queries in 30 groups. So 12 rows for each of them."
+    at = lines.index(first)
+    assert lines[at + 1 : at + 3] == ["- r2: no limit. The review did not finish: no limit.", ""]
+    assert "An agent looked at the failures" in lines[at - 2]
+    assert [one["method"] for one in record["constraints"]["data_sent_off_site"]] == [
+        "gap_analysis.astra_attribute",
+        "deft-review",
+    ]
+
+
+def test_a_report_of_rounds_that_no_agent_has_looked_at_names_none():
+    record = run_record.build(_plan([_round(1, [], 0.60, 0.62)]), run_record.FINAL)
+    del record["iterations"]["r1"]["review"]  # as in a record from before there were such agents
+    assert "agent looked at the failures" not in run_record.render(record)
+    assert "review" not in run_record.rounds(record)[1]
+
+
 def test_a_round_without_a_router_that_generated_rows_reports_its_verifier_and_generation_time():
     rounds = [_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62)]
     sdg = {"generated": 30, "verifier_judged": 12, "verifier_pass_rate": 0.75, "generation_seconds": 90.0}
@@ -435,6 +466,119 @@ def test_the_stop_case_comes_from_the_plan_status_and_the_budget(status, met, us
     if seconds_left is not None:
         budget["seconds_left"] = seconds_left
     assert run_record.stop_case(status, met, budget) == case
+
+
+@pytest.mark.parametrize(
+    ("case", "observed", "first", "goes_on"),
+    [
+        ("max_rounds", "1 round ran; 1.20 of 2 GPU-hours used", "allow more rounds", True),
+        (
+            "no_gain",
+            "1 round ran; 1.20 of 2 GPU-hours used",
+            "add other images to the data pool, or allow another model",
+            False,
+        ),
+        (
+            "no_failures",
+            "1 round ran; 1.20 of 2 GPU-hours used",
+            "check the target and the tuning set: the gap analysis finds nothing left to fix",
+            False,
+        ),
+        (
+            "needs_review",
+            "no rule for the failures of the kind new.kind; 1 round ran; 1.20 of 2 GPU-hours used",
+            "look at the failures in the gap report: no rule for the failures of the kind new.kind",
+            False,
+        ),
+        (
+            "no_data_left",
+            "1 round ran; 1.20 of 2 GPU-hours used",
+            "add new images to the data pool",
+            False,
+        ),
+        ("supervisor", "1.20 of 2 GPU-hours used", "another round on top outer type=shirt", True),
+    ],
+)
+def test_the_workflow_engine_says_itself_why_a_plan_stopped(case, observed, first, goes_on):
+    """Every one of these was ``teachers_tried`` before. KHAI offers another round only where it can help."""
+    ran = _round(1, [_group(*SHIRT, 20, 0.1, 0.11)], 0.60, 0.62)
+    ran["effect"]["check"] = {"cause": case, "reasons": ["no rule for the failures of the kind new.kind"]}
+    record = run_record.build({**_plan([ran]), "stop": case}, run_record.FINAL)
+
+    stop, actions = record["header"]["stop"], [action["what"] for action in record["next_actions"]]
+    assert (stop["case"], stop["rule"], stop["observed"]) == (case, run_record.STOP_RULES[case], observed)
+    assert actions[0] == first
+    assert ("another round on top outer type=shirt" in actions) is goes_on
+    assert f"- **Why it stopped:** {case.replace('_', ' ')} (" in run_record.render(record)
+
+
+def test_a_plan_that_could_not_be_repaired_can_be_resumed():
+    problem = "baseline: no image could be read (program_error)"
+    failed = {**_plan([], status="failed", value=None, card=False), "stop": "not_repaired"}
+    record = run_record.build({**failed, "problem": problem}, run_record.FINAL)
+    assert [one["what"] for one in record["next_actions"]] == [
+        "fix what the error names, then ask KHAI to resume the plan"
+    ]
+    assert record["resume"] == {"possible": True, "how": "ask KHAI to resume plan-1", "new_plan": None}
+    assert record["header"]["stop"]["problem"] == problem
+    assert f"- **What went wrong:** {problem}" in run_record.render(record).splitlines()
+
+
+def test_a_problem_of_several_lines_stays_one_item_of_the_report():
+    failed = {**_plan([], status="failed", value=None, card=False), "stop": "not_repaired"}
+    problem = "the file was wrong too often. The last problems:\n- no step scores\n- no such output"
+    lines = run_record.render(run_record.build({**failed, "problem": problem}, run_record.FINAL)).splitlines()
+    first = lines.index("- **What went wrong:** the file was wrong too often. The last problems:")
+    assert lines[first + 1 : first + 3] == ["  - no step scores", "  - no such output"]
+
+
+SPEED = {"metric": "latency_ms", "target": 40, "direction": "minimize"}
+MET, NO_GOAL = {"value": 0.95, "met": True}, {"target": None, "met": None}
+
+
+@pytest.mark.parametrize(
+    ("kpi", "others", "title"),
+    [
+        (MET, [], "reached the target"),
+        ({}, [], "short of the target"),
+        ({"value": None}, [], "not measured against the target"),
+        (NO_GOAL, [], "no target given"),
+        (MET, [{**SPEED, "value": 31.5, "met": True}], "reached the target"),
+        (MET, [{**SPEED, "value": None, "met": False}], "not every target is reached"),
+        (NO_GOAL, [{**SPEED, "value": 31.5, "met": True}], "reached the target"),
+    ],
+    ids=["met", "missed", "not measured", "none", "all met", "one not measured", "only another one"],
+)
+def test_the_title_says_how_the_plan_stands_with_all_its_targets(kpi, others, title):
+    plan = _plan([_round(1, [], 0.60, 0.62)])
+    plan = {**plan, "kpi": {**plan["kpi"], **kpi}, "other_targets": others, "stop": "max_rounds"}
+    report = run_record.render(run_record.build(plan, run_record.FINAL)).splitlines()
+    assert report[0] == f"# KHAI run plan-1: {title}"
+    assert not any("short by n/a" in line for line in report)
+    shown = [line for line in report if line.startswith("- **latency_ms:**")]
+    values = ["not measured" if one["value"] is None else "31.500" for one in others]
+    assert shown == [f"- **latency_ms:** {value}; target ≤ 40" for value in values]
+
+
+def test_a_plan_without_a_problem_says_nothing_of_one():
+    record = run_record.build(_plan([_round(1, [], 0.60, 0.62)]), run_record.FINAL)
+    assert record["header"]["stop"]["problem"] is None
+    assert "What went wrong" not in run_record.render(record)
+
+
+def test_a_step_card_can_stop_a_plan_for_a_reason_of_its_own():
+    """A skill that is added later may bring a stop rule that this report has never heard of."""
+    ran = _round(1, [], 0.60, 0.62)
+    record = run_record.build({**_plan([ran]), "stop": "license_expired"}, run_record.FINAL)
+    stop = record["header"]["stop"]
+    assert (stop["case"], stop["rule"]) == ("license_expired", run_record.STEP_STOPS)
+    assert "- **Why it stopped:** license expired (" in run_record.render(record)
+
+
+def test_a_round_of_the_workflow_engine_says_its_gpu_hours_itself():
+    ran = {**_round(1, [], 0.60, 0.62), "cost": {"gpu_hours": 0.75}}
+    record = run_record.build(_plan([ran]), run_record.FINAL)
+    assert record["cost"]["gpu_hours_by_round"] == {"r1": 0.75}
 
 
 def test_failure_shares_use_the_analyzers_population_even_without_retrieval_metrics():
@@ -605,9 +749,27 @@ def test_a_workflow_that_judges_no_candidate_delivers_its_trained_round_not_the_
     assert record["final"]["checkpoints"] == {
         "delivered": headline["end_is"],
         "selection_rule": run_record.KEEP_TRAINED_RULE,
+        "made_from": None,  # it is no small copy of another model
     }
     (round_,) = record["iterations"].values()
     assert round_["how"] == "trained on the user's training set"  # not a search of the data pool
+
+
+def test_a_training_on_the_users_own_rows_is_no_round_of_the_loop():
+    """It trains, and keeps its model only when that is the better one. It searched for no failure, and it
+    cannot have more rounds."""
+    trained = _round(1, [], 0.60, 0.62)
+    trained["action"] = {"selected": None, "generated": None, "trained_rows": 5_000, "trained_synthetic": 0}
+    work = {"id": "user_train", "title": "Training (composed)", "steps": ["evaluate", "train", "keep_best"]}
+    plan = {**_plan([trained]), "stop": "max_rounds", "outcome": {"workflow": work, "metrics": {}}}
+
+    record = run_record.build(plan, run_record.FINAL)
+
+    (round_,) = record["iterations"].values()
+    assert (round_["aimed_at"], round_["training_set"]) == ("the whole training set", 5_000)
+    assert [one["what"] for one in record["next_actions"]] == [
+        "train longer or on more data, or run the DEFT loop"
+    ]
 
 
 # --- the KPI's change from the baseline (US-032)
@@ -715,6 +877,24 @@ def _single(workflow=GAP_ANALYSIS, rounds=(), metrics=None, gap_report=None, fil
     }
     plan["outcome"] = {"workflow": workflow, "metrics": metrics or {}, "gap_report": gap_report}
     return plan
+
+
+@pytest.mark.parametrize(
+    ("trains", "analysed", "whose"),
+    [
+        (True, "ab12", ", as scored with the checkpoint of round r1"),
+        (True, "00ff", ", as scored with the start checkpoint"),
+        (False, "00ff", ""),  # the plan has only that one
+    ],
+    ids=["trained model", "start model", "no training"],
+)
+def test_a_gap_analysis_beside_a_training_says_whose_failures_it_lists(trains, analysed, whose):
+    gaps = {"sample_count": 5, "failures": [], "context": {"checkpoint": {"sha256": analysed}}}
+    rounds = [_round(1, [], 0.60, 0.62)] if trains else []
+    plan = {**_single(rounds=rounds, gap_report=gaps), "trains": trains}
+    plan["delivered"]["sha256"] = "ab12" if trains else None
+    report = run_record.render(run_record.build(plan, run_record.FINAL))
+    assert f"5 tuning-set samples analysed{whose}. The analyzer found no failure." in report
 
 
 def test_the_outcome_of_a_gap_analysis_summarizes_the_analyzers_report():
@@ -910,7 +1090,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.10"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.16"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report
@@ -977,9 +1157,12 @@ def test_a_scored_benchmark_is_the_records_test_set_apart_from_the_tuning_kpi():
         "winner": 0.66,
         "baseline": 0.60,
         "change": pytest.approx(0.06),
+        "original": None,
         "of": 500,
         "checkpoint": {"attempt": 1, "stage": "data"},
         "gpu_hours": 0.05,
+        "times_used": None,  # nobody counts it in a plan that runs no workflow files
+        "taken_from": [],
     }
     header = record["header"]
     assert header["headline"]["end"] == 0.62 and header["headline"]["data_role"] == run_record.TUNING
@@ -992,6 +1175,18 @@ def test_a_scored_benchmark_is_the_records_test_set_apart_from_the_tuning_kpi():
     lines = run_record.render(record).splitlines()
     assert f"- **Test set:** {header['test_set']}" in lines
     assert "- **retrieval_map on the tuning set:** 0.600 → 0.620" in "\n".join(lines)
+
+
+def test_a_test_set_that_only_scored_the_final_model_has_no_change():
+    test = {**SCORED, "baseline": None}
+    record = run_record.build({**_plan([_round(1, [], 0.60, 0.62)]), "test": test}, run_record.FINAL)
+    found = record["final"]["test"]
+    assert (found["winner"], found["baseline"], found["change"]) == (0.66, None, None)
+    assert record["header"]["test_set"] == (
+        "retrieval_map 0.660 on the held-out benchmark, 500 queries, independent of tuning (scored once,"
+        " after the final checkpoint was chosen); the baseline has no score on it"
+    )
+    assert f"- **Test set:** {record['header']['test_set']}" in run_record.render(record).splitlines()
 
 
 @pytest.mark.parametrize(
@@ -1035,3 +1230,517 @@ def test_a_score_recorded_for_a_plan_given_no_benchmark_is_not_shown():
     record = run_record.build(plan, run_record.FINAL)
 
     assert (record["header"]["test_set"], record["final"]["test"]) == (run_record.TEST_NOT_GIVEN, None)
+
+
+# ---- a plan with several gears -----------------------------------------------------------------------------
+LINEAR = {"train.optim.scheduler": "linear"}
+
+
+def _of_workflow(made, failed=None):
+    """A round as the workflow engine's plans record it: with its own GPU-hours, and why it has failed."""
+    effect = {**made["effect"], "failed": failed, "check": {"cause": None, "reasons": []}}
+    return {**made, "effect": effect, "cost": {"gpu_hours": 0.1}}
+
+
+def _trial(n, settings, before=None, after=None, kept=False, failed=None):
+    """A trial of a search, which mines nothing. Without a score it has failed, or was cut off."""
+    made = _of_workflow(_round(n, [], before or 0.0, after or 0.0, kept=kept), failed)
+    if after is None:
+        nothing = {"metric_before": {}, "metric_after": {}, "map_change": None, "kept": None}
+        made["effect"] = {**made["effect"], **nothing}
+    made["root_causes"].update(failures=[], failed_queries=None, analyzed_queries=None, grouped_queries=0)
+    return {**made, "action": {"settings": settings, "trained_rows": 1200}}
+
+
+def _gear(number, gear, rounds, stop, score):
+    """One gear of a plan."""
+    more = {"teacher": "siglip2-pas", "methods": {}, "rounds": rounds, "gpu_hours": 0.1 * len(rounds)}
+    return {"number": number, "gear": gear, "stop": stop, "score": score, **more}
+
+
+def _searched(*trials, data_stop="max_rounds", stop="max_trials", delivered=2, **changes):
+    """A plan with two DEFT rounds, and then a search with these trials. ``delivered``: the number of the gear
+    whose model is delivered."""
+    first = _of_workflow(_round(1, [_group(*SHIRT, 20, 0.1, 0.3)], 0.60, 0.62))
+    second = _of_workflow(_round(2, [_group(*GREY, 10, 0.2, 0.22)], 0.62, 0.64))
+    plan = _plan([], value=0.7 if delivered == 2 else 0.64)
+    plan["attempts"] = [
+        _gear(1, "data", [first, second], data_stop, 0.64),
+        _gear(2, "hpo", list(trials), stop, plan["kpi"]["value"]),
+    ]
+    plan["delivered"]["from"] = {"attempt": delivered, "stage": "data" if delivered == 1 else "hpo"}
+    return {**plan, "stop": stop, **changes}
+
+
+TRIALS = (
+    _trial(1, {}, 0.64, 0.64),
+    _trial(2, LINEAR, 0.64, 0.7, kept=True),
+    _trial(3, {"train.optim.vision_lr": 0.000123456}, failed="out of memory (op_failed)"),
+    _trial(4, {"train.optim.warmup_steps": 50}),  # the search has ended before it was over
+)
+
+
+def test_rounds_and_trials_of_a_plan_are_told_apart():
+    record = run_record.build(_searched(*TRIALS), run_record.FINAL)
+    assert list(record["iterations"]) == ["data.r1", "data.r2", "hpo.r1", "hpo.r2", "hpo.r3", "hpo.r4"]
+    assert [row["round"] for row in run_record.rounds(record)] == ["data.start", "data.r1", "data.r2"]
+    trials = run_record.trials(record)
+    assert [(one["trial"], one["settings"], one["kept"], one.get("failed")) for one in trials] == [
+        ("hpo.r1", {}, False, None),
+        ("hpo.r2", LINEAR, True, None),
+        ("hpo.r3", {"train.optim.vision_lr": 0.000123456}, None, "out of memory (op_failed)"),
+        ("hpo.r4", {"train.optim.warmup_steps": 50}, None, None),
+    ]
+    # the fourth trial has not run to its end
+    assert [(one["gear"], one["rounds"], one["stop"]) for one in record["gears"]] == [
+        ("data", 2, "max_rounds"),
+        ("hpo", 3, "max_trials"),
+    ]
+    headline = record["header"]["headline"]
+    assert (headline["start"], headline["end"], headline["end_is"]) == (0.60, 0.7, "hpo.r2")
+
+    report = run_record.render(record).splitlines()
+    assert "| data | siglip2-pas | 2 rounds | max rounds | 0.640 | 0.200 |" in report
+    assert "| hpo | siglip2-pas | 3 trials | max trials | 0.700 | 0.400 |" in report
+    assert "- **Its training settings:** train.optim.scheduler linear; the others are the plan's" in report
+    # the range belongs to the last step from 0.640, and not to the whole way from 0.600
+    assert "- **retrieval_map on the tuning set:** 0.600 → 0.700; target ≥ 0.900, short by 0.200" in report
+    [settings, better, failed, cut_off] = [line for line in report if line.startswith("| hpo.r")]
+    assert settings.startswith("| hpo.r1 | the settings of the plan | 0.640 → 0.640 ")
+    assert better.startswith("| hpo.r2 | train.optim.scheduler linear | 0.640 → 0.700 (+0.060 ± 0.010, ")
+    assert failed.startswith("| hpo.r3 | train.optim.vision_lr 0.000123 | n/a → n/a |")
+    assert [line.split(" | ")[-1] for line in (settings, better, failed, cut_off)] == [
+        "no |",
+        "yes |",
+        "failed |",
+        "n/a |",
+    ]
+    assert "- hpo.r3 failed: out of memory (op_failed)" in report
+
+
+def test_a_search_without_a_better_trial_does_not_name_any_settings():
+    record = run_record.build(_searched(TRIALS[0], delivered=1), run_record.FINAL)
+    assert record["header"]["headline"]["end_is"] == "data.r2"
+    assert "Its training settings" not in run_record.render(record)
+
+
+def test_a_plan_with_one_gear_needs_no_table_of_its_gears():
+    plan = _searched()
+    plan["attempts"].pop()
+    plan["delivered"]["from"] = {"attempt": 1, "stage": "data"}
+    plan["kpi"]["value"] = 0.64
+    record = run_record.build({**plan, "stop": "max_rounds"}, run_record.FINAL)
+    assert list(record["iterations"]) == ["r1", "r2"] and run_record.trials(record) == []
+    report = run_record.render(record)
+    assert "## Gears" not in report and "## Trials" not in report
+
+
+MORE_ROUNDS, OTHER_IMAGES = "allow more rounds", "add other images to the data pool, or allow another model"
+MORE_TRIALS = "allow more trials in the search for better training settings"
+OTHER_SETTINGS = "let the search try other training settings too"
+SEARCH = "let KHAI search for better training settings (HPO)"
+
+
+@pytest.mark.parametrize(
+    ("data_stop", "stop", "advice"),
+    [
+        ("max_rounds", "max_trials", [MORE_TRIALS, MORE_ROUNDS]),
+        ("no_gain", "no_settings_left", [OTHER_SETTINGS, OTHER_IMAGES]),
+        ("max_rounds", "budget", [MORE_ROUNDS, "approve more GPU-hours"]),
+        ("max_rounds", "target_met", []),
+    ],
+)
+def test_what_to_do_next_depends_on_why_each_gear_has_ended(data_stop, stop, advice):
+    plan = _searched(*TRIALS[:2], data_stop=data_stop, stop=stop)
+    if stop == "target_met":
+        plan["kpi"].update(target=0.7, met=True)
+    record = run_record.build(plan, run_record.FINAL)
+    assert [one["what"] for one in record["next_actions"] if one["from_cause"] is None] == advice
+
+
+@pytest.mark.parametrize(
+    ("stop", "advice"),
+    [
+        ("max_rounds", [MORE_ROUNDS, SEARCH]),
+        ("no_gain", [OTHER_IMAGES, SEARCH]),
+        ("budget", ["approve more GPU-hours"]),
+        ("needs_review", ["look at the failures in the gap report: a kind of failure that no rule covers"]),
+        ("target_met", []),
+    ],
+)
+def test_a_search_is_only_suggested_when_the_rounds_have_done_their_work(stop, advice):
+    plan = _searched(data_stop=stop, stop=stop, delivered=1, can_search=True)
+    plan["attempts"].pop()
+    if stop == "target_met":
+        plan["kpi"].update(target=0.6, met=True)
+    record = run_record.build(plan, run_record.FINAL)
+    assert [one["what"] for one in record["next_actions"] if one["from_cause"] is None] == advice
+
+
+def test_the_report_names_what_the_user_has_agreed_to_on_the_way():
+    agreed = {"deft-train/train": {"dataset.train.batch_size": 16}, "deft-generate": {"count": 40}}
+    record = run_record.build(_searched(*TRIALS, agreed=agreed), run_record.FINAL)
+    line = "dataset.train.batch_size 16 (deft-train/train); count 40 (deft-generate)"
+    assert f"- **Changed on the way, as you agreed:** {line}" in run_record.render(record).splitlines()
+    assert "as you agreed" not in run_record.render(run_record.build(_searched(*TRIALS), run_record.FINAL))
+
+
+# ---- a plan that builds on another one ---------------------------------------------------------------------
+def _goes_on(**changes):
+    """A plan that goes on from ``plan-0``: its first round was done there."""
+    first = {**_of_workflow(_round(1, [], 0.60, 0.62)), "taken_from": ["plan-0"], "cost": {"gpu_hours": 0.0}}
+    second = _of_workflow(_round(2, [_group(*GREY, 10, 0.2, 0.22)], 0.62, 0.64))
+    plan = _plan([], value=0.64)
+    plan["attempts"] = [_gear(1, "data", [first, second], "max_rounds", 0.64)]
+    taken = [{"plan_id": "plan-0", "steps": 9, "gpu_hours": 1.5}]
+    more = {"stop": "max_rounds", "continues": "plan-0", "taken_over": taken, "can_continue": True}
+    return {**plan, **more, **changes}
+
+
+def test_a_plan_that_goes_on_says_what_an_earlier_plan_had_done():
+    record = run_record.build(_goes_on(), run_record.FINAL)
+    header = record["header"]
+    assert (header["continues"], header["parent_plan_id"], header["replaced_by"]) == ("plan-0", None, None)
+    assert record["taken_over"] == [{"plan_id": "plan-0", "steps": 9, "gpu_hours": 1.5}]
+    assert [one["taken_from"] for one in record["iterations"].values()] == [["plan-0"], []]
+    assert [row.get("taken_from") for row in run_record.rounds(record)] == [None, ["plan-0"], None]
+    observed = "2 rounds ran, 1 of them in an earlier plan; 1.20 of 2 GPU-hours used"
+    assert header["stop"]["observed"] == observed
+    [another] = [one for one in record["next_actions"] if one["who"] == "KHAI"]
+    assert another["gpu_hours"] == 0.1  # as the round that this plan has done itself
+
+    report = run_record.render(record).splitlines()
+    assert report[4:6] == [
+        "- **Goes on from:** plan-0",
+        "- **Not done again:** 9 finished steps of plan-0 (1.500 GPU-hours)",
+    ]
+    assert "- r1: done in plan-0, not again here" in report
+
+
+def test_a_plan_that_took_the_place_of_another_one_says_so():
+    taken = [
+        {"plan_id": "plan-0", "steps": 1, "gpu_hours": 0.5},
+        {"plan_id": "plan-9", "steps": 2, "gpu_hours": 1},
+    ]
+    changed = _goes_on(continues=None, parent_plan_id="plan-0", taken_over=taken)
+    report = run_record.render(run_record.build(changed, run_record.RUNNING)).splitlines()
+    assert report[4:6] == [
+        "- **Takes the place of:** plan-0",
+        "- **Not done again:** 1 finished step of plan-0 (0.500 GPU-hours), 2 finished steps of plan-9"
+        " (1 GPU-hours)",
+    ]
+
+
+def test_a_plan_that_begins_from_nothing_names_no_other_plan():
+    record = run_record.build(_searched(*TRIALS), run_record.FINAL)
+    assert (record["taken_over"], record["header"]["continues"]) == ([], None)
+    report = run_record.render(record)
+    assert "Goes on from" not in report and "Not done again" not in report and "not again here" not in report
+
+
+@pytest.mark.parametrize(
+    ("changes", "said"),
+    [
+        (
+            {},
+            "This plan has ended. To go on, ask KHAI for a new plan that goes on from plan-1. It does not"
+            " repeat the finished steps.",
+        ),
+        (
+            {"status": "failed", "resumable": True, "stop": "not_repaired"},
+            "ask KHAI to resume plan-1, or ask KHAI for a new plan that goes on from plan-1",
+        ),
+        (
+            {"status": "stopped", "stop": "user_stop", "can_continue": False, "replaced_by": "plan-2"},
+            "Plan plan-2 has taken the place of this one.",
+        ),
+        (
+            {"status": "running", "stop": "running", "can_continue": False, "delivered": None},
+            "This plan is still running.",
+        ),
+        ({"can_continue": False}, "This plan has ended; start a new plan to continue."),
+    ],
+    ids=["ended", "failed", "replaced", "running", "before-workflows"],
+)
+def test_a_report_says_how_to_go_on(changes, said):
+    report = run_record.render(run_record.build(_goes_on(**changes), run_record.FINAL)).splitlines()
+    assert report[report.index("## Resume") + 2] == said
+
+
+@pytest.mark.parametrize(
+    ("changes", "said"),
+    [
+        (
+            {"times_used": 1},
+            "independent of tuning (scored once, after the final checkpoint was chosen); baseline 0.600,"
+            " change +0.060",
+        ),
+        (
+            {"times_used": 3},
+            "independent of tuning (scored after the final checkpoint was chosen); baseline 0.600, change"
+            " +0.060; 3 plans have used this test set, so its score is a weaker proof than at first",
+        ),
+        (
+            {"times_used": 1, "taken_from": ["plan-0"]},
+            "independent of tuning (the score is the one of plan-0, for the same checkpoint); baseline 0.600,"
+            " change +0.060",
+        ),
+    ],
+    ids=["first", "third", "taken over"],
+)
+def test_a_report_says_how_often_the_test_set_was_used(changes, said):
+    record = run_record.build(_goes_on(test={**SCORED, **changes}), run_record.FINAL)
+    found = record["final"]["test"]
+    assert (found["times_used"], found["taken_from"]) == (
+        changes["times_used"],
+        changes.get("taken_from", []),
+    )
+    assert record["header"]["test_set"].endswith(said)
+
+
+def test_a_record_from_before_plans_could_go_on_can_still_be_shown():
+    record = run_record.build(_searched(*TRIALS, test=SCORED), run_record.FINAL)
+    older = json.loads(json.dumps(record))
+    older["header"]["schema_version"] = "khai.run-record.v0.13"
+    del older["taken_over"], older["resume"]["new_plan"]
+    for name in ("parent_plan_id", "continues", "replaced_by"):
+        del older["header"][name]
+    for name in ("times_used", "taken_from"):
+        del older["final"]["test"][name]
+    for one in older["iterations"].values():
+        del one["taken_from"]
+    run_record.check(older)
+    assert run_record.render(older) == run_record.render(record)
+    assert run_record.trials(older) == run_record.trials(record)
+
+
+# ---- small copies of the best model ------------------------------------------------------------------------
+FIRST, SECOND, START_MODEL = "a" * 64, "b" * 64, "0" * 64  # the checkpoints of the two rounds, and the first
+GPU = "NVIDIA RTX PRO 6000"
+SLOW = {"latency_ms": 8.0, "memory_mb": 900.0}
+
+
+def _small(n, precision, after, misses, measured, *, before=0.64, made_from=SECOND, failed=None):
+    """A small copy of a model that scored ``before``. ``misses`` None: nobody has judged it."""
+    made = _of_workflow(_round(n, [], before, after or 0.0, kept=None), failed)
+    if after is None:
+        made["effect"].update(metric_after={}, map_change=None)
+    made["effect"]["kept"] = None if misses is None else not misses
+    made["root_causes"].update(failures=[], failed_queries=None, analyzed_queries=None, grouped_queries=0)
+    where = GPU if measured else None
+    copy = {"precision": precision, "made_from": made_from, "measured": measured, "measured_on": where}
+    return {**made, "action": {"settings": None, "trained_rows": None}, "copy": {**copy, "misses": misses}}
+
+
+def _with_copies(*copies, stop="target_met", **changes):
+    """A plan with two DEFT rounds, and then a Model Gear with these small copies. The last one is delivered
+    when it was taken, and else the model of the second round."""
+    plan, taken = _searched(delivered=1), copies[-1]["effect"]["kept"] is True
+    data = plan["attempts"][0]
+    for one, checkpoint in zip(data["rounds"], (FIRST, SECOND)):
+        one["effect"]["checkpoint"] = checkpoint
+    plan["attempts"] = [data, _gear(2, "model", list(copies), stop, 0.63 if taken else None)]
+    plan["delivered"]["from"] = {"attempt": 2 if taken else 1, "stage": "model" if taken else "data"}
+    plan["kpi"].update(target=0.62, value=0.63 if taken else 0.64, met=True)
+    speed = {"metric": "latency_ms", "target": 5, "direction": "minimize"}
+    value = copies[-1]["copy"]["measured"]["latency_ms"] if taken else None
+    plan["other_targets"] = [{**speed, "value": value, "met": taken}]
+    return {**plan, "status": "candidate_found" if taken else "exhausted", "stop": stop, **changes}
+
+
+FP16 = _small(1, "fp16", 0.639, ["latency_ms"], SLOW)
+INT8 = _small(2, "int8", 0.63, [], {"latency_ms": 4.0, "memory_mb": 500.0})
+
+
+def test_a_small_copy_is_no_round_and_no_trial():
+    record = run_record.build(_with_copies(FP16, INT8), run_record.FINAL)
+    assert list(record["iterations"]) == ["data.r1", "data.r2", "model.r1", "model.r2"]
+    assert [row["round"] for row in run_record.rounds(record)] == ["data.start", "data.r1", "data.r2"]
+    assert run_record.trials(record) == []
+    shown = ("copy", "precision", "made_from", "misses", "kept")
+    assert [[one[name] for name in shown] for one in run_record.copies(record)] == [
+        ["model.r1", "fp16", "data.r2", ["latency_ms"], False],
+        ["model.r2", "int8", "data.r2", [], True],
+    ]
+    checkpoints = record["final"]["checkpoints"]
+    assert (checkpoints["delivered"], checkpoints["made_from"]) == ("model.r2", "data.r2")
+    rules = f"{run_record.KEEP_BEST_RULE}; then {run_record.SMALL_COPY_RULE}"
+    assert checkpoints["selection_rule"] == rules
+    headline = record["header"]["headline"]
+    assert (headline["start"], headline["end"], headline["end_is"]) == (0.60, 0.63, "model.r2")
+
+    report = run_record.render(record).splitlines()
+    assert "| model | siglip2-pas | 2 small copies | target met | 0.630 | 0.200 |" in report
+    report = report[report.index("## Small copies") :]
+    assert f"measured of its TensorRT engines on {GPU}. The engines themselves were not" in report[2]
+    assert [line for line in report if line.startswith(("| Copy", "| model.r"))] == [
+        "| Copy | Precision | Made from | Tuning retrieval_map, its model → this copy | latency_ms"
+        " | memory_mb | GPU-hours | Taken | Misses |",
+        "| model.r1 | fp16 | data.r2 | 0.640 → 0.639 (-0.001 ± 0.010, 100 searches) | 8.000 | 900 | 0.100 |"
+        " no | latency_ms |",
+        "| model.r2 | int8 | data.r2 | 0.640 → 0.630 (-0.010 ± 0.010, 100 searches) | 4.000 | 500 | 0.100 |"
+        " yes | nothing |",
+    ]
+
+
+def test_a_report_never_hides_that_the_engines_were_not_scored():
+    record = run_record.build(_with_copies(FP16, INT8), run_record.FINAL)
+    assert record["header"]["main_caveat"].startswith(run_record.ENGINES_NOT_SCORED)
+    assert f"the accuracy of the engines: {run_record.ENGINES_NOT_SCORED}" in record["not_checked"]
+    # a plan that delivers no copy has no engine to speak of
+    record = run_record.build(_with_copies(FP16, stop="no_fit"), run_record.FINAL)
+    assert run_record.ENGINES_NOT_SCORED not in record["header"]["main_caveat"]
+    assert not any("engines" in one for one in record["not_checked"])
+
+
+@pytest.mark.parametrize(
+    ("made_from", "whose"),
+    [
+        (SECOND, "the model of data.r2"),
+        (FIRST, "the model of data.r1"),
+        (START_MODEL, "the start checkpoint"),
+    ],
+)
+def test_a_report_says_which_model_a_copy_was_made_from(made_from, whose):
+    fits = _small(1, "fp16", 0.63, [], {"latency_ms": 4.0}, made_from=made_from)
+    report = run_record.render(run_record.build(_with_copies(fits), run_record.FINAL))
+    [use] = [line for line in report.splitlines() if line.startswith("- **Model to use:**")]
+    assert f"(round model.r1, a small copy of {whose}, " in use
+
+
+def test_copies_that_all_miss_leave_the_trained_model():
+    last = _small(2, "int8", 0.6, ["retrieval_map"], {"latency_ms": 4.0, "memory_mb": 500.0})
+    record = run_record.build(_with_copies(FP16, last, stop="no_fit"), run_record.FINAL)
+    checkpoints = record["final"]["checkpoints"]
+    assert (checkpoints["delivered"], checkpoints["made_from"]) == ("data.r2", None)
+    assert record["header"]["stop"]["observed"].startswith("2 rounds and 2 small copies ran; ")
+    assert [one["what"] for one in record["next_actions"] if one["from_cause"] is None] == [
+        "relax what the small copies miss (latency_ms, retrieval_map), or allow another model",
+        MORE_ROUNDS,
+    ]
+    report = run_record.render(record).splitlines()
+    assert "- **latency_ms:** measured only of the small copies; target ≤ 5" in report
+
+
+def test_a_copy_that_has_failed_says_why():
+    failed = _small(1, "fp16", None, None, {}, failed="no such layer (op_failed)")
+    record = run_record.build(_with_copies(failed, stop="supervisor"), run_record.FINAL)
+    [only] = run_record.copies(record)
+    assert (only["kept"], only["misses"], only["failed"]) == (None, None, "no such layer (op_failed)")
+    report = run_record.render(record)
+    assert "| model.r1 | fp16 | data.r2 | 0.640 → n/a | 0.100 | failed | n/a |" in report
+    assert "- model.r1 failed: no such layer (op_failed)" in report
+    assert "were measured of its TensorRT engines" not in report  # nobody has measured one
+
+
+def test_a_model_that_is_only_accurate_enough_says_what_is_missing():
+    plan = _with_copies(FP16)
+    plan["attempts"].pop()
+    plan["other_targets"][0]["value"] = None
+    record = run_record.build({**plan, "stop": "accuracy_met"}, run_record.FINAL)
+    assert record["header"]["stop"]["observed"].startswith("2 rounds ran; ")
+    assert [one["what"] for one in record["next_actions"]] == [
+        MORE_ROUNDS,
+        "measure the other targets where the model will run, or let KHAI make small copies of it",
+    ]
+
+
+def test_a_record_from_before_there_were_small_copies_can_still_be_shown():
+    test = {"status": "scored", "metric": "retrieval_map", "winner": 0.6, "baseline": 0.5}
+    record = run_record.build(_searched(*TRIALS, test=test), run_record.FINAL)
+    older = json.loads(json.dumps(record))
+    older["schema"] = "khai.run-record.v0.12"
+    del older["final"]["checkpoints"]["made_from"], older["final"]["test"]["original"]
+    for one in older["iterations"].values():
+        del one["copy"]
+    run_record.check(older)
+    assert run_record.render(older) == run_record.render(record)
+    assert run_record.copies(older) == []
+
+
+# ---- the steps of the site's own skills --------------------------------------------------------------------
+def _added(*results, **changes):
+    """A step of the site's own that has given these ``results``: the gear, the round, and what it gave."""
+    step = {
+        "uses": "label-check",
+        "purpose": "Check the captions\nof the mined rows",
+        "settings": {"min_score": 0.25, "words": "${plan.model}"},
+        "type": "docker",
+        "gpus": 1,
+    }
+    given = [{"gear": gear, "round": round, "gave": gave} for gear, round, gave in results]
+    return {**step, **changes, "results": given}
+
+
+def test_the_report_shows_what_each_step_of_the_site_gave():
+    counts = {"rows": 3, "share": 0.33333, "names": ["é", "b"]}
+    first = {"selection": {"rows": 2}, "report": counts, "note": "two\nlines", "seen": True}
+    step = _added(("data", 1, first), ("data", 2, {"note": "none"}), ("data", None, {}))
+    plan = {**_plan([]), "extra_steps": [step, _added(uses="advice", settings={})]}
+    rounds = [_of_workflow(_round(number, [], 0.60, 0.62)) for number in (1, 2)]
+    plan["attempts"] = [_gear(1, "data", rounds, "max_rounds", 0.62)]
+    record = run_record.build(plan, run_record.FINAL)
+
+    assert [one["uses"] for one in record["extra_steps"]] == ["label-check", "advice"]
+    assert record["extra_steps"][0]["settings"] == step["settings"]
+    assert record["extra_steps"][0]["results"] == [
+        {"gear": "data", "round": "r1", "gave": first},
+        {"gear": "data", "round": "r2", "gave": {"note": "none"}},
+        {"gear": "data", "round": None, "gave": {}},
+    ]
+    assert "extra_steps" in record["vocabulary"]
+    lines = run_record.render(record).splitlines()
+    at = lines.index("## Steps that this site has added")
+    assert lines[at + 2 : at + 8] == [
+        "- label-check (min_score 0.25): Check the captions of the mined rows",
+        '  - r1: selection: rows 2; report: rows 3, share 0.333, names ["é", "b"]; note: two lines;'
+        " seen: true",
+        "  - r2: note: none",
+        "  - data: done",
+        "- advice: Check the captions of the mined rows",
+        "  - it has no result",
+    ]
+
+
+def test_the_rounds_of_such_a_step_have_the_names_of_the_report():
+    step = _added(("data", 2, {"note": "a"}), ("data-2", 1, {"note": "b"}))
+    plan = _searched(*TRIALS, extra_steps=[step])
+    plan["attempts"].append(_gear(3, "data-2", [_of_workflow(_round(1, [], 0.7, 0.71))], "max_rounds", 0.71))
+    record = run_record.build(plan, run_record.FINAL)
+    named = [one["round"] for one in record["extra_steps"][0]["results"]]
+    assert named == ["data.r2", "data-2.r1"]
+    assert set(named) <= set(record["iterations"])
+
+
+def test_the_record_says_whom_such_a_step_can_ask():
+    asks = _added(uses="ask", type="agent", servers=["image_checker", "vision_model"])
+    looks, advises = _added(uses="look", servers=["vision_model"]), _added(uses="advice", type="agent")
+    plan = {**_plan([]), "extra_steps": [_added(), looks, advises, asks]}
+    record = run_record.build(plan, run_record.FINAL)
+    program, agent = run_record.SENT_BY_PROGRAM, run_record.SENT_BY_AGENT
+    sent = [(one["method"], one["sends"]) for one in record["constraints"]["data_sent_off_site"]]
+    assert sent[1:] == [  # the first is KHAI's own gap analysis
+        ("look", program.format("vision_model")),
+        ("advice", agent),
+        ("ask", agent),
+        ("ask", program.format("image_checker and vision_model")),
+    ]
+
+
+def test_a_record_without_such_steps_has_no_section_for_them():
+    record = run_record.build(_plan([_round(1, [], 0.60, 0.62)]), run_record.FINAL)
+    assert record["extra_steps"] == []
+    text = run_record.render(record)
+    assert "this site has added" not in text
+    older = json.loads(json.dumps(record))
+    older["header"]["schema_version"] = "khai.run-record.v0.15"
+    del older["extra_steps"]
+    run_record.check(older)
+    assert run_record.render(older) == text
+
+
+def test_the_test_set_says_what_the_copy_has_lost():
+    test = {"status": "scored", "metric": "retrieval_map", "winner": 0.6, "baseline": 0.5, "original": 0.61}
+    record = run_record.build(_with_copies(FP16, INT8, test=test), run_record.FINAL)
+    assert record["final"]["test"]["original"] == 0.61
+    assert record["header"]["test_set"].endswith("; the model that this small copy was made from has 0.610")

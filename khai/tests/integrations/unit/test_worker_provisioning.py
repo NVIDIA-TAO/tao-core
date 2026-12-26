@@ -22,9 +22,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from channel_support import certificate
 
+from khai.integrations.compute.tls import HostTls
 from khai.integrations.compute.workers import settings as worker_settings
-from khai.integrations.compute.workers.bootstrap import WorkerConfiguration
+from khai.integrations.compute.workers.bootstrap import WorkerConfiguration, load_configuration
 
 REPO_ROOT = Path(__file__).resolve().parents[3]  # khai/: the project root and the `khai` package
 PACKAGE_DIR = REPO_ROOT / "integrations"
@@ -36,6 +38,8 @@ SHIPPED_SCRIPTS = ("setup_worker.sh", "setup_worker.py", "khai-worker.service.in
 SERVICE_NAME = f"khai-worker-{pwd.getpwuid(os.getuid()).pw_name}.service"
 PYTHON = "python3"
 SECRET = "configuration-value-that-must-not-leak"
+TOKEN = "the-token-that-the-gateway-printed-0123456789"
+KEY = "khai-worker-key-that-the-gateway-printed-0123456789"
 
 
 # ---- the checkout and the machine ---------------------------------------------------------------
@@ -104,6 +108,7 @@ class FakeSystem:
         self.watch = None
         # Other units' (UnitFileState, ActiveState); a unit not listed is enabled.
         self.units = {}
+        self.sandbox_answer = ""  # why the installed worker can run no agents' scripts; None: it fails
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -123,6 +128,8 @@ class FakeSystem:
             self.active = True
         if argv[:4] == ["sudo", "-n", "systemctl", "stop"]:
             self.active = False
+        if "-c" in argv and "unavailable" in argv[-2]:
+            return result(int(self.sandbox_answer is None), (self.sandbox_answer or "").encode() + b"\n")
         if "-c" in argv:
             return result(1 if self.probe_code else 0, (self.probe_code or "").encode())
         if argv[0] == "systemd-analyze":
@@ -199,6 +206,7 @@ def machine(tmp_path, checkout, installer, monkeypatch):
         "KHAI_TARGET_ID": "target-1",
         "KHAI_DOCKER_ENDPOINT": f"unix://{docker_socket}",
         "KHAI_SETUP_LOG": str(root / "setup.log"),
+        "KHAI_WORKER_TOKEN": TOKEN,
     }.items():
         monkeypatch.setenv(name, value)
     # The installer prepends the checkout's src directory to sys.path.
@@ -652,6 +660,7 @@ def test_two_accounts_can_install_and_remove_workers_independently(machine, monk
     machine.system.calls.clear()
     machine.system.active = False
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="second-user"))
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", TOKEN)  # each installer runs in a shell of its own
     machine.installer["setup"](str(other_root), PYTHON)
     second_name = "khai-worker-second-user.service"
     assert (other_root / second_name).is_file()
@@ -1042,6 +1051,267 @@ def test_install_writes_group_configuration_and_a_receipt_of_exactly_the_deploye
     assert set(json.loads(machine.receipt.read_text())) == {"khai", "worker.json"}
 
 
+# ---- the login token ----------------------------------------------------------------------------
+
+
+def test_install_writes_the_login_token_for_this_account_only(machine, capsys):
+    seen = []
+    machine.system.watch = lambda argv: seen.append("KHAI_WORKER_TOKEN" in os.environ)
+
+    machine.install()
+
+    token = machine.root / "worker-token"
+    assert token.read_text() == TOKEN + "\n"
+    assert stat.S_IMODE(token.stat().st_mode) == 0o600
+    configuration = json.loads((machine.root / "worker.json").read_text())
+    assert configuration["token_file"] == str(token)
+    # Nothing else holds it: no other file, no output, and not the environment of a command that setup ran.
+    holders = [path for path, content in deployed_files(machine.root).items() if TOKEN.encode() in content]
+    assert holders == [token]
+    assert TOKEN not in machine.log.read_text()
+    assert TOKEN not in "".join(capsys.readouterr())
+    assert seen and not any(seen)
+
+
+def test_a_new_token_is_installed_without_touching_the_running_service(machine, monkeypatch, capsys):
+    """The service reads the token for each login; a restart would stop the containers that it runs."""
+    machine.install()
+    machine.system.calls.clear()
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", "n" * 40)
+
+    machine.install()
+
+    assert (machine.root / "worker-token").read_text() == "n" * 40 + "\n"
+    assert machine.system.commands_named("sudo") == []
+    assert not any(argv[1:3] == ["-m", "pip"] for argv in machine.system.calls)
+    assert machine.system.active
+    assert capsys.readouterr().out.count("KHAI worker ready.") == 2
+
+
+def test_an_upgrade_without_a_token_keeps_the_one_of_the_setup_before(machine, monkeypatch):
+    machine.install()
+    change_port(machine, monkeypatch)
+
+    machine.install()
+
+    assert (machine.root / "worker-token").read_text() == TOKEN + "\n"
+    assert json.loads((machine.root / "worker.json").read_text())["host_port"] == 43124
+
+
+def test_a_token_that_others_could_read_is_closed_again(machine):
+    machine.install()
+    (machine.root / "worker-token").chmod(0o664)
+
+    machine.install()
+
+    assert stat.S_IMODE((machine.root / "worker-token").stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_a_first_install_without_a_token_stops_before_anything_is_installed(
+    machine, monkeypatch, capsys, value
+):
+    monkeypatch.delenv("KHAI_WORKER_TOKEN")
+    if value is not None:
+        monkeypatch.setenv("KHAI_WORKER_TOKEN", value)
+
+    with failing_with(capsys, "missing_khai_worker_token"):
+        machine.install()
+
+    assert "khai worker token" in machine.log.read_text()
+    assert machine.system.calls == []
+    assert not (machine.root / "worker.json").exists()
+
+
+@pytest.mark.parametrize("value", ["short", "with spaces in it " * 3, "Bearer " + "t" * 40])
+def test_a_malformed_token_is_refused_without_quoting_it(machine, monkeypatch, capsys, value):
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", value)
+
+    with failing_with(capsys, "invalid_khai_worker_token"):
+        machine.install()
+
+    assert value.strip() not in machine.log.read_text()
+    assert machine.system.calls == []
+    assert not (machine.root / "worker-token").exists()
+
+
+def test_a_token_that_only_another_account_can_read_has_to_be_given_again(machine, monkeypatch, capsys):
+    """Another member of the root's group runs the setup again."""
+    machine.install()
+    (machine.root / "worker-token").chmod(0o000)
+    if os.access(machine.root / "worker-token", os.R_OK):
+        pytest.skip("this account can read every file")
+
+    with failing_with(capsys, "missing_khai_worker_token"):
+        machine.install()
+
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", TOKEN)
+    machine.install()
+    assert (machine.root / "worker-token").read_text() == TOKEN + "\n"
+
+
+# ---- a key of its own, for the encrypted channel ------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def gateway_certificate(tmp_path_factory):
+    return certificate(tmp_path_factory.mktemp("gateway"), "192.0.2.10")
+
+
+@pytest.fixture
+def encrypted(machine, monkeypatch, gateway_certificate):
+    """The machine, for a worker with a key of its own."""
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", KEY)
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(gateway_certificate.certificate))
+    return machine
+
+
+def worker_json(machine):
+    return json.loads((machine.root / "worker.json").read_text())
+
+
+def test_a_worker_with_a_key_gets_a_copy_of_the_certificate(encrypted, gateway_certificate, capsys):
+    encrypted.install()
+
+    copy = encrypted.root / "host-ca.pem"
+    assert copy.read_bytes() == gateway_certificate.certificate.read_bytes()
+    assert stat.S_IMODE(copy.stat().st_mode) == 0o660
+    assert (encrypted.root / "worker-token").read_text() == KEY + "\n"
+    assert worker_json(encrypted)["host_tls"] == {"ca_file": str(copy), "name": None}
+    installed = load_configuration(encrypted.root / "worker.json")
+    assert installed.host_tls == HostTls(ca_file=copy)
+    assert "channel     encrypted" in capsys.readouterr().out
+
+
+def test_a_worker_with_the_token_of_the_site_is_told_that_its_channel_is_plain(machine, capsys):
+    machine.install()
+
+    assert "host_tls" not in worker_json(machine)
+    assert "channel     plain text, only for a trusted network" in capsys.readouterr().out
+
+
+def test_without_a_certificate_the_worker_uses_those_that_its_machine_trusts(encrypted, monkeypatch):
+    monkeypatch.delenv("KHAI_HOST_CA_FILE")
+    monkeypatch.setenv("KHAI_HOST_CERTIFICATE_NAME", "gateway.example.com")
+
+    encrypted.install()
+
+    assert worker_json(encrypted)["host_tls"] == {"ca_file": None, "name": "gateway.example.com"}
+    assert not (encrypted.root / "host-ca.pem").exists()
+
+
+def test_a_later_setup_keeps_how_the_worker_checks_its_gateway(encrypted, monkeypatch, capsys):
+    monkeypatch.setenv("KHAI_HOST_CERTIFICATE_NAME", "gateway.example.com")
+    encrypted.install()
+    before = deployed_files(encrypted.root)
+    for name in ("KHAI_HOST_CA_FILE", "KHAI_HOST_CERTIFICATE_NAME"):
+        monkeypatch.delenv(name)
+    encrypted.system.calls.clear()
+
+    encrypted.install()
+
+    assert deployed_files(encrypted.root) == before
+    assert encrypted.system.commands_named("sudo") == []
+
+
+def test_another_certificate_is_installed_without_touching_the_running_service(
+    encrypted, monkeypatch, tmp_path
+):
+    encrypted.install()
+    newer = certificate(tmp_path / "newer", "192.0.2.10").certificate
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(newer))
+    encrypted.system.calls.clear()
+
+    encrypted.install()
+
+    assert (encrypted.root / "host-ca.pem").read_bytes() == newer.read_bytes()
+    assert encrypted.system.commands_named("sudo") == []
+
+
+@pytest.mark.parametrize("content", [None, "", "no certificate"], ids=["no file", "empty", "other text"])
+def test_a_file_without_a_certificate_stops_the_setup(encrypted, monkeypatch, capsys, tmp_path, content):
+    given = tmp_path / "given.pem"
+    if content is not None:
+        given.write_text(content)
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(given))
+
+    with failing_with(capsys, "invalid_khai_host_ca_file"):
+        encrypted.install()
+
+    assert f"{given} holds no certificate" in encrypted.log.read_text()
+    assert encrypted.system.calls == [] and not (encrypted.root / "worker-token").exists()
+
+
+def test_the_private_key_of_the_gateway_is_never_copied_to_a_worker(
+    encrypted, monkeypatch, capsys, tmp_path, gateway_certificate
+):
+    both = tmp_path / "both.pem"
+    both.write_text(gateway_certificate.certificate.read_text() + gateway_certificate.key.read_text())
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(both))
+
+    with failing_with(capsys, "invalid_khai_host_ca_file"):
+        encrypted.install()
+
+    assert "holds a private key" in encrypted.log.read_text()
+    assert not any(b"PRIVATE KEY" in content for content in deployed_files(encrypted.root).values())
+
+
+@pytest.mark.parametrize("name", ["KHAI_HOST_CA_FILE", "KHAI_HOST_CERTIFICATE_NAME"])
+def test_the_token_of_the_site_goes_with_no_setting_of_the_encrypted_channel(
+    machine, monkeypatch, capsys, name
+):
+    """The admin meant the encrypted channel, so the worker must not end up on the plain one."""
+    monkeypatch.setenv(name, "gateway.example.com")
+
+    with failing_with(capsys, "invalid_worker_settings"):
+        machine.install()
+
+    assert name in machine.log.read_text() and "khai worker add" in machine.log.read_text()
+    assert machine.system.calls == []
+
+
+@pytest.mark.parametrize("change", ["to a key", "to the token"])
+def test_a_running_service_never_sees_the_login_of_the_other_channel(
+    machine, monkeypatch, gateway_certificate, change
+):
+    """It would send a key as plain text, if it did not look at what kind of login it has."""
+    logins = [(TOKEN, None), (KEY, str(gateway_certificate.certificate))]
+    before, after = logins if change == "to a key" else reversed(logins)
+
+    def give(login):
+        monkeypatch.setenv("KHAI_WORKER_TOKEN", login[0])
+        if login[1] is None:
+            monkeypatch.delenv("KHAI_HOST_CA_FILE", raising=False)
+        else:
+            monkeypatch.setenv("KHAI_HOST_CA_FILE", login[1])
+
+    give(before)
+    machine.install()
+    seen = []
+
+    def observe(argv):
+        if machine.system.active:
+            seen.append((machine.root / "worker-token").read_text().strip())
+
+    machine.system.watch = observe
+    give(after)
+    machine.install()
+
+    assert set(seen[:-1]) == {before[0]}  # the last command looks whether the new service runs
+    assert (machine.root / "worker-token").read_text().strip() == after[0]
+    assert ("host_tls" in worker_json(machine)) == (after[0] == KEY)
+
+
+def test_the_readiness_check_finds_a_damaged_copy_of_the_certificate(encrypted):
+    encrypted.install()
+    (probe,) = (argv for argv in encrypted.system.calls if "-c" in argv)
+    (encrypted.root / "host-ca.pem").write_text("damaged")
+
+    checked = encrypted.system.real_run([sys.executable, *probe[1:]], capture_output=True, text=True)
+
+    assert (checked.returncode, checked.stdout) == (1, "host_ca_unavailable\n")
+
+
 def test_install_registers_the_named_service_running_as_the_installing_account(machine):
     machine.install()
 
@@ -1073,6 +1343,60 @@ def test_install_builds_the_environment_from_exactly_this_checkout(machine):
     assert resolve[-2:] == ["--no-input", f"{checkout}[compute]"]
     assert resolve.count("--force-reinstall") == 0
     assert reinstall[-3:] == ["--force-reinstall", "--no-deps", checkout]
+
+
+@pytest.mark.parametrize(
+    "said, shown",
+    [
+        ("", "may run scripts here, in OpenShell sandboxes"),
+        ("no OpenShell gateway was found", "run no scripts here: no OpenShell gateway was found"),
+    ],
+)
+def test_a_worker_for_agents_scripts_gets_the_openshell_sdk_and_says_whether_it_can_run_them(
+    machine, monkeypatch, capsys, said, shown
+):
+    monkeypatch.setenv("KHAI_AGENT_SANDBOXES", "true")
+    machine.system.sandbox_answer = said
+
+    machine.install()
+
+    resolve = next(argv for argv in machine.system.calls if argv[1:4] == ["-m", "pip", "install"])
+    assert resolve[-1] == f"{machine.checkout}[compute,sandbox]"
+    assert worker_json(machine)["agent_sandboxes"] is True
+    assert f"  agents      {shown}\n" in capsys.readouterr().out
+
+
+def test_a_worker_whose_sandboxes_nobody_can_check_is_installed_all_the_same(machine, monkeypatch, capsys):
+    """It does all its other work without them."""
+    monkeypatch.setenv("KHAI_AGENT_SANDBOXES", "true")
+    machine.system.sandbox_answer = None
+
+    machine.install()
+
+    output = capsys.readouterr().out
+    assert output.startswith("KHAI worker ready.\n") and "agents      not known, see the setup log" in output
+
+
+def test_the_check_of_the_sandboxes_asks_the_installed_worker(machine, monkeypatch):
+    monkeypatch.setenv("KHAI_AGENT_SANDBOXES", "true")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(machine.base / "no-openshell-here"))
+    monkeypatch.delenv("OPENSHELL_GATEWAY", raising=False)
+    machine.install()
+    (probe,) = (argv for argv in machine.system.calls if "-c" in argv and "unavailable" in argv[-2])
+
+    checked = machine.system.real_run([sys.executable, *probe[1:]], capture_output=True, text=True)
+
+    assert checked.returncode == 0, checked.stderr
+    assert checked.stdout.strip() in (
+        "no OpenShell gateway was found",
+        "the OpenShell SDK is not installed (khai[sandbox], with Python 3.11 or later)",
+        "its Linux is too old for OpenShell, which needs 6.2 or later",
+    )
+
+
+def test_a_worker_that_runs_no_agents_scripts_says_how_to_change_that(machine, capsys):
+    machine.install()
+    assert "agents      run no scripts here (KHAI_AGENT_SANDBOXES is not set)" in capsys.readouterr().out
 
 
 def test_install_fetches_and_installs_nothing_but_python_packages(machine):
@@ -1298,6 +1622,35 @@ def test_invalid_worker_identity_fails_before_anything_is_installed(machine, mon
 
     assert machine.system.calls == []
     assert not (machine.root / "worker.json").exists()
+
+
+def test_the_administrators_images_reach_the_worker_and_a_new_list_restarts_it(machine, monkeypatch):
+    def allowed():
+        return json.loads((machine.root / "worker.json").read_bytes())["allowed_images"]
+
+    machine.install()
+    assert allowed() == list(worker_settings.KHAI_IMAGES)
+    machine.system.calls.clear()
+
+    monkeypatch.setenv("KHAI_ALLOWED_IMAGES", "nvcr.io/nvidia/tao/tao-toolkit")
+    machine.install()
+
+    assert allowed() == sorted([*worker_settings.KHAI_IMAGES, "nvcr.io/nvidia/tao/tao-toolkit"])
+    assert machine.system.commands_named("sudo", "-n", "systemctl", "stop", SERVICE_NAME)
+    assert machine.system.active
+
+
+def test_the_log_says_which_setting_is_wrong(machine, monkeypatch, capsys):
+    monkeypatch.setenv("KHAI_ALLOWED_IMAGES", "nvcr.io/nvidia/tao/tao-toolkit:latest")
+
+    with failing_with(capsys, "invalid_worker_settings"):
+        machine.install()
+
+    assert machine.system.calls == []
+    assert (
+        "KHAI_SETUP_ERROR:invalid_worker_settings (KHAI_ALLOWED_IMAGES cannot have"
+        " 'nvcr.io/nvidia/tao/tao-toolkit:latest': give a repository without a tag"
+    ) in machine.log.read_text()
 
 
 def test_missing_docker_socket_fails_before_anything_is_installed(machine, monkeypatch, capsys):
@@ -1640,13 +1993,11 @@ def test_installer_imports_only_the_standard_library_at_module_level():
 def test_installer_reaches_framework_code_only_through_the_dependency_free_settings_module():
     tree = ast.parse((SCRIPTS_DIR / "setup_worker.py").read_text())
 
-    deferred = {
-        node.module
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.module and node not in tree.body
-    }
+    deferred = [node for node in ast.walk(tree) if node not in tree.body]
+    modules = {node.module for node in deferred if isinstance(node, ast.ImportFrom)}
+    modules |= {alias.name for node in deferred if isinstance(node, ast.Import) for alias in node.names}
 
-    assert deferred == {"khai.integrations.compute.workers.settings"}
+    assert modules == {"khai.integrations.compute.workers.settings"}
 
 
 def test_settings_module_imports_nothing_outside_the_standard_library():

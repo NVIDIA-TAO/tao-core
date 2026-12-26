@@ -12,6 +12,7 @@ import pytest
 from khai.core.errors import ConflictError, NotFoundError
 from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR, PlanSupervisor
 from khai.harness.cv.loop.backend import CvPlanBackend
+from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.planning.manager import (
     RAW_ERROR_MAX_CHARS,
     PlanScheduler,
@@ -394,6 +395,31 @@ def test_the_commands_are_read_again_after_each_one_is_handled(tmp_path):
     )
 
     assert [task["command"]["command_id"] for task in supervisor.inputs] == ["command-1"]
+
+
+def test_the_driver_of_the_plans_starts_before_the_two_threads_and_stops_after_them(tmp_path, chat_loop):
+    """Plans that run as workflows have one. The threads may ask such plans for something at any time."""
+    order = []
+
+    class Part:
+        def __init__(self, name):
+            self.name = name
+
+        def start(self, *_):
+            order.append(f"{self.name} starts")
+
+        def stop(self, timeout):
+            assert timeout > 0
+            order.append(f"{self.name} stops")
+
+    backend = _backend(tmp_path, Actions({}))
+    runtime = PlanRuntime(backend, FakeSupervisor(), 0.0, 1, driver=Part("the driver"))
+    runtime.executor, runtime.scheduler = Part("a thread"), Part("a thread")
+    runtime.start(FakeHost(), chat_loop)
+    runtime.stop()
+
+    threads = [*["a thread starts"] * 2, *["a thread stops"] * 2]
+    assert order == ["the driver starts", *threads, "the driver stops"]
 
 
 class StuckHost:

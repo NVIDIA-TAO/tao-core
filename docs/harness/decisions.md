@@ -146,6 +146,16 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   `KnowledgePort`. Memory can be retrieved only by the gateway agent; nothing writes memories.
 - **Guarantees live in the service, guidance in the agent instructions.** The service refuses
   illegal moves; the agent instructions (`agents/instructions/`) only describe good ones.
+- **The agent of a workflow step leaves a log, not an invocation.** It works for one try of one
+  step, and after a restart that try starts again from the beginning, so nothing ever continues its
+  private history. What it did is kept with the step (`log.txt`), where the plan's evidence is, and
+  its answer is checked against the step's card in code. See [agent steps](agent-steps.md).
+- **An agent decides a part of a plan only when the user has approved that it does.** The review of a
+  round may choose how many rows are mined. So the limits that the user reads before the approval
+  say it, and a value that the user gives always takes its place. It chooses one number between two
+  fixed ones, and a script makes the numbers that it chooses from: an agent is good at weighing and
+  bad at counting. A review that fails means no limit, so it can never stop a plan. See
+  [the review of a round](cv-workflow-plans.md#the-review-of-a-round).
 - **Agent instructions are package data, not skills.** Each runtime agent's instructions are one
   Markdown file inside the package, without skill front matter and not named `SKILL.md`, so a
   developer's coding assistant does not load them as its own skills, and no directory has to be
@@ -294,7 +304,7 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   one. The mine step excludes every sample mined before, so no sample is selected twice. A rejected
   iteration's samples stay in the joined selection.
 - **Mining method.** The run's `methods.mining.default` (khai.core's CV defaults with the request's
-  `methods` on top; `runner/mining.py`) picks how every mine step mines. Both `knn_embedding`
+  `methods` on top; `harness/cv/mining.py`) picks how every mine step mines. Both `knn_embedding`
   (khai.core's default) and `hybrid_mining` run the bound model's own `mine.<model>` Job (khai.cv's
   `MineOp`), seeded by the accepted checkpoint's proxy failures; the model encodes the proxy and the
   pool itself, so no data carries embeddings. It returns a khai.core `Selection`. Its request names the
@@ -373,8 +383,15 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
     follow the summary as the agent read them; code keeps only skills that exchange loaded (or that
     the previous summary kept), and keeps all of them when the summary names none. It replaced
     keeping the two newest skill reads, which could drop the procedure the agent was following.
-  - Neither ever changes the stored exchange. Skills live only in `khai/skills/` and are read once
-    at start-up; an invalid skill stops the gateway. See [skills](skills.md).
+  - Neither ever changes the stored exchange. Skills are read once at start-up, and an invalid skill
+    stops the gateway. See [skills](skills.md).
+- **A site can add steps, and the user decides about each one.** The admin names folders with skills and
+  their images in the site file; a new step then needs no change of KHAI ([how](add-your-own.md)). Such a
+  step runs a program of somebody else on the user's data, so no agent chooses it: the request names it,
+  and the user approves its purpose, settings, image, GPUs and servers. Code holds the workflow file to
+  exactly that. What the user does not see is the digest of the image: the admin may repair a program
+  without asking everybody again, but not make it need more. A site can only add. Neither a skill nor an
+  image can take the name of one of KHAI's, because KHAI's own workflows count on what is there.
 - **Agents compute with scripts, in a sandbox.** Intake, the CV agent and the plan supervisor can
   run a bash or Python script they write (`exec_bash`, `exec_python`) when one answers better than
   the model's arithmetic: counting dataset files, parsing results. Intake has them too, because the
@@ -382,10 +399,18 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   The script runs in the owner's sandbox (khai.core `CodeSandbox`: no network, the datasets and
   plans' folders read-only, nothing else of the host): for a gateway on the host, an OpenShell
   sandbox; for a gateway in an OpenShell sandbox, which may not create one, a child process narrowed
-  by Landlock and a seccomp filter before it starts. Never in the gateway's own process. A script that passes its timeout or prints too much is stopped and killed, and only the
-  start and end of its output reach the model. Scripts check and compute; they change no plan: every
-  plan change still goes through the khai-cv actions and their guarantees. See
+  by Landlock and a seccomp filter before it starts. Never in the gateway's own process, and an agent has
+  these tools only when the gateway has a sandbox. No script can read the test set of a plan that runs as a
+  workflow. A script that passes its timeout or prints too much is stopped, all that it has started ends
+  with it, and only the start and end of its output reach the model. Scripts check and compute; they change
+  no plan: every plan change still goes through the khai-cv actions and their guarantees. See
   [code sandbox](../integrations/code-sandbox.md).
+- **An agent's code that needs a GPU runs on a worker, and only the code goes there.** The agent of a
+  workflow step, its limits and its answer stay in the gateway. The worker runs each script in an OpenShell
+  sandbox that belongs to a container of the step. So the checks of the worker, the booking of the GPUs, the
+  recovery after a restart and the end of a plan are those of every other step, and the worker needs four
+  more commands but no second set of rules. The sandbox has what the container has: nothing in the commands
+  can widen it. See [on a GPU worker](../integrations/code-sandbox.md#on-a-gpu-worker).
 
 ## Limitations
 

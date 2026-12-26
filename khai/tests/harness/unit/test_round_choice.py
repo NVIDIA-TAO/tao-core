@@ -14,10 +14,10 @@ import pytest
 from khai.core.cv.schema import kind_schemas
 from khai.core.cv.vocab import COMPONENT_VERSION, ArtifactSchema, ComponentId, ComponentKind, RoutingReason
 from khai.core.validation import validate_json
+from khai.harness.cv.deft.routing import round_choice
 from khai.harness.cv.runner import ComponentDescriptor, default_registry
 from khai.harness.cv.runner.cache import ObjectStore
 from khai.harness.cv.runner.gears.data_gear.decisions import FailureRouter
-from khai.harness.cv.runner.gears.data_gear.decisions.routing import round_choice
 from khai.harness.cv.runner.operations import unrouted
 
 # A recorded gap report, its failures replaced by PAS attribute groups

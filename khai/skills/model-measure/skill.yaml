@@ -1,0 +1,30 @@
+# The step card of this skill: what KHAI runs for a step that uses model-measure. SKILL.md says what the step
+# means and when to use it.
+apiVersion: khai.skill/v1
+name: model-measure
+version: 1.0.0
+description: Measure how fast the engines of a model are, and how much memory they take.
+task:
+  type: docker
+  image: deploy
+  job:
+    operation: measure
+    component: student.check-deployment
+    method: {measure: trt_latency}
+    request:
+      model: ${plan.model}
+      compiled: ${inputs.engine}
+      deployment:
+        device: ${plan.deployment.device}
+        runtime: ${plan.deployment.runtime}
+        batch: ${plan.deployment.batch}
+      guards: ${plan.limits}
+requirements: {gpu: 1, gpu_type: "${plan.deployment.gpu_type}", shm: 8g, network: none}
+inputs:
+  engine: {format: khai.engine-set}
+params_from: measure
+outputs:
+  measurement: {format: khai.measurement, from: result}
+  holds: {type: boolean, from: result.holds}  # whether every limit of the plan is kept
+timeout: 1h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

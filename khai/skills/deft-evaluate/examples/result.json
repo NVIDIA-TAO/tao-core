@@ -1,0 +1,81 @@
+{
+ "analysis_request": {
+  "context": {
+   "checkpoint": {
+    "schema": "model-checkpoint",
+    "sha256": "810ddc85ac019e6b2738b9130ae3602e41eb093a848a297a0ad296ca1f39dc67",
+    "uri": "file:///khai/jobs/cas/810ddc85ac019e6b2738b9130ae3602e41eb093a848a297a0ad296ca1f39dc67"
+   },
+   "dataset": {
+    "schema": "dataset-file",
+    "sha256": "2688ce6ad2fb80e983fea3f06f64010f0f64e8b9efe76d985053bd25c2256270",
+    "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/2688ce6ad2fb80e983fea3f06f64010f0f64e8b9efe76d985053bd25c2256270"
+   },
+   "dataset_role": "proxy",
+   "embeddings": {
+    "schema": "model-embeddings",
+    "sha256": "b2e33661ada31a36a31f02b093dbfcda76eb760e25acc293bf2101bd5838b0e1",
+    "uri": "file:///khai/jobs/jobs/baseline/outputs/objects/b2e33661ada31a36a31f02b093dbfcda76eb760e25acc293bf2101bd5838b0e1"
+   },
+   "predictions": {
+    "schema": "model-predictions",
+    "sha256": "717caf968a5780063f89817ded5f55ab2c049610e7be4e8cf8020ae8e4795c24",
+    "uri": "file:///khai/jobs/jobs/baseline/outputs/objects/717caf968a5780063f89817ded5f55ab2c049610e7be4e8cf8020ae8e4795c24"
+   },
+   "protocol": "khai-retrieval-cosine-map.v2",
+   "snapshot": {
+    "schema": "khai.dataset.v1",
+    "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+    "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3"
+   }
+  },
+  "options": {
+   "vocab_dir": "/khai/data/pas-v3.1-light/vocab"
+  },
+  "schema_version": 1,
+  "task_profile": "embedding.retrieval.v1"
+ },
+ "assets": [],
+ "embeddings": {
+  "schema": "model-embeddings",
+  "sha256": "b2e33661ada31a36a31f02b093dbfcda76eb760e25acc293bf2101bd5838b0e1",
+  "uri": "file:///khai/jobs/jobs/baseline/outputs/objects/b2e33661ada31a36a31f02b093dbfcda76eb760e25acc293bf2101bd5838b0e1"
+ },
+ "metrics": {
+  "recall_at_1": 0.4741754822650902,
+  "recall_at_5": 0.744866210329807,
+  "retrieval_map": 0.5654849015470446
+ },
+ "predictions": {
+  "schema": "model-predictions",
+  "sha256": "717caf968a5780063f89817ded5f55ab2c049610e7be4e8cf8020ae8e4795c24",
+  "uri": "file:///khai/jobs/jobs/baseline/outputs/objects/717caf968a5780063f89817ded5f55ab2c049610e7be4e8cf8020ae8e4795c24"
+ },
+ "protocol": "khai-retrieval-cosine-map.v2",
+ "provenance": {
+  "binding_digest": "f1a1c0ef1c7781307fdd18f1bdde214b96847d764baa5df991e34834923e9de1",
+  "checkpoint": {
+   "schema": "model-checkpoint",
+   "sha256": "810ddc85ac019e6b2738b9130ae3602e41eb093a848a297a0ad296ca1f39dc67",
+   "uri": "file:///khai/jobs/cas/810ddc85ac019e6b2738b9130ae3602e41eb093a848a297a0ad296ca1f39dc67"
+  },
+  "dataset": {
+   "schema": "khai.dataset.v1",
+   "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+   "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3"
+  },
+  "dataset_role": "proxy",
+  "environment": {
+   "schema": "execution-environment.v1",
+   "sha256": "c8cd9aba70ccfe90bf88a39ec7a7999752a358f42014c8e2e39d37808975766f",
+   "uri": "file:///khai/jobs/jobs/baseline/outputs/objects/c8cd9aba70ccfe90bf88a39ec7a7999752a358f42014c8e2e39d37808975766f"
+  },
+  "log": {
+   "schema": "model-operation.log",
+   "sha256": "fd77b15321a8a152e069054f55d7ed890fdabfabef85a85603af657f90929c66",
+   "uri": "file:///khai/jobs/jobs/baseline/outputs/objects/fd77b15321a8a152e069054f55d7ed890fdabfabef85a85603af657f90929c66"
+  },
+  "sample_count": 2240
+ },
+ "schema_version": 1
+}

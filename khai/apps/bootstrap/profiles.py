@@ -22,6 +22,15 @@ def credential_name(role, url):
     return f"KHAI_{role}_KEY_{digest}"
 
 
+def _sdg_keys(sdg, user):
+    """The keys of the synthetic-data services, by URL. Services at one URL share a key."""
+    keys = {}
+    for endpoint, field in ((sdg.generator, "api_key"), (sdg.verifier, "verifier_api_key")):
+        url = endpoint.base_url.rstrip("/")
+        keys[url] = user.get(SDG_KEYS[field], "") or keys.get(url, "")
+    return keys
+
+
 class PlanProfiles:
     """Resolve a plan's saved public binding and keep credentials scoped to its original endpoint."""
 
@@ -50,21 +59,31 @@ class PlanProfiles:
         return replace(llm, api_key_env_var=harness_key, deft=profile, sdg=sdg)
 
     def archive_credentials(self, llm, user):
-        """Keep approved endpoint credentials available across restarts, including a manual config edit."""
-        if llm.deft is None:
-            return self.history
-        url = llm.deft.base_url.rstrip("/")
-        endpoints = {**self.history.get("endpoints", {}), url: user["KHAI_DEFT_API_KEY"]}
-        history = {"legacy_endpoint": self.history.get("legacy_endpoint", url), "endpoints": endpoints}
+        """Keep approved endpoint credentials available across restarts, including a manual config edit.
+
+        A plan keeps the servers it was approved with. So the key of a DEFT endpoint or of a synthetic-data
+        service stays when the user goes on to another one. When the user removes the synthetic-data services,
+        all their keys are forgotten."""
+        history = dict(self.history)
+        if llm.deft is not None:
+            url = llm.deft.base_url.rstrip("/")
+            history["legacy_endpoint"] = history.get("legacy_endpoint", url)
+            history["endpoints"] = {**history.get("endpoints", {}), url: user["KHAI_DEFT_API_KEY"]}
+        if llm.sdg is not None:
+            history["sdg_endpoints"] = {**history.get("sdg_endpoints", {}), **_sdg_keys(llm.sdg, user)}
+        else:
+            history.pop("sdg_endpoints", None)
         if history != self.history:
             atomic_yaml(self.file, history)
         return history
 
     def publish_credentials(self, llm, user, history):
         os.environ[llm.api_key_env_var] = user["KHAI_LLM_API_KEY"]
+        for endpoint in self.history.get("sdg_endpoints", {}).keys() - history.get("sdg_endpoints", {}).keys():
+            os.environ.pop(credential_name("SDG", endpoint), None)
+        self.history = history
         names = set()
         if llm.deft:
-            self.history = history
             profiles = history["endpoints"]
             for endpoint, key in profiles.items():
                 os.environ[credential_name("DEFT", endpoint)] = key
@@ -75,13 +94,12 @@ class PlanProfiles:
             names = {credential_name("DEFT", endpoint) for endpoint, key in profiles.items() if key}
             if legacy:
                 names.update(("KHAI_DEFT_API_KEY", "KHAI_VLM_API_KEY"))
-        if llm.sdg:  # the generate Jobs' keys (/model sdg), each under its scoped reference
-            for endpoint, field in ((llm.sdg.generator, "api_key"), (llm.sdg.verifier, "verifier_api_key")):
-                key = user.get(SDG_KEYS[field], "")
-                os.environ[endpoint.api_key_env_var] = key
-                if key:
-                    names.add(endpoint.api_key_env_var)
-        if self.listener is not None and (llm.deft or llm.sdg):
+        # the generate Jobs' keys (/model sdg), each under its scoped reference
+        for endpoint, key in history.get("sdg_endpoints", {}).items():
+            os.environ[credential_name("SDG", endpoint)] = key
+            if key:
+                names.add(credential_name("SDG", endpoint))
+        if self.listener is not None:
             self.listener.credentials = frozenset(names)
 
     def install(self, llm, cv, agents, build, workspace):

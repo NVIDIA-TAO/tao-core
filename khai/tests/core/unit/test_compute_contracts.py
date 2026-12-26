@@ -14,6 +14,7 @@ from khai.core.contracts.callbacks import ExecutionRef
 from khai.core.contracts.jobs import (
     BindMount,
     ContainerSpec,
+    DataMount,
     JobAdmission,
     JobAdmissionState,
     JobHandle,
@@ -461,9 +462,17 @@ def test_credentials_name_variables_and_join_the_identity_only_when_declared(spe
     assert job_spec_digest(with_key) != job_spec_digest(spec)
     # A Job without credentials keeps the digest it had before the field existed.
     payload = spec.to_dict()
-    for name in ("pre_transfers", "post_transfers"):
+    for name in ("pre_transfers", "post_transfers", "links"):
         del payload[name]
-    del payload["container"]["data_dir_mount"], payload["container"]["credentials"]
+    for name in (
+        "data_dir_mount",
+        "data_mounts",
+        "data_scratch",
+        "credentials",
+        "progress_file",
+        "cancel_file",
+    ):
+        del payload["container"][name]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     assert job_spec_digest(spec) == hashlib.sha256(encoded.encode("utf-8")).hexdigest()
     # A record written before the field existed reads with no credentials.
@@ -486,3 +495,52 @@ def test_credentials_are_distinct_names_never_given_a_value_in_the_request(spec,
         replace(spec.container, credentials=credentials, environment=environment)
     assert error.value.code == "invalid_job_credentials"
     assert "a value given in the request" not in str(error.value.info.to_dict())
+
+
+WRITTEN = BindMount(source="/srv/jobs/one", target="/khai/jobs/one", read_only=False)
+
+
+@pytest.mark.parametrize("name", ["progress_file", "cancel_file"])
+def test_a_file_that_the_operation_shares_joins_the_identity_only_when_declared(spec, name):
+    mounted = replace(spec, container=replace(spec.container, mounts=(WRITTEN,)))
+    shared = replace(mounted, container=replace(mounted.container, **{name: "/khai/jobs/one/file"}))
+    assert JobSpec.from_dict(shared.to_dict()) == shared
+    assert job_spec_digest(shared) != job_spec_digest(mounted)
+    older = mounted.to_dict()  # a record from before a container could name the file
+    del older["container"][name]
+    assert JobSpec.from_dict(older) == mounted
+    assert job_spec_digest(JobSpec.from_dict(older)) == job_spec_digest(mounted)
+
+
+def test_a_file_that_the_operation_shares_may_lie_in_a_folder_of_the_workers_data_directory(spec):
+    folder = DataMount(folder="steps/one/job", target="/khai/jobs/one", read_only=False)
+    container = replace(spec.container, data_mounts=(folder,), cancel_file="/khai/jobs/one/cancel")
+    assert ContainerSpec.from_dict(container.to_dict()) == container
+
+
+@pytest.mark.parametrize("name", ["progress_file", "cancel_file"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/khai/jobs/one",  # the folder itself
+        "/khai/jobs/one/deeper/file",
+        "/khai/jobs/other/file",
+        "/khai/data/file",  # a folder that the operation can only read
+        "/file",
+        "/khai/jobs/one/../two",
+        "file",
+    ],
+)
+def test_a_file_that_the_operation_shares_lies_directly_in_a_folder_that_it_can_write_to(spec, name, path):
+    read = BindMount(source="/srv/data", target="/khai/data")
+    with pytest.raises(ValidationError) as error:
+        replace(spec.container, mounts=(WRITTEN, read), **{name: path})
+    assert error.value.code == "invalid_job_path"
+    assert error.value.info.details == {"field": name}
+
+
+@pytest.mark.parametrize("name", ["progress_file", "cancel_file"])
+@pytest.mark.parametrize("path", ["", " ", "/khai/jobs/one/a\x00b", 5, True])
+def test_a_file_that_the_operation_shares_is_named_by_a_text(spec, name, path):
+    with pytest.raises(ValidationError):
+        replace(spec.container, mounts=(WRITTEN,), **{name: path})

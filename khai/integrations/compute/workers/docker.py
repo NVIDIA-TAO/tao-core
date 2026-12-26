@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from khai.core.contracts.jobs import HOST_GATEWAY_ALIAS, ContainerSpec, ResourceRequirements
 from khai.core.errors import CapabilityError, KhaiError, ProviderError, ValidationError
 from khai.integrations.compute.workers.runtime import ContainerObservation, ExecObservation
-from khai.integrations.preflight.probes import require_gpu_prerequisites, run_gpu_probe
+from khai.integrations.preflight.probes import require_free_gpus, require_gpu_prerequisites, run_gpu_probe
 
 _CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _CHUNK_BYTES = 65536
@@ -176,6 +176,12 @@ class DockerRuntime:
                 "unsupported_docker_os", "The worker requires a Linux container engine"
             )
         require_gpu_prerequisites(resources.gpu_devices, info, probe=self._gpu_probe)
+
+    def check_gpus_free(self, gpu_devices: tuple[str, ...]) -> None:
+        """Read the memory in use on ``gpu_devices`` (``require_free_gpus``)."""
+        require_free_gpus(
+            ResourceRequirements(gpu_devices=gpu_devices).gpu_devices, probe=self._gpu_probe
+        )
 
     def check_ready(self, profile: ContainerSpec) -> None:
         """Check Project prerequisites before persisting container creation intent."""
@@ -646,6 +652,14 @@ def _pull_access_error(error: Exception, image: str, registry: str) -> KhaiError
 
 
 _HOST_GATEWAY = MappingProxyType({HOST_GATEWAY_ALIAS: "host-gateway"})  # Docker 20.10 or later
+# The Linux capabilities a container may keep when it drops the others (``cap_drop: [ALL]``): a program
+# that runs as root needs them to write files of another user, change user and stop its own processes. All
+# are among Docker's defaults, so ``cap_add`` never gives a container more than it has without options.
+_KEPT_CAPABILITIES = frozenset(
+    {"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID"}
+)
+_NO_NEW_PRIVILEGES = "no-new-privileges:true"
+_MAX_PIDS = 4_194_304  # the largest pid limit of a 64-bit Linux
 
 
 def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -660,6 +674,10 @@ def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, An
         "read_only",
         "user",
         "hostname",
+        "cap_drop",
+        "cap_add",
+        "security_opt",
+        "pids_limit",
     }
     if set(profile.docker_options) - allowed:
         raise ValidationError(
@@ -692,6 +710,19 @@ def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, An
             )
         elif key in {"user", "hostname"}:
             valid = type(value) is str and bool(value.strip()) and "\x00" not in value
+        elif key == "cap_drop":
+            valid = isinstance(value, (tuple, list)) and list(value) == ["ALL"]
+        elif key == "cap_add":
+            valid = (
+                isinstance(value, (tuple, list))
+                and list(profile.docker_options.get("cap_drop", ())) == ["ALL"]
+                and set(value) <= _KEPT_CAPABILITIES
+                and len(set(value)) == len(value)
+            )
+        elif key == "security_opt":
+            valid = isinstance(value, (tuple, list)) and list(value) == [_NO_NEW_PRIVILEGES]
+        elif key == "pids_limit":
+            valid = type(value) is int and 0 < value <= _MAX_PIDS
         elif key == "ulimits":
             valid = isinstance(value, (tuple, list))
             if valid:
@@ -715,5 +746,7 @@ def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, An
                 value = normalized
         if not valid:
             raise ValidationError("invalid_docker_option", "Docker setting has an invalid value")
+        if key in {"cap_drop", "cap_add", "security_opt"}:
+            value = list(value)
         (container if key in {"user", "hostname"} else host)[key] = value
     return host, container

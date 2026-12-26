@@ -159,7 +159,9 @@ class ModelSpec:
         schema = self.manifest.get("config_schema")
         error = next(Draft202012Validator(schema).iter_errors(merged), None) if schema else None
         if error:
-            raise ValueError(f"Invalid {self.id} configuration: {error.message}")
+            place = ".".join(map(str, error.absolute_path))
+            where = f"{place}: " if place else ""
+            raise ValueError(f"Invalid {self.id} configuration: {where}{error.message}")
         return merged
 
 

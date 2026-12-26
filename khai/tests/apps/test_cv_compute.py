@@ -10,7 +10,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from khai.core.errors import ProviderError
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.integrations.compute.backends.registered import RegisteredCompute
 
 from khai.apps.bootstrap.factory import _gear_execution

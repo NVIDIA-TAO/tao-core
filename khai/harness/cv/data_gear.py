@@ -39,18 +39,19 @@ from khai.core.cv.schema.common import Ref
 from khai.core.cv.schema.gears import DataGearRequest, DataGearResult
 from khai.core.cv.schema.packs import CheckpointSource
 from khai.core.cv.validation import json_schema
-from khai.core.cv.vocab import Disposition, ErrorCode, Gear, Module
+from khai.core.cv.vocab import ErrorCode, Gear, Module
 from khai.harness.cv.errors import fail
 from khai.harness.cv.gear_session import (
     BUDGET_GPUS,
     GearSessions,
     SessionCancel,
     SessionState,
-    astra_endpoint,
-    pin_vlm,
 )
-from khai.harness.cv.recipes import StageInputs, Step, StepOutput, held_out, staged_role
+from khai.harness.cv.methods import astra_endpoint, pin_vlm, plan_methods
+from khai.harness.cv.plan.data import held_out, staged_role
+from khai.harness.cv.recipes import StageInputs, Step, StepOutput
 from khai.harness.cv.registries.workflows import MINED_SELECTION, resolve_workflow
+from khai.harness.cv.report.rounds import mined_by_kind
 from khai.harness.cv.runner.gears import BoundRunner
 from khai.harness.cv.runner.gears.common.decisions.checker import resolve_kpi
 from khai.harness.cv.runner.mining import DETERMINISTIC_V2, KNN, METHODS
@@ -74,7 +75,7 @@ from khai.harness.cv.runner.staging import (
 from khai.harness.cv.runner.workflows import WorkflowSources
 from khai.harness.cv.runner.workspace import WorkspaceProviders
 from khai.harness.cv.schema import TEXT_SCHEMA
-from khai.harness.cv.segment_session import GAP_REPORT, TRAINING_ARTIFACTS, plan_methods
+from khai.harness.cv.segment_session import GAP_REPORT, TRAINING_ARTIFACTS
 
 PART = "Data Gear"
 
@@ -187,7 +188,7 @@ class DataGearSessions(GearSessions):
         return astra_endpoint(self._site.context.defaults, job.get("methods") or {})
 
     def staged_data(self, job: Mapping[str, Any]) -> dict[str, Any]:
-        """The job's datasets the session stages (``recipes.staged_role``): the roles its workflow reads
+        """The job's datasets the session stages (``plan.data.staged_role``): the roles its workflow reads
         or accepts, and the held-out ones."""
         data = super().staged_data(job)
         if not data:
@@ -362,29 +363,6 @@ def _mined(results: Mapping[str, Any], run: Mapping[str, Any], bound: BoundRunne
     if isinstance(selection.get("training_manifest"), Mapping):
         made[MINED_SAMPLES] = artifacts.path(selection["training_manifest"]).as_uri()
     return made
-
-
-def mined_by_kind(
-    report: Mapping[str, Any] | None, routing: Mapping[str, Any] | None
-) -> list[dict[str, Any]]:
-    """Per failure kind the routing sent to mining (``propose``): how many of its failures and how many
-    distinct proxy samples the mining started from; empty without both the report and the routing."""
-    if not report or not routing:
-        return []
-    kinds = {failure["id"]: failure["kind"] for failure in report.get("failures", [])}
-    counts: dict[str, dict[str, Any]] = {}
-    for decision in routing.get("decisions", []):
-        kind = kinds.get(decision["failure_id"])
-        if decision.get("disposition") != Disposition.PROPOSE or kind is None:
-            continue
-        entry = counts.setdefault(kind, {"kind": kind, "failures": 0, "query_samples": set()})
-        entry["failures"] += 1
-        entry["query_samples"].update(decision.get("query_sample_ids", ()))
-    return [
-        {"kind": kind, "failures": entry["failures"], "query_samples": len(entry["query_samples"])}
-        for kind, entry in sorted(counts.items())
-    ]
-
 
 
 def run_job(envelope: Mapping[str, Any]) -> dict[str, Any]:

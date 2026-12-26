@@ -135,9 +135,9 @@ def test_credential_messages_round_trip_in_the_worker_channel_schema(spec):
     )
     for record in (request, CredentialReply(request_id="credential:1", value=SECRET), refusal):
         payload = record.to_dict()
-        assert payload["schema_version"] == WORKER_MESSAGE_VERSION == 5
+        assert payload["schema_version"] == WORKER_MESSAGE_VERSION == 8
         assert type(record).from_dict(payload) == record
-        for version in (4, 6):
+        for version in (7, 9):
             with pytest.raises(SchemaVersionError):
                 type(record).from_dict({**payload, "schema_version": version})
         with pytest.raises(ValidationError):

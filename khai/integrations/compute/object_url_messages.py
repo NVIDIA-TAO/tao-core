@@ -11,7 +11,7 @@ worker. Both messages use schema version 2.
 ``worker.resolve_credential``: when it starts a Job's operation, a worker asks its host for the
 value of each of the Job's credentials (``ContainerSpec.credentials``), and gets the value (hidden
 from ``repr``, never to be logged or persisted) or a typed refusal. Both messages use the worker
-channel's schema version (``WORKER_MESSAGE_VERSION``, 5), which added credentials.
+channel's schema version (``WORKER_MESSAGE_VERSION``); version 5 added credentials.
 """
 
 import re
@@ -63,8 +63,8 @@ class ObjectUrlRequest(WireRecord):
 
     READ and WRITE name one object; LIST names a prefix and asks for one page of its listing;
     ``continuation`` carries the provider's token for every page after the first. ``job`` names
-    the Job whose transfer needs the URL; the host checks only that it belongs to the requesting
-    worker's scope and target, not that the Job declared the object.
+    the Job whose transfer needs the URL: one that the host sent to this worker, that has not ended
+    and whose own request names the object.
     """
 
     WIRE_VERSION: ClassVar[int] = OBJECT_URL_MESSAGE_VERSION
@@ -137,8 +137,8 @@ class CredentialRequest(WireRecord):
     starts the Job's operation.
 
     ``name`` is one of the Job's ``ContainerSpec.credentials``: the environment variable the
-    operation reads the value from. The host checks that the Job belongs to the requesting
-    worker's scope and target and that it gives out ``name``, not that the Job declared it.
+    operation reads the value from. The host gives it only for a Job that it sent to this worker, that
+    has not ended and that names it, and only when it gives out ``name`` at all.
     """
 
     WIRE_VERSION: ClassVar[int] = WORKER_MESSAGE_VERSION

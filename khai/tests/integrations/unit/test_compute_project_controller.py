@@ -113,6 +113,9 @@ class ProjectPlugin:
     async def logs(self, handle, *, tail=100, max_bytes=65536):
         raise AssertionError("Not used by Project controller tests")
 
+    async def progress(self, handle):
+        raise AssertionError("Not used by Project controller tests")
+
 
 @pytest.fixture
 def setup(tmp_path):
@@ -680,6 +683,34 @@ def test_open_project_readies_the_open_generation_once_and_the_next_after_it_end
     asyncio.run(scenario())
 
 
+def test_a_container_is_prepared_and_a_job_submitted_in_separate_calls(setup):
+    """A caller that must not block while an image is pulled prepares first, and submits once it is ready."""
+    controller, plugin, spec = setup
+    job = job_spec(spec)
+    waits = {"submit_seconds": 5, "poll_seconds": 0.01}
+
+    async def scenario():
+        assert await controller.newest_generation(spec.key) is None
+        assert await controller.close_generations(spec.key) == ()
+        first = await controller.prepare_open(spec)
+        assert await controller.prepare_open(spec) == first
+        assert (await controller.newest_generation(spec.key)).handle == first
+        started = await controller.submit_open(job, **waits)
+        assert (started.key.execution.project_id, started.submission_key) == ("project.1", "submission")
+        running = controller.journal.load(started).snapshot
+        plugin.jobs[started] = replace(running, state=JobState.RUNNING, version=1)
+        # The Job still runs, so closing cancels, and the caller sees whether the stop is confirmed.
+        (stopping,) = await controller.close_generations(spec.key)
+        assert (stopping.handle, stopping.state.terminal) == (first, False)
+        assert controller.projects.load(first).stop_kind == "cancel"
+        ended(plugin, first)
+        assert (await controller.prepare_open(spec)).key.project_id == "project.2"
+        closed = [snapshot.handle for snapshot in await controller.close_generations(spec.key)]
+        assert [controller.projects.load(handle).stop_kind for handle in closed] == ["cancel", "close"]
+
+    asyncio.run(scenario())
+
+
 def test_a_project_the_worker_refused_ends_failed_so_the_plans_others_are_still_stopped(setup):
     """A worker without room refuses a Project before recording it: its reservation must not block the
     plan's cleanup, which still stops the plan's open containers, nor the key's next generation."""
@@ -778,6 +809,43 @@ def test_wait_project_ready_fails_for_an_ended_project_and_times_out_while_prepa
     assert error.info.details == {"state": "stop_requested", "error": "-"}
 
 
+def test_a_failed_image_pull_ends_the_wait_at_once_and_says_why(setup, monkeypatch):
+    """The worker leaves the Project in ``pulling`` with an error and pulls again only when it is asked to
+    prepare it again, so waiting on would only end at the timeout."""
+    controller, plugin, spec = setup
+
+    prepare = plugin.prepare_project
+    failed_pull = ProviderError(
+        "image_pull_failed", "Project preparation failed", {"cause_code": "registry_login_required"}
+    )
+
+    async def fail_the_pull(project):
+        handle = await prepare(project)
+        plugin.snapshots[handle] = replace(
+            plugin.snapshots[handle], state=ProjectState.PULLING, container_id=None, error=failed_pull.info
+        )
+        return handle
+
+    monkeypatch.setattr(plugin, "prepare_project", fail_the_pull)
+
+    async def scenario():
+        handle = await controller.prepare_project(spec)
+        with pytest.raises(ProviderError) as error:
+            await asyncio.wait_for(
+                controller.wait_project_ready(handle, timeout_seconds=60, poll_seconds=0.01), 5
+            )
+        return error.value
+
+    error = asyncio.run(scenario())
+    assert error.code == "project_not_ready"
+    assert error.info.details == {
+        "state": "pulling",
+        "error": "image_pull_failed",
+        "cause": "registry_login_required",
+    }
+    assert "registry_login_required" in error.info.message
+
+
 def test_submit_when_dispatched_asks_again_only_while_the_request_was_not_sent(setup, monkeypatch):
     from khai.integrations.compute.delivery import RequestNotSentError
 
@@ -853,5 +921,46 @@ def test_session_usage_includes_all_images_and_generations_but_excludes_other_pl
         plugin.snapshots[owner] = replace(plugin.snapshots[owner], state=ProjectState.CLOSED, version=3)
         assert await controller.execution_settled("plan", "project")
         assert await controller.execution_usage("plan", "project") == 20.0  # repeat reads never double charge
+
+    asyncio.run(scenario())
+
+
+def test_a_workers_controller_counts_and_stops_only_the_plans_projects_on_its_worker(setup):
+    """Every worker's controller reads one journal (the gateway's), and a plan's rounds may run on several
+    workers: each controller counts, settles and stops the plan's Projects on its own worker, and never
+    fails over those on another."""
+    controller, plugin, spec = setup
+    elsewhere = ProjectPlugin(controller.projects)
+    second = ComputeController(
+        scope=spec.key.scope,
+        plugins={"target-2": elsewhere},
+        journal=controller.journal,
+        projects=controller.projects,
+    )
+
+    async def scenario():
+        here = await controller.prepare_project(spec)
+        there = await second.prepare_project(replace(spec, key=replace(spec.key, target_id="target-2")))
+        for owner, handle, seconds in ((plugin, here, 30.0), (elsewhere, there, 12.0)):
+            owner.snapshots[handle] = replace(
+                owner.snapshots[handle], version=2, state=ProjectState.RUNNING, execution_seconds=seconds
+            )
+        assert await controller.execution_usage("plan", "project") == 30.0
+        assert await second.execution_usage("plan", "project") == 12.0
+
+        elsewhere.snapshots[there] = replace(
+            elsewhere.snapshots[there], version=3, state=ProjectState.CLOSED
+        )
+        assert await second.execution_settled("plan", "project")
+        assert not await controller.execution_settled("plan", "project")
+
+        again = await second.prepare_project(
+            replace(spec, key=replace(spec.key, target_id="target-2", project_id="project.2"))
+        )
+        await second.cancel_plan("plan")
+        assert controller.projects.load(again).stop_kind == "cancel"
+        assert controller.projects.load(here).stop_kind is None
+        await controller.close_plan("plan")
+        assert controller.projects.load(here).stop_kind == "close"
 
     asyncio.run(scenario())

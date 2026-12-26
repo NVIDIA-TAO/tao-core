@@ -19,6 +19,7 @@ import pytest
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import GpuInfo
 from khai.core.errors import ProviderError, ValidationError
+from khai.integrations.compute.tls import HostTls
 from khai.integrations.compute.workers import bootstrap
 from khai.integrations.compute.workers.bootstrap import (
     SCHEMA_VERSION,
@@ -28,6 +29,7 @@ from khai.integrations.compute.workers.bootstrap import (
     worker_document,
     worker_gpus,
 )
+from khai.integrations.compute.workers.settings import KHAI_IMAGES
 
 GPUS = (GpuInfo(index=0, name="NVIDIA A100 80GB PCIe", memory_mib=81920),)
 
@@ -50,6 +52,8 @@ def configuration(tmp_path):
         host_port=43123,
         allowed_mount_roots=(tmp_path / "target-data",),
         data_dir=tmp_path / "target-data" / "work",
+        token_file=tmp_path / "worker-token",
+        allowed_images=("registry.invalid/cv",),
     )
 
 
@@ -64,6 +68,8 @@ def wire(configuration):
         "host": configuration.host,
         "host_port": configuration.host_port,
         "allowed_mount_roots": [str(root) for root in configuration.allowed_mount_roots],
+        "token_file": str(configuration.token_file),
+        "allowed_images": list(configuration.allowed_images),
     }
     if configuration.data_dir is not None:
         data["data_dir"] = str(configuration.data_dir)
@@ -108,13 +114,13 @@ def test_configuration_policy_uses_explicit_docker_endpoint_and_unresolved_targe
     assert policy.docker_socket == Path("/custom/engine.sock")
     assert policy.allowed_mount_roots == configuration.allowed_mount_roots
     assert policy.data_dir == configuration.data_dir
-    assert not hasattr(policy, "allowed_images")
+    assert policy.allowed_images == ("registry.invalid/cv",)
 
 
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("schema_version", 3),
+        ("schema_version", 4),
         ("schema_version", True),
         ("schema_version", "1"),
         ("scope", {}),
@@ -144,6 +150,11 @@ def test_configuration_policy_uses_explicit_docker_endpoint_and_unresolved_targe
         ("token_file", "/private/../worker.token"),
         ("token_file", "/tmp/\x00token"),
         ("token_file", None),
+        ("host_tls", "yes"),
+        ("host_tls", {"other": 1}),
+        ("host_tls", {"ca_file": "relative.pem"}),
+        ("host_tls", {"ca_file": "/private/../host-ca.pem"}),
+        ("host_tls", {"name": "two words"}),
         ("socket_path", "/tmp/worker.sock"),
         ("tcp_port", 43123),
         ("heartbeat_interval_seconds", 0),
@@ -186,8 +197,8 @@ def test_configuration_policy_uses_explicit_docker_endpoint_and_unresolved_targe
         ("data_dir", "/elsewhere/work"),
         ("data_dir", "/tmp/../work"),
         ("data_dir", 7),
-        ("allowed_images", []),
-        ("allowed_images", "registry.invalid/cv:latest"),
+        ("allowed_images", None),
+        ("allowed_images", "registry.invalid/cv"),
         ("allowed_images", ["registry.invalid/cv:latest"]),
         ("allowed_images", [1]),
     ],
@@ -213,6 +224,7 @@ def test_invalid_or_ambiguous_configuration_is_rejected(tmp_path, configuration,
         "host",
         "host_port",
         "allowed_mount_roots",
+        "token_file",
     ],
 )
 def test_required_configuration_fields_cannot_be_omitted(tmp_path, configuration, field):
@@ -289,6 +301,8 @@ def test_unreadable_configuration_has_safe_public_error(tmp_path):
         {"stop_timeout_seconds": 0},
         {"allowed_mount_roots": []},
         {"allowed_mount_roots": ("/data",)},
+        {"token_file": "/worker-token"},
+        {"token_file": Path("worker-token")},
     ],
 )
 def test_direct_configuration_construction_has_the_same_validation(configuration, change):
@@ -408,25 +422,28 @@ def test_cancelled_worker_construction_releases_worker_and_runtime(configuration
 
 
 @pytest.mark.parametrize(
-    "failure_point",
+    ("failure_point", "host_tls", "channel", "sandbox_error"),
     [
-        None,
-        "worker_constructor",
-        "worker_start",
-        "connection_constructor",
-        "service_run",
-        "service_close",
+        (None, None, "plain text", "it was set up without them"),
+        (None, HostTls(name="gateway.example.com"), "encrypted", None),
+        ("worker_constructor", None, None, None),
+        ("worker_start", None, None, None),
+        ("connection_constructor", None, None, None),
+        ("service_run", None, None, None),
+        ("service_close", None, None, None),
     ],
 )
 def test_service_startup_and_shutdown_release_owned_resources(
-    configuration, monkeypatch, caplog, failure_point
+    configuration, monkeypatch, caplog, failure_point, host_tls, channel, sandbox_error
 ):
+    configuration = replace(configuration, host_tls=host_tls, agent_sandboxes=sandbox_error is None)
     from khai.integrations.compute import connections
-    from khai.integrations.compute.workers import docker, entrypoint, service
+    from khai.integrations.compute.workers import docker, entrypoint, sandboxes, service
     from khai.integrations.compute.workers.transfers import WorkerTransfers
 
     caplog.set_level(logging.INFO, logger="khai.integrations")
     calls = []
+    configuration.token_file.write_text("t" * 40 + "\n")
 
     class Runtime:
         def __init__(self, endpoint):
@@ -449,6 +466,8 @@ def test_service_startup_and_shutdown_release_owned_resources(
             assert settings["host_disconnect_timeout_seconds"] == 900
             assert settings["launch_policy"].docker_socket == Path("/var/run/docker.sock")
             assert isinstance(settings["transfers"], WorkerTransfers)
+            made = settings["sandboxes"]
+            assert (made is None) if sandbox_error else (made == ("sandboxes", configuration.state_dir))
             self.transfers = settings["transfers"]
             self.runtime = settings["runtime"]
             if failure_point == "worker_constructor":
@@ -504,13 +523,18 @@ def test_service_startup_and_shutdown_release_owned_resources(
             assert registration.instance_id
             assert (registration.gpus, registration.gpu_error) == (GPUS, None)  # what the worker listed
             assert registration.machine_id == "c" * 64  # its machine, for the host to tell its own
+            assert registration.sandbox_error == sandbox_error
             assert host == configuration.host
             assert port == configuration.host_port
             assert settings["dispatch"].__self__.__class__ is Service
             assert settings["reject_admission"].__self__.__class__ is Service
             assert settings["on_host_contact"].__self__.__class__ is Worker
             assert settings["contact_clock"]() == 123.0
-            assert not ({"ssl_context", "token_file", "socket_path"} & settings.keys())
+            assert not ({"ssl_context", "socket_path"} & settings.keys())
+            assert settings["token"]() == "t" * 40  # read at each login, so a new one needs no restart
+            configuration.token_file.write_text("n" * 40)
+            assert settings["token"]() == "n" * 40
+            assert settings["tls"] is host_tls
             assert (
                 settings["expected_host_timeout_seconds"] == configuration.expected_host_timeout_seconds
             )
@@ -534,6 +558,12 @@ def test_service_startup_and_shutdown_release_owned_resources(
     monkeypatch.setattr(bootstrap, "require_docker_group", lambda: calls.append("docker.group"))
     monkeypatch.setattr(bootstrap, "machine_identity", lambda: "c" * 64)
 
+    def unavailable(wanted):
+        assert wanted is configuration.agent_sandboxes
+        return sandbox_error
+
+    monkeypatch.setattr(sandboxes, "unavailable", unavailable)
+    monkeypatch.setattr(sandboxes, "WorkerSandboxes", lambda state_dir: ("sandboxes", state_dir))
     monkeypatch.setattr(docker, "DockerRuntime", Runtime)
     monkeypatch.setattr(entrypoint, "ExecutionWorker", Worker)
     monkeypatch.setattr(service, "WorkerService", Service)
@@ -554,8 +584,9 @@ def test_service_startup_and_shutdown_release_owned_resources(
         # The system health check logs its own lines, not part of the service's lifecycle.
         lifecycle = [r.getMessage() for r in caplog.records if not r.getMessage().startswith("System health")]
         assert lifecycle == [
-            "Starting worker worker for target target; host 192.0.2.10:43123",
+            f"Starting worker worker for target target; host 192.0.2.10:43123 ({channel})",
             "Docker ready; required GPU devices: none",
+            *([] if sandbox_error else ["This worker runs the scripts of agents in OpenShell sandboxes"]),
             "Received SIGINT; stopping the worker service",
             "Received SIGTERM; stopping the worker service",
             "Worker service stopped",
@@ -674,7 +705,7 @@ def test_inet_configuration_and_persistent_watchdog_round_trip(tmp_path, configu
     path = tmp_path / "worker.json"
     path.write_text(json.dumps(data))
     assert load_configuration(path) == configured
-    assert not ({"token_file", "ca_file", "socket_path", "transport"} & data.keys())
+    assert not ({"ca_file", "socket_path", "transport"} & data.keys())
 
 
 @pytest.mark.parametrize("timeout", [0, -1, True, float("nan"), float("inf")])
@@ -696,7 +727,7 @@ def test_group_failure_prevents_sdk_startup(configuration, monkeypatch):
         asyncio.run(bootstrap.run_service(configuration))
 
 
-# ---- schema 2, the version-1 adapter, and environment defaulting ----------------------------
+# ---- schema 3, the adapters of the versions before, and environment defaulting ---------------
 
 V1_IMAGE = "registry.invalid/cv@sha256:" + "a" * 64
 
@@ -706,34 +737,55 @@ def write(path, document):
     return path
 
 
-def test_schema_is_version_two(configuration):
-    assert SCHEMA_VERSION == 2
-    assert wire(configuration)["schema_version"] == 2
+def before_logins(configuration, version, **extra):
+    """worker.json as a setup from before workers logged in wrote it."""
+    document = {**wire(configuration), "schema_version": version}
+    del document["token_file"], document["allowed_images"]
+    return {**document, **extra}
 
 
-def test_a_version_one_document_still_loads_and_loses_its_allowlist(tmp_path, configuration):
-    """A worker deployed before the allowlist was removed must keep starting after an upgrade."""
-    document = {**wire(configuration), "schema_version": 1, "allowed_images": [V1_IMAGE]}
-    loaded = load_configuration(write(tmp_path / "v1.json", document))
-    assert loaded == configuration
-    assert not hasattr(loaded, "allowed_images")
-    assert not hasattr(loaded.launch_policy(), "allowed_images")
+def test_schema_is_version_three(configuration):
+    assert SCHEMA_VERSION == 3
+    assert wire(configuration)["schema_version"] == 3
+
+
+@pytest.mark.parametrize("version,extra", [(2, {}), (1, {"allowed_images": [V1_IMAGE]})])
+def test_an_earlier_document_still_loads_without_a_login_and_without_images(
+    tmp_path, configuration, version, extra
+):
+    """The host refuses such a worker, but it goes on looking after the containers that it runs."""
+    loaded = load_configuration(
+        write(tmp_path / "earlier.json", before_logins(configuration, version, **extra))
+    )
+    assert loaded == replace(configuration, token_file=None, allowed_images=())
+
+
+def test_a_document_without_a_list_of_images_allows_none(tmp_path, configuration):
+    document = wire(configuration)
+    del document["allowed_images"]
+    assert load_configuration(write(tmp_path / "v3.json", document)).launch_policy().allowed_images == ()
+
+
+def test_a_version_two_document_may_not_name_a_token(tmp_path, configuration):
+    document = before_logins(configuration, 2, token_file=str(configuration.token_file))
+    with pytest.raises(ValidationError):
+        load_configuration(write(tmp_path / "v2-token.json", document))
 
 
 def test_a_version_one_document_without_its_required_allowlist_is_rejected(tmp_path, configuration):
-    document = {**wire(configuration), "schema_version": 1}
+    document = before_logins(configuration, 1)
     with pytest.raises(ValidationError) as error:
         load_configuration(write(tmp_path / "bad-v1.json", document))
     assert error.value.code == "invalid_worker_configuration"
 
 
-def test_a_version_two_document_may_not_carry_the_removed_allowlist(tmp_path, configuration):
-    document = {**wire(configuration), "allowed_images": [V1_IMAGE]}
+def test_a_version_two_document_may_not_carry_a_list_of_images(tmp_path, configuration):
+    document = before_logins(configuration, 2, allowed_images=[V1_IMAGE])
     with pytest.raises(ValidationError):
         load_configuration(write(tmp_path / "v2-extra.json", document))
 
 
-@pytest.mark.parametrize("version", [3, 99])
+@pytest.mark.parametrize("version", [4, 99])
 def test_an_unsupported_newer_schema_is_refused(tmp_path, configuration, version):
     document = {**wire(configuration), "schema_version": version}
     with pytest.raises(ValidationError):
@@ -747,14 +799,16 @@ def test_an_unsupported_newer_schema_is_refused(tmp_path, configuration, version
 def test_a_schema_version_equal_to_but_not_an_integer_is_refused(
     tmp_path, configuration, version, extra
 ):
-    document = {**wire(configuration), **extra, "schema_version": version}
+    document = before_logins(configuration, version, **extra)
     with pytest.raises(ValidationError) as error:
         load_configuration(write(tmp_path / "loose-version.json", document))
     assert error.value.code == "invalid_worker_configuration"
+    with pytest.raises(ValidationError):
+        load_configuration(write(tmp_path / "v3.json", {**wire(configuration), "schema_version": 3.0}))
 
 
 def test_a_version_one_allowlist_must_hold_strings(tmp_path, configuration):
-    document = {**wire(configuration), "schema_version": 1, "allowed_images": [1]}
+    document = before_logins(configuration, 1, allowed_images=[1])
     with pytest.raises(ValidationError):
         load_configuration(write(tmp_path / "bad-v1-items.json", document))
 
@@ -785,10 +839,42 @@ def test_three_variables_produce_a_complete_document():
     assert document["state_dir"] == "/opt/khai-worker/state"
     assert document["allowed_mount_roots"] == ["/opt/khai-worker/data"]
     assert document["data_dir"] == "/opt/khai-worker/data"
+    assert document["token_file"] == "/opt/khai-worker/worker-token"
     assert document["docker_endpoint"] == "unix:///var/run/docker.sock"
     assert document["scope"]["user_id"] == "dummy-user"
     assert document["scope"]["workspace_id"] == "default"
-    assert "allowed_images" not in document
+    assert document["allowed_images"] == list(KHAI_IMAGES)
+
+
+OTHER_IMAGE = "registry.invalid:5000/team/sam@sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize(
+    "given, added",
+    [
+        ("", []),
+        (" , ", []),
+        ("nvcr.io/nvidia/tao/tao-toolkit", ["nvcr.io/nvidia/tao/tao-toolkit"]),
+        (f" nvcr.io/a ,{OTHER_IMAGE},nvcr.io/a", ["nvcr.io/a", OTHER_IMAGE]),
+        (OTHER_IMAGE.replace("@", ":2.1@"), [OTHER_IMAGE]),
+        (KHAI_IMAGES[0], []),
+    ],
+)
+def test_the_administrator_adds_images_to_those_of_khai(tmp_path, given, added):
+    document = worker_document({**ENV, "KHAI_ALLOWED_IMAGES": given}, hostname="h")
+    assert document["allowed_images"] == sorted([*KHAI_IMAGES, *added])
+    loaded = load_configuration(write(tmp_path / "worker.json", document))
+    assert loaded.launch_policy().allowed_images == tuple(sorted([*KHAI_IMAGES, *added]))
+
+
+@pytest.mark.parametrize(
+    "image",
+    ["nvcr.io/a:latest", "nvcr.io/*", "nvcr.io/a b", "nvcr.io/a@sha256:123", "*", "-a", "a@" + "b" * 64],
+)
+def test_what_is_no_image_is_refused_by_name(image):
+    with pytest.raises(ValidationError) as error:
+        worker_document({**ENV, "KHAI_ALLOWED_IMAGES": f"nvcr.io/good,{image}"}, hostname="h")
+    assert f"KHAI_ALLOWED_IMAGES cannot have {image!r}" in error.value.info.message
 
 
 def test_the_document_round_trips_through_load_configuration(tmp_path):
@@ -798,7 +884,49 @@ def test_the_document_round_trips_through_load_configuration(tmp_path):
     assert loaded.state_dir == root / "state"
     assert loaded.allowed_mount_roots == (root / "data",)
     assert loaded.data_dir == root / "data"
+    assert loaded.token_file == root / "worker-token"
     assert loaded.host_port == 2333
+
+
+def test_the_token_itself_is_never_part_of_the_document():
+    document = worker_document({**ENV, "KHAI_WORKER_TOKEN": "t" * 40}, hostname="h")
+    assert "t" * 40 not in json.dumps(document)
+
+
+@pytest.mark.parametrize(
+    ("given", "ca_file", "name"),
+    [
+        ({}, None, None),
+        ({"KHAI_HOST_CA_FILE": " ", "KHAI_HOST_CERTIFICATE_NAME": ""}, None, None),
+        ({"KHAI_HOST_CA_FILE": "/home/admin/gateway.pem"}, "host-ca.pem", None),
+        ({"KHAI_HOST_CERTIFICATE_NAME": " gateway.example.com "}, None, "gateway.example.com"),
+    ],
+)
+def test_a_worker_with_a_key_of_its_own_uses_the_encrypted_channel(tmp_path, given, ca_file, name):
+    root = tmp_path / "root"
+    environment = {**ENV, "KHAI_TARGET_ROOT": str(root), **given}
+    document = worker_document(environment, hostname="h", own_key=True)
+    loaded = load_configuration(write(tmp_path / "worker.json", document))
+    assert loaded.host_tls == HostTls(ca_file=root / ca_file if ca_file else None, name=name)
+
+
+def test_a_worker_with_the_token_of_the_site_uses_the_plain_channel(tmp_path):
+    document = worker_document(ENV, hostname="h")
+    assert "host_tls" not in document
+    assert load_configuration(write(tmp_path / "worker.json", document)).host_tls is None
+
+
+@pytest.mark.parametrize("name", ["KHAI_HOST_CA_FILE", "KHAI_HOST_CERTIFICATE_NAME"])
+def test_a_setting_of_the_encrypted_channel_never_goes_with_the_token_of_the_site(name):
+    with pytest.raises(ValidationError) as error:
+        worker_document({**ENV, name: "gateway.example.com"}, hostname="h")
+    assert name in error.value.info.message and "khai worker add" in error.value.info.message
+
+
+def test_what_is_no_name_in_a_certificate_is_refused_by_name():
+    with pytest.raises(ValidationError) as error:
+        worker_document({**ENV, "KHAI_HOST_CERTIFICATE_NAME": "https://gateway"}, hostname="h", own_key=True)
+    assert "KHAI_HOST_CERTIFICATE_NAME" in error.value.info.message
 
 
 @pytest.mark.parametrize(
@@ -853,6 +981,17 @@ def test_job_output_is_forwarded_to_the_log_unless_the_worker_is_set_not_to(tmp_
     with pytest.raises(ValidationError) as error:
         worker_document({**ENV, "KHAI_FORWARD_JOB_OUTPUT": "sometimes"}, hostname="h")
     assert "KHAI_FORWARD_JOB_OUTPUT must be true or false" in error.value.info.message
+
+
+def test_a_worker_runs_agents_scripts_only_when_it_was_set_up_for_it(tmp_path):
+    for given, wanted in ((None, False), ("", False), ("false", False), (" True ", True)):
+        environment = ENV if given is None else {**ENV, "KHAI_AGENT_SANDBOXES": given}
+        document = worker_document(environment, hostname="h")
+        assert document.get("agent_sandboxes", False) is wanted
+        assert load_configuration(write(tmp_path / "worker.json", document)).agent_sandboxes is wanted
+    with pytest.raises(ValidationError) as error:
+        worker_document({**ENV, "KHAI_AGENT_SANDBOXES": "openshell"}, hostname="h")
+    assert "KHAI_AGENT_SANDBOXES must be true or false" in error.value.info.message
 
 
 @pytest.mark.parametrize("capacity", ["0", "1001", "two", "1.5"])

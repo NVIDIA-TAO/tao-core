@@ -13,8 +13,8 @@ Own concrete LLM, storage, credentials, telemetry, transfer, compute and worker 
   Prepared-record writes do not parse sources or publish snapshots atomically.
 - [OpenAI-compatible provider](openai-provider.md): explicit configuration and capability checks through the optional `openai` extra. SQLite requires only the Python standard library.
 - [S3-compatible object storage](s3-storage.md): `S3StorageController`/`S3Storage` implement core's `StorageController`/`Storage` over boto3 with explicit endpoint, bucket and credentials, through the optional `s3` extra. Transport only: size-checked upload/download/list, no ArtifactRef publication or delete.
-- [Code sandbox](code-sandbox.md): where agents run their scripts (`exec_bash`, `exec_python`). `OpenShellSandbox`, for a gateway on the host, creates OpenShell sandboxes through the OpenShell Python SDK (disabled for now: the SDK is not a dependency until it is approved, so a gateway on the host runs no scripts); `LocalSandbox`, for a gateway in an OpenShell sandbox, runs each script in place, narrowed by Landlock and a seccomp filter (`confine.py`). Either way: one working folder per owner, no network, the datasets read-only, the start and end of each output, and scripts that pass their timeout or print too much killed.
-- [Project compute](compute.md): ComputeController, RegisteredComputePlugin, persistent WorkerService and Docker ExecutionWorker. Install workers on their target machines; they connect to the host's plaintext WebSocket listener. A Project retains one container across its Runs and Jobs; cancellation is Project-level.
+- [Code sandbox](code-sandbox.md): where agents run their scripts (`exec_bash`, `exec_python`). `OpenShellSandbox`, for a gateway on the host, creates OpenShell sandboxes through the OpenShell Python SDK (the optional extra `khai[sandbox]`; without it a gateway on the host runs no scripts); `LocalSandbox`, for a gateway in an OpenShell sandbox, runs each script in place. A GPU worker that was [set up for it](code-sandbox.md#turn-it-on-for-a-gpu-worker) runs the scripts of workflow steps in OpenShell sandboxes with GPUs. Everywhere: each script narrowed by Landlock and a seccomp filter (`confine.py`), one working folder per owner, no network, the datasets read-only, the start and end of each output, scripts that pass their timeout or print too much stopped, and nothing left running after a script.
+- [Project compute](compute.md): ComputeController, RegisteredComputePlugin, persistent WorkerService and Docker ExecutionWorker. Install workers on their target machines; they log in at the host's WebSocket listener, on a trusted network with the site's token, elsewhere over an [encrypted channel](compute.md#encrypted-channel) with a key of their own. A Project retains one container across its Runs and Jobs; cancellation is Project-level.
 - The additive RAG contracts are in khai.core, which is in this source tree and installs with this package as one `khai` distribution.
 
 ## Layout
@@ -50,10 +50,11 @@ git clone <tao-khai url>
 cd tao-khai
 export KHAI_TARGET_ROOT=$HOME/khai-worker
 export KHAI_HOST=<host address> KHAI_HOST_PORT=<host port>
+export KHAI_WORKER_TOKEN=<what `khai worker token` prints on the host>
 bash khai/integrations/compute/scripts/setup_worker.sh
 ```
 
-Run it as a non-root user on Ubuntu 22.04/24.04 with systemd, passwordless sudo, a running Docker daemon and an active `docker` group membership (log in again after being added). Docker is checked, not installed. The script installs `khai-worker-<username>.service`, which runs as that user and connects to the host listener. Diagnostics go to `$KHAI_TARGET_ROOT/setup.log`. To update, pull the checkout and re-run the script. See [components](components.md) and [worker protocol](worker-protocol.md).
+Run it as a non-root user on Ubuntu 22.04/24.04 with systemd, passwordless sudo, a running Docker daemon and an active `docker` group membership (log in again after being added). Docker is checked, not installed. The script installs `khai-worker-<username>.service`, which runs as that user and connects to the host listener. Diagnostics go to `$KHAI_TARGET_ROOT/setup.log`. To update, pull the checkout and re-run the script. On a network that you do not trust, set up an [encrypted channel](compute.md#encrypted-channel) instead. See [components](components.md) and [worker protocol](worker-protocol.md).
 
 ## Host-to-worker commands
 
@@ -73,12 +74,13 @@ Every operation the host asks of a worker is one `WorkerRequest`, a versioned co
 | `admission` | `handle` | Read the Job's admission receipt | `admission`, or none |
 | `get` | `handle` | Observe the Job | `snapshot` |
 | `result` | `handle` | Read the Job's terminal result | `result`, or none while it runs |
-| `cancel` | `handle` | Refused with `job_cancel_unsupported`: stop a Job by cancelling its Project | error |
+| `cancel` | `handle` | Persist stop intent, then create the file that the Job's operation looks for (`ContainerSpec.cancel_file`), so that it ends at its next safe point. The container goes on. Refused with `job_cancel_unsupported` for a Job that names no such file: stop it by cancelling its Project | `snapshot` |
 | `logs` | `handle`, `tail`, `max_bytes` | Read bounded Job output | `logs` |
+| `progress` | `handle` | Read the newest whole line of the file in which the Job's operation says how far it is (`ContainerSpec.progress_file`), at most 8192 characters | `progress`, or none |
 | `check_mounts` | `project_spec` | Read the `.khai-mount-check` file (`MOUNT_CHECK_FILE`) of each mount source the Project names, where the worker's launch policy would mount it (`LaunchPolicy.check_source`, the check a Project's mounts pass), as a regular file without following a symlink or waiting on a FIFO; the Project is not prepared and need not exist, nothing is created, and its data directory mount (the worker's own folder) is not checked | `mount_tokens` (source -> text read) and `mount_errors` (source -> code: `mount_root_unavailable`, `invalid_mount_root`, `mount_source_unavailable`, `unsafe_mount_source`, `mount_source_not_allowed`, `mount_token_missing`, `mount_token_unreadable`) |
-| `check_readiness` | `project_spec` | Check the worker could run the Project's container now, every check again on each call: `image`, its Docker holds the pinned image (then the registry is not asked: nothing to pull, no login needed) or can pull it with the registry login of the account the worker runs as (`DockerRuntime.check_pull_access`: the account's Docker login file read again, then the registry asked for the image's manifest; nothing is pulled, and only the user logs in: `registry_login_required`, `image_not_in_registry`, `registry_unreachable`, `docker_login_unreadable`); `gpu`, the NVIDIA driver, the GPUs the container asks for and the NVIDIA Container Toolkit with Docker's nvidia runtime (`DockerRuntime.check_prerequisites`); and the bytes free on the disk of the worker's state directory. The Project is not prepared and need not exist | `readiness_errors` (check -> its error code and message, at most 2048 characters; empty when every check passed) and `free_bytes` |
+| `check_readiness` | `project_spec` | Check the worker could run the Project's container now, every check again on each call: `image`, its Docker holds the pinned image (then the registry is not asked: nothing to pull, no login needed) or can pull it with the registry login of the account the worker runs as (`DockerRuntime.check_pull_access`: the account's Docker login file read again, then the registry asked for the image's manifest; nothing is pulled, and only the user logs in: `registry_login_required`, `image_not_in_registry`, `registry_unreachable`, `docker_login_unreadable`); `gpu`, the NVIDIA driver, the GPUs the container asks for and the NVIDIA Container Toolkit with Docker's nvidia runtime (`DockerRuntime.check_prerequisites`); `gpu_free`, only for a Project with `exclusive_gpus`, whether anything else uses those GPUs now (`worker_gpu_busy`: another Project of this worker; `gpu_in_use`: a program KHAI did not start); and the bytes free on the disk of the worker's state directory. The Project is not prepared and need not exist | `readiness_errors` (check -> its error code and message, at most 2048 characters; empty when every check passed) and `free_bytes` |
 
-Schema version 2 added object transfers to Jobs and the worker's object URL request below; version 3 added `check_mounts`; version 4 added `check_readiness`; version 5 added a Job's credentials (`ContainerSpec.credentials`), whose values the worker asks its host for when it starts the Job's operation (`worker.resolve_credential`). Every field is always serialized, so peers of different versions reject each other's messages with `unsupported_schema_version`: upgrade the host and its workers together.
+Schema version 2 added object transfers to Jobs and the worker's object URL request below; version 3 added `check_mounts`; version 4 added `check_readiness`; version 5 added a Job's credentials (`ContainerSpec.credentials`), whose values the worker asks its host for when it starts the Job's operation (`worker.resolve_credential`); version 6 added what a container for one workflow step needs: GPUs of its own (`ProjectSpec.exclusive_gpus`, the check `gpu_free`) and, over object storage, only its own files (`ContainerSpec.data_mounts`, `JobSpec.links`); version 7 added `progress` and a `cancel` that asks one Job to end (`ContainerSpec.progress_file` and `cancel_file`); version 8 added a sandbox on the worker for the scripts of an agent (`open_sandbox`, `run_code`, `get_code`, `read_file`). Every field is always serialized, so peers of different versions reject each other's messages with `unsupported_schema_version`: upgrade the host and its workers together.
 
 ### How a worker shares files with the host
 
@@ -94,10 +96,27 @@ A `JobSpec` runs up to three phases in order, each optional but at least one: it
 
 1. The plugin sends the Job as it is; the worker refuses it at admission when a URL is not an S3 URL (`invalid_object_url`).
 2. For each object, right before moving it, the worker sends the host `worker.resolve_object_url` with an `ObjectUrlRequest` (`compute/object_url_messages.py`: its Job, the object URL, and `read`, `write` or `list`).
-3. The host's `ObjectUrlSigner` (`compute/object_urls.py`) signs a GET, PUT or LIST URL with the credentials of the endpoint the URL names (`s3://` URLs use the default endpoint at that moment) and answers with an `ObjectUrlReply`. It does not check the object against the Job's transfers: **a registered worker may read, list and write any object the host's credentials reach.** An endpoint without credentials is refused (`storage_endpoint_unknown`, `storage_default_endpoint_missing`), and the transfer fails.
+3. The host checks that the Job is the worker's own and names the object ([below](#what-a-worker-may-ask-for)). Then its `ObjectUrlSigner` (`compute/object_urls.py`) signs a GET, PUT or LIST URL with the credentials of the endpoint the URL names (`s3://` URLs use the default endpoint at that moment) and answers with an `ObjectUrlReply`. An endpoint without credentials is refused (`storage_endpoint_unknown`, `storage_default_endpoint_missing`), and the transfer fails.
 4. The worker performs the HTTP request itself. A download goes to a private temporary file and replaces its destination once its size, and any expected SHA-256, match. An upload is hashed first and returned as an `ArtifactRef` in the Job's `JobResult`; each phase records its uploads when it ends, so a Job that fails later still reports them.
 
-A failed pre transfer fails the Job before its container operation starts; a nonzero exit fails it before its post transfers. Stopping the Project cancels a running transfer phase, and a Job whose operation succeeded but whose post transfers did not finish is CANCELLED, not SUCCEEDED. Transfers are never resumed or started after a worker restart: a Job interrupted in a transfer phase, or whose operation ends after the restart with post transfers pending, becomes UNKNOWN (`job_transfer_uncertain`). While the host is unreachable, the worker waits up to 120 s for a URL and then fails the Job with `object_url_unavailable`. Presigned URLs travel over the plaintext worker channel and expire after the host's configured lifetime (900 s by default); they are never logged.
+A failed pre transfer fails the Job before its container operation starts; a nonzero exit fails it before its post transfers. Stopping the Project cancels a running transfer phase, and a Job whose operation succeeded but whose post transfers did not finish is CANCELLED, not SUCCEEDED. Transfers are never resumed or started after a worker restart: a Job interrupted in a transfer phase, or whose operation ends after the restart with post transfers pending, becomes UNKNOWN (`job_transfer_uncertain`). A Job without an operation has FAILED with that code instead: its transfers can be made again, and its Project takes the next Job. While the host is unreachable, the worker waits up to 120 s for a URL and then fails the Job with `object_url_unavailable`. Presigned URLs travel over the worker channel, as plain text unless it is [encrypted](compute.md#encrypted-channel), and expire after the host's configured lifetime (900 s by default); they are never logged.
+
+#### Files that an operation shares with the worker
+
+A Job can name two files in a folder that its container mounts read-write: `ContainerSpec.progress_file`, to which its operation adds a line now and then, and `ContainerSpec.cancel_file`, which tells the operation to end once it is there. The worker reads the end of the first one and creates the second one, on its own side of the mount (`LaunchPolicy.last_line`, `create_file`). An operation can put anything under these names. So the worker checks the folder again like a mount source, follows no link, does not wait on a special file, reads a regular file only, and never changes a file that is there. A file that cannot be read or created is `job_file_unavailable`.
+
+An operation that ends with an exit code other than 0 after it was asked to is `CANCELLED`; one that still ends with 0 is `SUCCEEDED`.
+
+#### Files of a Job's own
+
+A Job with the whole data directory mounted sees the files of every other Job. Two fields avoid that:
+
+- `ContainerSpec.data_mounts` names single folders of the data directory (`DataMount`: `folder`, relative to it, the container path `target`, `read_only` unless it says otherwise). The worker creates a missing folder and mounts only those. A folder that leads out of the data directory through a link is refused (`unsafe_mount_source`), and a container has either these or `data_dir_mount`.
+- `JobSpec.links` (`ObjectLinks`) gives the Job's files their names. The worker keeps each object once, by its SHA-256, under the prefix `source`. The Job first downloads a listing, a JSON object that maps each name to the SHA-256 behind it; after the downloads the worker makes every name in the prefix `destination` a hard link to its object (a copy where hard links are not possible). A name that leaves the folder is refused (`object_links_invalid`). When an object is not there, the Job fails with `linked_object_missing` before anything is linked; the host sends all of them again.
+
+- `ContainerSpec.data_scratch` names the folder of the data directory that belongs to this container alone. Once the container is gone, the worker moves that folder out of the way (to `.khai-deleted/`, a rename) and deletes it in the background, as far as its account may: a container that runs as another user can leave files behind that only that user can delete.
+
+A download with an expected SHA-256 is skipped when its destination already holds that content, so the objects that many Jobs read are fetched once per worker. Nothing deletes them: an administrator may empty the folder while no plan runs.
 
 ### A Job's credentials
 
@@ -105,10 +124,27 @@ A container operation that needs a secret, such as the API key of the LLM the As
 
 1. The worker refuses the Job at admission when it cannot ask its host for values (`credentials_unsupported`; the service always can).
 2. When it starts the Job's operation, and only then, the worker sends the host `worker.resolve_credential` with a `CredentialRequest` (`compute/object_url_messages.py`: the Job and the variable's name) for each credential.
-3. The host's `HostWorkerListener` answers with the variable's value from its own environment, when the name is one it gives out (`credentials`; the gateway serves only the configured DEFT key when the profile requires authentication) and the Job belongs to the worker's scope and target. It does not check that the Job declared the name: **a registered worker can get any credential the host gives out**, as it can get any object URL.
-4. The worker passes the values to `DockerRuntime.create_exec` apart from the spec, and they join only that operation's `docker exec` environment. A refusal (`credential_not_served`, `credential_unset`, `worker_binding_mismatch`) or no answer within 120 s (`credential_unavailable`) fails the Job before its operation starts, its error naming the credential.
+3. The host's `HostWorkerListener` answers with the variable's value from its own environment, when the Job is the worker's own and names it ([below](#what-a-worker-may-ask-for)) and the name is one the host gives out (`credentials`; the gateway serves only the configured DEFT key when the profile requires authentication).
+4. The worker passes the values to `DockerRuntime.create_exec` apart from the spec, and they join only that operation's `docker exec` environment. Where the operation prints such a value, the worker keeps `[masked]` instead. A refusal (`credential_not_in_job`, `credential_not_served`, `credential_unset`, `job_not_running`, `worker_binding_mismatch`) or no answer within 120 s (`credential_unavailable`) fails the Job before its operation starts, its error naming the credential.
 
-Values travel over the plaintext worker channel, like presigned URLs, and are never logged. The startup container of a Project declares none (`invalid_project_credentials`).
+Values travel over the worker channel, like presigned URLs: as plain text unless the channel is [encrypted](compute.md#encrypted-channel). They are never logged. The startup container of a Project declares none (`invalid_project_credentials`).
+
+### What a worker may ask for
+
+A worker asks its host for two things while it runs a Job: signed object URLs and the values of credentials. The host does not take the worker's word for the Job. It looks the Job up in its own journals (`compute/job_access.py`: `JournaledJobs`) and refuses everything that the Job does not need:
+
+| The worker asks for | The host refuses it with |
+|---|---|
+| anything for a Job of another scope or target | `worker_binding_mismatch` |
+| anything for a Job that this host never sent, that its worker refused, or that has ended | `job_not_running` |
+| an object that no transfer of the Job moves in that direction, or the list of a prefix that the Job does not download | `object_not_in_job` |
+| a credential that the Job's container does not name | `credential_not_in_job` |
+
+- A transfer of a prefix stands for every object below it. A Job that reads a data set by its prefix can read all of that data set, and nothing beside it.
+- A Job counts from the moment it is sent, before its answer arrives, until the host has seen it end. A Job that was asked to stop still counts: it uploads what it has made.
+- The journals are files, so the check also works right after a restart of the host, for Jobs that ran meanwhile.
+- A Job names its worker by scope and target. So the listener refuses a second worker with the same ones while the first is connected (`worker_target_in_use`); it may try again. All workers of a site have the same token: a worker that claims another one's target while that one is away still gets its place.
+- Each refusal is a warning in the host's log with the worker, the Job and the code, never the object or a value.
 
 ### Flow
 

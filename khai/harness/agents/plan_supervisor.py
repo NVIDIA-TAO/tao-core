@@ -4,6 +4,12 @@
 """PlanSupervisor: the KHAI plan supervisor agent, which drives an executing plan and acts on the
 user's commands about it.
 
+On a site that runs its plans as workflows, the plan executor wakes it when a gear needs its workflow file,
+when a step has failed, and when the user wants the plan changed. It writes, checks and starts the workflow
+file of a gear; the workflow engine runs it. What it does is in
+``instructions/plan-supervisor-workflows.md`` and in the skills of ``PROCEDURES``. The rest of this text is
+about a site that runs its plans as segments.
+
 The plan executor wakes it for two reasons:
 
 - ``decide``: the plan waits for it (``next`` is ``decide``): a new attempt needs its baseline, or a
@@ -38,14 +44,11 @@ from khai.core.contracts.tools import ToolCall, ToolResult
 from khai.core.interfaces.llm import LLMPort
 from khai.harness import __version__
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
-from khai.harness.agents.khai_cv_tool import (
-    PLAN_SUPERVISOR_ROLE,
-    REPORTS_SCHEMA,
-    TEXT_SCHEMA,
-    khai_cv_instructions,
-    khai_cv_tool_refs,
-)
+from khai.harness.agents.instructions import WORKFLOW_SUPERVISOR, agent_instructions
+from khai.harness.agents.khai_cv_tool import PLAN_SUPERVISOR_ROLE, khai_cv_instructions, khai_cv_tool_refs
+from khai.harness.agents.plan_tools import SUPERVISOR_TOOLS, TOOL_RULES, plan_tool_refs
 from khai.harness.agents.task_agent import AgentRun, TaskAgent
+from khai.harness.agents.tool_support import REPORTS_SCHEMA, TEXT_SCHEMA
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.skills import Skills
 from khai.harness.tools.registry import ToolContext
@@ -58,6 +61,8 @@ COMMAND = "command"
 COMMAND_FIELDS = ("command_id", "kind", "text")
 # the skills its instructions name
 SKILLS = ("deft-loop", "workflow", "plan-command", "next-teacher", "run-report")
+# the same for plans that run as workflows, where it also has the skills of the gears (``Skills.of_gears``)
+PROCEDURES = ("next-gear", "workflow-yaml", "plan-command")
 
 PLAN_SUPERVISOR_RULES = """\
 You are the KHAI plan supervisor. You drive one fine-tune plan through its gears and act on the
@@ -125,24 +130,36 @@ class SuperviseTask:
 
 
 def plan_supervisor_definition(
-    model: AgentModelConfig, limits: ExecutionLimits, skills: Skills, *, sandbox: bool = False
+    model: AgentModelConfig,
+    limits: ExecutionLimits,
+    skills: Skills,
+    *,
+    sandbox: bool = False,
+    workflows: bool = False,
 ) -> AgentDefinition:
     """The plan supervisor: its rules, then the khai.cv tool rules, its agent instructions
     (``instructions/plan-supervisor.md``) and the index of its ``SKILLS``; the supervisor-role
     khai.cv tools and ``skill_load``. ``skills`` must hold every one of ``SKILLS``. With
     ``sandbox`` (the gateway has a code sandbox), also ``exec_bash``, ``exec_python`` and the
-    ``run-code`` skill."""
+    ``run-code`` skill. With ``workflows`` (the site runs its plans so), the instructions, tools and skills
+    for that."""
+    if workflows:
+        tools, names = plan_tool_refs(SUPERVISOR_TOOLS), (*PROCEDURES, *skills.of_gears())
+        instructions = f"{agent_instructions(WORKFLOW_SUPERVISOR)}\n\n{TOOL_RULES}"
+    else:
+        tools, names = khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE), SKILLS
+        instructions = f"{PLAN_SUPERVISOR_RULES}\n{khai_cv_instructions(PLAN_SUPERVISOR_ROLE)}"
     definition = AgentDefinition(
         ref=PLAN_SUPERVISOR,
         task_name=SUPERVISE_TASK_NAME,
-        instructions=f"{PLAN_SUPERVISOR_RULES}\n{khai_cv_instructions(PLAN_SUPERVISOR_ROLE)}",
+        instructions=instructions,
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,
-        allowed_tools=(*khai_cv_tool_refs(PLAN_SUPERVISOR_ROLE), *(SANDBOX_TOOL_REFS if sandbox else ())),
+        allowed_tools=(*tools, *(SANDBOX_TOOL_REFS if sandbox else ())),
         input_schema=TASK_SCHEMA,
     )
-    return skills.add_to(definition, (*SKILLS, SANDBOX_SKILL) if sandbox else SKILLS)
+    return skills.add_to(definition, (*names, SANDBOX_SKILL) if sandbox else names)
 
 
 class PlanSupervisor:
@@ -162,14 +179,11 @@ class PlanSupervisor:
         *,
         context: ToolContext | None = None,
     ) -> AgentRun:
-        """Act once for ``task`` on ``owner``'s plan, given the earlier reports (oldest first)."""
-        return await self._agent.run(
-            task,
-            owner,
-            earlier_reports,
-            None if context is None else context.session,
-            context=context,
-        )
+        """Act once for ``task`` on ``owner``'s plan, given the earlier reports (oldest first). The tools see
+        which plan it is (``ToolContext.handoff``)."""
+        context = context or ToolContext(owner=owner)
+        context.handoff = task.to_input()
+        return await self._agent.run(task, owner, earlier_reports, context.session, context=context)
 
     async def reconcile(
         self, calls: Sequence[ToolCall], context: ToolContext

@@ -17,8 +17,10 @@ from khai.core.contracts.jobs import (
     MAX_OBJECT_URL_CHARS,
     BindMount,
     ContainerSpec,
+    DataMount,
     JobKey,
     JobSpec,
+    ObjectLinks,
     ObjectTransfer,
     ResourceRequirements,
     TransferDirection,
@@ -97,6 +99,8 @@ def test_container_jobs_keep_the_digest_they_had_before_transfers():
     assert job_spec_digest(spec) == DIGEST_BEFORE_TRANSFERS
     stored = spec.to_dict()
     del stored["pre_transfers"], stored["post_transfers"]  # A record journaled before transfers.
+    del stored["links"], stored["container"]["data_mounts"]  # Nor had it links or single folders.
+    del stored["container"]["progress_file"], stored["container"]["cancel_file"]
     assert job_spec_digest(JobSpec.from_dict(stored)) == DIGEST_BEFORE_TRANSFERS
 
 
@@ -271,3 +275,77 @@ def test_the_data_directory_mount_needs_its_own_absolute_container_path(mount, c
     with pytest.raises(ValidationError) as error:
         replace(spec.container, data_dir_mount=mount)
     assert error.value.code == code
+
+
+def _links(**changes):
+    return ObjectLinks(
+        **{
+            "listing": "s3://khaibucket/steps/a/inputs.json",
+            "source": "s3://khaibucket/objects/",
+            "destination": "s3://khaibucket/steps/a/inputs/",
+            **changes,
+        }
+    )
+
+
+def test_links_belong_to_a_job_that_downloads_their_listing_and_bind_its_identity():
+    listing = _download(url="s3://khaibucket/steps/a/inputs.json")
+    linked = _container_spec(pre_transfers=(listing,), links=_links())
+    assert JobSpec.from_dict(linked.to_dict()) == linked
+    unlinked = replace(linked, links=None)
+    elsewhere = replace(linked, links=_links(destination="s3://khaibucket/steps/b/inputs/"))
+    assert len({job_spec_digest(spec) for spec in (linked, unlinked, elsewhere)}) == 3
+    for phases in ({}, {"pre_transfers": (_download(),)}, {"post_transfers": (_upload(url=listing.url),)}):
+        with pytest.raises(ValidationError) as error:
+            _container_spec(links=_links(), **phases)
+        assert error.value.code == "invalid_object_links"
+
+
+@pytest.mark.parametrize(
+    "change,code",
+    [
+        ({"listing": "s3://khaibucket/steps/a/"}, "invalid_object_links"),
+        ({"source": "s3://khaibucket/objects"}, "invalid_object_links"),
+        ({"destination": "s3://khaibucket/steps/a/inputs"}, "invalid_object_links"),
+        ({"source": "/srv/khai/objects/"}, "invalid_object_url"),
+    ],
+)
+def test_links_name_a_listing_and_two_prefixes_by_url(change, code):
+    with pytest.raises(ValidationError) as error:
+        _links(**change)
+    assert error.value.code == code
+
+
+def test_a_container_that_names_folders_of_the_data_directory_sees_only_those():
+    spec = _container_spec()
+    own = DataMount(folder="steps/a/inputs", target="/khai/work")
+    assert own.read_only
+    mounted = replace(spec, container=replace(spec.container, data_mounts=(own,)))
+    assert JobSpec.from_dict(mounted.to_dict()) == mounted
+    writable = replace(mounted.container, data_mounts=(replace(own, read_only=False),))
+    assert len({job_spec_digest(s) for s in (spec, mounted, replace(mounted, container=writable))}) == 3
+    with pytest.raises(ValidationError) as both:
+        replace(mounted.container, data_dir_mount="/khai/all")
+    assert both.value.code == "invalid_job_path"
+    for target in ("/khai/data", "/khai/data/"):  # taken by a mount of the container
+        with pytest.raises(ValidationError) as twice:
+            replace(spec.container, data_mounts=(replace(own, target=target),))
+        assert twice.value.code == "duplicate_mount_target"
+
+
+@pytest.mark.parametrize("folder", ["/srv/khai", "..", "steps/../..", "steps//a", "steps/a/", ".", ""])
+def test_a_named_folder_lies_inside_the_data_directory(folder):
+    with pytest.raises(ValidationError):
+        DataMount(folder=folder, target="/khai/work")
+    with pytest.raises(ValidationError):
+        replace(_container_spec().container, data_scratch=folder)
+
+
+def test_the_folder_of_one_container_joins_the_identity_only_when_it_is_named():
+    spec = _container_spec()
+    named = replace(spec, container=replace(spec.container, data_scratch="steps/a"))
+    assert JobSpec.from_dict(named.to_dict()) == named
+    assert job_spec_digest(named) != job_spec_digest(spec)
+    stored = spec.to_dict()
+    del stored["container"]["data_scratch"]  # A record written before the field existed.
+    assert JobSpec.from_dict(stored) == spec

@@ -50,7 +50,7 @@ Three KHAI programs:
    on the harness endpoint, and runs the supervisor on the DEFT endpoint.
    It hosts the plan scheduler and executor threads, which drive each plan's gear sessions on the host. It downloads
    the teacher's files into the models store and sends every Job to a worker through its compute
-   controller and its worker listener (WebSocket, `0.0.0.0:2333`, open enrollment).
+   controller and its worker listener (WebSocket, `0.0.0.0:2333`; workers log in with the site's token).
 3. **The GPU worker service** (`khai-worker-<username>.service`, one per Linux account on a GPU machine, installed natively with
    `khai[compute]`) dials the gateway's worker listener and registers. It runs each Job in a container
    of a gear image through Docker, keeps its own journals, and enforces its safeguards (execution
@@ -197,12 +197,23 @@ as decided anyway. A plan given no benchmark, or an `if_present` one that was no
 `not scored (no benchmark was given)`. The benchmark scores only a Data Gear checkpoint, so a plan
 that delivers a Model Gear student or no model gives the reason it was not scored.
 
+## Go on from a plan that has ended
+
+On a site whose plans [run as workflows](docs/harness/cv-workflow-plans.md#how-a-site-chooses), a new plan can go on from any
+plan that has ended, also from one of another conversation. Say which plan, and what should be different: "One more round on
+top of plan-3f2a9c81d04e", or "Go on from that plan with small copies of its model". The new plan has the whole request of the
+old one, with your change in it, and limits of its own. KHAI does not repeat the finished steps of the old plan. The proposal
+says how many they are, what is different, and when the new plan would bring nothing new.
+
+A plan that has failed can also be resumed as it is: the same plan goes on at the step that failed, without a new approval.
+
 ## Ask about past plans
 
 Ask about the plans KHAI ran, in any conversation, in plain words: for example "compare the mAP of
 the plans of the last two days" or "which gap analysis method gives the best results". Intake hands
 the question to the Feedback agent. It searches the plan index with one read-only SQL query:
-`<KHAI_WORK_DIR>/state/loop.plan-index.sqlite`, one row per plan with its configuration (teacher,
+`<KHAI_WORK_DIR>/state/loop.plan-index.sqlite` (`plans.plan-index.sqlite` on a site whose plans
+[run as workflows](docs/harness/cv-workflow-plans.md#how-a-site-chooses)), one row per plan with its configuration (teacher,
 GPU type, gap analysis and mining methods, training settings, datasets), status, results (KPI
 baseline and value with the change, target met, rounds, root causes) and the paths of its files. A
 model then writes an observation of each plan it found from the plan's `plan.json`, `report.json`
@@ -229,11 +240,21 @@ The khai-cv config is built in: [`khai/apps/config/khai-cv.json`](khai/apps/conf
 | --- | --- |
 | `site.json` | The site: the `data/` and `models/` stores and this machine's gear values (`data_gear`); the model sources' keys are in `.env`, not here ([Model sources](#model-sources)). Written when missing, never overwritten. It names no models and no CV methods: the model catalog is khai's built-in model configurations (`khai/core/cv/config/models`, today `siglip2-pas` for `embedding.retrieval.v1`), one binding per model, the CV defaults are khai's (`khai/core/cv/defaults.py`) and a plan's request chooses its methods (`methods`); a site file that still lists `bindings` or has `cv_defaults` is refused. |
 | `data/`, `models/` | The stores; the gear containers mount them read-only. |
-| `state/` | The khai-cv loop database and its workspace. |
-| `gears/` | The gear sessions: Job folders and journals (`gears/compute`), the runner workspace and its checkpoint store (`gears/runner`). |
+| `state/` | The database of the plans (`loop.sqlite`, or `plans.sqlite` when they run as workflows) and a folder for each plan (`work/<plan>`). |
+| `gears/` | What the gears make. Segments: Job folders and journals (`gears/compute`), the runner workspace and its checkpoint store (`gears/runner`). Workflows: the folders of the running steps (`gears/steps`), what the steps have made (`gears/objects`) and the workers' journals (`gears/compute`). |
 | `logs/gateway/` | The OpenShell or Docker gateway's output, one log per start named by its start time in UTC. |
+| `worker-token` | The token that this site's workers log in with when the worker channel is plain text. The gateway makes it at its first start; only its account can read it, and `khai worker token` prints it. |
+| `worker-keys.json` | The workers that have a key of their own, for an [encrypted channel](docs/integrations/compute.md#encrypted-channel): a digest of each key (`khai worker add` prints the key itself), and what each worker registered as. |
 
-`site.json`'s optional `data_gear` section holds what differs per machine: `gpus` (how many GPUs the Jobs may use) and, under `execution`, `worker_id`, `container_user` (onboarding writes `<your uid>:<your group>`: the gateway's user, so the containers can write the Job folders the gateway creates and the gateway and you can change what they write), `shm_size` (the built-in config says `8g`), `transfers_url` (only for a worker that shares no folder with the gateway) and `min_free_gb`. The images and their routing cannot be changed there.
+`site.json`'s optional `data_gear` section holds what differs per machine: `gpus` (how many GPUs the Jobs may use) and, under `execution`, `worker_id`, `container_user` (onboarding writes `<your uid>:<your group>`: the gateway's user, so the containers can write the Job folders the gateway creates and the gateway and you can change what they write), `shm_size` (the built-in config says `8g`), `transfers_url` (only for a worker that shares no folder with the gateway) and `min_free_gb`. KHAI's own images and their routing cannot be changed there.
+
+`site.json`'s optional `plans` says how the plans of this gateway run: `segments` (the default) or `workflows`, on the
+workflow engine. A gateway runs all its plans one way, and does not start while plans of the other way have not ended:
+see [how a site chooses](docs/harness/cv-workflow-plans.md#how-a-site-chooses).
+
+`site.json`'s optional `skills` and `images` add steps to the DEFT loop that KHAI does not have. `skills.extra` lists folders with
+skills, and `images` gives the images of their steps, pinned by digest. This needs `"plans": "workflows"`:
+see [add a step of your own](docs/harness/add-your-own.md).
 
 A GPU worker's working directory is its `KHAI_TARGET_ROOT` (for example `~/khai-worker`), which only the worker knows. Its containers may mount only inside its `data/` folder, which is also where its transfers keep their files; its environment, state and `worker.json` beside it stay out of reach. When the worker runs on the gateway's machine (onboarding installs it on request), the gateway's working folder is that `data/` folder, so they share files directly; the sandboxed gateway never reaches the worker's code, which runs on this machine with access to Docker.
 

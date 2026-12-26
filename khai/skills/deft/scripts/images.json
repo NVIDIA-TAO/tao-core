@@ -1,0 +1,28 @@
+{
+  "source": "tao-core khai/apps/config/khai-cv.json (data_gear.execution) at khai 31a43bd",
+  "default_image": "pytorch",
+  "images": {
+    "data_services": "ghcr.io/nvidia-tao/khai-data-services@sha256:f2ab2e1d70e833bb9493705f9a74383b654496917a9886a8f5b586d42a60ac94",
+    "deploy": "ghcr.io/nvidia-tao/khai-deploy@sha256:a5afc822b8662b64a299d3a12ae50bdf5fd6573c49727d273c9afa74dceb07a8",
+    "pytorch": "ghcr.io/nvidia-tao/khai-pytorch@sha256:1f1d345596033b3057e161adb74ae7d1e3eae5895d88f5494a1c1c5d92be5553"
+  },
+  "operation_images": {
+    "analyze": "data_services",
+    "check_disjoint": "data_services",
+    "check_embeddings": "data_services",
+    "compile": "deploy",
+    "distill": "pytorch",
+    "evaluate": "pytorch",
+    "export": "pytorch",
+    "generate": "pytorch",
+    "measure": "deploy",
+    "mine": "pytorch",
+    "predict": "pytorch",
+    "probe": "data_services",
+    "profile": "data_services",
+    "pseudo_label": "pytorch",
+    "quantize": "pytorch",
+    "snapshot": "data_services",
+    "train": "pytorch"
+  }
+}

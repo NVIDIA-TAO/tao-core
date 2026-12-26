@@ -199,10 +199,52 @@ remote_listener_host() {
   printf '%s' "$address"
 }
 
-# The command that installs the worker on this machine.
-local_worker_command() {
-  printf 'KHAI_TARGET_ROOT=%q KHAI_HOST=%s KHAI_HOST_PORT=%s bash %q' \
-    "$WORKER_ROOT" "$(local_listener_host)" "$(setting KHAI_WORKER_LISTENER_PORT)" "$SETUP_WORKER"
+# Whether the worker channel is encrypted. Each worker then has a key of its own ('khai worker add'), and
+# there is no token for all of them.
+channel_encrypted() {
+  [ -n "${SETTINGS[KHAI_WORKER_LISTENER_CERTIFICATE]:-}" ]
+}
+
+# On an encrypted channel the worker setup keeps the key that the worker on this machine has. Only
+# 'khai worker add' can make one.
+require_worker_key() {
+  if grep -q '^khai-worker-key-' "$WORKER_ROOT/worker-token" 2>/dev/null; then return 0; fi
+  info "The worker channel is encrypted, so the worker on this machine needs a key of its own. Run"
+  info "  khai worker add <worker ID>"
+  info "and then, from the root of the clone, with the key that it prints:"
+  info "  KHAI_TARGET_ROOT=$WORKER_ROOT KHAI_HOST=$(local_listener_host)" \
+    "KHAI_HOST_PORT=$(setting KHAI_WORKER_LISTENER_PORT) KHAI_WORKER_ID=<worker ID> KHAI_WORKER_TOKEN=<key>" \
+    "KHAI_HOST_CA_FILE=<certificate> bash khai/integrations/compute/scripts/setup_worker.sh"
+  fail "the worker in $WORKER_ROOT has no key of its own yet; run ./onboarding.sh again when it has"
+}
+
+# The gateway's file with the token that workers log in with.
+worker_token_file() {
+  printf '%s/worker-token' "$(setting KHAI_WORK_DIR)"
+}
+
+# The token that the worker on this machine logs in with: the one of the gateway, else a new one, which
+# keep_worker_token then gives to the gateway. A gateway on the host starts first and makes its own.
+worker_token() {
+  local file
+  file=$(worker_token_file)
+  if [ -e "$file" ]; then
+    cat "$file" || fail "cannot read $file, the token that workers log in with"
+  else
+    od -An -v -N32 -tx1 /dev/urandom | tr -d ' \n'
+  fi
+}
+
+# keep_worker_token TOKEN: the token of a gateway that has none yet, readable only by the gateway's account.
+keep_worker_token() {
+  local file staged
+  file=$(worker_token_file)
+  [ ! -e "$file" ] || return 0
+  prepare_work_dir "$(setting KHAI_WORK_DIR)"
+  staged=$(mktemp "$file.XXXXXXXX")
+  printf '%s\n' "$1" >"$staged"
+  if [[ $EUID = 0 && $GATEWAY_UID != 0 ]]; then chown "$GATEWAY_UID" "$staged"; fi
+  mv -f "$staged" "$file"
 }
 
 # Whether a GPU worker runs on this machine too. Then the gateway's working folder is the worker's
@@ -223,13 +265,17 @@ choose_worker() {
 # Install the worker on this machine (setup_worker.sh), its KHAI_HOST and KHAI_HOST_PORT the gateway's
 # worker listener. Image-based gateways start after worker setup claims the root. The host
 # gateway claims the root separately so its listener is ready before the worker registers.
+# The setup claims only an empty root, so the gateway's data folder gets the token after it.
 install_worker() {
+  local token=""
   load_settings
   step "Installing the GPU worker"
+  if channel_encrypted; then require_worker_key; else token=$(worker_token); fi
   KHAI_TARGET_ROOT="$WORKER_ROOT" KHAI_HOST="$(local_listener_host)" \
-    KHAI_HOST_PORT="$(setting KHAI_WORKER_LISTENER_PORT)" bash "$SETUP_WORKER" \
+    KHAI_HOST_PORT="$(setting KHAI_WORKER_LISTENER_PORT)" KHAI_WORKER_TOKEN="$token" bash "$SETUP_WORKER" \
     || fail "the worker setup stopped (its KHAI_SETUP_ERROR code is above; log: $WORKER_ROOT/setup.log)." \
       "Fix the cause and run ./onboarding.sh again."
+  if [ -n "$token" ]; then keep_worker_token "$token"; fi
   info "The worker is installed in $WORKER_ROOT and registers with the gateway once it runs."
 }
 
@@ -258,8 +304,17 @@ print_next_steps() {
     info "GPU worker:  installed in $WORKER_ROOT, sharing $work_dir with the gateway."
   else
     info "GPU worker on another machine: clone this repository there and run, from the root of the clone:"
-    info "  KHAI_TARGET_ROOT=\$HOME/khai-worker KHAI_HOST=$(remote_listener_host) KHAI_HOST_PORT=$port" \
-      "bash khai/integrations/compute/scripts/setup_worker.sh"
+    if channel_encrypted; then
+      info "  KHAI_TARGET_ROOT=\$HOME/khai-worker KHAI_HOST=$(remote_listener_host) KHAI_HOST_PORT=$port" \
+        "KHAI_WORKER_ID=<worker ID> KHAI_WORKER_TOKEN=<key> KHAI_HOST_CA_FILE=<certificate>" \
+        "bash khai/integrations/compute/scripts/setup_worker.sh"
+      info "  The worker logs in with the key that '$CLI_COMMAND worker add <worker ID>' prints on this machine,"
+      info "  and checks the gateway with a copy of the certificate that signed the gateway's."
+    else
+      info "  KHAI_TARGET_ROOT=\$HOME/khai-worker KHAI_HOST=$(remote_listener_host) KHAI_HOST_PORT=$port" \
+        "KHAI_WORKER_TOKEN=<token> bash khai/integrations/compute/scripts/setup_worker.sh"
+      info "  The worker logs in with the token that '$CLI_COMMAND worker token' prints on this machine."
+    fi
     info "  It shares no folder with the gateway: gear files reach it over S3 (transfers_url in the"
     info "  working folder's site.json; see README, Gear-session Jobs on a worker)."
     if [ "$listener" = 127.0.0.1 ]; then

@@ -173,13 +173,66 @@ class LiveStatusTests(unittest.TestCase):
                 "* Plan plan-7f3a - running 14m 05s - attempt 2 of 3",
                 "  Data Gear - step 5/9 i1_gap - round 1 - next: i1_route",
                 "* Plan plan-8a2b - waiting for a decision 1h 02m - attempt 2 of 3",
-                "  Data Gear - the stage ended; the plan supervisor decides what runs next",
+                "  Data Gear - the plan supervisor decides what runs next",
                 "* Plan plan-5d0e - running",
                 "  Model Gear - staging the data",
                 "- Plan plan-9b1c is queued - it starts when a plan slot is free",
                 "- Plan plan-2e8d is paused: its VLM endpoint rate-limited it - resumes by itself at not a time",
             ],
         )
+
+    def test_a_plan_that_runs_as_workflows_shows_its_gear_and_what_it_waits_for(self):
+        steps = [
+            {"step": "rounds.mine", "status": "succeeded", "attempt": 1},
+            {"step": "rounds.train", "status": "waiting", "attempt": 1, "waiting_for": "2 free GPUs"},
+        ]
+        second = {"stage": "data-2", "steps_done": 1, "steps_total": 2, "steps": steps, "round": 3}
+        lines = live_lines(
+            [
+                {"plan_id": "plan-1", "status": "running", **second, "next_step": "rounds.train"},
+                {"plan_id": "plan-2", "status": "awaiting_answer", "elapsed_seconds": 60},
+                {"plan_id": "plan-3", "status": "running", "phase": "KHAI gets what the next gear needs"},
+                {"plan_id": "plan-4", "status": "running", "stage": "hpo", "steps_done": 0, "steps_total": 4},
+            ],
+            frame="*",
+            dot="-",
+        )
+        self.assertEqual(
+            lines,
+            [
+                "* Plan plan-1 - running",
+                "  Data Gear 2 - step 1/2 - round 3 - next: rounds.train"
+                " - rounds.train waits for 2 free GPUs",
+                "* Plan plan-2 - waiting for your answer 1m 00s",
+                "* Plan plan-3 - running",
+                "  KHAI gets what the next gear needs",
+                "* Plan plan-4 - running",
+                "  HPO - step 0/4",
+            ],
+        )
+
+    def test_a_running_step_shows_how_far_it_is(self):
+        def lines(*steps, **plan):
+            running = [step["step"] for step in steps]
+            plan = {"plan_id": "plan-1", "status": "running", "stage": "data", "steps_done": 3, **plan}
+            plan |= {"steps_total": 9, "steps": list(steps), "running": running}
+            return live_lines([plan], frame="*", dot="-")[1]
+
+        metrics = {"loss": 0.31234, "lr": 0.0001, "grad": 2.5}
+        train = {"phase": "train", "epoch": 2, "step": 120, "of": 800, "metrics": metrics}
+        self.assertEqual(
+            lines({"step": "rounds.train", "progress": train}, round=1),
+            "  Data Gear - step 4/9 rounds.train (train, epoch 2, 120 of 800, loss 0.312, lr 0.0001) - round 1",
+        )
+        self.assertEqual(
+            lines({"step": "mine", "progress": {"phase": "embed", "step": 0}}, {"step": "generate"}),
+            "  Data Gear - step 4/9 mine (embed, 0), generate",
+        )
+        self.assertEqual(
+            lines({"step": "train", "progress": {"message": "Loading", "metrics": {"loss": None}}}),
+            "  Data Gear - step 4/9 train (Loading)",
+        )
+        self.assertEqual(lines({"step": "train", "progress": {"t": "now"}}), "  Data Gear - step 4/9 train")
 
     def renderer(self):
         renderer = Renderer(Terminal(), io.StringIO(), color=True)

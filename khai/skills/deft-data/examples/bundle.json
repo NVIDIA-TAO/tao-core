@@ -1,0 +1,24 @@
+{
+ "files": {
+  "annotations.jsonl": {
+   "schema": "dataset-file",
+   "sha256": "2688ce6ad2fb80e983fea3f06f64010f0f64e8b9efe76d985053bd25c2256270",
+   "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/2688ce6ad2fb80e983fea3f06f64010f0f64e8b9efe76d985053bd25c2256270"
+  },
+  "images/images/CUHK_PEDES/11051/1110_c1s5_016211_00.jpg": {
+   "schema": "dataset-file",
+   "sha256": "ac355c891309ee5abe900a49aeacd786c895da026dd9e57b0e60482f90dfb901",
+   "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/ac355c891309ee5abe900a49aeacd786c895da026dd9e57b0e60482f90dfb901"
+  },
+  "images/images/CUHK_PEDES/11051/1110_c2s2_148552_00.jpg": {
+   "schema": "dataset-file",
+   "sha256": "cb58d9ca259d736cb027ceda2da0bec10efbf4e87564fbed11e7537b4ca0c96e",
+   "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/cb58d9ca259d736cb027ceda2da0bec10efbf4e87564fbed11e7537b4ca0c96e"
+  },
+  "...": "558 more entries, 561 in all"
+ },
+ "format": "retrieval.identities",
+ "manifest": "annotations.jsonl",
+ "role": "proxy",
+ "schema_version": 1
+}

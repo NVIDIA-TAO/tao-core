@@ -30,6 +30,11 @@ rag-local = ["khai[rag-index]", "sentence-transformers>=3.3,<7", "torch>=2.2"]
 rag-endpoint = ["khai[rag-index]", "httpx>=0.27,<1"]
 rag-pdf = ["pypdf>=5,<7"]
 rag-storage = ["khai[s3]"]
+# khai.integrations.sandbox: agents' scripts in OpenShell sandboxes, for a gateway on the host and for a GPU
+# worker. In no other extra or group: whoever installs it decides that agents run scripts there (a worker's
+# setup does it with KHAI_AGENT_SANDBOXES). One exact version, that of scripts/install_openshell.sh: KHAI uses
+# types that are private to the SDK. It needs Python 3.11.
+sandbox = ["openshell==0.1.6; python_version >= '3.11'"]
 # khai.op: the CV operation package (``khai-op`` and the operation image's worker runtime).
 op = ["numpy>=1.26,<3"]
 # khai.apps: the gateway service, its HTTP client and the model provider. Worker enrollment and
@@ -87,7 +92,7 @@ testpaths = ["tests"]
 # folders hold the suites' helper modules (apps_support, harness_support, ...). Some
 # tests import a sibling test module by name (test_cli, test_knowledge, test_sessions); tests/apps
 # comes first because harness/unit also has a test_knowledge.
-pythonpath = ["tests/apps", "tests/harness", "tests/harness/unit", "tests/op", "tests/system"]
+pythonpath = ["tests/apps", "tests/harness", "tests/harness/unit", "tests/integrations", "tests/op", "tests/system"]
 addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers"]
 markers = [
     "integration: runs real Jobs through ComputeController (seconds, not milliseconds)",

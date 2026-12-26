@@ -16,7 +16,8 @@ from unittest import mock
 import httpx
 import pytest
 from apps_support import make_config
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.core.contracts.llm import LLMRequest, Message, Role
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.agents.cv_agent import CV_AGENT
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT
 from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR
@@ -28,7 +29,7 @@ from khai.apps.bootstrap import factory
 from khai.apps.bootstrap.factory import _Agents, _AgentSettings, _build_agents, _log_paths, _plan_runtime
 from khai.apps.config.cv import BUILTIN_CV_CONFIG, PlanRuntimeSettings
 from khai.apps.config.llm import DeftModelSettings, LLMSettings
-from khai.integrations.sandbox import LocalSandbox
+from khai.integrations.sandbox import LocalSandbox, OpenShellSandbox, OpenShellSandboxSettings
 
 
 @pytest.mark.parametrize(("keyed", "same_url"), [(False, False), (True, False), (True, True)])
@@ -106,9 +107,18 @@ def test_supervisor_tools_and_inference_use_only_the_deft_profile(tmp_path, monk
         profile.base_url + "/responses", "Bearer vision-key" if keyed else None, profile.model,
     ) for url, key, body in requests)
 
+    requests.clear()  # the agents that do steps of a workflow have the supervisor's model
+    messages = (Message(role=Role.USER, content="check"),)
+    asked = LLMRequest(request_id="r1", model=agents.steps.config, messages=messages)
+    asyncio.run(agents.steps.llm.generate(asked))
+    [(url, key, body)] = requests
+    assert (url, key, body["model"]) == (
+        profile.base_url + "/responses", "Bearer vision-key" if keyed else None, profile.model,
+    )
+
     chat_only = _build_agents(replace(settings, llm=replace(llm, deft=None)), RetrievalPorts())
     assert chat_only.intake is not None
-    assert chat_only.supervisor is None
+    assert chat_only.supervisor is None and chat_only.steps is None
 
 
 def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scripts(tmp_path, monkeypatch):
@@ -166,6 +176,15 @@ class CodeSandboxTests(unittest.TestCase):
         self.assertEqual(sandbox._settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
         threads.Thread.assert_called_once()  # what an earlier gateway left is cleared in the background
 
+    def test_what_the_plans_keep_closed_is_closed_to_scripts_from_then_on(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
+            config, _ = self.config(Path(folder), exec_image=None, exec_in_place=True)
+            plans = SimpleNamespace(closed_folders=lambda: ["/data/test"])
+            with mock.patch("khai.integrations.sandbox.confine.supported", return_value=True):
+                sandbox, without = factory._code_sandbox(config, plans), factory._code_sandbox(config)
+        self.assertEqual(sandbox._settings.closed(), ["/data/test"])
+        self.assertEqual(list(without._settings.closed()), [])  # plans that run as segments name none
+
     def test_scripts_may_change_the_derived_folder_of_the_working_folder_and_it_is_made_when_missing(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
             config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)
@@ -204,13 +223,53 @@ class CodeSandboxTests(unittest.TestCase):
             config, _ = self.config(Path(folder), exec_image=None, exec_in_place=False)
             self.assertIsNone(factory._code_sandbox(config))
 
-    def test_a_gateway_on_the_host_runs_no_scripts_while_its_openshell_sandboxes_are_disabled(self):
+    def test_on_the_host_scripts_run_in_openshell_sandboxes_with_the_same_folders(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading") as threads:
-            config, _ = self.config(Path(folder), exec_image="python:3.12-slim-bookworm", exec_in_place=False)
-            with self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs:
+            config, work = self.config(Path(folder), exec_image="tools:1", exec_in_place=False)
+            plans = SimpleNamespace(closed_folders=lambda: ["/data/test"])
+            with mock.patch("khai.integrations.sandbox.openshell.missing", return_value=None):
+                sandbox = factory._code_sandbox(config, plans)
+        self.assertIsInstance(sandbox, OpenShellSandbox)
+        settings = sandbox._settings
+        self.assertEqual(settings.image, "tools:1")
+        self.assertEqual(settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
+        self.assertEqual(settings.closed(), ["/data/test"])
+        self.assertEqual(settings.writable, (str((work / "derived").resolve()),))
+        threads.Thread.assert_called_once()  # what an earlier gateway left is deleted in the background
+
+    def test_each_working_folder_is_a_site_of_its_own_in_openshell(self):
+        """So a gateway deletes no sandboxes of another one on its machine."""
+        def site(folder):
+            config, _ = self.config(folder, exec_image="tools:1", exec_in_place=False)
+            with (
+                mock.patch("khai.integrations.sandbox.openshell.missing", return_value=None),
+                mock.patch.object(factory, "threading"),
+            ):
+                return factory._code_sandbox(config)._settings.site, factory._code_sandbox(config)._settings.site
+
+        with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as other:
+            first, after_a_restart = site(Path(one))
+            self.assertRegex(first, "^[0-9a-f]{16}$")
+            self.assertEqual(first, after_a_restart)
+            self.assertNotEqual(first, site(Path(other))[0])
+
+    def test_without_openshell_a_gateway_on_the_host_runs_no_scripts_and_says_what_is_missing(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading") as threads:
+            config, _ = self.config(Path(folder), exec_image="tools:1", exec_in_place=False)
+            with (
+                mock.patch("khai.integrations.sandbox.openshell.missing", return_value="there is no SDK"),
+                self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs,
+            ):
                 self.assertIsNone(factory._code_sandbox(config))
-        self.assertIn("disabled until the openshell SDK is an approved dependency", logs.output[0])
+        self.assertIn("Agents run no scripts: there is no SDK", logs.output[0])
         threads.Thread.assert_not_called()  # and no OpenShell gateway is asked for sandboxes to delete
+
+    def test_a_gateway_starts_although_openshell_does_not_answer(self):
+        client = mock.Mock(list_all=mock.Mock(side_effect=OSError("connection refused")))
+        sandbox = OpenShellSandbox(OpenShellSandboxSettings(), client_factory=lambda: client)
+        with self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs:
+            factory._reap_sandboxes(sandbox)
+        self.assertIn("connection refused", logs.output[0])
 
 
 class GatewayPathsTests(unittest.TestCase):

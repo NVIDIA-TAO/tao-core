@@ -14,7 +14,14 @@ from websockets.asyncio.client import connect
 
 from khai.core.contracts.callbacks import ExecutionRef
 from khai.core.contracts.compute_projects import ProjectKey
-from khai.core.contracts.jobs import JobKey, JobSpec, ObjectTransfer, TransferDirection, job_handle
+from khai.core.contracts.jobs import (
+    ContainerSpec,
+    JobKey,
+    JobSpec,
+    ObjectTransfer,
+    TransferDirection,
+    job_handle,
+)
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
@@ -736,6 +743,46 @@ def test_open_listener_keeps_duplicate_worker_identity_exclusive(binding):
     asyncio.run(scenario())
 
 
+def test_a_second_worker_with_the_same_target_waits_until_the_first_has_left(binding):
+    """A Job names its worker by scope and target, so two such workers could ask for each other's keys."""
+
+    async def scenario():
+        host = open_listener()
+        await host.start()
+        stop = asyncio.Event()
+
+        async def dispatch(command):
+            return reply(command)
+
+        first = await connected_channel(host, binding)
+        twin = replace(binding, worker_id="twin")
+        elsewhere = replace(twin, worker_id="elsewhere", target_id="other-host")
+        another_scope = replace(
+            twin, worker_id="another-scope", scope=AccessScope(user_id="another", workspace_id="scope")
+        )
+        tasks = []
+        try:
+            with pytest.raises(KhaiError) as refused:
+                await asyncio.wait_for(worker(twin, host, dispatch)._connect_and_serve(), 2)
+            assert refused.value.info.details["reason_code"] == "worker_target_in_use"
+            assert refused.value.info.retryable
+            tasks = [
+                asyncio.create_task(worker(item, host, dispatch).run(stop))
+                for item in (twin, elsewhere, another_scope)
+            ]
+            for item in (elsewhere, another_scope):
+                await host.wait_for_worker(item.worker_id, timeout_seconds=2)
+            assert not host.is_connected("twin") and host.is_connected(binding.worker_id)
+            await first.close()
+            assert await host.wait_for_worker("twin", timeout_seconds=2) == registration(twin)
+        finally:
+            stop.set()
+            await asyncio.gather(*tasks)
+            await host.close()
+
+    asyncio.run(scenario())
+
+
 def test_open_listener_still_bounds_registered_workers(binding):
     async def scenario():
         host = open_listener(max_connections=1)
@@ -745,10 +792,11 @@ def test_open_listener_still_bounds_registered_workers(binding):
         async def dispatch(command):
             return reply(command)
 
-        extra = worker(replace(binding, worker_id="worker-2"), host, dispatch)
+        extra = worker(replace(binding, worker_id="worker-2", target_id="other-host"), host, dispatch)
         try:
-            with pytest.raises(KhaiError):
-                await extra._connect_and_serve()
+            with pytest.raises(KhaiError) as refused:
+                await asyncio.wait_for(extra._connect_and_serve(), 2)
+            assert refused.value.info.details["reason_code"] == "worker_connection_limit"
             assert host.is_connected(binding.worker_id)
             assert not host.is_connected("worker-2")
         finally:
@@ -2519,26 +2567,40 @@ def test_closing_the_listener_releases_a_wait_for_any_worker(binding):
     asyncio.run(scenario())
 
 
-PRESIGNED = "http://10.0.0.5:8333/khaibucket/out/b.png?X-Amz-Signature=signed"
+UPLOADED = "http://10.0.0.5:8333/khaibucket/out/b.png"
+PRESIGNED = UPLOADED + "?X-Amz-Signature=signed"
+SERVED_KEY, OTHER_KEY, UNSET_KEY = "KHAI_TEST_LLM_KEY", "KHAI_TEST_OTHER_KEY", "KHAI_TEST_UNSET_KEY"
 
 
-def object_url_request(binding, target_id=None, request_id="object-url:1"):
-    transfer = ObjectTransfer(
-        direction=TransferDirection.UPLOAD,
-        url="http://10.0.0.5:8333/khaibucket/out/b.png",
-    )
-    spec = JobSpec(
+def sent_job(binding, target_id=None, name="j", keys=(SERVED_KEY, OTHER_KEY, UNSET_KEY)):
+    """A Job that uploads one object and whose operation reads ``keys``."""
+    return JobSpec(
         key=JobKey(
             scope=binding.scope,
             target_id=target_id or binding.target_id,
-            execution=ExecutionRef(plan_id="p", project_id="q", run_id="r", job_id="j"),
+            execution=ExecutionRef(plan_id="p", project_id="q", run_id="r", job_id=name),
         ),
-        submission_key="transfer",
-        post_transfers=(transfer,),
+        submission_key=f"transfer-{name}",
+        container=ContainerSpec(image="cv@sha256:" + "a" * 64, argv=("operation",), credentials=keys),
+        post_transfers=(ObjectTransfer(direction=TransferDirection.UPLOAD, url=UPLOADED),),
     )
-    return ObjectUrlRequest(
-        request_id=request_id, job=job_handle(spec), url=transfer.url, access=ObjectAccess.WRITE
-    )
+
+
+class Jobs:
+    """The Jobs that a host has sent and that run."""
+
+    def __init__(self, *jobs):
+        self.jobs = {job_handle(job): job for job in jobs}
+
+    def running(self, job):
+        return self.jobs.get(job)
+
+
+def object_url_request(
+    binding, target_id=None, request_id="object-url:1", *, name="j", url=UPLOADED, access=ObjectAccess.WRITE
+):
+    job = job_handle(sent_job(binding, target_id, name))
+    return ObjectUrlRequest(request_id=request_id, job=job, url=url, access=access)
 
 
 class SigningAuthority:
@@ -2567,7 +2629,7 @@ async def never_dispatched(command):
 def test_workers_get_presigned_urls_from_their_host_over_the_channel(binding):
     async def scenario():
         authority = SigningAuthority()
-        host = listener(binding, object_urls=authority)
+        host = listener(binding, object_urls=authority, jobs=Jobs(sent_job(binding)))
         await host.start()
         stop = asyncio.Event()
         connection = worker(binding, host, never_dispatched)
@@ -2596,23 +2658,27 @@ def test_workers_get_presigned_urls_from_their_host_over_the_channel(binding):
 
 
 @pytest.mark.parametrize(
-    "signing,target_id,code",
+    "signing,asked,code",
     [
-        (False, None, "object_urls_unsupported"),
-        (True, "another-gpu-host", "worker_binding_mismatch"),
+        (False, {}, "object_urls_unsupported"),
+        (True, {"target_id": "another-gpu-host"}, "worker_binding_mismatch"),
+        (True, {"name": "ended"}, "job_not_running"),
+        (True, {"url": "http://10.0.0.5:8333/khaibucket/out/a.png"}, "object_not_in_job"),
+        (True, {"access": ObjectAccess.READ}, "object_not_in_job"),
     ],
 )
-def test_refused_object_urls_come_back_as_typed_replies(binding, signing, target_id, code):
+def test_refused_object_urls_come_back_as_typed_replies(binding, caplog, signing, asked, code):
     async def scenario():
         authority = SigningAuthority()
-        host = listener(binding, object_urls=authority if signing else None)
+        jobs = Jobs(sent_job(binding), sent_job(binding, "another-gpu-host"))
+        host = listener(binding, object_urls=authority if signing else None, jobs=jobs)
         await host.start()
         stop = asyncio.Event()
         connection = worker(binding, host, never_dispatched)
         running = asyncio.create_task(connection.run(stop))
         try:
             await host.wait_for_worker(binding.worker_id)
-            reply = await connection.resolve_object_url(object_url_request(binding, target_id))
+            reply = await connection.resolve_object_url(object_url_request(binding, **asked))
             return reply, authority.seen
         finally:
             stop.set()
@@ -2621,13 +2687,34 @@ def test_refused_object_urls_come_back_as_typed_replies(binding, signing, target
 
     reply, seen = asyncio.run(scenario())
     assert (reply.url, reply.error.code) == (None, code)
-    assert seen == []  # The authority is never asked for another worker's Job.
+    assert seen == []  # Nothing is signed that is not in a running Job of this worker.
+    job = f"Job 'p/q/r/{asked.get('name', 'j')}'"
+    assert f"Refused an object URL to worker {binding.worker_id} for {job} (error={code})" in caplog.text
+    assert "khaibucket" not in caplog.text
+
+
+def test_what_a_worker_calls_its_job_cannot_add_lines_to_the_log(binding, caplog):
+    async def scenario():
+        host = listener(binding, object_urls=SigningAuthority(), jobs=Jobs())
+        asked = object_url_request(binding, name="j\nWARNING a made-up line" + "x" * 5000)
+        return await host._object_url(registration(binding), asked)
+
+    assert asyncio.run(scenario()).error.code == "job_not_running"
+    (record,) = caplog.records
+    assert "\n" not in record.getMessage() and len(record.getMessage()) < 500
+
+
+def test_a_host_that_gives_workers_something_knows_the_jobs_it_sent():
+    for given in ({"object_urls": SigningAuthority()}, {"credentials": (SERVED_KEY,)}):
+        with pytest.raises(ValidationError) as error:
+            HostWorkerListener("127.0.0.1", 0, **given)
+        assert error.value.code == "invalid_worker_listener"
 
 
 def test_object_url_requests_wait_for_a_connection_and_survive_its_loss(binding):
     async def scenario():
         authority = SigningAuthority(hold=asyncio.Event())
-        host = listener(binding, object_urls=authority)
+        host = listener(binding, object_urls=authority, jobs=Jobs(sent_job(binding)))
         await host.start()
         stop = asyncio.Event()
         connection = worker(binding, host, never_dispatched)
@@ -2683,22 +2770,20 @@ def test_object_url_requests_give_up_when_no_host_answers(binding):
     assert (failure.code, failure.info.retryable) == ("object_url_unavailable", True)
 
 
-SERVED_KEY, OTHER_KEY, UNSET_KEY = "KHAI_TEST_LLM_KEY", "KHAI_TEST_OTHER_KEY", "KHAI_TEST_UNSET_KEY"
+def credential_request(binding, key=SERVED_KEY, request_id="credential:1", **job):
+    return CredentialRequest(request_id=request_id, job=job_handle(sent_job(binding, **job)), name=key)
 
 
-def credential_request(binding, name=SERVED_KEY, target_id=None, request_id="credential:1"):
-    job = object_url_request(binding, target_id).job
-    return CredentialRequest(request_id=request_id, job=job, name=name)
-
-
-def test_workers_get_the_credentials_their_host_gives_out_and_nothing_else(binding, monkeypatch, caplog):
+def test_workers_get_the_credentials_of_their_jobs_and_nothing_else(binding, monkeypatch, caplog):
     monkeypatch.setenv(SERVED_KEY, "served-secret-value")
     monkeypatch.setenv(OTHER_KEY, "other-secret-value")
     monkeypatch.delenv(UNSET_KEY, raising=False)
     caplog.set_level(logging.DEBUG)
 
     async def scenario():
-        host = listener(binding, credentials=(SERVED_KEY, UNSET_KEY))
+        modest = {"name": "modest", "keys": (OTHER_KEY,)}
+        jobs = Jobs(sent_job(binding), sent_job(binding, "another-gpu-host"), sent_job(binding, **modest))
+        host = listener(binding, credentials=(SERVED_KEY, UNSET_KEY), jobs=jobs)
         await host.start()
         stop = asyncio.Event()
         connection = worker(binding, host, never_dispatched)
@@ -2710,6 +2795,8 @@ def test_workers_get_the_credentials_their_host_gives_out_and_nothing_else(bindi
                 credential_request(binding, OTHER_KEY, request_id="credential:2"),
                 credential_request(binding, UNSET_KEY, request_id="credential:3"),
                 credential_request(binding, target_id="another-gpu-host", request_id="credential:4"),
+                credential_request(binding, request_id="credential:5", **modest),
+                credential_request(binding, name="ended", request_id="credential:6"),
             )
             return await asyncio.gather(*(connection.resolve_credential(item) for item in asked))
         finally:
@@ -2717,14 +2804,16 @@ def test_workers_get_the_credentials_their_host_gives_out_and_nothing_else(bindi
             await running
             await host.close()
 
-    given, unserved, unset, foreign = asyncio.run(scenario())
+    given, *refused = asyncio.run(scenario())
     assert (given.value, given.error) == ("served-secret-value", None)
-    assert [reply.error.code for reply in (unserved, unset, foreign)] == [
+    assert [reply.error.code for reply in refused] == [
         "credential_not_served",
         "credential_unset",
         "worker_binding_mismatch",
+        "credential_not_in_job",
+        "job_not_running",
     ]
-    assert all(reply.value is None for reply in (unserved, unset, foreign))
+    assert all(reply.value is None for reply in refused)
     assert "secret-value" not in caplog.text  # Only names and codes are logged.
 
 

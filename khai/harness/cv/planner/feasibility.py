@@ -28,7 +28,7 @@ from khai.core.cv.vocab import ArtifactSchema, ErrorCode
 from khai.core.errors import KhaiError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import fail
-from khai.harness.cv.recipes import staged_role
+from khai.harness.cv.plan.data import staged_role
 from khai.harness.cv.registries.bindings import HostBinding, starting_checkpoint, weight_source
 from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
 
@@ -249,7 +249,7 @@ def dataset_folder_issues(data: Mapping[str, Any], workflow: Workflow | None = N
     folder holds is staging's check (``runner.staging``), as before.
 
     With ``workflow``, only the roles a Data Gear session of it stages are checked
-    (``recipes.staged_role``); every role without. An ``if_present`` role is left out (staging leaves it
+    (``plan.data.staged_role``); every role without. An ``if_present`` role is left out (staging leaves it
     out when it is not there), and so is a location the gateway cannot look at: a relative path or a URI
     of another scheme than ``file://``. The gateway sees the dataset folders whichever way a worker gets
     them (mounted or transferred), so a folder it cannot read cannot be staged either."""

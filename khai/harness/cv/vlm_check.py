@@ -16,11 +16,9 @@ code says what happened (``VLM_CHECK_EXITS``); a rate-limited or overloaded endp
 passes (the gap analysis retries those).
 """
 
-import ipaddress
 from collections.abc import Sequence
-from urllib.parse import urlsplit
 
-from khai.core.contracts.jobs import HOST_GATEWAY_ALIAS
+from khai.harness.workflow.services import loopback_url
 
 # The probe's environment: what it asks (the key itself comes only from the credential named by
 # ``VLM_CHECK_KEY_ENV``, which the worker resolves for this Job alone).
@@ -78,31 +76,6 @@ if not isinstance(answer, dict) or answer.get("error"):
     sys.exit(15)
 print("VLM check: %s answered at %s" % (model, base))
 """
-
-
-def loopback_url(url: str) -> bool:
-    """Whether ``url``'s host is this machine's own (``localhost``, a loopback address): from inside a
-    gear container that is the container itself, not the host."""
-    try:
-        host = urlsplit(str(url)).hostname or ""
-    except ValueError:
-        return False
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def container_url(url: str) -> str:
-    """``url`` as a gear container on the same machine reaches it: a loopback host (``loopback_url``)
-    replaced by ``HOST_GATEWAY_ALIAS``, the scheme, port, path and query kept; any other URL unchanged."""
-    if not loopback_url(url):
-        return url
-    parts = urlsplit(str(url))
-    port = f":{parts.port}" if parts.port is not None else ""
-    return parts._replace(netloc=f"{HOST_GATEWAY_ALIAS}{port}").geturl()
 
 
 def loopback_hint(base_url: str, workers: Sequence[str] = ()) -> str:

@@ -219,15 +219,26 @@ class ComputeController:
     async def open_project(
         self, project: ProjectSpec, *, ready_seconds: float, poll_seconds: float
     ) -> ProjectHandle:
-        """The open generation of ``project`` (the next one when the latest ended), prepared and
-        awaited until ready (``wait_project_ready``)."""
-        generations = await self._generations(project.key)
-        number = len(generations) or 1
-        if generations and (await self.get_project(generations[-1])).state.terminal:
-            number += 1
-        handle = await self.prepare_project(replace(project, key=_generation(project.key, number)))
+        """The open generation of ``project``, prepared (``prepare_open``) and awaited until ready
+        (``wait_project_ready``)."""
+        handle = await self.prepare_open(project)
         await self.wait_project_ready(handle, timeout_seconds=ready_seconds, poll_seconds=poll_seconds)
         return handle
+
+    async def prepare_open(self, project: ProjectSpec) -> ProjectHandle:
+        """Prepare the open generation of ``project`` (the next one when the latest ended), without
+        waiting for its container."""
+        number = len(await self._generations(project.key)) or 1
+        newest = await self.newest_generation(project.key)
+        if newest is not None and newest.state.terminal:
+            number += 1
+        return await self.prepare_project(replace(project, key=_generation(project.key, number)))
+
+    async def newest_generation(self, key: ProjectKey) -> ProjectSnapshot | None:
+        """The newest generation of a base Project ``key`` as its worker sees it now (``get_project``);
+        None when none was ever prepared."""
+        generations = await self._generations(key)
+        return await self.get_project(generations[-1]) if generations else None
 
     @observed("controller.job.start", component="compute_controller")
     async def start_job(
@@ -239,10 +250,15 @@ class ComputeController:
         submit_seconds: float,
         poll_seconds: float,
     ) -> JobHandle:
-        """Run ``job`` in the open generation of ``project`` (``open_project``), submitted while the
-        worker is busy (``submit_when_dispatched``). ``job``'s key names ``project``'s base Project id."""
+        """Run ``job`` in the open generation of ``project`` (``open_project``, ``submit_open``).
+        ``job``'s key names ``project``'s base Project id."""
         await self.open_project(project, ready_seconds=ready_seconds, poll_seconds=poll_seconds)
-        number = len(await self._generations(project.key))
+        return await self.submit_open(job, submit_seconds=submit_seconds, poll_seconds=poll_seconds)
+
+    async def submit_open(self, job: JobSpec, *, submit_seconds: float, poll_seconds: float) -> JobHandle:
+        """Submit ``job`` in the newest generation of its base Project, again while the worker is busy
+        (``submit_when_dispatched``)."""
+        number = len(await self._generations(project_key(job.key)))
         key, submission_key = _in_generation(job.key, job.submission_key, number)
         return await self.submit_when_dispatched(
             replace(job, key=key, submission_key=submission_key),
@@ -258,25 +274,36 @@ class ComputeController:
                 return handle
         return None
 
-    async def cancel_generations(self, key: ProjectKey) -> None:
-        """Cancel every generation of a base Project ``key`` that has not ended."""
-        for handle in await self._generations(key):
-            await self.cancel_project(handle)
+    async def cancel_generations(self, key: ProjectKey) -> tuple[ProjectSnapshot, ...]:
+        """Cancel every generation of a base Project ``key`` that has not ended; each one's snapshot. One
+        that is not terminal has not confirmed its stop: cancel again."""
+        return tuple([await self.cancel_project(handle) for handle in await self._generations(key)])
+
+    async def close_generations(self, key: ProjectKey) -> tuple[ProjectSnapshot, ...]:
+        """Close every generation of a base Project ``key`` that has not ended, as ``close_plan`` closes a
+        plan's; each one's snapshot, as ``cancel_generations`` gives it."""
+        return tuple([await self._close_or_cancel(handle) for handle in await self._generations(key)])
+
+    async def _close_or_cancel(self, handle: ProjectHandle) -> ProjectSnapshot:
+        """Close a Project, or cancel it while it still runs a Job."""
+        try:
+            return await self.close_project(handle)
+        except ConflictError as error:
+            if error.code != "project_has_active_job":
+                raise
+            return await self.cancel_project(handle)
 
     @observed("controller.plan.close", component="compute_controller")
     async def close_plan(self, plan_id: str) -> None:
-        """Close the plan's Projects that have not ended; one still running a Job is cancelled."""
+        """Close the plan's Projects on this controller's targets that have not ended; one still running
+        a Job is cancelled."""
         for handle in await self._open_plan_projects(plan_id):
-            try:
-                await self.close_project(handle)
-            except ConflictError as error:
-                if error.code != "project_has_active_job":
-                    raise
-                await self.cancel_project(handle)
+            await self._close_or_cancel(handle)
 
     @observed("controller.plan.cancel", component="compute_controller")
     async def cancel_plan(self, plan_id: str) -> None:
-        """Cancel the plan's Projects that have not ended, a running Job included."""
+        """Cancel the plan's Projects on this controller's targets that have not ended, a running Job
+        included."""
         for handle in await self._open_plan_projects(plan_id):
             await self.cancel_project(handle)
 
@@ -288,8 +315,8 @@ class ComputeController:
         return handles
 
     async def execution_settled(self, plan_id: str, project_id: str) -> bool:
-        """Whether every image/generation is terminal, so its usage is final."""
-        for entry in await asyncio.to_thread(self.projects.plan_entries, self.scope, plan_id):
+        """Whether every image/generation on this controller's targets is terminal, so its usage is final."""
+        for entry in await self._plan_entries(plan_id):
             key = entry.handle.key
             if key.project_id == project_id or key.project_id.startswith(project_id + "."):
                 if not (await self.get_project(entry.handle)).state.terminal:
@@ -297,16 +324,23 @@ class ComputeController:
         return True
 
     async def execution_usage(self, plan_id: str, project_id: str) -> float:
-        """Active Job seconds of a base Project, its images and every retained generation."""
+        """Active Job seconds of a base Project, its images and every retained generation, on this
+        controller's targets."""
         total = 0.0
-        for entry in await asyncio.to_thread(self.projects.plan_entries, self.scope, plan_id):
+        for entry in await self._plan_entries(plan_id):
             key = entry.handle.key
             if key.project_id == project_id or key.project_id.startswith(project_id + "."):
                 total += (await self.get_project(entry.handle)).execution_seconds
         return total
 
-    async def _open_plan_projects(self, plan_id: str) -> list[ProjectHandle]:
+    async def _plan_entries(self, plan_id: str) -> list[ProjectEntry]:
+        """The plan's Projects on this controller's targets. Controllers of other workers may share the
+        journal and hold the plan's other Projects, which only they can observe or stop."""
         entries = await asyncio.to_thread(self.projects.plan_entries, self.scope, plan_id)
+        return [entry for entry in entries if entry.handle.key.target_id in self.plugins]
+
+    async def _open_plan_projects(self, plan_id: str) -> list[ProjectHandle]:
+        entries = await self._plan_entries(plan_id)
         handles = sorted(
             (entry.handle for entry in entries),
             key=lambda handle: (handle.key.project_id, handle.key.target_id),
@@ -323,8 +357,10 @@ class ComputeController:
     ) -> ProjectSnapshot:
         """Poll the Project until it is ready or running; ``on_state`` sees each new state.
 
-        ``project_not_ready`` (details ``state`` and ``error``) when it ends or fails while
-        preparing; ``project_ready_timeout`` (retryable) past ``timeout_seconds``.
+        ``project_not_ready`` (details ``state``, ``error`` and, when the worker gave one, ``cause``)
+        when it ends or fails while preparing, a failed image pull included: the worker pulls again
+        only when it is asked to prepare the Project again. ``project_ready_timeout`` (retryable) past
+        ``timeout_seconds``.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_seconds
@@ -337,12 +373,15 @@ class ComputeController:
                     on_state(snapshot.state)
             if snapshot.state in _PROJECT_READY:
                 return snapshot
-            if snapshot.state not in _PROJECT_PREPARING:
-                cause = snapshot.error.code if snapshot.error is not None else "-"
+            failed_pull = snapshot.state is ProjectState.PULLING and snapshot.error is not None
+            if snapshot.state not in _PROJECT_PREPARING or failed_pull:
+                code = snapshot.error.code if snapshot.error is not None else "-"
+                cause = snapshot.error.details.get("cause_code") if snapshot.error is not None else None
+                reason = snapshot.state.value + ": " + (code if cause in (None, code) else f"{code}, {cause}")
                 raise ProviderError(
                     "project_not_ready",
-                    f"Project {handle.key.project_id} did not become ready ({snapshot.state.value}: {cause})",
-                    {"state": snapshot.state.value, "error": cause},
+                    f"Project {handle.key.project_id} did not become ready ({reason})",
+                    {"state": snapshot.state.value, "error": code, **({"cause": cause} if cause else {})},
                 )
             if loop.time() >= deadline:
                 raise ProviderError(
@@ -600,7 +639,10 @@ class ComputeController:
                         "job_submission_unknown", "Worker admission has not been confirmed"
                     ).info,
                 )
-        observed = await plugin.get(handle)
+        return await self._observed(handle, await plugin.get(handle))
+
+    async def _observed(self, handle: JobHandle, observed: JobSnapshot) -> JobSnapshot:
+        """Save what the worker saw of a Job; the snapshot that counts now."""
         if not isinstance(observed, JobSnapshot):
             raise ProviderError("invalid_worker_snapshot", "Worker did not return a valid JobSnapshot")
         self._identity(handle, observed.handle)
@@ -640,16 +682,24 @@ class ComputeController:
 
     @observed("controller.job.cancel", component="compute_controller")
     async def cancel(self, handle: JobHandle) -> JobSnapshot:
-        """Reject job-only cancellation without changing shared Project execution.
+        """Ask a Job's operation to end at its next safe point (``ContainerSpec.cancel_file``), after the
+        intent is saved. The snapshot may still say that it runs.
 
-        The persistent container belongs to its Project. Stopping it to cancel
-        an individual Job would also affect the Project's other operations.
+        A Job whose container names no such file is refused, and nothing changes: the persistent
+        container belongs to its Project, and stopping it would also affect the Project's other
+        operations.
         """
-        self._handle_plugin(handle)
-        await asyncio.to_thread(self.journal.load, handle)
-        raise CapabilityError(
-            "job_cancel_unsupported", "Cancel the Project; job-only cancellation is unsupported"
-        )
+        plugin = self._handle_plugin(handle)
+        entry = await asyncio.to_thread(self.journal.load, handle)
+        container = entry.spec.container if entry.spec is not None else None
+        if container is None or container.cancel_file is None:
+            raise CapabilityError(
+                "job_cancel_unsupported", "The Job's operation cannot be asked to end; cancel the Project"
+            )
+        if entry.snapshot.state.terminal:
+            return entry.snapshot
+        await asyncio.to_thread(self.journal.request_cancel, handle)
+        return await self._observed(handle, await plugin.cancel(handle))
 
     async def logs(self, handle: JobHandle, *, tail: int = 100, max_bytes: int = 65536) -> JobLogs:
         plugin = self._handle_plugin(handle)
@@ -674,6 +724,14 @@ class ComputeController:
         if size > max_bytes or len(logs.text.splitlines()) > tail:
             raise ProviderError("worker_log_limit", "Worker exceeded the requested log limit")
         return logs
+
+    async def progress(self, handle: JobHandle) -> str | None:
+        """What a Job's operation says about how far it is (``ContainerSpec.progress_file``); None while it
+        says nothing. It is asked of the worker each time and not saved."""
+        line = await self._handle_plugin(handle).progress(handle)
+        if line is not None and not isinstance(line, str):
+            raise ProviderError("invalid_worker_progress", "Worker did not return a line of text")
+        return line
 
 
 def _generation(key: ProjectKey, number: int) -> ProjectKey:

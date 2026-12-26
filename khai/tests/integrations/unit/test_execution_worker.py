@@ -26,15 +26,18 @@ from khai.core.contracts.compute_projects import ProjectKey, ProjectSpec, Projec
 from khai.core.contracts.jobs import (
     BindMount,
     ContainerSpec,
+    DataMount,
     JobAdmissionState,
     JobKey,
     JobSpec,
     JobState,
+    ObjectLinks,
     ObjectTransfer,
     ResourceRequirements,
     TransferDirection,
     job_handle,
 )
+from khai.core.contracts.sandboxes import CodeResult, CodeRun, FilePart
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import MAX_READINESS_ERROR_CHARS, MOUNT_CHECK_FILE
 from khai.core.errors import CapabilityError, ConflictError, KhaiError, ProviderError, ValidationError
@@ -100,6 +103,11 @@ class FakeRuntime:
         self.calls.append(("check_prerequisites", gpu_devices))
         if "check_prerequisites" in self.readiness_failures:
             raise self.readiness_failures["check_prerequisites"]
+
+    def check_gpus_free(self, gpu_devices):
+        self.calls.append(("check_gpus_free", gpu_devices))
+        if "check_gpus_free" in self.readiness_failures:
+            raise self.readiness_failures["check_gpus_free"]
 
     def pull_image(self, profile):
         self.calls.append(("pull_image", profile.image))
@@ -232,15 +240,17 @@ def worker(tmp_path, project, runtime, **options):
         target_id=project.key.target_id,
         state_dir=tmp_path / "worker",
         runtime=runtime,
-        launch_policy=options.pop(
-            "launch_policy",
-            LaunchPolicy(
-                allowed_mount_roots=(tmp_path,),
-                docker_socket=tmp_path / "docker.sock",
-            ),
-        ),
+        launch_policy=options.pop("launch_policy", launch_policy(tmp_path)),
         **options,
     )
+
+
+def launch_policy(folder, **changes):
+    """The images of these tests, and mounts from ``folder``."""
+    policy = LaunchPolicy(
+        allowed_images=("cv",), allowed_mount_roots=(folder,), docker_socket=folder / "docker.sock"
+    )
+    return replace(policy, **changes)
 
 
 async def wait_for(predicate):
@@ -297,7 +307,7 @@ def test_project_and_job_lifecycles_are_logged_by_identifier(tmp_path, project, 
     ]
 
 
-def _forwarded_lines(chunks, secrets=(), *, clock=None):
+def _forwarded_lines(chunks, *, clock=None):
     """What ``_forwarded`` logs of a Job's output ``chunks``; it passes every chunk on unchanged."""
     handle = SimpleNamespace(
         key=SimpleNamespace(
@@ -315,9 +325,9 @@ def _forwarded_lines(chunks, secrets=(), *, clock=None):
     ):
         if clock is not None:
             with mock.patch.object(entrypoint_module.time, "monotonic", clock):
-                passed = list(entrypoint_module._forwarded(handle, iter(chunks), secrets))
+                passed = list(entrypoint_module._forwarded(handle, iter(chunks)))
         else:
-            passed = list(entrypoint_module._forwarded(handle, iter(chunks), secrets))
+            passed = list(entrypoint_module._forwarded(handle, iter(chunks)))
     assert passed == list(chunks)
     return [record.removeprefix("Job plan/project/run/job output: ") for record in records]
 
@@ -339,10 +349,15 @@ def test_a_jobs_output_reaches_the_log_line_by_line_as_a_terminal_shows_it():
     ]
 
 
-def test_the_credentials_a_job_got_are_masked_in_its_forwarded_output():
-    output = f"env KHAI_LLM_API_KEY={SECRET}\nkey again {SECRET}{SECRET}\n".encode()
-    lines = _forwarded_lines([output], [SECRET, ""])
-    assert lines == ["env KHAI_LLM_API_KEY=[masked]", "key again [masked][masked]"]
+def test_a_secret_is_masked_also_when_two_chunks_share_it():
+    output = f"env KHAI_LLM_API_KEY={SECRET}\nkey again {SECRET}{SECRET}\nhost-sec".encode()
+    wanted = b"env KHAI_LLM_API_KEY=[masked]\nkey again [masked][masked]\nhost-sec"
+    for size in (1, 7, len(output)):
+        chunks = [output[start : start + size] for start in range(0, len(output), size)]
+        assert b"".join(entrypoint_module._masked(iter(chunks), [SECRET, ""])) == wanted
+    # nothing waits that cannot become a secret, and without secrets the output passes as it is
+    assert next(entrypoint_module._masked(iter([b"progress 5% ho", b"st-"]), [SECRET])) == b"progress 5% "
+    assert list(entrypoint_module._masked(iter([b"a", b"b"]), [])) == [b"a", b"b"]
 
 
 def test_a_long_line_is_cut_and_a_chatty_job_is_capped_per_minute():
@@ -415,9 +430,7 @@ def test_a_project_that_asks_for_the_data_directory_gets_it_mounted(tmp_path, pr
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     runtime = RecordingRuntime()
-    policy = LaunchPolicy(
-        allowed_mount_roots=(tmp_path,), docker_socket=tmp_path / "docker.sock", data_dir=data_dir
-    )
+    policy = launch_policy(tmp_path, data_dir=data_dir)
     mounted = replace(project, container=replace(project.container, data_dir_mount="/khai/data"))
     executor = worker(tmp_path, mounted, runtime, launch_policy=policy)
     elsewhere = replace(
@@ -437,6 +450,182 @@ def test_a_project_that_asks_for_the_data_directory_gets_it_mounted(tmp_path, pr
 
     asyncio.run(scenario())
     assert runtime.launched.mounts == (BindMount(source=str(data_dir), target="/khai/data", read_only=False),)
+
+
+def test_a_project_that_names_folders_of_the_data_directory_gets_them_made_and_mounted(tmp_path, project):
+    class RecordingRuntime(FakeRuntime):
+        def create_container(self, profile, name, labels):
+            self.launched = profile
+            return super().create_container(profile, name, labels)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    runtime = RecordingRuntime()
+    policy = launch_policy(tmp_path, data_dir=data_dir)
+    own = (DataMount(folder="steps/a", target="/khai/data"),)
+    mounted = replace(project, container=replace(project.container, data_mounts=own))
+    executor = worker(tmp_path, mounted, runtime, launch_policy=policy)
+    others = replace(job(mounted, "elsewhere").container, data_mounts=(replace(own[0], folder="steps/b"),))
+
+    async def scenario():
+        await executor.start()
+        try:
+            await executor.prepare_project(mounted)
+            with pytest.raises(ConflictError) as error:
+                await executor.submit(replace(job(mounted, "elsewhere"), container=others))
+            assert error.value.code == "project_profile_mismatch"
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+    assert runtime.launched.mounts == (BindMount(source=str(data_dir / "steps/a"), target="/khai/data"),)
+    assert [path.name for path in (data_dir / "steps").iterdir()] == ["a"]
+
+
+def test_the_folder_of_a_container_goes_with_it_unless_another_project_has_it(tmp_path, project):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    policy = launch_policy(tmp_path, data_dir=data_dir)
+    own = DataMount(folder="steps/a/job", target="/khai/jobs/a", read_only=False)
+    first = replace(
+        project, container=replace(project.container, data_mounts=(own,), data_scratch="steps/a")
+    )
+    second = replace(first, key=replace(first.key, project_id="the-next-try"))
+    executor = worker(tmp_path, first, FakeRuntime(), launch_policy=policy)
+
+    async def scenario():
+        await executor.start()
+        try:
+            opened = [await executor.prepare_project(spec) for spec in (first, second)]
+            (data_dir / "steps/a/job/output").write_text("made")
+            await executor.cancel_project(opened[0])
+            assert (data_dir / "steps/a/job/output").read_text() == "made"
+            await executor.close_project(opened[1])
+            assert not (data_dir / "steps/a").exists()
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+    deadline = time.monotonic() + 10
+    while list((data_dir / ".khai-deleted").iterdir()):
+        assert time.monotonic() < deadline, "the folder that was set aside was not deleted"
+        time.sleep(0.01)
+
+
+def on_gpus(project, name, *gpus, alone=True):
+    """``project`` under another name with the GPUs ``gpus``, alone on them unless it says otherwise."""
+    resources = ResourceRequirements(gpu_devices=gpus)
+    return replace(
+        project,
+        key=replace(project.key, project_id=name),
+        container=replace(project.container, resources=resources),
+        exclusive_gpus=alone,
+    )
+
+
+def test_a_project_alone_on_its_gpus_shares_them_with_no_other_until_it_ends(tmp_path, project):
+    runtime = FakeRuntime()
+    executor = worker(tmp_path, project, runtime, max_active_projects=8)
+
+    async def refused(spec):
+        with pytest.raises(ConflictError) as error:
+            await executor.prepare_project(spec)
+        assert (error.value.code, error.value.info.retryable) == ("worker_gpu_busy", True)
+
+    async def scenario():
+        await executor.start()
+        try:
+            first = await executor.prepare_project(on_gpus(project, "first", "0"))
+            assert await executor.prepare_project(on_gpus(project, "first", "0")) == first  # asked again
+            await executor.prepare_project(on_gpus(project, "second", "1"))
+            await executor.prepare_project(on_gpus(project, "no-gpu"))
+            for name, gpus, alone in (
+                ("same", ("0",), True),
+                ("one-of-two", ("1", "2"), True),
+                ("all", ("all",), True),
+                ("by-uuid", ("GPU-1",), True),  # it may be the same GPU
+                ("shares", ("0",), False),
+                ("shares-all", ("all",), False),
+            ):
+                await refused(on_gpus(project, name, *gpus, alone=alone))
+            kept = {entry.handle.key.project_id for entry in executor.projects.entries()}
+            assert kept == {"first", "second", "no-gpu"}  # a refused Project leaves nothing behind
+            await executor.close_project(first)
+            await executor.prepare_project(on_gpus(project, "same", "0"))
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_projects_that_share_their_gpus_still_do(tmp_path, project):
+    executor = worker(tmp_path, project, FakeRuntime(), max_active_projects=8)
+
+    async def scenario():
+        await executor.start()
+        try:
+            await executor.prepare_project(on_gpus(project, "first", "all", alone=False))
+            await executor.prepare_project(on_gpus(project, "second", "all", alone=False))
+            with pytest.raises(ConflictError) as error:
+                await executor.prepare_project(on_gpus(project, "alone", "3"))
+            assert error.value.code == "worker_gpu_busy"
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+    assert count(executor.runtime, "check_gpus_free") == 0
+
+
+def test_a_project_waits_while_a_program_outside_khai_uses_its_gpu(tmp_path, project):
+    runtime = FakeRuntime()
+    runtime.readiness_failures["check_gpus_free"] = ConflictError("gpu_in_use", "in use", retryable=True)
+    executor = worker(tmp_path, project, runtime)
+    alone = on_gpus(project, "alone", "0")
+
+    async def scenario():
+        await executor.start()
+        try:
+            with pytest.raises(ConflictError) as error:
+                await executor.prepare_project(alone)
+            assert error.value.code == "gpu_in_use"
+            assert not executor.projects.entries()  # nothing is left to clean up
+            del runtime.readiness_failures["check_gpus_free"]
+            owner = await executor.prepare_project(alone)
+            assert (await executor.get_project(owner)).state is ProjectState.READY
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+    assert runtime.calls.count(("check_gpus_free", ("0",))) == 2
+
+
+def test_a_gpu_taken_while_the_image_was_pulled_is_noticed_before_the_container_exists(tmp_path, project):
+    class Pulling(FakeRuntime):
+        def check_ready(self, profile):
+            if not count(self, "pull_image"):
+                raise CapabilityError("container_image_missing", "Prepare the pinned container image")
+
+        def pull_image(self, profile):
+            super().pull_image(profile)
+            self.readiness_failures["check_gpus_free"] = ConflictError("gpu_in_use", "in use", retryable=True)
+
+    runtime = Pulling()
+    executor = worker(tmp_path, project, runtime)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(on_gpus(project, "alone", "0"))
+            await wait_for(lambda: not executor._preparing)
+            return await executor.get_project(owner)
+        finally:
+            await executor.shutdown()
+
+    snapshot = asyncio.run(scenario())
+    assert snapshot.state is ProjectState.PULLING
+    assert (snapshot.error.code, snapshot.error.retryable) == ("image_pull_failed", True)
+    assert snapshot.error.details == {"cause_code": "gpu_in_use"}
+    assert count(runtime, "create_container") == 0
 
 
 def test_project_requires_prepare_profile_match_and_one_active_job(tmp_path, project):
@@ -917,43 +1106,54 @@ def test_shutdown_and_cancelled_launch_retain_ownership_until_engine_call_settle
         release.set()
 
 
-def test_disallowed_mount_is_rejected_before_project_or_job_admission(tmp_path, project):
-    """Any image is admitted now; an escaping mount is still refused before admission."""
+def test_a_mount_or_an_image_that_is_not_allowed_is_refused_before_anything_is_recorded(tmp_path, project):
+    runtime = FakeRuntime()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    executor = worker(
+        tmp_path, project, runtime, launch_policy=launch_policy(tmp_path, data_dir=data_dir)
+    )
+    refused = {
+        "mount_source_not_allowed": {"mounts": (BindMount(source=str(outside), target="/input"),)},
+        "image_not_allowed": {
+            "image": "other@sha256:" + "a" * 64,
+            "data_mounts": (DataMount(folder="steps/a", target="/khai/data"),),
+        },
+    }
+
+    async def scenario():
+        await executor.start()
+        try:
+            for code, change in refused.items():
+                with pytest.raises(ValidationError) as error:
+                    await executor.prepare_project(
+                        replace(project, container=replace(project.container, **change))
+                    )
+                assert error.value.code == code
+            assert await executor.lookup_project(project.key) is None
+            assert count(runtime, "create_container") == count(runtime, "pull_image") == 0
+            assert list(data_dir.iterdir()) == []  # not even a folder for the container
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_an_image_that_is_no_longer_allowed_starts_nothing_new(tmp_path, project):
     runtime = FakeRuntime()
     executor = worker(tmp_path, project, runtime)
 
     async def scenario():
         await executor.start()
         try:
-            outside = tmp_path.parent / "outside-the-roots"
-            outside.mkdir(exist_ok=True)
-            denied = replace(
-                project,
-                container=replace(
-                    project.container,
-                    mounts=(BindMount(source=str(outside), target="/input"),),
-                ),
-            )
-            with pytest.raises(ValidationError):
-                await executor.prepare_project(denied)
-            assert await executor.lookup_project(project.key) is None
-            assert count(runtime, "create_container") == 0
-            # The image the allowlist used to refuse is now simply launched.
-            any_image = replace(
-                project, container=replace(project.container, image="other@sha256:" + "b" * 64)
-            )
-            assert await executor.prepare_project(any_image)
-            assert (await executor.close_project(await executor.lookup_project(any_image.key))).state
-            await executor.shutdown()
-            return
             owner = await executor.prepare_project(project)
-            executor.launch_policy = LaunchPolicy(
-                allowed_mount_roots=(),
-                docker_socket=tmp_path / "docker.sock",
-            )
+            executor.launch_policy = launch_policy(tmp_path, allowed_images=("another",))
             request = job(project)
             with pytest.raises(ValidationError) as error:
                 await executor.submit(request)
+            assert error.value.code == "image_not_allowed"
             assert error.value.info.details["job_admission"] == "rejected"
             assert await executor.lookup(request.key, request.submission_key) is None
             assert count(runtime, "create_exec") == 0
@@ -2720,8 +2920,8 @@ class FakeTransfers:
         if self.refusal is not None:
             raise self.refusal
 
-    async def run(self, handle, transfers):
-        self.runs.append((handle, transfers))
+    async def run(self, handle, transfers, links=None):
+        self.runs.append((handle, transfers) if links is None else (handle, transfers, links))
         self.started.set()
         try:
             await self.release.wait()
@@ -2862,15 +3062,19 @@ def test_cancelling_the_project_cancels_its_running_transfer(tmp_path, project):
     assert (final.state, final.cancel_requested) == (JobState.CANCELLED, True)
 
 
-def test_a_transfer_interrupted_by_a_restart_becomes_unknown_and_is_not_resumed(tmp_path, project):
+@pytest.mark.parametrize("operation", [True, False], ids=["with an operation", "only transfers"])
+def test_a_transfer_interrupted_by_a_restart_is_not_resumed(tmp_path, project, operation):
+    """Nobody can say what came of a Job with an operation: it is UNKNOWN, and its Project takes no other. A
+    Job that only moves files has failed, and the Project takes another one that moves them again."""
     first, second = FakeTransfers(), FakeTransfers()
+    runtime = FakeRuntime()
 
     async def interrupted():
-        executor = worker(tmp_path, project, FakeRuntime(), transfers=first)
+        executor = worker(tmp_path, project, runtime, transfers=first)
         await executor.start()
         try:
             await executor.prepare_project(project)
-            handle = await executor.submit(transfer_job(project))
+            handle = await executor.submit(staged_job(project) if operation else transfer_job(project))
             await asyncio.wait_for(first.started.wait(), 1)
             # The service dies while transferring: the task ends without an outcome.
             executor._tasks[handle.request_digest].cancel()
@@ -2879,19 +3083,28 @@ def test_a_transfer_interrupted_by_a_restart_becomes_unknown_and_is_not_resumed(
         finally:
             await executor.shutdown()
 
-    async def restarted(handle, runtime):
+    async def restarted(handle):
         executor = worker(tmp_path, project, runtime, transfers=second)
         await executor.start()
         try:
-            return await executor.get(handle)
+            snapshot = await executor.get(handle)
+            assert second.runs == []
+            again = transfer_job(project, "again")
+            if operation:
+                with pytest.raises(ConflictError, match="Only one active Job") as refused:
+                    await executor.submit(again)
+                assert refused.value.info.details == {"request_admission": "not_dispatched"}
+            else:
+                second.release.set()
+                assert (await terminal(executor, await executor.submit(again))).state is JobState.SUCCEEDED
+            return snapshot
         finally:
             await executor.shutdown()
 
-    runtime = FakeRuntime()
-    handle = asyncio.run(interrupted())
-    snapshot = asyncio.run(restarted(handle, runtime))
-    assert (snapshot.state, snapshot.error.code) == (JobState.UNKNOWN, "job_transfer_uncertain")
-    assert second.runs == []
+    snapshot = asyncio.run(restarted(asyncio.run(interrupted())))
+    state = JobState.UNKNOWN if operation else JobState.FAILED
+    assert (snapshot.state, snapshot.error.code) == (state, "job_transfer_uncertain")
+    assert snapshot.error.retryable is not operation
 
 
 def stored(url):
@@ -2930,7 +3143,7 @@ class PhasedTransfers:
     def check(self, spec):
         pass
 
-    async def run(self, handle, transfers):
+    async def run(self, handle, transfers, links=None):
         operations = [operation.running for operation in self.runtime.execs.values()]
         self.phases.append((transfers, operations))
         if self.runtime.execs:
@@ -2980,6 +3193,34 @@ def test_a_job_transfers_before_and_after_its_container_operation(tmp_path, proj
     assert owner.state is ProjectState.READY
     # Running its pre transfers, the Job never goes back to starting for its operation.
     assert not [line for line in caplog.messages if "-> starting" in line]
+
+
+def test_a_jobs_links_are_made_with_its_downloads_before_its_operation(tmp_path, project):
+    runtime, transfers = FakeRuntime(), FakeTransfers()
+    listing = "s3://khaibucket/steps/a/inputs.json"
+    links = ObjectLinks(
+        listing=listing, source="s3://khaibucket/objects/", destination="s3://khaibucket/steps/a/inputs/"
+    )
+    download = ObjectTransfer(direction=TransferDirection.DOWNLOAD, url=listing)
+    spec = replace(job(project), pre_transfers=(download,), links=links)
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime, transfers=transfers)
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            handle = await executor.submit(spec)
+            await asyncio.wait_for(transfers.started.wait(), 1)
+            assert count(runtime, "create_exec") == 0
+            transfers.release.set()
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            runtime.finish("exec-1")
+            return await terminal(executor, handle)
+        finally:
+            await executor.shutdown()
+
+    assert asyncio.run(scenario()).state is JobState.SUCCEEDED
+    assert transfers.runs == [(job_handle(spec), (download,), links)]
 
 
 def test_a_failed_container_operation_skips_post_transfers(tmp_path, project):
@@ -3231,6 +3472,19 @@ def test_readiness_check_reports_each_failed_check_and_the_free_space_and_change
     assert not executor.projects.entries()
 
 
+def test_readiness_names_an_image_that_the_worker_may_not_start_and_does_not_ask_for_it(tmp_path, project):
+    runtime = FakeRuntime()
+    other = replace(
+        project, container=replace(project.container, image="registry.example/other@sha256:" + "a" * 64)
+    )
+    ((errors, _),) = _checked(worker(tmp_path, project, runtime), other)
+    assert errors == {
+        "image": "image_not_allowed: This worker may not start images of registry.example/other. If they can"
+        " be trusted, set the worker up again with registry.example/other in KHAI_ALLOWED_IMAGES"
+    }
+    assert count(runtime, "check_pull_access") == 0
+
+
 def test_readiness_check_passes_with_no_reasons_and_checks_again_each_time(tmp_path, project):
     """Nothing is kept: the worker machine can change between two checks."""
     runtime = FakeRuntime()
@@ -3240,6 +3494,17 @@ def test_readiness_check_passes_with_no_reasons_and_checks_again_each_time(tmp_p
     assert first[1] > 0
     asked = [call for call in runtime.calls if call[0] in ("check_pull_access", "check_prerequisites")]
     assert len(asked) == 4
+
+
+def test_readiness_says_whether_a_gpu_is_free_only_for_a_project_alone_on_it(tmp_path, project):
+    runtime = FakeRuntime()
+    runtime.readiness_failures["check_gpus_free"] = ConflictError("gpu_in_use", "GPU 0 is in use")
+    executor = worker(tmp_path, project, runtime)
+    ((errors, _),) = _checked(executor, on_gpus(project, "alone", "0"))
+    assert errors == {"gpu_free": "gpu_in_use: GPU 0 is in use"}
+    shares = on_gpus(project, "shares", "0", alone=False)
+    ((errors, _),) = _checked(worker(tmp_path, project, runtime), shares)
+    assert errors == {}
 
 
 def test_a_readiness_reason_is_bounded(tmp_path, project):
@@ -3869,13 +4134,15 @@ def test_an_operation_gets_its_credentials_from_the_host_in_its_environment_only
             await executor.prepare_project(project)
             handle = await executor.submit(credential_job(project))
             await wait_for(lambda: "exec-1" in runtime.outputs)
-            runtime.finish("exec-1")
-            return handle, (await terminal(executor, handle)).state
+            runtime.finish("exec-1", text=f"the key is {SECRET}\n".encode())
+            state = (await terminal(executor, handle)).state
+            return handle, state, (await executor.logs(handle, tail=10, max_bytes=1000)).text
         finally:
             await executor.shutdown()
 
-    handle, state = asyncio.run(scenario())
+    handle, state, printed = asyncio.run(scenario())
     assert state is JobState.SUCCEEDED
+    assert printed == "the key is [masked]\n"  # an operation that prints its own key
     assert credentials.asked == [(handle, "KHAI_LLM_API_KEY")]
     assert runtime.secrets["exec-1"] == {"KHAI_LLM_API_KEY": SECRET}
     assert runtime.operations["exec-1"].credentials == ("KHAI_LLM_API_KEY",)
@@ -4136,3 +4403,525 @@ def test_finished_plans_are_kept_from_an_hour_to_ten_years(tmp_path, project, re
     with pytest.raises(ValidationError) as error:
         worker(tmp_path, project, FakeRuntime(), finished_plan_retention_seconds=retention)
     assert error.value.code == "invalid_journal_retention"
+
+
+WORK = "/khai/jobs/one"
+
+
+def talking(project, tmp_path):
+    """The Project with a folder that its operations write to; a Job whose operation says there how far it is
+    and looks there for the file that asks it to end; and the folder."""
+    folder = tmp_path / "one"
+    folder.mkdir()
+    mounts = (BindMount(source=str(folder), target=WORK, read_only=False),)
+    project = replace(project, container=replace(project.container, mounts=mounts))
+    spec, files = job(project), {"progress_file": f"{WORK}/progress.jsonl", "cancel_file": f"{WORK}/cancel"}
+    return project, replace(spec, container=replace(spec.container, **files)), folder
+
+
+def test_a_job_says_how_far_it_is(tmp_path, project):
+    runtime = FakeRuntime()
+    project, spec, folder = talking(project, tmp_path)
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime)
+        await executor.start()
+        try:
+            await executor.prepare_project(project)
+            handle = await executor.submit(spec)
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            assert await executor.progress(handle) is None
+            (folder / "progress.jsonl").write_text('{"step": 1}\n{"step": 2}\n{"st')
+            before = executor.journal.load(handle)
+            assert await executor.progress(handle) == '{"step": 2}'
+            assert executor.journal.load(handle) == before
+            runtime.finish("exec-1")
+            await terminal(executor, handle)
+            assert await executor.progress(handle) == '{"step": 2}'  # its last word
+            silent = await executor.submit(job(project, "silent"))
+            assert await executor.progress(silent) is None
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("exit_code, state", [(10, JobState.CANCELLED), (0, JobState.SUCCEEDED)])
+def test_a_job_that_is_asked_to_end_ends_by_itself_and_its_project_goes_on(
+    tmp_path, project, exit_code, state
+):
+    runtime = FakeRuntime()
+    project, spec, folder = talking(project, tmp_path)
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime)
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            handle = await executor.submit(spec)
+            await wait_for(lambda: "exec-1" in runtime.outputs)
+            asked = await executor.cancel(handle)
+            assert (asked.state, asked.cancel_requested) == (JobState.RUNNING, True)
+            assert (folder / "cancel").read_bytes() == b""
+            assert await executor.cancel(handle) == asked  # asked twice is asked once
+            assert await executor.result(handle) is None
+            runtime.finish("exec-1", exit_code)
+            ended = await terminal(executor, handle)
+            assert (ended.state, ended.exit_code, ended.error) == (state, exit_code, None)
+            assert (await executor.result(handle)).state is state
+            assert await executor.cancel(handle) == ended
+            assert count(runtime, "stop_container") == 0
+            await wait_for(lambda: not executor._tasks)
+            assert (await executor.get_project(owner)).state is ProjectState.READY
+            following = await executor.submit(job(project, "next"))
+            await wait_for(lambda: "exec-2" in runtime.outputs)
+            runtime.finish("exec-2")
+            assert (await terminal(executor, following)).state is JobState.SUCCEEDED
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_the_wish_to_end_a_job_is_saved_before_the_operation_can_see_it(tmp_path, project):
+    """The file could not be made, and the worker starts again: the wish is not forgotten, and an operation
+    that ends by itself after it has been cancelled, not failed."""
+    runtime = FakeRuntime()
+    project, spec, folder = talking(project, tmp_path)
+    refused = ProviderError("job_file_unavailable", "Cannot create a file for the operation")
+
+    async def scenario():
+        first = worker(tmp_path, project, runtime)
+        await first.start()
+        await first.prepare_project(project)
+        handle = await first.submit(spec)
+        await wait_for(lambda: "exec-1" in runtime.outputs)
+        with mock.patch.object(LaunchPolicy, "create_file", side_effect=refused):
+            with pytest.raises(ProviderError) as error:
+                await first.cancel(handle)
+        assert error.value.code == "job_file_unavailable"
+        assert first.journal.load(handle).cancel_intent
+        await first.shutdown()
+        second = worker(tmp_path, project, runtime)
+        await second.start()
+        try:
+            assert (await second.get(handle)).state is JobState.RUNNING
+            assert (await second.cancel(handle)).cancel_requested
+            assert (folder / "cancel").is_file()
+            runtime.finish("exec-1", 10)
+            assert (await terminal(second, handle)).state is JobState.CANCELLED
+        finally:
+            await second.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_the_files_of_a_job_belong_to_the_scope_of_its_worker(tmp_path, project):
+    runtime = FakeRuntime()
+    project, spec, folder = talking(project, tmp_path)
+    foreign = job_handle(replace(spec, key=replace(spec.key, target_id="other")))
+
+    async def scenario():
+        executor = worker(tmp_path, project, runtime)
+        await executor.start()
+        try:
+            for call in (executor.progress, executor.cancel):
+                with pytest.raises(ValidationError):
+                    await call(foreign)
+                with pytest.raises(KhaiError) as error:
+                    await call(job_handle(spec))  # nobody has sent this one
+                assert error.value.code == "job_not_found"
+        finally:
+            await executor.shutdown()
+
+    asyncio.run(scenario())
+    assert list(folder.iterdir()) == []
+
+
+# ---- the sandbox for the scripts of an agent ---------------------------------------------------------------
+class FakeSandboxes:
+    """What ExecutionWorker asks of WorkerSandboxes. While a sandbox is ``left``, OpenShell still has it."""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.calls = []  # of these, and in the runtime's list as well: what came first
+        self.opened = None
+        self.left = False
+        self.settles = False  # whether waiting is enough for OpenShell to delete it
+
+    def _note(self, name, handle=None):
+        self.calls.append(name)
+        self.runtime.calls.append(("sandbox " + name, handle and handle.key.project_id))
+
+    def start(self):
+        self._note("start")
+
+    def open(self, handle, container):
+        self._note("open", handle)
+        self.opened = container
+        return self.calls.count("open") > 1
+
+    def run(self, handle, code):
+        self._note("run", handle)
+        return CodeResult(run_id=code.run_id, ended=False, seconds=0.5)
+
+    def result(self, handle, run_id):
+        self._note("result", handle)
+        return CodeResult(run_id=run_id, ended=True, seconds=1.5, exit_code=0)
+
+    async def read(self, handle, part):
+        self._note("read", handle)
+        return b"x" * part.size
+
+    def gone(self, handle):
+        self._note("gone", handle)
+        return not self.left
+
+    def forget(self, handle):
+        self._note("forget", handle)
+
+    async def settle(self):
+        self._note("settle")
+        self.left = self.left and not self.settles
+
+    async def close(self):
+        self._note("close")
+
+
+SCRIPT = CodeRun(run_id="1", interpreter="bash", script="true", timeout_seconds=30)
+
+
+def with_sandbox(tmp_path, project, scenario, runtime=None, *, sandboxes=None, **options):
+    """Run ``scenario(executor, handle)`` with a Project that has a sandbox."""
+    runtime = runtime or FakeRuntime()
+    sandboxes = sandboxes or FakeSandboxes(runtime)
+    executor = worker(tmp_path, project, runtime, sandboxes=sandboxes, **options)
+
+    async def whole():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            assert await executor.open_sandbox(owner) is False
+            assert await executor.open_sandbox(owner) is True
+            return await scenario(executor, owner)
+        finally:
+            await executor.shutdown()
+
+    result = asyncio.run(whole())
+    assert sandboxes.calls[0] == "start" and sandboxes.calls[-1] == "close"
+    return runtime, sandboxes, result
+
+
+async def refused(call):
+    with pytest.raises(KhaiError) as caught:
+        await call
+    return caught.value.code
+
+
+def test_a_ready_project_gets_a_sandbox_with_the_files_of_its_container(tmp_path, project):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    own = (DataMount(folder="steps/a", target="/khai/data"),)
+    project = replace(project, container=replace(project.container, data_mounts=own))
+    saved = []
+
+    class Watching(FakeSandboxes):
+        def open(self, handle, container):
+            saved.append(executor.projects.load(handle).sandbox_requested)
+            return super().open(handle, container)
+
+    runtime = FakeRuntime()
+    sandboxes = Watching(runtime)
+    policy = launch_policy(tmp_path, data_dir=data_dir)
+    executor = worker(tmp_path, project, runtime, sandboxes=sandboxes, launch_policy=policy)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            assert executor.projects.load(owner).sandbox_requested is False
+            assert await executor.open_sandbox(owner) is False
+            assert await executor.open_sandbox(owner) is True
+            begun = await executor.run_code(owner, SCRIPT)
+            ended = await executor.get_code(owner, "1")
+            part = await executor.read_file(owner, FilePart(path="rows", offset=0, size=3))
+            return begun, ended, part
+        finally:
+            await executor.shutdown()
+
+    begun, ended, part = asyncio.run(scenario())
+    assert saved == [True, True]  # before it is made: the service may end in between
+    assert sandboxes.opened.mounts == (BindMount(source=str(data_dir / "steps/a"), target="/khai/data"),)
+    assert (begun.ended, ended.ended, part) == (False, True, b"xxx")
+
+
+def test_only_a_project_whose_container_runs_has_a_sandbox(tmp_path, project):
+    async def scenario(executor, owner):
+        await executor.close_project(owner)
+        part = FilePart(path="rows", offset=0, size=3)
+        said = [
+            await refused(call)
+            for call in (
+                executor.open_sandbox(owner),
+                executor.run_code(owner, SCRIPT),
+                executor.read_file(owner, part),
+            )
+        ]
+        elsewhere = replace(owner, key=replace(owner.key, target_id="elsewhere"))
+        unknown = replace(owner, key=replace(owner.key, project_id="unknown"))
+        return said, await refused(executor.open_sandbox(elsewhere)), await refused(
+            executor.open_sandbox(unknown)
+        )
+
+    _, sandboxes, (said, elsewhere, unknown) = with_sandbox(tmp_path, project, scenario)
+    assert said == ["project_stopping"] * 3
+    assert (elsewhere, unknown) == ("worker_scope_mismatch", "project_not_found")
+    assert sandboxes.calls.count("open") == 2
+
+
+def test_a_project_without_its_container_has_no_sandbox_yet(tmp_path, project):
+    class Pulling(FakeRuntime):
+        def __init__(self):
+            super().__init__()
+            self.loaded = threading.Event()
+
+        def check_ready(self, profile):
+            if not self.loaded.is_set():
+                raise CapabilityError("container_image_missing", "Needs pull")
+
+        def pull_image(self, profile):
+            assert self.loaded.wait(5)
+
+    runtime = Pulling()
+    sandboxes = FakeSandboxes(runtime)
+    executor = worker(tmp_path, project, runtime, sandboxes=sandboxes)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            calls = executor.open_sandbox(owner), executor.run_code(owner, SCRIPT)
+            return [await refused(call) for call in calls], executor.projects.load(owner)
+        finally:
+            runtime.loaded.set()
+            await executor.shutdown()
+
+    said, entry = asyncio.run(scenario())
+    assert entry.snapshot.state is ProjectState.PULLING and entry.sandbox_requested is False
+    assert said == ["project_not_ready"] * 2 and "open" not in sandboxes.calls
+
+
+def test_no_sandbox_is_made_when_the_service_ends_before_its_turn(tmp_path, project):
+    async def scenario(executor, owner):
+        async with executor._lock:  # another command is at work, and then the end comes first
+            ending = asyncio.create_task(executor.shutdown())
+            await asyncio.sleep(0.05)
+            waiting = asyncio.create_task(refused(executor.open_sandbox(owner)))
+            await asyncio.sleep(0.05)
+        said = await waiting
+        await ending
+        return said
+
+    _, sandboxes, said = with_sandbox(tmp_path, project, scenario)
+    assert said == "worker_unavailable" and sandboxes.calls.count("open") == 2
+
+
+def test_a_sandbox_is_not_made_for_an_image_or_a_host_that_is_gone_since(tmp_path, project):
+    """The Project was admitted when both were there."""
+    clock, runtime = Clock(), FakeRuntime()
+    sandboxes = FakeSandboxes(runtime)
+    executor = worker(tmp_path, project, runtime, sandboxes=sandboxes, clock=clock)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            policy = executor.launch_policy
+            executor.launch_policy = replace(policy, allowed_images=("another",))
+            image = await refused(executor.open_sandbox(owner))
+            executor.launch_policy = policy
+            clock.value += 901
+            return image, await refused(executor.open_sandbox(owner)), executor.projects.load(owner)
+        finally:
+            await executor.shutdown()
+
+    image, host, entry = asyncio.run(scenario())
+    assert (image, host) == ("image_not_allowed", "host_contact_expired")
+    assert "open" not in sandboxes.calls and entry.sandbox_requested is False
+
+
+def test_a_worker_without_sandboxes_says_so(tmp_path, project):
+    executor = worker(tmp_path, project, FakeRuntime())
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            part = FilePart(path="rows", offset=0, size=3)
+            said = [
+                await refused(call)
+                for call in (
+                    executor.open_sandbox(owner),
+                    executor.run_code(owner, SCRIPT),
+                    executor.get_code(owner, "1"),
+                    executor.read_file(owner, part),
+                )
+            ]
+            assert (await executor.close_project(owner)).state is ProjectState.CLOSED
+            return said
+        finally:
+            await executor.shutdown()
+
+    assert asyncio.run(scenario()) == ["sandboxes_unsupported"] * 4
+
+
+@pytest.mark.parametrize("end, state", [("close", ProjectState.CLOSED), ("cancel", ProjectState.CANCELLED)])
+def test_a_project_ends_only_when_its_sandbox_is_gone(tmp_path, project, end, state):
+    """A script in it may still use the GPUs, so the Project keeps them until then."""
+    alone = on_gpus(project, "project", "0")
+
+    async def scenario(executor, owner):
+        executor.sandboxes.left = True
+        stopping = await getattr(executor, end + "_project")(owner)
+        assert await refused(executor.run_code(owner, SCRIPT)) == "project_stopping"
+        again = await executor.get_project(owner)
+        await executor.enforce_safeguards()
+        other = await refused(executor.prepare_project(on_gpus(project, "next", "0")))
+        stopped = count(executor.runtime, "stop_container")
+        executor.sandboxes.left = False
+        await executor.enforce_safeguards()
+        return stopping, again, other, stopped, await executor.get_project(owner)
+
+    runtime, sandboxes, (stopping, again, other, stopped, last) = with_sandbox(tmp_path, alone, scenario)
+    for snapshot in (stopping, again):
+        assert snapshot.state is ProjectState.STOP_REQUESTED
+        assert snapshot.error.code == "stop_confirmation_pending"
+        assert snapshot.error.details == {"cause_code": "sandbox_still_open"}
+    assert (other, stopped) == ("worker_gpu_busy", 0)
+    assert last.state is state and last.error is None
+    assert count(runtime, "stop_container") == count(runtime, "remove_container") == 1
+    assert sandboxes.calls[-2:] == ["forget", "close"]
+
+
+def test_only_a_project_that_asked_for_a_sandbox_waits_for_openshell(tmp_path, project):
+    """OpenShell may be down for good, and most work needs none of it."""
+    runtime = FakeRuntime()
+    sandboxes = FakeSandboxes(runtime)
+    sandboxes.left = True
+    executor = worker(tmp_path, project, runtime, sandboxes=sandboxes)
+
+    async def scenario():
+        await executor.start()
+        try:
+            owner = await executor.prepare_project(project)
+            return (await executor.close_project(owner)).state
+        finally:
+            await executor.shutdown()
+
+    assert asyncio.run(scenario()) is ProjectState.CLOSED
+    assert "gone" not in sandboxes.calls
+
+
+def test_when_a_container_ends_by_itself_its_sandbox_goes_too(tmp_path, project):
+    async def scenario(executor, owner):
+        executor.sandboxes.left = True
+        executor.runtime.stop_container("container-1")  # by somebody else than KHAI
+        await executor.enforce_safeguards()
+        failed = await executor.get_project(owner)
+        assert await refused(executor.run_code(owner, SCRIPT)) == "project_stopping"
+        kept = dict(executor.runtime.containers)
+        executor.sandboxes.left = False
+        await executor.enforce_safeguards()
+        return failed, kept, dict(executor.runtime.containers)
+
+    _, sandboxes, (failed, kept, left) = with_sandbox(tmp_path, project, scenario)
+    assert failed.state is ProjectState.FAILED and len(kept) == 1 and left == {}
+    assert sandboxes.calls.count("gone") >= 2
+
+
+def test_the_sandboxes_of_a_worker_that_lost_its_host_go_with_its_projects(tmp_path, project):
+    clock = Clock()
+
+    async def scenario(executor, owner):
+        clock.value += 901
+        await executor.enforce_safeguards()
+        return await executor.get_project(owner)
+
+    _, sandboxes, snapshot = with_sandbox(tmp_path, project, scenario, clock=clock)
+    assert snapshot.state is ProjectState.CANCELLED and snapshot.stop_reason == "host_contact_expired"
+    assert "gone" in sandboxes.calls
+
+
+def test_after_a_restart_a_project_still_waits_for_its_sandbox(tmp_path, project):
+    """That it may exist is in the journal, since the service that made it has ended."""
+    runtime = FakeRuntime()
+
+    async def nothing(executor, owner):
+        return owner
+
+    _, _, owner = with_sandbox(tmp_path, project, nothing, runtime)
+    sandboxes = FakeSandboxes(runtime)
+    sandboxes.left = True
+    executor = worker(tmp_path, project, runtime, sandboxes=sandboxes)
+
+    async def scenario():
+        await executor.start()
+        try:
+            assert (await executor.get_project(owner)).state is ProjectState.READY
+            pending = await executor.cancel_project(owner)
+            sandboxes.left = False
+            return pending.state, (await executor.get_project(owner)).state
+        finally:
+            await executor.shutdown()
+
+    assert asyncio.run(scenario()) == (ProjectState.STOP_REQUESTED, ProjectState.CANCELLED)
+    assert count(runtime, "create_container") == 1
+
+
+def test_a_worker_set_up_without_sandboxes_since_ends_its_projects_and_says_what_may_be_left(
+    tmp_path, project, caplog
+):
+    runtime = FakeRuntime()
+
+    async def nothing(executor, owner):
+        return owner
+
+    _, _, owner = with_sandbox(tmp_path, project, nothing, runtime)
+    executor = worker(tmp_path, project, runtime)
+
+    async def scenario():
+        await executor.start()
+        try:
+            return (await executor.cancel_project(owner)).state
+        finally:
+            await executor.shutdown()
+
+    assert asyncio.run(scenario()) is ProjectState.CANCELLED and not runtime.containers
+    warned = [line for line in caplog.messages if "set up without them since" in line]
+    assert warned == [
+        "Project plan/project had a sandbox, and this worker was set up without them since:"
+        " OpenShell may still have it"
+    ]
+
+
+@pytest.mark.parametrize("settles", [True, False])
+def test_with_damaged_accounting_the_sandboxes_go_before_the_service_ends(tmp_path, project, settles):
+    """No later safety pass comes, so the service waits a while. What is still left then, the next one
+    deletes, and the container stays until it has."""
+    runtime = FakeRuntime()
+
+    async def nothing(executor, owner):
+        return owner
+
+    with_sandbox(tmp_path, project, nothing, runtime)
+    (tmp_path / "worker" / "accounting.sqlite").unlink()
+    sandboxes = FakeSandboxes(runtime)
+    sandboxes.left, sandboxes.settles = True, settles
+    executor = worker(tmp_path, project, runtime, sandboxes=sandboxes)
+
+    async def scenario():
+        await executor.start()
+
+    with pytest.raises(KhaiError):
+        asyncio.run(scenario())
+    assert "settle" in sandboxes.calls and bool(runtime.containers) is not settles

@@ -31,6 +31,7 @@ from khai.core.contracts.jobs import (
     TransferDirection,
     job_handle,
 )
+from khai.core.contracts.sandboxes import CodeResult, CodeRun, FilePart
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import WorkerAction, WorkerReply
 from khai.core.errors import (
@@ -95,6 +96,8 @@ def test_compute_port_roundtrip_actions(spec):
             result["result"] = JobResult(handle=handle, state=JobState.SUCCEEDED, exit_code=0)
         elif request.action is WorkerAction.LOGS:
             result["logs"] = JobLogs(handle=handle, text="line", incomplete=True)
+        elif request.action is WorkerAction.PROGRESS:
+            result["progress"] = '{"step": 3}'
         return WorkerReply(**result)
 
     transport = ScriptedTransport(respond)
@@ -108,6 +111,7 @@ def test_compute_port_roundtrip_actions(spec):
         assert (await plugin.cancel(handle)).state is JobState.RUNNING
         assert (await plugin.result(handle)).state is JobState.SUCCEEDED
         assert (await plugin.logs(handle, tail=2, max_bytes=10)).incomplete
+        assert await plugin.progress(handle) == '{"step": 3}'
 
     asyncio.run(run())
     assert [r.action for r in transport.requests] == [
@@ -117,11 +121,12 @@ def test_compute_port_roundtrip_actions(spec):
         WorkerAction.CANCEL,
         WorkerAction.RESULT,
         WorkerAction.LOGS,
+        WorkerAction.PROGRESS,
     ]
-    assert len({r.request_id for r in transport.requests}) == 6
+    assert len({r.request_id for r in transport.requests}) == 7
 
 
-@pytest.mark.parametrize("action", ["submit", "lookup", "get", "result", "cancel", "logs"])
+@pytest.mark.parametrize("action", ["submit", "lookup", "get", "result", "cancel", "logs", "progress"])
 @pytest.mark.parametrize("binding", ["scope", "target"])
 def test_foreign_binding_rejected_before_transport(spec, action, binding):
     transport = ScriptedTransport(lambda _: pytest.fail("Must not access remote target"))
@@ -186,13 +191,14 @@ def test_worker_error_keeps_type_and_is_not_retried(spec):
     assert len(transport.requests) == 1
 
 
-def test_absent_lookup_and_pending_result_are_not_transport_errors(spec):
+def test_absent_lookup_pending_result_and_no_progress_are_not_transport_errors(spec):
     transport = ScriptedTransport(
         lambda request: WorkerReply(request_id=request.request_id, action=request.action)
     )
     plugin = RegisteredComputePlugin(spec.key.scope, spec.key.target_id, transport=transport)
     assert asyncio.run(plugin.lookup(spec.key, spec.submission_key)) is None
     assert asyncio.run(plugin.result(job_handle(spec))) is None
+    assert asyncio.run(plugin.progress(job_handle(spec))) is None
 
 
 def test_project_lifecycle_plugin_methods_preserve_identity(spec):
@@ -594,3 +600,70 @@ def test_a_worker_that_cannot_check_its_readiness_raises_its_error(spec):
     with pytest.raises(KhaiError) as raised:
         asyncio.run(plugin.check_readiness(project))
     assert raised.value.code == "worker_disk_unreadable"
+
+
+# ---- the scripts of an agent -------------------------------------------------------------------------------
+CODE = CodeRun(run_id="7", interpreter="bash", script="true", timeout_seconds=30)
+PART = FilePart(path="rows", offset=4, size=3)
+SCRIPT_CALLS = {
+    WorkerAction.OPEN_SANDBOX: ("open_sandbox", (), {"sandbox_ready": True}),
+    WorkerAction.RUN_CODE: (
+        "run_code", (CODE,), {"code_result": CodeResult(run_id="7", ended=False, seconds=0.0)}
+    ),
+    WorkerAction.GET_CODE: (
+        "get_code", ("7",), {"code_result": CodeResult(run_id="7", ended=True, seconds=1.0, exit_code=0)}
+    ),
+    WorkerAction.READ_FILE: ("read_file", (PART,), {"file_data": "cm93"}),
+}
+
+
+def asked(spec, action, answer, **changes):
+    """Call the plugin's method for ``action`` with a worker that gives ``answer``; the requests it got."""
+    transport = ScriptedTransport(
+        lambda request: WorkerReply(request_id=request.request_id, action=request.action, **answer)
+    )
+    plugin = TransportComputePlugin(spec.key.scope, spec.key.target_id, transport)
+    project = project_handle(ProjectSpec(key=project_key(spec.key), container=spec.container))
+    method, arguments, _ = SCRIPT_CALLS[action]
+    project = replace(project, key=replace(project.key, **changes))
+    return transport.requests, asyncio.run(getattr(plugin, method)(project, *arguments))
+
+
+@pytest.mark.parametrize("action", SCRIPT_CALLS)
+def test_the_calls_for_the_scripts_of_an_agent_name_the_project_and_return_the_answer(spec, action):
+    answer = SCRIPT_CALLS[action][2]
+    requests, result = asked(spec, action, answer)
+    assert result == {"cm93": b"row"}.get(answer.get("file_data"), next(iter(answer.values())))
+    (request,) = requests
+    assert request.action is action and request.project_handle.key == project_key(spec.key)
+    sent = {
+        WorkerAction.RUN_CODE: request.code, WorkerAction.GET_CODE: request.code_id,
+        WorkerAction.READ_FILE: request.file_part,
+    }
+    assert sent.get(action) == next(iter(SCRIPT_CALLS[action][1]), None)
+
+
+@pytest.mark.parametrize("action", SCRIPT_CALLS)
+def test_a_script_for_a_foreign_target_is_rejected_before_transport(spec, action):
+    with pytest.raises(ValidationError, match="binding"):
+        asked(spec, action, {"error": None}, target_id="other")
+
+
+@pytest.mark.parametrize(
+    "action, answer",
+    [
+        (WorkerAction.RUN_CODE, {"code_result": CodeResult(run_id="8", ended=False, seconds=0.0)}),
+        (WorkerAction.GET_CODE, {"code_result": CodeResult(run_id="8", ended=False, seconds=0.0)}),
+        (WorkerAction.READ_FILE, {"file_data": "cm93cw=="}),  # more than was asked for
+        (WorkerAction.READ_FILE, {"file_data": "no base64"}),
+    ],
+)
+def test_an_answer_about_something_else_is_refused(spec, action, answer):
+    with pytest.raises(ProviderError) as error:
+        asked(spec, action, answer)
+    assert error.value.code == "worker_reply_mismatch"
+
+
+def test_the_end_of_a_file_is_shorter_than_asked_for(spec):
+    for data, content in (("cg==", b"r"), ("", b"")):
+        assert asked(spec, WorkerAction.READ_FILE, {"file_data": data})[1] == content

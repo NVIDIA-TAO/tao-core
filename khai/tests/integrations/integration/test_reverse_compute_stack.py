@@ -328,6 +328,7 @@ def test_worker_registers_before_project_and_reuses_container_across_runs(
             state_dir=tmp_path / "worker-state",
             runtime=engine,
             launch_policy=LaunchPolicy(
+                allowed_images=("registry.invalid/cv",),
                 allowed_mount_roots=(tmp_path,),
                 docker_socket=tmp_path / "docker.sock",
             ),
@@ -385,6 +386,7 @@ def test_open_enrollment_host_runs_project_and_job_for_worker_it_never_configure
             state_dir=tmp_path / "worker-state",
             runtime=engine,
             launch_policy=LaunchPolicy(
+                allowed_images=("registry.invalid/cv",),
                 allowed_mount_roots=(tmp_path,),
                 docker_socket=tmp_path / "docker.sock",
             ),
@@ -428,6 +430,7 @@ def test_reverse_channel_cancels_project_without_supporting_job_only_cancel(tmp_
             state_dir=tmp_path / "worker-state",
             runtime=engine,
             launch_policy=LaunchPolicy(
+                allowed_images=("registry.invalid/cv",),
                 allowed_mount_roots=(tmp_path,),
                 docker_socket=tmp_path / "docker.sock",
             ),
@@ -473,6 +476,7 @@ def test_lost_submission_reply_reconnects_without_replaying_job(tmp_path, spec, 
             state_dir=tmp_path / "worker-state",
             runtime=engine,
             launch_policy=LaunchPolicy(
+                allowed_images=("registry.invalid/cv",),
                 allowed_mount_roots=(tmp_path,),
                 docker_socket=tmp_path / "docker.sock",
             ),
@@ -549,6 +553,7 @@ def test_reconstructed_worker_restores_durable_job_without_replay(
             state_dir=tmp_path / "worker-state",
             runtime=engine,
             launch_policy=LaunchPolicy(
+                allowed_images=("registry.invalid/cv",),
                 allowed_mount_roots=(tmp_path,),
                 docker_socket=tmp_path / "docker.sock",
             ),
@@ -650,6 +655,7 @@ def test_project_stop_acknowledgement_waits_for_confirmed_container_termination(
             state_dir=tmp_path / "worker-state",
             runtime=engine,
             launch_policy=LaunchPolicy(
+                allowed_images=("registry.invalid/cv",),
                 allowed_mount_roots=(tmp_path,),
                 docker_socket=tmp_path / "docker.sock",
             ),
@@ -701,6 +707,7 @@ def test_lost_rejection_receipt_survives_worker_reconstruction(tmp_path, spec, e
     async def scenario():
         engine = Engine()
         policy = LaunchPolicy(
+            allowed_images=("registry.invalid/cv",),
             allowed_mount_roots=(tmp_path,),
             docker_socket=tmp_path / "docker.sock",
         )
@@ -823,6 +830,7 @@ def test_project_budget_stops_two_gpu_jobs_after_ten_active_wall_minutes(tmp_pat
             state_dir=tmp_path / "worker-state",
             runtime=engine,
             launch_policy=LaunchPolicy(
+                allowed_images=("registry.invalid/cv",),
                 allowed_mount_roots=(tmp_path,),
                 docker_socket=tmp_path / "docker.sock",
             ),
@@ -890,6 +898,7 @@ def test_real_heartbeat_loss_stops_project_without_host_polling(tmp_path, spec, 
             state_dir=tmp_path / "worker-state",
             runtime=engine,
             launch_policy=LaunchPolicy(
+                allowed_images=("registry.invalid/cv",),
                 allowed_mount_roots=(tmp_path,),
                 docker_socket=tmp_path / "docker.sock",
             ),
@@ -975,6 +984,7 @@ def test_real_pongs_preserve_healthy_project_during_another_project_stop(
             state_dir=tmp_path / "worker-state",
             runtime=engine,
             launch_policy=LaunchPolicy(
+                allowed_images=("registry.invalid/cv",),
                 allowed_mount_roots=(tmp_path,),
                 docker_socket=tmp_path / "docker.sock",
             ),
@@ -1083,6 +1093,7 @@ def test_pulling_is_observable_over_channel_before_container_creation(tmp_path, 
             state_dir=tmp_path / "worker-state",
             runtime=engine,
             launch_policy=LaunchPolicy(
+                allowed_images=("registry.invalid/cv",),
                 allowed_mount_roots=(tmp_path,),
                 docker_socket=tmp_path / "docker.sock",
             ),

@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Sandboxes for agents' scripts (``khai.core.interfaces.sandbox.CodeSandbox``): OpenShell sandboxes
-for a gateway on the host (``openshell``; disabled for now, the gateway does not use it until the
-openshell SDK is an approved dependency), in place for a gateway in an OpenShell sandbox (``local``,
-narrowed by ``confine``)."""
+"""Sandboxes for agents' scripts (``khai.core.interfaces.sandbox.CodeSandbox``): OpenShell sandboxes for
+a gateway on the host (``openshell``, with the optional extra ``khai[sandbox]``), in place for a gateway in
+an OpenShell sandbox (``local``). In both, ``confine`` narrows each script before it starts."""
 
 from khai.integrations.sandbox.local import LocalSandbox as LocalSandbox
 from khai.integrations.sandbox.local import LocalSandboxSettings as LocalSandboxSettings

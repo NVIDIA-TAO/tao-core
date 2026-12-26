@@ -8,9 +8,9 @@ loops), writes the request the CV agent plans from (it is the CV agent's prompt 
 it over through the ``cv_agent`` tool, which proposes the plan. It shows the proposal to the user
 and, once they approve it, creates exactly that plan (``plan-approve``). With its khai.cv tools it
 reads a plan's state when the user asks, and posts the user's change or stop of a plan as a plan
-command for the plan supervisor. It explains the automatic messages the plan scheduler sends when a
-plan is submitted for execution, when one of its gear stages ends, when its decision is overdue,
-when it ends, and when the plan supervisor handled a plan command. A question about a failure or a
+command. It explains the automatic messages the plan scheduler sends, such as those that a plan was
+submitted for execution, what one of its rounds or gears has brought, that it waits, that the plan
+supervisor handled a plan command, and that it has ended. A question about a failure or a
 plan's history, and a proposal the CV agent could not make, it hands to the Feedback agent through
 the ``feedback_agent`` tool, which explains it from its evidence. Its definition
 (``intake_definition``) holds its instructions: its base prompt (``INTAKE_BASE_PROMPT``), its agent
@@ -28,13 +28,10 @@ from khai.harness.agents.cv_agent import CV_AGENT, DELEGATE_RULES, DELEGATE_TOOL
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT, FEEDBACK_DELEGATE_RULES, FEEDBACK_TOOL
 from khai.harness.agents.instructions import INTAKE, agent_instructions
-from khai.harness.agents.khai_cv_tool import (
-    INTAKE_ROLE,
-    KhaiCvToolSettings,
-    khai_cv_instructions,
-    khai_cv_tool_refs,
-)
+from khai.harness.agents.khai_cv_tool import INTAKE_ROLE, khai_cv_instructions, khai_cv_tool_refs
+from khai.harness.agents.plan_tools import INTAKE_TOOLS, TOOL_RULES, plan_tool_refs
 from khai.harness.agents.retrieval import RetrievalPolicy
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.context.builder import ContextBuilder, ContextInput
 from khai.harness.context.summaries import ContextSummary
 from khai.harness.tools.loop import ToolLoopResult, run_tool_loop
@@ -48,16 +45,17 @@ INTAKE_AGENT = AgentRef(name="intake", version="1")
 INTAKE_BASE_PROMPT = "You are a helpful assistant. Answer concisely and say so when you are unsure."
 
 
-def intake_instructions() -> str:
+def intake_instructions(*, workflows: bool = False) -> str:
     """Intake's role prompt: ``INTAKE_BASE_PROMPT``, then Intake's agent instructions
-    (``instructions/intake.md``)."""
-    return f"{INTAKE_BASE_PROMPT}\n\n{agent_instructions(INTAKE)}"
+    (``instructions/intake.md``), on a site that runs its plans as ``workflows`` or else as segments."""
+    return f"{INTAKE_BASE_PROMPT}\n\n{agent_instructions(INTAKE, workflows=workflows)}"
 
 
-def intake_tool_rules() -> str:
-    """What teaches Intake its tools: the ``cv_agent`` and ``feedback_agent`` rules, then the
-    Intake-role khai.cv rules."""
-    return f"{DELEGATE_RULES}\n\n{FEEDBACK_DELEGATE_RULES}\n\n{khai_cv_instructions(INTAKE_ROLE)}"
+def intake_tool_rules(*, workflows: bool = False) -> str:
+    """What teaches Intake its tools: the ``cv_agent`` and ``feedback_agent`` rules, then those of the
+    tools for plans."""
+    rules = TOOL_RULES if workflows else khai_cv_instructions(INTAKE_ROLE)
+    return f"{DELEGATE_RULES}\n\n{FEEDBACK_DELEGATE_RULES}\n\n{rules}"
 
 
 # Intake's reasoning effort (the CLI's /effort): ``high`` leaves the server's default (a thinking model
@@ -80,18 +78,24 @@ def intake_definition(
     settings: KhaiCvToolSettings | None = None,
     retrieval: RetrievalPolicy | None = None,
     effort: str = DEFAULT_EFFORT,
+    *,
+    workflows: bool = False,
 ) -> AgentDefinition:
     """Intake as the gateway agent. With the khai.cv settings: ``INTAKE_BASE_PROMPT``, its agent
     instructions and its tools' rules, and the ``cv_agent`` and ``feedback_agent`` tools plus the
     Intake-role khai.cv tools. Without them: ``INTAKE_BASE_PROMPT`` and ``PLANS_UNAVAILABLE_RULE``,
-    and no tools. ``effort`` (``EFFORTS``): ``low`` turns the model's thinking off for Intake."""
+    and no tools. ``effort`` (``EFFORTS``): ``low`` turns the model's thinking off for Intake.
+    ``workflows``: the site runs its plans so, which gives Intake the instructions and tools for that."""
     if effort not in EFFORTS:
         raise ValueError(f"Intake effort must be one of {', '.join(EFFORTS)}")
     if settings is None:
         instructions, tools, targets = f"{INTAKE_BASE_PROMPT}\n\n{PLANS_UNAVAILABLE_RULE}", (), ()
     else:
-        instructions = f"{intake_instructions()}\n\n{intake_tool_rules()}"
-        tools = (DELEGATE_TOOL, FEEDBACK_TOOL, *khai_cv_tool_refs(INTAKE_ROLE))
+        instructions = (
+            f"{intake_instructions(workflows=workflows)}\n\n{intake_tool_rules(workflows=workflows)}"
+        )
+        own = plan_tool_refs(INTAKE_TOOLS) if workflows else khai_cv_tool_refs(INTAKE_ROLE)
+        tools = (DELEGATE_TOOL, FEEDBACK_TOOL, *own)
         targets = (CV_AGENT, FEEDBACK_AGENT)
     return AgentDefinition(
         ref=gateway,

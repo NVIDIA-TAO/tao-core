@@ -1,0 +1,40 @@
+# The step cards of this skill: what KHAI runs for a step that uses model-ladder/pick or model-ladder/judge.
+# SKILL.md says what the steps mean and when to use them.
+apiVersion: khai.skill/v1
+name: model-ladder
+version: 1.0.0
+description: Which small copy of a model is made next, and which one is taken. Both steps are fixed rules.
+steps:
+  pick:
+    description: The next precision to try. The first one loses the least accuracy.
+    task:
+      type: code
+      function: model.next_precision
+      request: {allowed: "${plan.precisions}"}
+    inputs:
+      tried: {format: khai.fit-rungs, required: in_loop}
+      calibration: {format: khai.dataset.v1, required: false}  # an INT8 copy needs it
+    outputs:
+      precision: {type: string}
+      calibration: {format: khai.dataset.v1, required: false}  # empty for a copy that needs none
+  judge:
+    description: Whether the copy of this round meets the target and every limit of the plan.
+    task:
+      type: code
+      function: model.judge_precision
+      request: {allowed: "${plan.precisions}", target: "${plan.target}", limits: "${plan.limits}"}
+    inputs:
+      tried: {format: khai.fit-rungs, required: in_loop}
+      precision: {type: string}
+      evaluation: {format: khai.evaluation}
+      graphs: {format: khai.export.v1}
+      engine: {format: khai.engine-set}
+      measurement: {format: khai.measurement}
+    outputs:
+      tried: {format: khai.fit-rungs}
+      best: {format: khai.deployable, required: false}  # empty: this copy misses something
+      fits: {type: boolean}
+      go_on: {type: boolean}  # whether the next precision is worth a try
+    stop_if:
+      - {value: "${outputs.fits}", equals: true, reason: target_met}
+      - {value: "${outputs.go_on}", equals: false, reason: no_fit}

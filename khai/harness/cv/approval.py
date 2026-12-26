@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic presentation of checked execution intent, separate from LLM prose."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 # The notices the gateway shows with a proposal (``proposal_notices``), by name.
+REPLACES_NOTICE, CONTINUES_NOTICE = "proposal_replaces", "proposal_continues"
 MODEL_NOTICE, SYNTHETIC_NOTICE, WARNINGS_NOTICE = "proposal", "proposal_synthetic_data", "proposal_warnings"
-PROPOSAL_NOTICES = (MODEL_NOTICE, SYNTHETIC_NOTICE, WARNINGS_NOTICE)
+PROPOSAL_NOTICES = (REPLACES_NOTICE, CONTINUES_NOTICE, MODEL_NOTICE, SYNTHETIC_NOTICE, WARNINGS_NOTICE)
 SOURCES = {"request": "the method you chose", "model": "the model's own method"}  # a method's ``source``
 # The notice the gateway shows when a plan was created (``created_notice``).
 CREATED_NOTICE = "plan_created"
@@ -17,6 +18,60 @@ def created_notice(created: Mapping[str, Any]) -> str:
     """The created plan's id and state as the action returned them (``plan_id``, ``status``), shown by
     the gateway itself so the reply names the real plan whatever the model writes."""
     return f"Plan {created['plan_id']} was created: {created.get('status') or 'queued'} for execution."
+
+
+def replaces_notice(proposal: Mapping[str, Any]) -> str | None:
+    """Which plan a proposal changes, and why the user has to approve it (``summary.replaces``). None for a
+    proposal of a new plan."""
+    replaces = proposal.get("summary", {}).get("replaces")
+    if not replaces:
+        return None
+    return "\n".join(
+        [
+            f"This proposal takes the place of plan {replaces['plan_id']} once you approve it"
+            f" ({replaces['reason']}). It needs your approval because:",
+            *(f"- {why}" for why in replaces["approval_needed"]),
+        ]
+    )
+
+
+def continues_notice(proposal: Mapping[str, Any]) -> str | None:
+    """Which ended plan a proposal goes on from, what of it is not done again, and what is different now
+    (``summary.continues``). None for a proposal that begins from nothing."""
+    summary = proposal.get("summary", {})
+    before = summary.get("continues")
+    if not before:
+        return None
+    lines = [f"This new plan goes on from plan {before['plan_id']}, which has ended: {before['reason']}."]
+    if steps := before["finished_steps"]:
+        lines.append(f"- Not done again: up to {_finished(steps)} ({before['gpu_hours']:g} GPU-hours).")
+    else:
+        lines.append("- Not done again: nothing, because that plan has no finished step that can be used.")
+    if old := before.get("steps_in_old_images"):
+        lines.append(f"- Done again: {_finished(old)}, because the site has newer images now.")
+    lines.append("- The limits of the new plan are for the new work only.")
+    if different := before["different"]:
+        lines.append(f"- Different from that plan: {'; '.join(different)}.")
+    else:
+        lines.append("- It asks for the same as that plan.")
+    if agreed := summary.get("agreed_settings"):
+        said = "; ".join(f"{', '.join(_values(given))} ({card})" for card, given in agreed.items())
+        lines.append(f"- It keeps the settings that you agreed to there: {said}.")
+    return "\n".join(lines)
+
+
+def _finished(steps: int) -> str:
+    """A number of finished steps in words."""
+    return f"{steps} finished step{'' if steps == 1 else 's'}"
+
+
+def _values(settings: Mapping[str, Any]) -> Iterator[str]:
+    """Settings in words, those of a group one by one."""
+    for name, value in settings.items():
+        if isinstance(value, Mapping):
+            yield from _values(value)
+        else:
+            yield f"{name} {value}"
 
 
 def proposal_model_notice(proposal: Mapping[str, Any]) -> str:
@@ -63,12 +118,15 @@ def _service(service: Mapping[str, Any]) -> str:
 
 
 def proposal_notices(proposal: Mapping[str, Any]) -> dict[str, str]:
-    """What the gateway shows with a proposal, including a stored one, by notice name: the model recorded
-    when it was made (``MODEL_NOTICE``), whether the plan uses synthetic data generation
-    (``SYNTHETIC_NOTICE``, ``synthetic_data_notice``) and, when it has any, its ``summary.warnings``
-    (``WARNINGS_NOTICE``: what the user is told before approving that does not block the plan, such as a
-    maximum runtime that may be too short)."""
-    notices = {MODEL_NOTICE: proposal_model_notice(proposal)}
+    """What the gateway shows with a proposal, including a stored one, by notice name: which plan it changes
+    (``REPLACES_NOTICE``, ``replaces_notice``, when it changes one) or goes on from (``CONTINUES_NOTICE``,
+    ``continues_notice``), the model recorded when it was made (``MODEL_NOTICE``), whether the plan uses
+    synthetic data generation (``SYNTHETIC_NOTICE``, ``synthetic_data_notice``) and, when it has any, its
+    ``summary.warnings`` (``WARNINGS_NOTICE``: what the user is told before approving that does not block the
+    plan, such as a maximum runtime that may be too short)."""
+    about_another = {REPLACES_NOTICE: replaces_notice(proposal), CONTINUES_NOTICE: continues_notice(proposal)}
+    notices = {name: text for name, text in about_another.items() if text is not None}
+    notices[MODEL_NOTICE] = proposal_model_notice(proposal)
     synthetic = synthetic_data_notice(proposal)
     if synthetic is not None:
         notices[SYNTHETIC_NOTICE] = synthetic

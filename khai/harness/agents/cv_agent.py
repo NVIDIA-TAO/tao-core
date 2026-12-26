@@ -30,16 +30,13 @@ from khai.core.contracts.llm import AgentModelConfig, Role
 from khai.core.contracts.tools import ToolDefinition
 from khai.harness import __version__
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolRef
-from khai.harness.agents.khai_cv_tool import (
-    CV_AGENT_NAME,
-    CV_AGENT_ROLE,
-    REPORTS_SCHEMA,
-    TEXT_SCHEMA,
-    khai_cv_instructions,
-    khai_cv_tool_refs,
-)
+from khai.harness.agents.instructions import CV_AGENT as CV_AGENT_FILE
+from khai.harness.agents.instructions import agent_instructions
+from khai.harness.agents.khai_cv_tool import CV_AGENT_ROLE, khai_cv_instructions, khai_cv_tool_refs
+from khai.harness.agents.plan_tools import CV_AGENT_TOOLS, TOOL_RULES, plan_tool_refs
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.agents.task_agent import SubAgent, SubAgentHandler
+from khai.harness.agents.tool_support import CV_AGENT_NAME, REPORTS_SCHEMA, TEXT_SCHEMA
 from khai.harness.tools.registry import BoundTool, ToolEffect
 
 CV_AGENT = AgentRef(name=CV_AGENT_NAME, version=__version__)
@@ -129,18 +126,28 @@ class CvTask:
 
 
 def cv_agent_definition(
-    model: AgentModelConfig, limits: ExecutionLimits, retrieval: RetrievalPolicy | None = None
+    model: AgentModelConfig,
+    limits: ExecutionLimits,
+    retrieval: RetrievalPolicy | None = None,
+    *,
+    workflows: bool = False,
 ) -> AgentDefinition:
     """The CV agent: its rules, then the khai.cv tool rules and its agent instructions
-    (``instructions/cv-agent.md``); the CV-agent-role khai.cv tools."""
+    (``instructions/cv-agent.md``); the CV-agent-role khai.cv tools. With ``workflows`` (the site runs its
+    plans so), the instructions and tools for that."""
+    if workflows:
+        tools = plan_tool_refs(CV_AGENT_TOOLS)
+        about = f"{TOOL_RULES}\n{agent_instructions(CV_AGENT_FILE, workflows=True)}"
+    else:
+        tools, about = khai_cv_tool_refs(CV_AGENT_ROLE), khai_cv_instructions(CV_AGENT_ROLE)
     return AgentDefinition(
         ref=CV_AGENT,
         task_name=CV_TASK_NAME,
-        instructions=f"{CV_AGENT_RULES}\n{khai_cv_instructions(CV_AGENT_ROLE)}",
+        instructions=f"{CV_AGENT_RULES}\n{about}",
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,
-        allowed_tools=khai_cv_tool_refs(CV_AGENT_ROLE),
+        allowed_tools=tools,
         input_schema=TASK_SCHEMA,
         retrieval=retrieval,
     )

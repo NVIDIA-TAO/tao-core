@@ -10,6 +10,7 @@ import io
 import json
 import subprocess
 import unittest
+from functools import partial
 from pathlib import Path, PurePosixPath
 from unittest import mock
 from urllib.parse import urlsplit
@@ -34,7 +35,10 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.contracts.workers import MOUNT_CHECK_FILE, WorkerAction, WorkerReply
 from khai.core.errors import CapabilityError, ConflictError, ProviderError, ValidationError
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
+from khai.integrations.compute.backends.registered import JOBS_JOURNAL
+from khai.integrations.compute.connections import HostWorkerListener
+from khai.integrations.compute.job_access import JournaledJobs
 from khai.integrations.compute.object_url_messages import ObjectAccess, ObjectUrlRequest
 from khai.integrations.compute.object_urls import ObjectUrlSigner
 from khai.integrations.model_sources.store import LocalRelease
@@ -177,7 +181,7 @@ class ScriptedWorker:
     order: its pre transfers, its container, its post transfers. A container runs on the mounted folders,
     or in ``data_dir`` where it mounts the data directory: ``sha256sum`` hashes the files (``unreadable``:
     fails; ``digest``: answers that digest), the fractal Job writes the image (``exit_code``: fails).
-    Each transfer asks the listener's authority for a presigned URL, as a real worker does: a download
+    Each transfer asks the gateway's listener for a presigned URL, as a real worker does: a download
     checks the object the gateway uploaded and keeps it in ``data_dir`` at its key (with one), an upload
     sends the file there to ``objects``. With ``hold``, every Project state request waits until it is set.
     """
@@ -203,8 +207,7 @@ class ScriptedWorker:
         self.objects = {}
         self.uploaded = {}  # request digest -> the objects a Job's transfers uploaded, as its result says
         self.data_dir = None
-        self.authority = None
-        self.registration = None
+        self.resolve_object_url = None  # asks the listener
 
     def _version(self):
         self.version += 1
@@ -298,9 +301,9 @@ class ScriptedWorker:
         return outcome
 
     async def _presigned(self, handle, url, access):
-        """Whether the listener's authority signs ``url`` for ``access``, as a real worker asks it."""
+        """Whether the listener signs ``url`` for ``access``, as a real worker asks it."""
         request = ObjectUrlRequest(request_id=f"object-url:{len(self.presigned)}", job=handle, url=url, access=access)
-        reply = await self.authority.resolve(self.registration, request)
+        reply = await self.resolve_object_url(request)
         self.presigned.append(reply)
         return reply.error is None
 
@@ -394,7 +397,7 @@ class ScriptedWorker:
 class SmokeListener:
     """The worker listener as the workflow sees it: one registered worker, ``gpu-1``.
 
-    ``object_urls`` signs the worker's object URLs, as the gateway's listener does.
+    ``host`` answers the worker's requests for object URLs: the gateway's own listener, which is not started.
     """
 
     open_enrollment = True
@@ -406,12 +409,11 @@ class SmokeListener:
         target_id="gpu-1",
     )
 
-    def __init__(self, worker, object_urls, *, registered=True):
+    def __init__(self, worker, host, *, registered=True):
         self.worker = worker
-        self.object_urls = object_urls
         self.registered = registered
         self.waits = []
-        worker.authority, worker.registration = object_urls, self.registration
+        worker.resolve_object_url = partial(host._object_url, self.registration)
 
     async def start(self):
         pass
@@ -445,7 +447,10 @@ class RunnerMixin(TemporaryDirectoryMixin):
         the gateway has no khai-cv config; ``execution``: its gear execution); ``uploads`` (default: into
         the worker's bucket)."""
         self.endpoints = S3EndpointRegistry()
-        self.listener = SmokeListener(worker, ObjectUrlSigner(self.endpoints), **listener_options)
+        config = GpuSmokeConfig(state_dir=self.directory / "smoke")
+        jobs = JournaledJobs(config.journals / JOBS_JOURNAL)
+        host = HostWorkerListener("127.0.0.1", 0, object_urls=ObjectUrlSigner(self.endpoints), jobs=jobs)
+        self.listener = SmokeListener(worker, host, **listener_options)
         self.config_path = write_gear_config(self.directory, execution)
         cv = KhaiCvToolSettings(config_path=self.config_path, model_store=FakeModelStore) if gear else None
 
@@ -457,7 +462,6 @@ class RunnerMixin(TemporaryDirectoryMixin):
             for url, path in files.items():
                 path.write_bytes(worker.objects[url])
 
-        config = GpuSmokeConfig(state_dir=self.directory / "smoke")
         return GpuSmokeRunner(
             self.listener,
             self.endpoints,
@@ -1160,7 +1164,8 @@ class GpuSmokeServeWiringTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIsInstance(runner, GpuSmokeRunner)
         self.assertIs(runner._listener, listener)
-        self.assertEqual(runner._state_dir, self.directory / "smoke")
+        self.assertEqual(runner._journals, self.directory / "smoke" / "journal")
+        self.assertEqual(listener.jobs.paths, (self.directory / "smoke" / "journal" / "jobs.sqlite",))
         # One in-memory registry: the endpoint API fills it, the listener signs with it.
         self.assertIs(runner._endpoints, call.kwargs["storage_endpoints"])
         self.assertIs(listener.object_urls._endpoints, runner._endpoints)

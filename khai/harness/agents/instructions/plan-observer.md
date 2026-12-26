@@ -28,7 +28,12 @@ A JSON object `{"task": "observe.plan", "request": {...}}`:
     `mined`, the synthetic samples `generated`, the `added` total, the `training_set` size, for a
     round that generated the share of its generated images the verifier confirmed
     (`verifier_pass_rate`, of `verifier_judged`) and its generation step's `generation_seconds`, the
-    tuning-set `scores` after training, `kept`), `root_causes` (the failure groups the gap analyses found, each with its `status`),
+    tuning-set `scores` after training, `kept`, and a `review` when an agent looked at the failures before the
+    round mined: the most samples that it allowed, `max_samples`, null for no limit, and its reason, `note`),
+    `trial_count` (how many trainings it ran to search for
+    better training settings (HPO); such a trial is also listed among the rounds, with the `settings` that it
+    tried), `training_settings` (what the search changed for the delivered model; null when no trial made
+    it), `root_causes` (the failure groups the gap analyses found, each with its `status`),
     `gpu_hours_used`, `wall_hours`, `mined` (what a mining-only plan mined), `outcome` (for a plan
     that runs one workflow: what its evaluation scored, its gap analysis summary and its mining) and
     `next_actions`.
@@ -49,7 +54,9 @@ A JSON object `{"task": "observe.plan", "request": {...}}`:
    pool, the benchmark).
 2. **[INLINE] What came of it.** One paragraph: its status and why it stopped, the KPI from
    `baseline` to `value` with the change and whether it met the target, how many rounds it ran, the
-   GPU-hours it used and the root causes its gap analyses found (by name). For a plan that runs one
+   GPU-hours it used and the root causes its gap analyses found (by name). When it searched for better
+   training settings, how many trials that took and which `training_settings` the delivered model has, or
+   that no trial was better. For a plan that runs one
    workflow, what its evaluation scored, what its gap analysis found and what it mined. Say when the
    plan has not ended (`record_state` `running`) or has no result.
 3. **[INLINE] For the request.** One more paragraph: what this plan shows for the user's request

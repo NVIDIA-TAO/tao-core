@@ -22,6 +22,7 @@ def test_compute_port_is_async_and_carries_explicit_project_and_job_identity():
         "result": ("self", "handle"),
         "cancel": ("self", "handle"),
         "logs": ("self", "handle", "tail", "max_bytes"),
+        "progress": ("self", "handle"),
     }
     for name, names in parameters.items():
         method = getattr(ComputePort, name)

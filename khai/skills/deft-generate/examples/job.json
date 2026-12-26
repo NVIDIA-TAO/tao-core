@@ -1,0 +1,110 @@
+{
+ "operation": "generate",
+ "payload_type": "khai.cv.op.v1",
+ "payload": {
+  "checkpoint": "",
+  "config": {},
+  "contract_version": 1,
+  "model": "",
+  "op_key": "e9a6fb7f38917228fbd2e6a940f07621bccc6ccb75621ccfa1eb19173f4101a9",
+  "operation": "generate",
+  "options": {
+   "component": "generate.synthetic",
+   "methods": {
+    "synthetic": {
+     "name": "zimage_t2i_v2",
+     "params": {
+      "candidates": 10,
+      "count": 100,
+      "detector": "/khai/models/ngc/nvidia/tao/peoplenet/pruned_quantized_decrypted_v2.3.4/resnet34_peoplenet_int8.onnx",
+      "domain_config": "skills/pas-sdg/configs/domains/nv_pas_cctv.json",
+      "exclude": [],
+      "generator": {
+       "api_key_env": "KHAI_SDG_API_KEY",
+       "base_url": "http://<generator-host>/v1",
+       "model": "<image-model>"
+      },
+      "groups": [
+       "top outer type=camisole",
+       "top outer type=cropped jacket",
+       "top outer type=hoodie",
+       "... 43 more, 46 in all"
+      ],
+      "milestone": 500,
+      "seed": 20261203,
+      "verifier": {
+       "base_url": "http://<verifier-host>"
+      },
+      "vlm": null,
+      "vocab_dir": "/khai/data/pas-v3.1-light/vocab"
+     }
+    }
+   },
+   "request": {
+    "namespace": "sdg-check",
+    "routing": {
+     "choice": {
+      "actions": [
+       "generate"
+      ],
+      "causes": [
+       {
+        "cause": "RC-99",
+        "failures": 1,
+        "name": "bottom color=grey"
+       }
+      ],
+      "ledger": {
+       "schema": "json.v1",
+       "sha256": "9a7a0c746e5aac79ba2895bee6cb2451f1ef0835738b3036d5efd0268d4eaf74",
+       "uri": "file:///khai/jobs/jobs/round-2-gap/outputs/objects/9a7a0c746e5aac79ba2895bee6cb2451f1ef0835738b3036d5efd0268d4eaf74"
+      },
+      "reason": "hand-made routing to test the generate Job",
+      "share": 1.0
+     },
+     "decisions": [
+      {
+       "component": {
+        "component_id": "generate.synthetic",
+        "configuration": {},
+        "version": "1.0.0"
+       },
+       "disposition": "propose",
+       "failure_id": "failure_72dd7347eb027383e9fa6160b582fb70ecafb34eaf93602c9aa5d1b5b45cf439",
+       "query_sample_ids": [
+        "val-query-13091",
+        "val-query-13460",
+        "val-query-6814",
+        "... 51 more, 54 in all"
+       ],
+       "reason_code": "ADVISED_GENERATE",
+       "selectors": {}
+      }
+     ],
+     "report_digest": "388347cb13b0035a2a3fe0aef6e06a7847ac9c714f5a00c3c4be28f9c1662331",
+     "rules_digest": "7caa400a14241e74cb00b04609f8c350c60dba218bc674e9a16581c7f124dda5",
+     "schema_version": 1,
+     "status": "proposed",
+     "task_profile": "embedding.retrieval.v1"
+    },
+    "schema_version": 1
+   },
+   "task_profiles": []
+  },
+  "output": ".",
+  "pack": ""
+ },
+ "plan_id": "deft-82617f16",
+ "project_id": "r1",
+ "run_id": "manual",
+ "step_id": "sdg-check",
+ "stage": "run",
+ "idempotency_key": "e9a6fb7f38917228fbd2e6a940f07621bccc6ccb75621ccfa1eb19173f4101a9",
+ "inputs": [
+  {
+   "sha256": "9a7a0c746e5aac79ba2895bee6cb2451f1ef0835738b3036d5efd0268d4eaf74",
+   "schema": "json.v1"
+  }
+ ],
+ "output_namespace": "operations/e9a6fb7f38917228fbd2e6a940f07621bccc6ccb75621ccfa1eb19173f4101a9"
+}

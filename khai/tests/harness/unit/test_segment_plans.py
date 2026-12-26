@@ -97,8 +97,8 @@ class ScriptedSegments:
     def cancel(self, job_id: str) -> None:
         self.cancelled.append(job_id)
 
-    def close(self, job_id: str) -> None:
-        self.closed.append(job_id)
+    def close(self, job_ids: list[str]) -> None:
+        self.closed.extend(job_ids)
 
     def clean(self, job_ids: list[str], keep: list[str], limit: int | None = None) -> dict[str, int]:
         self.cleaned.append((list(job_ids), list(keep)))
@@ -394,6 +394,50 @@ def test_stopping_a_running_segment_cancels_it_then_stops_the_plan_and_keeps_wha
     assert segments.cleaned == []
 
 
+def test_a_segments_request_carries_the_plans_gpu_count_and_that_its_budget_counts_gpus(tmp_path):
+    """The plan's GPU-hours are GPUs x hours, as approved: its segments' Jobs get its GPUs, and are charged
+    for each of them, as its gear stages are."""
+    harness, segments, plan_id = _segment_plan(tmp_path, task(gpu_count=2, budget={"gpu_hours": 1}))
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+
+    request = segments.checked[-1]
+    assert (request["gpu_count"], request["budget_counts_gpus"]) == (2, True)
+    assert request["budget"] == {"gpu_hours": 1.0}
+    assert harness.service._store.segments(plan_id)[0].job == request  # what its session is given
+
+
+def test_a_plan_approved_before_its_budget_counted_gpus_runs_its_segments_on_wall_time(tmp_path):
+    harness, segments, plan_id = _segment_plan(tmp_path, task(budget={"gpu_hours": 1}))
+    store = harness.service._store
+    plan = store.plan(plan_id)
+    old = {**plan.spec, "execution_constraints": {"budget": {"multiplied_by_gpu_count": False}}}
+    with store.transaction():
+        store.update_plan(replace(plan, spec=old))
+    attempt = store.attempts(plan_id)[-1]
+
+    request = harness.service._segment_request(replace(plan, spec=old), attempt, BASELINE)
+
+    assert "budget_counts_gpus" not in request and "gpu_count" not in request
+
+
+def test_an_attempts_later_segments_count_gpus_as_its_first_one_did(tmp_path):
+    """Its open containers have the first segment's GPUs and allowance: a plan whose first segment ran
+    before segments counted GPUs goes on as it started."""
+    harness, segments, plan_id = _segment_plan(tmp_path, task(gpu_count=2, budget={"gpu_hours": 1}))
+    harness.service.run_segment("seg-1", plan_id, BASELINE)
+    _until_waiting(harness, plan_id)
+    store = harness.service._store
+    first = store.segments(plan_id)[0]
+    counted = ("gpu_count", "budget_counts_gpus")
+    before = {key: value for key, value in first.job.items() if key not in counted}
+    with store.transaction():
+        store.update_segment(replace(first, job=before))
+
+    harness.service.run_segment("seg-2", plan_id, ROUND_1)
+
+    assert "budget_counts_gpus" not in segments.checked[-1] and "gpu_count" not in segments.checked[-1]
+
+
 def test_a_site_whose_plans_run_gear_stages_has_no_segments(tmp_path):
     harness = Harness(tmp_path)
     plan_id = harness.create()
@@ -467,7 +511,7 @@ def test_each_segment_records_the_attempts_kept_checkpoint_and_finish_delivers_i
     assert ended.value.code == "loop_finished"
     # the ended plan's containers close and what its segments made is cleaned, the delivered checkpoint
     # too: the delivery folder holds its copy, with the sha256 the cache names it by
-    assert segments.closed == [f"{plan_id}.1.round-1"]
+    assert segments.closed == [f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"]  # wherever each ran
     assert card["sha256"] == cached(tmp_path / "checkpoints", "round-1").name
     assert segments.cleaned == [([f"{plan_id}.1.baseline", f"{plan_id}.1.round-1"], [])]
 

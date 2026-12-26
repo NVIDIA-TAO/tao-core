@@ -1,0 +1,18 @@
+# Score the start model on the proxy set. Nothing is trained, and nothing is changed.
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata: {name: score-only, plan: plan-7f3a91, gear: data, skill: deft}
+
+steps:
+  - id: proxy
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.proxy}"}
+    with: {role: proxy}
+  - id: baseline
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      dataset: ${steps.proxy.outputs.dataset}
+
+deliver:
+  baseline: ${steps.baseline.outputs.evaluation}

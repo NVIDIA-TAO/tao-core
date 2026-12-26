@@ -4,8 +4,10 @@
 """What the plan threads (the plan scheduler and the project supervisor) drive plans through.
 
 They know no domain: the plans' store and rules are a ``PlanBackend`` (for CV,
-``khai.harness.cv.loop.backend.CvPlanBackend`` over the khai.cv actions), and the agent woken for a
-plan's decisions and plan commands is a ``PlanAgent`` (for CV, the plan supervisor).
+``khai.harness.cv.loop.backend.CvPlanBackend`` over the khai.cv actions, or
+``khai.harness.workflow.plans.backend.WorkflowPlanBackend`` for plans that run as workflows), and the agent
+woken for a plan's decisions and plan commands is a ``PlanAgent`` (for CV, the plan supervisor). Plans that
+need more than calls of the backend to go on have a ``PlanDriver``.
 """
 
 from collections.abc import Mapping, Sequence
@@ -54,6 +56,19 @@ class PlanBackend(Protocol):
     def resume(self, owner: str, plan_id: str, idempotency_key: str) -> Mapping[str, Any]:
         """Resume, by itself, a failed plan whose ``resuming`` item is due; ``ConflictError`` when
         it no longer waits for that (resumed or stopped meanwhile, or replaced)."""
+        ...
+
+
+class PlanDriver(Protocol):
+    """What keeps started plans going, on threads of its own (for workflows,
+    ``khai.harness.workflow.plans.driver.PlanDriver``)."""
+
+    def start(self) -> None:
+        """Start, and go on with what an earlier gateway has left."""
+        ...
+
+    def stop(self, timeout: float) -> None:
+        """Stop within ``timeout`` seconds, for good. What runs outside the gateway goes on."""
         ...
 
 

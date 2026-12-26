@@ -33,6 +33,7 @@ from khai.core.cv.vocab import (
 from khai.core.errors import ErrorCategory, KhaiError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import RunCancelled, fail
+from khai.harness.cv.jobs import pin_gpus
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
 from khai.harness.cv.runner.mining import mining_method
@@ -75,24 +76,6 @@ class StagingContext:
     artifacts: Any
     gpus: int | None = None
     pinned: bool = False
-
-
-# The configuration sections whose operations run on GPUs (``num_gpus``, ``gpu_ids``).
-GPU_SECTIONS = ("train", "evaluate", "inference")
-
-
-def pin_gpus(config: Mapping[str, Any], count: int) -> dict[str, Any]:
-    """``config`` for a container that sees ``count`` GPUs (a plan's ``gpu_devices``, numbered 0..count-1
-    inside it): each of its ``GPU_SECTIONS``, and each other section that names ``num_gpus`` or
-    ``gpu_ids``, runs on all of them (``num_gpus: count``, ``gpu_ids: [0..count-1]``). Sections the
-    config does not have are left to their defaults."""
-    pinned = dict(config)
-    for name, section in config.items():
-        if isinstance(section, Mapping) and (
-            name in GPU_SECTIONS or "num_gpus" in section or "gpu_ids" in section
-        ):
-            pinned[name] = {**section, "num_gpus": count, "gpu_ids": list(range(count))}
-    return pinned
 
 
 @dataclass(frozen=True)

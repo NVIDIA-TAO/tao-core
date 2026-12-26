@@ -11,8 +11,9 @@ from khai.core.cv.defaults import load
 from khai.core.cv.vocab import Answerer
 from khai.core.cv.workflows.steps import steps as catalog_steps
 from khai.core.validation import validate_json
+from khai.harness.cv.contracts import MINE_REQUEST_SCHEMA
 from khai.harness.cv.errors import DecisionRequired
-from khai.harness.cv.runner.compose import MINE_REQUEST_SCHEMA, default_registry
+from khai.harness.cv.runner.compose import default_registry
 from khai.harness.cv.runner.gears.common.base import EMBEDDINGS_SLOT
 from khai.harness.cv.runner.gears import common
 from khai.harness.cv.runner.gears import data_gear as gear

@@ -172,6 +172,55 @@ def test_the_gateway_says_with_every_proposal_whether_the_plan_generates_synthet
     assert "proposal_synthetic_data" not in proposal_notices({"summary": {}})
 
 
+def test_the_gateway_says_which_ended_plan_a_proposal_goes_on_from():
+    before = {
+        "plan_id": "plan-1",
+        "status": "exhausted",
+        "reason": "the largest number of rounds is reached",
+        "finished_steps": 14,
+        "gpu_hours": 3.25,
+        "different": ["rounds goes from 2 to 3", "epochs stay as they are"],
+    }
+
+    shown = proposal_notices({"summary": {"continues": before}})["proposal_continues"]
+
+    assert shown.splitlines() == [
+        "This new plan goes on from plan plan-1, which has ended: the largest number of rounds is reached.",
+        "- Not done again: up to 14 finished steps (3.25 GPU-hours).",
+        "- The limits of the new plan are for the new work only.",
+        "- Different from that plan: rounds goes from 2 to 3; epochs stay as they are.",
+    ]
+    assert "proposal_continues" not in proposal_notices({"summary": {}})  # it begins from nothing
+
+
+def test_a_plan_that_goes_on_says_what_has_to_run_again_and_which_settings_it_keeps():
+    before = {
+        "plan_id": "plan-1",
+        "status": "failed",
+        "reason": "a step failed",
+        "finished_steps": 0,
+        "gpu_hours": 0,
+        "steps_in_old_images": 3,
+        "different": [],
+    }
+    agreed = {
+        "deft-mine": {"max_samples": 500, "params": {"neighbors": 5}},
+        "deft-train/train": {"epochs": 4},
+    }
+
+    shown = proposal_notices({"summary": {"continues": before, "agreed_settings": agreed}})
+
+    assert shown["proposal_continues"].splitlines() == [
+        "This new plan goes on from plan plan-1, which has ended: a step failed.",
+        "- Not done again: nothing, because that plan has no finished step that can be used.",
+        "- Done again: 3 finished steps, because the site has newer images now.",
+        "- The limits of the new plan are for the new work only.",
+        "- It asks for the same as that plan.",
+        "- It keeps the settings that you agreed to there: max_samples 500, neighbors 5 (deft-mine); "
+        "epochs 4 (deft-train/train).",
+    ]
+
+
 @pytest.mark.parametrize(
     "seconds, text",
     [(360000, "100 hours"), (3600, "1 hour"), (5400, "1.5 hours"), (600, "10 minutes"), (90, "1.5 minutes"),

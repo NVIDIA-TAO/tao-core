@@ -16,14 +16,14 @@ builds revision 1, the original plan, with the first teacher's gears; each later
 agent's ``decision`` and ``revised_at``, and a ``propose`` decision brings the next teacher's gears.
 Earlier gears stay in earlier revisions; each attempt names the revision it ran. A plan that replaces
 another (a goal change) records ``parent_plan_id`` and ``replan_reason``. Every plan records the user
-requests it came from (``trace``: their message ids, ``loop/request_trace.py``).
+requests it came from (``trace``: their message ids, ``workflow/plans/trace.py``).
 """
 
 import posixpath
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Protocol
 
 from khai.core.contracts.worker_channels import (
     WorkerRegistration,
@@ -48,6 +48,7 @@ from khai.harness.cv.gears import CONFIG_FIELD, GearsContext, Teachers, render
 from khai.harness.cv.planner.compose import INTENT_SCHEMA
 from khai.harness.cv.planner.feasibility import dataset_folder_facts, dataset_issues
 from khai.harness.cv.planner.input_determination import RequestInputDetermination
+from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
 from khai.harness.cv.runner.gears import builder as step_builder
 from khai.harness.cv.runner.gears.common.base import not_built_reason
@@ -132,7 +133,7 @@ GEARS_SCHEMA = {
     },
 }
 
-# The user requests a plan came from (``loop/request_trace.py``): their message ids (``request:<id>``),
+# The user requests a plan came from (``workflow/plans/trace.py``): their message ids (``request:<id>``),
 # oldest first, the one whose turn proposed it and the one whose turn approved it, the change commands a
 # replan came from and where the plan's whole request trace is (relative to the plan's folder).
 TRACE_SCHEMA = {
@@ -245,6 +246,19 @@ class PlanHeader:
     trace: Mapping[str, Any] | None = None
 
 
+class ExtrasCheck(Protocol):
+    """Fills in and checks what a request says of the gears after the Data Gear (``gears``) and of the steps
+    of the site's own skills (``extra_steps``), for a site that can run them
+    (``khai.harness.cv.plan.request``)."""
+
+    def __call__(
+        self, task: dict[str, Any], workflow: Workflow, host: HostBinding, gpus: int | None
+    ) -> tuple[list[str], list[str]]:
+        """Complete ``task`` itself. ``host``: the model that the plan starts with; ``gpus``: how many GPUs
+        its steps get, None when nobody knows. Gives a line for each value filled in, and every problem."""
+        ...
+
+
 @dataclass(frozen=True)
 class _Checked:
     task: dict[str, Any]
@@ -265,7 +279,14 @@ class PlanCompiler:
     registered, each with the GPUs it reported) gives every TaskSpec its GPU type (``gpu_type``,
     ``_with_gpu_type``): one a registered worker has, else ``gpu_type_unavailable``; without one, the
     first registered worker's; ``no_gpu_worker`` when no registered worker lists a GPU. None: no GPU
-    type is checked or chosen."""
+    type is checked or chosen.
+
+    ``fixed_gpus``: a request that says nothing of the number of GPUs gets it now, once and for all
+    (``_gpu_count``), for the workflow engine, which books that many for each step on whatever worker is
+    free. Without it, such a plan gets every GPU of the worker that each of its gear sessions starts on.
+
+    ``extras``: completes and checks the gears after the Data Gear and the steps of the site's own skills.
+    None: a plan cannot have any."""
 
     def __init__(
         self,
@@ -273,8 +294,12 @@ class PlanCompiler:
         defaults: SiteDefaults | None = None,
         vlm_check: Callable[[str, str], None] | None = None,
         workers: Callable[[], Sequence[WorkerRegistration]] | None = None,
+        *,
+        fixed_gpus: bool = False,
+        extras: ExtrasCheck | None = None,
     ) -> None:
         self._context = context
+        self._fixed_gpus, self._extras = fixed_gpus, extras
         self._defaults = defaults or SiteDefaults()
         self._vlm_check = vlm_check
         self._workers = workers
@@ -466,6 +491,9 @@ class PlanCompiler:
             applied += self._with_gpu_type(task)
         except KhaiError as error:
             refused_gpu = error
+        if not teacher_issues and refused_gpu is None:
+            filled, extra_issues = self._with_extras(task, workflow)
+            applied, issues = applied + filled, issues + extra_issues
         if vlms:
             issues += self._vlm_issues(task)
         if refused_gpu is not None and not issues:
@@ -480,6 +508,19 @@ class PlanCompiler:
         else:
             benchmark_source = USER_PROVIDED if benchmark_given else SITE_DEFAULT
         return _Checked(task, applied, runtime_source, benchmark_source)
+
+    def _with_extras(self, task: dict[str, Any], workflow: Workflow) -> tuple[list[str], list[str]]:
+        """Complete and check the gears that the plan may run after its Data Gear, and the steps of the
+        site's own skills: a line for each value filled in, and every issue."""
+        if self._extras is not None:
+            host = self._context.host(self._teachers.first(task))
+            return self._extras(task, workflow, host, self._gpu_count(task)["count"])
+        site = 'a site that runs its plans as workflows ("plans": "workflows" in its site.json)'
+        can = {
+            "gears": "other gears than the Data Gear",
+            "extra_steps": "steps of its own skills",
+        }
+        return [], [f"{name}: only {site} can run {what}" for name, what in can.items() if name in task]
 
     def _required_without_default(self, task: Mapping[str, Any]) -> list[str]:
         """The ``USER_INPUTS`` that ``task`` (filled from the defaults) still lacks; its deployment's
@@ -583,7 +624,8 @@ class PlanCompiler:
         ``basis``: the request's ``gpu_count`` (``gpu_count``), as many as its ``gpu_devices``
         (``gpu_devices``), else every GPU of the worker it runs on (``every_gpu_of_worker``: the GPUs of
         the first registered worker with its GPU type now, None without ``workers``; a gear session
-        counts those of the worker it starts on)."""
+        counts those of the worker it starts on). With ``fixed_gpus`` it is the number of GPUs of the plan's
+        type that this first worker has (``gpus_of_first_worker``), whatever worker a step runs on."""
         if task.get("gpu_count"):
             return {"count": task["gpu_count"], "basis": "gpu_count"}
         if task.get("gpu_devices"):
@@ -597,9 +639,13 @@ class PlanCompiler:
             ),
             None,
         )
+        if first is not None and self._fixed_gpus:
+            count, basis = len(gpu_indexes(first, wanted)), "gpus_of_first_worker"
+        else:
+            count, basis = len(first.gpus) if first is not None else None, "every_gpu_of_worker"
         return {
-            "count": len(first.gpus) if first is not None else None,
-            "basis": "every_gpu_of_worker",
+            "count": count,
+            "basis": basis,
             **({"worker": first.worker_id} if first is not None else {}),
         }
 

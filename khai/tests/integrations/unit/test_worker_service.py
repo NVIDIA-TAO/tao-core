@@ -30,10 +30,13 @@ from khai.core.contracts.jobs import (
     JobState,
     job_handle,
 )
+from khai.core.contracts.sandboxes import MAX_CODE_CHARS, MAX_PART_BYTES, CodeResult, CodeRun, FilePart
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
 from khai.core.errors import CapabilityError, ConflictError, ProviderError, ValidationError
 from khai.integrations.compute.backends._base import TransportComputePlugin
+from khai.integrations.compute.channel import encode_message, rpc_request, rpc_result
+from khai.integrations.compute.transport import MAX_FRAME_BYTES
 from khai.integrations.compute.workers.service import WorkerService
 
 
@@ -162,6 +165,11 @@ class FakeWorker:
         self.calls.append(("logs", tail, max_bytes))
         return JobLogs(handle=handle, text="operation output")
 
+    async def progress(self, handle):
+        self._check(handle.key)
+        self.calls.append("progress")
+        return '{"step": 3}'
+
     async def check_mounts(self, spec):
         self._check(spec.key)
         self.calls.append("check_mounts")
@@ -172,6 +180,26 @@ class FakeWorker:
         self._check(spec.key)
         self.calls.append("check_readiness")
         return {"image": "registry_login_required: log in on the worker"}, 7 * 10**9
+
+    async def open_sandbox(self, handle):
+        self._check(handle.key)
+        self.calls.append("open_sandbox")
+        return True
+
+    async def run_code(self, handle, code):
+        self._check(handle.key)
+        self.calls.append(("run_code", code.script))
+        return CodeResult(run_id=code.run_id, ended=False, seconds=0.5)
+
+    async def get_code(self, handle, run_id):
+        self._check(handle.key)
+        self.calls.append(("get_code", run_id))
+        return CodeResult(run_id=run_id, ended=True, seconds=2.5, exit_code=0, stdout="shown")
+
+    async def read_file(self, handle, part):
+        self._check(handle.key)
+        self.calls.append(("read_file", part.path))
+        return b"\x00\xff rows"
 
 
 def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
@@ -194,6 +222,7 @@ def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
         assert (await plugin.get(handle)).state is JobState.SUCCEEDED
         assert (await plugin.result(handle)).exit_code == 0
         assert (await plugin.logs(handle, tail=3, max_bytes=100)).text == "operation output"
+        assert await plugin.progress(handle) == '{"step": 3}'
         with pytest.raises(CapabilityError):
             await plugin.cancel(handle)
         assert (await plugin.close_project(project)).state is ProjectState.CLOSED
@@ -209,6 +238,12 @@ def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
             {"image": "registry_login_required: log in on the worker"},
             7 * 10**9,
         )
+        assert await plugin.open_sandbox(project) is True
+        code = CodeRun(run_id="7", interpreter="python", script="print(1)", timeout_seconds=30)
+        assert (await plugin.run_code(project, code)).ended is False
+        assert (await plugin.get_code(project, "7")).stdout == "shown"
+        part = FilePart(path="rows", offset=0, size=100)
+        assert await plugin.read_file(project, part) == b"\x00\xff rows"
 
     asyncio.run(scenario())
     assert worker.calls == [
@@ -221,12 +256,46 @@ def test_all_lifecycle_actions_dispatch_to_the_worker(spec):
         "get",
         "result",
         ("logs", 3, 100),
+        "progress",
         "cancel",
         "close_project",
         "cancel_project",
         "check_mounts",
         "check_readiness",
+        "open_sandbox",
+        ("run_code", "print(1)"),
+        ("get_code", "7"),
+        ("read_file", "rows"),
     ]
+
+
+def test_the_largest_script_and_the_largest_part_of_a_file_fit_into_a_message(spec):
+    """Whatever they hold: a script can grow sixfold on its way, and is measured as it travels."""
+    project = FakeWorker(spec).project
+
+    def size(message):
+        return len(encode_message(message).encode())
+
+    script = "\0" * ((MAX_CODE_CHARS - 2) // 6)
+    closed = tuple(f"/{number:03}" + "x" * 1000 for number in range(200))
+    code = CodeRun(run_id="1", interpreter="bash", script=script, timeout_seconds=30, closed=closed)
+    request = WorkerRequest(request_id="r", action=WorkerAction.RUN_CODE, project_handle=project, code=code)
+    assert size(rpc_request("worker.run_code", request.to_dict(), "r")) < 0.8 * MAX_FRAME_BYTES
+
+    class Reading(FakeWorker):
+        async def read_file(self, handle, part):
+            return b"\xff" * part.size
+
+    part = FilePart(path="rows", offset=0, size=MAX_PART_BYTES)
+    reply = asyncio.run(
+        WorkerService(Reading(spec)).dispatch(
+            WorkerRequest(
+                request_id="r", action=WorkerAction.READ_FILE, project_handle=project, file_part=part
+            )
+        )
+    )
+    assert reply.error is None
+    assert size(rpc_result("r", reply.to_dict())) < 0.8 * MAX_FRAME_BYTES
 
 
 def test_foreign_request_remains_rejected(spec):
