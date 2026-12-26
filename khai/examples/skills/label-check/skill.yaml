@@ -1,0 +1,33 @@
+# The step card: what KHAI runs for a step that uses label-check. SKILL.md says when to use it, and where the
+# step goes in a workflow file.
+apiVersion: khai.skill/v1
+name: label-check
+version: 1.0.0
+description: Remove mined rows whose caption does not fit the image.
+task:
+  type: docker
+  image: label_check  # a name from "images" in the site.json of the gateway
+  command:
+    - python3
+    - ${skill.dir}/scripts/check.py
+    - --rows=${inputs.selection}
+    - --pool=${inputs.pool}
+    - --files=${step.inputs}
+    - --min-score=${with.min_score}
+    - --out=${step.outputs}
+requirements: {gpu: 1, shm: 2g, network: none}
+inputs:
+  selection: {format: khai.selection}  # empty when nothing was mined, so the step is skipped
+  pool: {format: khai.dataset.v1}
+params:
+  min_score:
+    type: number
+    min: 0
+    max: 1
+    default: 0.25
+    description: A row stays when its caption fits the image at least this well, from 0 to 1
+outputs:
+  selection: {format: khai.selection, path: selection.json}
+  report: {type: json, path: report.json}
+timeout: 1h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

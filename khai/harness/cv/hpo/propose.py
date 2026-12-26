@@ -32,9 +32,9 @@ def propose(models: ModelRegistry, call: RuleCall) -> dict[str, Any]:
     """The training settings of one trial, by dotted name. ``hyperparameters`` is empty for a trial with the
     settings of the plan (``is_default``), and when nothing new is left to try (``found`` is false).
 
-    ``request.search``: the approved search (``khai.harness.cv.plan.extra``). ``request.trial``: the number
-    of the trial. ``request.model`` and ``request.config``: the model, with the settings that all trials
-    share."""
+    ``request.search``: the approved search (``khai.harness.cv.plan.extra_gears``). ``request.trial``: the
+    number of the trial. ``request.model`` and ``request.config``: the model, with the settings that all
+    trials share."""
     request = call.request
     model, config = models.get(request["model"]), request.get("config") or {}
 

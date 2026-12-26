@@ -6,6 +6,7 @@ The names of the steps are chosen by whoever wrote the workflow file. So a repor
 asks for the step that mines, or the one that trains.
 """
 
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -13,6 +14,8 @@ from khai.core.workflow.files import LockedStep, parse_lock
 from khai.core.workflow.names import StepType
 from khai.core.workflow.references import references
 from khai.harness.workflow.store import RunRecord, TryRecord, WorkflowStore
+
+SHORT = 1000  # how many characters of an output, as JSON, a report shows at most
 
 
 def run_steps(store: WorkflowStore, run: RunRecord) -> dict[str, LockedStep]:
@@ -42,6 +45,20 @@ def settings_of(record: TryRecord | None) -> Mapping[str, Any]:
     return {} if record is None else (record.request or {}).get("with") or {}
 
 
+def in_short(step: LockedStep, outputs: Mapping[str, Any]) -> dict[str, Any]:
+    """What a report shows of the ``outputs`` of a step that KHAI knows nothing about: a value with a type as
+    it is, and of rows only how many (``{"rows": 6}``). Files and long values stay in the folder of the
+    step."""
+    found = {}
+    for name, value in outputs.items():
+        if "format" in step.outputs.get(name, {}):
+            count = value.get("count") if isinstance(value, Mapping) else None
+            value = None if count is None else {"rows": count}
+        if value is not None and len(json.dumps(value)) <= SHORT:
+            found[name] = value
+    return found
+
+
 class Tries:
     """Some tries of a run, such as those of one round. ``steps``: every step of the run (``run_steps``)."""
 
@@ -67,4 +84,4 @@ class Tries:
         return None if record is None else (record.request or {}).get("inputs", {}).get(name)
 
 
-__all__ = ["Tries", "gears_read", "run_steps", "settings_of", "work_of"]
+__all__ = ["Tries", "gears_read", "in_short", "run_steps", "settings_of", "work_of"]

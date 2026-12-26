@@ -12,25 +12,30 @@ from pathlib import Path
 from typing import Any
 
 import worker_image
+from container_support import IMAGE
 from cv_bench_support import ROWS
-from cv_plan_support import MODEL, PLAN_ID, ROLES, endpoint
+from cv_plan_support import CARDS, IMAGES, MODEL, PLAN_ID, ROLES, SERVERS, endpoint
 from plan_support import ANNA
 from workflow_support import RTX, worker
 
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.cv.defaults import load
 from khai.core.errors import KhaiError
+from khai.core.workflow.cards import StepCard, parse_cards
 from khai.core.workflow.names import PlanStatus, Reason, RunState
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.methods import IMAGE_CHECKER, IMAGE_GENERATOR, VISION_MODEL
 from khai.harness.cv.plan.data import VOCABULARY
+from khai.harness.cv.plan.extra_steps import ExtraSteps
 from khai.harness.cv.plan.request import Requests
 from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.schema import merged
 from khai.harness.cv.stores import Stores
+from khai.harness.workflow.compile import Offer
+from khai.harness.workflow.documents import read_yaml
 from khai.harness.workflow.plans.domain import Header, NewPlan, PlanFacts
 from khai.harness.workflow.plans.records import Plan, Proposal
 from khai.harness.workflow.store import MAIN, RunLimits, RunRecord
@@ -104,17 +109,43 @@ class CvDesk:
         write_site_data(self.data)
         self.workers = list(workers) or [worker("w1", RTX)]
         self.checked: list[tuple[str, str]] = []  # the vision models that KHAI asked about
+        self.own_cards: dict[str, StepCard] = {}
         self.change(**context)
 
     def change(self, **context: Any) -> None:
         """The site is configured in another way from now on."""
         self.context = cv_context(self.data, self.models, **context)
+        self._configure()
+
+    def own_skills(self, *cards: str, **offer: Any) -> None:
+        """From now on the site has a skill of its own for each of these ``cards`` (the YAML after its
+        version). ``offer``: what the site has for them (``workflow.compile.Offer``), unless it is an image
+        ``tools``, the servers of ``cv_plan_support`` and the desk's workers."""
+        self.own_cards, self.offered = {}, offer
+        for text in cards:
+            document = read_yaml(f"apiVersion: khai.skill/v1\nversion: 1.0.0\n{text}", "skill.yaml")
+            self.own_cards |= {card.uses: card for card in parse_cards(document, document["name"])}
+        self._configure()
+
+    def _configure(self) -> None:
+        own = {card.skill for card in self.own_cards.values()}
         self.requests = Requests(
             self.context,
             SiteDefaults({}),
             lambda: self.workers,
             lambda model, url: self.checked.append((model, url)),
+            ExtraSteps(own, self._offer) if own else None,
         )
+
+    def _offer(self) -> Offer:
+        site = {
+            "cards": {**CARDS, **self.own_cards},
+            "fingerprint": lambda skill: skill,
+            "images": {**IMAGES, "tools": IMAGE},
+            "servers": frozenset(SERVERS),
+            "workers": self.workers,
+        }
+        return Offer(**{**site, **self.offered})
 
     def draft(self, **changes: Any) -> dict[str, Any]:
         """The complete request (``cv_request``)."""

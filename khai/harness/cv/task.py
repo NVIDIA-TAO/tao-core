@@ -246,9 +246,10 @@ class PlanHeader:
     trace: Mapping[str, Any] | None = None
 
 
-class GearCheck(Protocol):
-    """Fills in and checks what a request says about the gears after the Data Gear (its block ``gears``), for
-    a site that can run them (``khai.harness.cv.plan.extra``)."""
+class ExtrasCheck(Protocol):
+    """Fills in and checks what a request says of the gears after the Data Gear (``gears``) and of the steps
+    of the site's own skills (``extra_steps``), for a site that can run them
+    (``khai.harness.cv.plan.request``)."""
 
     def __call__(
         self, task: dict[str, Any], workflow: Workflow, host: HostBinding, gpus: int | None
@@ -284,7 +285,8 @@ class PlanCompiler:
     (``_gpu_count``), for the workflow engine, which books that many for each step on whatever worker is
     free. Without it, such a plan gets every GPU of the worker that each of its gear sessions starts on.
 
-    ``extra_gears``: completes and checks the gears after the Data Gear. None: a plan cannot have any."""
+    ``extras``: completes and checks the gears after the Data Gear and the steps of the site's own skills.
+    None: a plan cannot have any."""
 
     def __init__(
         self,
@@ -294,10 +296,10 @@ class PlanCompiler:
         workers: Callable[[], Sequence[WorkerRegistration]] | None = None,
         *,
         fixed_gpus: bool = False,
-        extra_gears: GearCheck | None = None,
+        extras: ExtrasCheck | None = None,
     ) -> None:
         self._context = context
-        self._fixed_gpus, self._extra_gears = fixed_gpus, extra_gears
+        self._fixed_gpus, self._extras = fixed_gpus, extras
         self._defaults = defaults or SiteDefaults()
         self._vlm_check = vlm_check
         self._workers = workers
@@ -490,8 +492,8 @@ class PlanCompiler:
         except KhaiError as error:
             refused_gpu = error
         if not teacher_issues and refused_gpu is None:
-            filled, gear_issues = self._with_extra_gears(task, workflow)
-            applied, issues = applied + filled, issues + gear_issues
+            filled, extra_issues = self._with_extras(task, workflow)
+            applied, issues = applied + filled, issues + extra_issues
         if vlms:
             issues += self._vlm_issues(task)
         if refused_gpu is not None and not issues:
@@ -507,16 +509,18 @@ class PlanCompiler:
             benchmark_source = USER_PROVIDED if benchmark_given else SITE_DEFAULT
         return _Checked(task, applied, runtime_source, benchmark_source)
 
-    def _with_extra_gears(self, task: dict[str, Any], workflow: Workflow) -> tuple[list[str], list[str]]:
-        """Complete and check the gears that the plan may run after its Data Gear: a line for each value
-        filled in, and every issue."""
-        if self._extra_gears is not None:
+    def _with_extras(self, task: dict[str, Any], workflow: Workflow) -> tuple[list[str], list[str]]:
+        """Complete and check the gears that the plan may run after its Data Gear, and the steps of the
+        site's own skills: a line for each value filled in, and every issue."""
+        if self._extras is not None:
             host = self._context.host(self._teachers.first(task))
-            return self._extra_gears(task, workflow, host, self._gpu_count(task)["count"])
-        if "gears" not in task:
-            return [], []
+            return self._extras(task, workflow, host, self._gpu_count(task)["count"])
         site = 'a site that runs its plans as workflows ("plans": "workflows" in its site.json)'
-        return [], [f"gears: only {site} can run other gears than the Data Gear"]
+        can = {
+            "gears": "other gears than the Data Gear",
+            "extra_steps": "steps of its own skills",
+        }
+        return [], [f"{name}: only {site} can run {what}" for name, what in can.items() if name in task]
 
     def _required_without_default(self, task: Mapping[str, Any]) -> list[str]:
         """The ``USER_INPUTS`` that ``task`` (filled from the defaults) still lacks; its deployment's

@@ -20,6 +20,7 @@ SKILL_NAME = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 STEP_NAME = r"[a-z][a-z0-9_-]{0,47}"  # a step's id, a loop's id and the name of one step of a card
 VALUE_NAME = r"[A-Za-z_][A-Za-z0-9_-]{0,63}"  # an input, a setting, an output or a value a loop carries
 CARD_NAME = rf"{SKILL_NAME}(?:/{STEP_NAME})?"  # what ``uses:`` names: ``deft-mine``, ``deft-train/train``
+IMAGE_NAME = r"[a-z][a-z0-9_]{0,63}"  # an image of the site, as a step card names it: ``pytorch``
 
 _SKILL_NAME = re.compile(SKILL_NAME)
 
@@ -188,6 +189,7 @@ __all__ = [
     "CARD_VERSION",
     "Cause",
     "CommandKind",
+    "IMAGE_NAME",
     "LOCK_VERSION",
     "PlanStatus",
     "READY_FILE",

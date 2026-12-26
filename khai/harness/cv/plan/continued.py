@@ -154,14 +154,18 @@ def kept_settings(
 ) -> dict[str, dict[str, Any]]:
     """The ``settings`` that the user has agreed to while the plan ``old`` ran, by step card, as far as they
     also hold for the plan ``new``, which takes its place or goes on from it. The newer request comes first: a
-    setting for a model, a method or a deployment holds only while the request says the same about that."""
+    setting for a model, a method, a deployment or a step of the site's own skills holds only while the
+    request says the same about that."""
 
     def same(*blocks: str) -> bool:
         return all(_block(old, name) == _block(new, name) for name in blocks)
 
     model, kept = same("model"), {}
     for card, given in settings.items():
-        if card in TRAINING_STEPS:
+        if card in old.extra_steps:
+            if new.extra_steps.get(card) != old.extra_steps[card]:
+                continue
+        elif card in TRAINING_STEPS:
             holds = {"epochs": model and old.epochs == new.epochs, HYPERPARAMETERS: model}
             given = {name: value for name, value in given.items() if holds.get(name)}
         elif not (model and same("methods")):

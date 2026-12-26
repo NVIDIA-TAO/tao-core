@@ -42,6 +42,13 @@ follows, so copy it when you write such a skill yourself.
 gear that makes a small copy of the best model, with `model-ladder`, `model-quantize`, `model-export`,
 `model-compile` and `model-measure`. Their other steps are those of the DEFT skills. All of them are for KHAI alone.
 
+## Your own skills
+
+A site can add skills without a change of KHAI. The admin puts them into a folder on the gateway's machine, names
+that folder in `site.json` (`"skills": {"extra": ["my-skills"]}`), and starts the gateway again. The user can then
+ask for such a step, and approves it with the plan. `../examples/skills/label-check/` is a complete example to copy,
+and `../../docs/harness/add-your-own.md` explains it.
+
 ## The plan supervisor's procedures
 
 | Skill | For |

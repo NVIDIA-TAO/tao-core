@@ -246,11 +246,15 @@ The khai-cv config is built in: [`khai/apps/config/khai-cv.json`](khai/apps/conf
 | `worker-token` | The token that this site's workers log in with when the worker channel is plain text. The gateway makes it at its first start; only its account can read it, and `khai worker token` prints it. |
 | `worker-keys.json` | The workers that have a key of their own, for an [encrypted channel](docs/integrations/compute.md#encrypted-channel): a digest of each key (`khai worker add` prints the key itself), and what each worker registered as. |
 
-`site.json`'s optional `data_gear` section holds what differs per machine: `gpus` (how many GPUs the Jobs may use) and, under `execution`, `worker_id`, `container_user` (onboarding writes `<your uid>:<your group>`: the gateway's user, so the containers can write the Job folders the gateway creates and the gateway and you can change what they write), `shm_size` (the built-in config says `8g`), `transfers_url` (only for a worker that shares no folder with the gateway) and `min_free_gb`. The images and their routing cannot be changed there.
+`site.json`'s optional `data_gear` section holds what differs per machine: `gpus` (how many GPUs the Jobs may use) and, under `execution`, `worker_id`, `container_user` (onboarding writes `<your uid>:<your group>`: the gateway's user, so the containers can write the Job folders the gateway creates and the gateway and you can change what they write), `shm_size` (the built-in config says `8g`), `transfers_url` (only for a worker that shares no folder with the gateway) and `min_free_gb`. KHAI's own images and their routing cannot be changed there.
 
 `site.json`'s optional `plans` says how the plans of this gateway run: `segments` (the default) or `workflows`, on the
 workflow engine. A gateway runs all its plans one way, and does not start while plans of the other way have not ended:
 see [how a site chooses](docs/harness/cv-workflow-plans.md#how-a-site-chooses).
+
+`site.json`'s optional `skills` and `images` add steps to the DEFT loop that KHAI does not have. `skills.extra` lists folders with
+skills, and `images` gives the images of their steps, pinned by digest. This needs `"plans": "workflows"`:
+see [add a step of your own](docs/harness/add-your-own.md).
 
 A GPU worker's working directory is its `KHAI_TARGET_ROOT` (for example `~/khai-worker`), which only the worker knows. Its containers may mount only inside its `data/` folder, which is also where its transfers keep their files; its environment, state and `worker.json` beside it stay out of reach. When the worker runs on the gateway's machine (onboarding installs it on request), the gateway's working folder is that `data/` folder, so they share files directly; the sandboxed gateway never reaches the worker's code, which runs on this machine with access to Docker.
 

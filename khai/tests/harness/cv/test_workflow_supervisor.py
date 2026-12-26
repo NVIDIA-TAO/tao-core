@@ -12,8 +12,9 @@ import json
 import re
 from types import SimpleNamespace
 
-from cv_gateway_support import writes_the_next_file
-from cv_plan_support import FILES, cv_plan, inner, methods, workflow_file
+from container_support import IMAGE
+from cv_gateway_support import EXAMPLES, writes_the_next_file
+from cv_plan_support import FILES, IMAGES, cv_plan, inner, methods, workflow_file
 from plan_support import ANNA
 from script_support import Scripted, call
 
@@ -47,10 +48,17 @@ QUICK = {"workflow": {"intent": {"evaluate": True}}}  # it only scores the start
 
 
 # ---- what the skills say -----------------------------------------------------------------------------------
-def example(skill, language):
-    """The one example in this language that a skill shows."""
-    [text] = re.findall(rf"```{language}\n(.*?)```", SKILLS.skills[skill].instructions, re.DOTALL)
+def example(skill, language, part=""):
+    """The one example in this language that a skill shows, in the ``part`` with this heading if it has
+    several."""
+    [text] = re.findall(rf"```{language}\n(.*?)```", section(skill, part), re.DOTALL)
     return text
+
+
+def section(skill, heading=""):
+    """The part of a skill below this heading; the whole skill without one."""
+    text = SKILLS.skills[skill].instructions
+    return re.split(r"^## ", text.split(f"\n## {heading}\n")[1], flags=re.MULTILINE)[0] if heading else text
 
 
 def table(skill, heading):
@@ -66,11 +74,18 @@ def test_the_causes_of_a_failure_are_all_explained():
 
 
 def test_the_example_for_the_supervisor_s_own_settings_works():
-    document = workflow_file()
-    inner(document, "train")["with"] = read_yaml(example("workflow-yaml", "yaml"), "example")["with"]
+    document, shown = workflow_file(), example("workflow-yaml", "yaml", "How the steps are connected")
+    inner(document, "train")["with"] = read_yaml(shown, "example")["with"]
     plan = cv_plan(chosen=methods("astra_attribute", generates=True))
     lock = plan.compile(document).document
     assert inner(lock, "train")["runtime"] == {"dataset.train.num_workers": 4}
+
+
+def test_the_example_of_a_step_of_the_site_is_the_one_of_its_skill():
+    """``test_cv_plans_extra_steps`` runs a file with it."""
+    shown = read_yaml(example("workflow-yaml", "yaml", "Add a step of this site"), "example")
+    own = (EXAMPLES / "label-check" / "SKILL.md").read_text()
+    assert shown == read_yaml(re.search(r"```yaml\n(.*?)```", own, re.DOTALL)[1], "label-check")
 
 
 def test_the_example_of_a_question_asks_for_a_setting_that_a_plan_can_take():
@@ -85,6 +100,8 @@ def test_the_examples_of_a_change_make_a_new_request(desk):
         r"^ *\| ([^|]+) \| `(\{.*?\})`", SKILLS.skills["plan-command"].instructions, re.MULTILINE
     )
     here = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
+    card = (EXAMPLES / "label-check" / "skill.yaml").read_text().split("version: 1.0.0\n")[1]
+    desk.own_skills(f"name: label-check\n{card}", images={**IMAGES, "label_check": IMAGE})
     before, after = desk.draft(deployment=here), {}
     for wish, change in shown:
         after[wish] = desk.requests.draft(desk.requests.changed(before, json.loads(change)))
@@ -98,7 +115,9 @@ def test_the_examples_of_a_change_make_a_new_request(desk):
     copies = after["small copies of the model"]
     for changed in (copies, after["a limit on the speed"]):
         assert changed["task"]["gears"] == {"model": {"precisions": ["fp16", "int8"]}}
-    assert len(after) == 7
+    [own] = after["one more step, which this site has added"]["task"]["extra_steps"]
+    assert (own["uses"], own["settings"]) == ("label-check", {"min_score": 0.25})
+    assert len(after) == 8
     # Two of the rows say how to take a gear out again.
     out = re.findall(r"`(\{[^`]*null\}\})`", SKILLS.skills["plan-command"].instructions)
     for with_gear, leave_out in zip((searches, copies), out, strict=True):

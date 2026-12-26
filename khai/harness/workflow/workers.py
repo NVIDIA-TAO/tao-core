@@ -162,6 +162,12 @@ def _free_gpus(
     return tuple(index for index in _usable(worker, wanted) if index not in taken)
 
 
+def no_worker(wanted: Mapping[str, Any], connected: Sequence[WorkerRegistration]) -> str | None:
+    """What a step with these requirements would wait for, because no connected worker offers it. None: one
+    does."""
+    return None if any(_fits(worker, wanted) for worker in connected) else _missing(wanted, connected)
+
+
 def _missing(wanted: Mapping[str, Any], connected: Sequence[WorkerRegistration]) -> str:
     """What no connected worker offers."""
     if not connected:
@@ -196,4 +202,4 @@ def _gpus(wanted: Mapping[str, Any], count: int, *, free: bool = False) -> str:
     return f"{'a' if count == 1 else count}{state}{kind} GPU{'' if count == 1 else 's'}"
 
 
-__all__ = ["Fleet", "NoPlace", "Placement", "Placer", "runs_scripts", "without_sandboxes"]
+__all__ = ["Fleet", "NoPlace", "Placement", "Placer", "no_worker", "runs_scripts", "without_sandboxes"]

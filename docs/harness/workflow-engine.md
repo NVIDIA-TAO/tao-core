@@ -45,7 +45,7 @@ It gets three things besides the file:
 
 | What | What is in it |
 | --- | --- |
-| `Approved` | What the approved plan allows this file: the values behind `${plan.…}`, the skills, the GPUs, what earlier gears handed on |
+| `Approved` | What the approved plan allows this file: the values behind `${plan.…}`, the skills, the GPUs, what earlier gears handed on, and the steps that the user has approved by name (`steps`) |
 | `Offer` | What the site has for the plan: the step cards, the pinned images, the plan's servers, the rules of `code` steps, whether agents and their scripts can run, the workers |
 | `Kit` | The rules of one field of work. The compile step itself knows no computer vision |
 
@@ -59,6 +59,11 @@ the method. The file may leave the line out or repeat that value. Another value 
 
 **References.** The formats of both sides must fit. A step reads only steps before it. What a step of the loop makes
 leaves the loop only through `vars`. `final` steps are read by nobody.
+
+**Steps that the user has approved by name** (`Approved.steps`, one `ApprovedStep` each) are the
+[steps of the site's own skills](cv-workflow-plans.md#steps-of-the-sites-own-skills). The file has to use each one. It cannot
+give it a setting that the user has not seen. Another step has to read what it gives. And its card must not ask for more than the
+user has seen: more GPUs, another server, an agent in place of a program. No other step of such a skill is allowed.
 
 **The order.** A step waits for the steps it reads, and for the ones its card names under `after:`. In the loop it also
 waits for every earlier step that has a stop rule. What the steps of the loop need from outside, the loop waits for.
@@ -229,7 +234,7 @@ A worker with neither starts no step (`worker_not_ready`, with the reason for ea
 | A text, a number, `true` or `false` | The value |
 | An input with `format: folder` | The path of the folder |
 | Any other input with a `format:` | The path of the file. If the file is a list of further files (a data set names its images), each of them is `${step.inputs}/<its sha256>` |
-| An input that is a JSON value | The path of a JSON file with the value. Each stored file in it has its path as `uri` (`file://…`) |
+| An input that is a JSON value | The path of a JSON file with the value. Each stored file in it has its path as `uri` (`file://…`), and is `${step.inputs}/<its sha256>` too |
 | `${skill.dir}` | A folder with the skill's own files, such as its scripts |
 | `${step.inputs}`, `${step.outputs}` | The folders with its files, and for what it writes |
 

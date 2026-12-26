@@ -23,13 +23,19 @@ or against the folder that ``load`` is given (the gateway's working folder, for 
 
 ``load_site`` reads ``site.json``, what a site says of itself (``CvContext``)::
 
-    {"stores": {...}, "data_gear": {...}, "plans": "workflows"}
+    {"stores": {...}, "data_gear": {...}, "plans": "workflows",
+     "skills": {"extra": ["my-skills"]},
+     "images": {"label_check": "registry.example.com/label-check@sha256:<digest>"}}
 
 - ``stores``: the site's dataset and model folders, and the model sources' local mirrors (``cv/stores.py``;
   the sources' keys are in the gateway's environment, not here).
 - ``data_gear`` (optional): this machine's values of the config's ``data_gear``: ``gpus``, and the
   ``worker_id``, ``container_user``, ``shm_size``, ``transfers_url`` and ``min_free_gb`` of its execution.
 - ``plans`` (optional): as in the config, over its value.
+- ``skills`` and ``images`` (optional): what the site adds to KHAI's own skills and images
+  (``cv/site_skills.py``). ``skills.extra`` names folders with skills; a relative one is in the folder of the
+  site file. ``images`` has the images of their steps by the name that a step card uses. Only plans that run
+  as workflows can use them.
 
 The models are not the site's: the catalog is KHAI's built-in model configurations
 (``khai/core/cv/config/models``), one binding for each model with its id. The CV defaults are KHAI's own too
@@ -42,7 +48,7 @@ The gateway's own servers come from its settings (``/model``): the vision model 
 can name one for all methods (``llm_endpoint``).
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -50,6 +56,7 @@ from typing import Any
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.cv.vocab import Operation
 from khai.core.errors import KhaiError, ValidationError
+from khai.core.workflow.names import IMAGE_NAME
 from khai.harness.cv.context import ENDPOINT_PARAMS, CvContext
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings
@@ -71,21 +78,21 @@ _PLANS_SCHEMA = {"enum": [SEGMENTS, WORKFLOWS]}
 # GB of 10^9 bytes). Job folders and the controller's journals are under ``<data_gear.root>/compute``.
 COMPUTE_FOLDER = "compute"
 DEFAULT_MIN_FREE_GB = 200.0
-IMAGE_KEY = {"type": "string", "pattern": r"^[a-z][a-z0-9_]{0,63}$"}
+IMAGE_KEY = {"type": "string", "pattern": f"^{IMAGE_NAME}$"}
 PINNED_IMAGE = {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$"}
 OBJECT_PREFIX = {"type": "string", "pattern": r"^(s3|https?)://[^\s?#@]+/$"}  # an object URL prefix
+_IMAGES_SCHEMA = {  # images by name
+    "type": "object",
+    "propertyNames": {"pattern": IMAGE_KEY["pattern"]},
+    "additionalProperties": PINNED_IMAGE,
+}
 
 EXECUTION_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "required": ["images", "default_image"],
     "properties": {
-        "images": {
-            "type": "object",
-            "minProperties": 1,
-            "propertyNames": {"pattern": IMAGE_KEY["pattern"]},
-            "additionalProperties": PINNED_IMAGE,
-        },
+        "images": {**_IMAGES_SCHEMA, "minProperties": 1},
         "default_image": IMAGE_KEY,
         "operation_images": {
             "type": "object",
@@ -218,13 +225,23 @@ SITE_SCHEMA = {
         "stores": STORES_SCHEMA,
         "data_gear": SITE_DATA_GEAR_SCHEMA,
         "plans": _PLANS_SCHEMA,
+        "skills": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "extra": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": True}
+            },
+        },
+        "images": _IMAGES_SCHEMA,
     },
 }
+_READ_BY_CONFIG = ("plans", "data_gear", "skills", "images")  # the sections that ``CvConfig`` reads
 
 
 @dataclass(frozen=True)
 class CvConfig:
-    """KHAI's CV config with this machine's values from the site file (see the module docstring)."""
+    """KHAI's CV config with this machine's values from the site file (see the module docstring).
+    ``skill_folders``, ``images``: what the site adds to KHAI's own skills and images."""
 
     db: Path
     workspace: Path
@@ -238,12 +255,15 @@ class CvConfig:
     gpus: int | None = None
     decision_overdue_seconds: float = DECISION_OVERDUE_SECONDS
     plans: str = SEGMENTS
+    skill_folders: tuple[Path, ...] = ()
+    images: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path, base: Path | None = None) -> "CvConfig":
         """The config at ``path``, its relative paths resolved against ``base`` (default: the file's
         own folder). When the site file exists, its ``plans`` and this machine's values in its ``data_gear``
-        section (``SITE_DATA_GEAR_SCHEMA``) go over the config's."""
+        section (``SITE_DATA_GEAR_SCHEMA``) go over the config's, and its ``skills`` and ``images`` come on
+        top."""
         if not path.is_file():
             raise ValidationError("invalid_config", f"No khai.op config at {path}", {"path": str(path)})
         raw = read_json(path, "khai.op config")
@@ -253,6 +273,10 @@ class CvConfig:
         execution = raw["execution"]
         machine = _site_values(site)
         gear = _with_site_values(raw.get("data_gear"), machine.get("data_gear", {}))
+        plans = machine.get("plans", raw.get("plans", SEGMENTS))
+        own = {"skills": machine.get("skills", {}).get("extra", ()), "images": machine.get("images", {})}
+        if plans != WORKFLOWS and any(own.values()):
+            _refuse_unused(site, [name for name, value in own.items() if value])
         return cls(
             db=root / raw["db"],
             workspace=root / raw["workspace"],
@@ -267,21 +291,33 @@ class CvConfig:
             ),
             gpus=gear.get("gpus") if gear else None,
             decision_overdue_seconds=raw.get("decision_overdue_seconds", DECISION_OVERDUE_SECONDS),
-            plans=machine.get("plans", raw.get("plans", SEGMENTS)),
+            plans=plans,
+            skill_folders=tuple(site.parent / folder for folder in own["skills"]),
+            images=own["images"],
         )
 
 
 def _site_values(site: Path) -> dict[str, Any]:
-    """What the site file says about the config's own settings: ``plans`` and ``data_gear``. A missing file
-    says nothing (``load_site`` reports it). ``invalid_config`` for a wrong value."""
+    """What the site file says about the config's own settings (``_READ_BY_CONFIG``). A missing file says
+    nothing (``load_site`` reports it). ``invalid_config`` for a wrong value."""
     if not site.is_file():
         return {}
     raw = read_json(site, "site")
-    names = {name: SITE_SCHEMA["properties"][name] for name in ("plans", "data_gear")}
+    names = {name: SITE_SCHEMA["properties"][name] for name in _READ_BY_CONFIG}
     values = {name: raw[name] for name in names if name in raw} if isinstance(raw, Mapping) else {}
     for name, value in values.items():
         require_schema(names[name], value, "invalid_config", f"{name} in {site} is invalid")
     return values
+
+
+def _refuse_unused(site: Path, unused: Sequence[str]) -> None:
+    """``invalid_config``: the site file has settings that plans in segments cannot use."""
+    raise ValidationError(
+        "invalid_config",
+        f"Only plans that run as workflows can use {' and '.join(unused)} in {site}. Write"
+        f' "plans": "{WORKFLOWS}" in it too, or remove {"them" if len(unused) > 1 else "that section"}',
+        {"path": str(site)},
+    )
 
 
 def _with_site_values(gear: Mapping[str, Any] | None, values: Mapping[str, Any]) -> dict[str, Any] | None:

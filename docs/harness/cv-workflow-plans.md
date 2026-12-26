@@ -18,8 +18,10 @@ through the CV service (`harness/cv/loop/`).
 | `plan/changes.py` | A request with the user's change in it, and whether the user has to approve it again |
 | `plan/continued.py` (`Continuation`) | A new plan that goes on from an ended one: how far that one has come, and whether the new one gets further |
 | `plan/spec.py` (`PlannedWork`) | What a request asks for: its steps, rounds, targets and limits |
-| `plan/extra.py` (`ExtraGears`) | The block `gears` of a request: what the plan may do after its Data Gear |
+| `plan/extra_gears.py` (`ExtraGears`) | The block `gears` of a request: what the plan may do after its Data Gear |
 | `plan/copies.py` (`SmallCopies`) | The Model Gear in that block: when a plan has it, at which precisions, or why KHAI cannot do it here |
+| `plan/extra_steps.py` (`ExtraSteps`) | The block `extra_steps` of a request: [steps of the site's own skills](#steps-of-the-sites-own-skills) |
+| `cv/site_skills.py` (`SiteSkills`) | The skills and the images of a site: KHAI's own, and what the site adds |
 | `plan/review.py` | [The review of a round](#the-review-of-a-round): when the rounds of a plan have one |
 | `plan/offers.py` (`Offers`) | Which gears may run next, on which model, and why |
 | `plan/choices.py` | Which ready workflow file a gear starts from, and what to change in it |
@@ -87,6 +89,10 @@ and then `close()`.
 step card asks for more. `transfers_url` carries the files to a worker that does not have the site's folders. A worker
 whose disk has less than `min_free_gb` free starts no step. `worker_id` limits KHAI to that worker. The step cards say
 which image a step runs in, so `default_image` and `operation_images` have no meaning here.
+
+**What the site adds.** `skills.extra` names folders with skills of the site, and `images` has the images of their steps. Both
+come on top of KHAI's own, and none can take the place of one of these. [Add a step of your own](add-your-own.md) shows how.
+On a site whose plans run as segments, the gateway does not start with either of them (`invalid_config`).
 
 **The site file is read once**, when the gateway starts. The servers are not in it: they are the gateway's settings
 (`/model`) and can change at any time. A request takes the servers of that moment. **A plan keeps the servers that it was
@@ -202,6 +208,34 @@ gears:
   and the proposal has the reasons (`execution_constraints.deployment.why_not`).
 - **An approval comes too late** when the GPU has gone meanwhile (`gpu_type_unavailable`): the plan has to be proposed again.
 
+## Steps of the site's own skills
+
+A site can have steps that KHAI does not have, such as `label-check`, which takes bad rows out of the mined ones
+([how to add one](add-your-own.md)). The request names each step that the user wants, and says what it is for:
+
+```yaml
+extra_steps:
+  - uses: label-check          # its step card
+    purpose: Check the captions of the mined rows
+    settings: {min_score: 0.3} # left out: the default of the card
+```
+
+- **Only when the user asks for it.** The agents see these steps in the catalog (`planning.extra_steps`), and may tell the user
+  about them. They never put one into a request by themselves.
+- **Checked at once** (`plan/extra_steps.py`): the site has the step, its image and its servers, a connected worker has
+  its GPUs, its settings are right, and the work gives what it reads. A plan that only scores a model has no mined rows, for
+  example. A card that reads the test set is refused.
+- **The user approves everything about it** (`execution_constraints.extra_steps`): the purpose, the settings, whether a
+  program or an agent does it, the image, the GPUs and the servers.
+- **The workflow file of each Data Gear must use it**, with exactly these settings. `change` in the status names it, and the
+  `SKILL.md` of the step says where it goes. The compile step refuses a file without it, one that has another step of the site,
+  and one in which nothing reads what the step gives (`ApprovedStep` in `workflow/compile.py`).
+- **The admin may repair it while the plan runs**, with a new program or image. When it then needs more GPUs, another server or
+  an agent, the compile step refuses it: the user has to approve that.
+- **Its GPU time counts** like that of every other step. A search and a Model Gear do not have it.
+- **The report has a section on it**: what it gave in each round. Of rows it says only how many there are, and longer values are
+  cut. When the step calls a server or is done by an agent, the report also says what was sent there.
+
 ## The review of a round
 
 A round of the DEFT loop mines the rows that look most like its failures, 25 for each failed query by default. With a large
@@ -241,9 +275,10 @@ only numbers that KHAI has measured, so they do not repeat what the agent said.
 The user has to approve the changed plan when it can cost more or does something new: more GPU-hours (for the work or for the
 test set), time, rounds, models, epochs or GPUs, a harder target, other data, another model, method, workflow or server. So does
 a plan with a search that is new, has more trials, or tries out other settings, one with small copies that are new,
-at one more precision, or made with other data, and one whose rounds get a review. Everything that has no rule counts as new.
-Only a plan that gets smaller goes on at once: fewer rounds or trials, no search, no copies or no review any more, a smaller
-budget, an easier target.
+at one more precision, or made with other data, and one whose rounds get a review. The same holds for a step of the site that is
+new, that has other settings, or that now needs more. Everything that has no rule counts as new.
+Only a plan that gets smaller goes on at once: fewer rounds or trials, no search, no copies, no review or no step of the site any
+more, a smaller budget, an easier target.
 
 When KHAI has added the Model Gear itself, it decides about it again for the changed request. So the gear goes together
 with the limit that it was there for.
@@ -407,12 +442,17 @@ column `continues` is the ended plan that a plan goes on from, so a query can fo
   better model for the test set, a plan that had failed, and settings that the user has agreed to.
 - `test_cv_plans_review.py`: whole plans with the review of a round, whose agent follows a script: a limit, no limit, an agent
   that fails, a restart in the middle of a review, a number that the user gives later, a gateway without a sandbox.
+- `test_cv_plans_extra_steps.py`: whole plans with a step of the site: the example `label-check` that KHAI ships with, whose own
+  program runs, one that fails and is repaired, and an agent of the site.
 - `test_cv_plan_gateway.py`: the servers of a plan, the site's settings, and what is refused at the start.
+- `test_cv_site_skills.py`: the skills and images that a site adds. `tests/checks/test_example_skills.py`: the examples in
+  `khai/examples/skills/` fit KHAI's formats.
 - `test_how_plans_run.py`: the choice of the site, and plans of the other way that have not ended.
 - `tests/apps/test_workflow_plans.py`: a whole gateway with its HTTP API. One plan runs from the first word of the user to
   its results, and another conversation goes on from an ended plan; the language models and Docker are played.
 - `test_cv_past_plans.py`: the search over past plans, with the plans of two conversations.
-- `test_cv_plan_request.py`, `test_cv_plan_extra.py`, `test_cv_plan_copies.py`, `test_cv_plan_review.py`,
+- `test_cv_plan_request.py`, `test_cv_plan_extra_gears.py`, `test_cv_plan_extra_steps.py`, `test_cv_plan_copies.py`,
+  `test_cv_plan_review.py`,
   `test_cv_plan_changes.py`, `test_cv_plan_continued.py`, `test_cv_plan_offers.py`, `test_cv_plan_choices.py`,
   `test_cv_plan_values.py`, `test_cv_plan_models.py`, `test_cv_plan_prepare.py`, `test_cv_plan_results.py`,
   `test_cv_plan_texts.py`, `test_cv_report_rounds.py`: every rule on this page.

@@ -7,11 +7,14 @@ from cv_plan_support import MODEL, START
 from cv_request_support import made
 from workflow_support import lock, step
 
+from khai.core.workflow.names import StepType
+from khai.harness.cv.methods import VISION_MODEL
 from khai.harness.cv.plan.choices import MODEL_SKILLS, SEARCH_SKILLS
 from khai.harness.cv.plan.models import GEARS
 from khai.harness.cv.plan.prepare import MODELS, SKIPPED
-from khai.harness.cv.plan.spec import PlannedWork
+from khai.harness.cv.plan.spec import PLAN_VALUES, ROUNDS, PlannedWork
 from khai.harness.cv.plan.values import GearValues
+from khai.harness.workflow.compile import ApprovedStep
 
 LR, SCHEDULER, EPOCHS = "train.optim.vision_lr", "train.optim.scheduler", "train.num_epochs"
 BATCH = "dataset.train.batch_size"
@@ -87,6 +90,60 @@ def test_a_gear_that_looks_beyond_the_target_never_ends_because_of_it(desk):
 def test_a_loop_hands_on_its_rows_when_a_search_may_need_them(desk, request_, hands_on):
     given, model = values(desk, **request_)
     assert given.data_gear("data", model)[1].read_later == ({"rows"} if hands_on else set())
+
+
+def test_the_names_that_a_step_card_can_use_are_those_of_a_data_gear(desk):
+    """The check of a request knows them before there is a plan (``PLAN_VALUES``)."""
+    given, model = values(desk)
+    assert given.data_gear("data", model)[0].values.keys() == PLAN_VALUES
+    once, model = values(desk, workflow={"intent": {"evaluate": True}})
+    assert once.data_gear("data", model)[0].values.keys() == PLAN_VALUES - {ROUNDS}
+
+
+# ---- the steps of the site's own skills --------------------------------------------------------------------
+CHECK = """
+name: label-check
+description: Remove mined rows whose caption does not fit the image.
+task: {type: docker, image: tools, command: [check, "${inputs.rows}", "${with.min_score}", "${with.words}"]}
+requirements: {gpu: 1, network: [vision_model]}
+inputs: {rows: {format: khai.selection}}
+params:
+  min_score: {type: number, default: 0.25}
+  words: {type: string, required: false}
+  model: {type: string, default: "${plan.model}"}
+outputs: {rows: {format: khai.selection, path: rows.json}}
+"""
+OWN = {"extra_steps": [{"uses": "label-check", "purpose": "Check the captions"}]}
+
+
+def test_the_file_of_every_data_gear_has_to_use_the_steps_that_the_user_asked_for(desk):
+    desk.own_skills(CHECK)
+    given, model = values(desk, made(0.6, rows=True), **OWN, gears={"hpo": {}})
+    step = ApprovedStep("Check the captions", StepType.DOCKER, 1, frozenset({VISION_MODEL}))
+    for gear in ("data", "data-2"):
+        approved = given.data_gear(gear, model)[0]
+        assert approved.steps == {"label-check": step}
+        # what the card takes from the plan is no setting that the user has approved
+        assert approved.settings == {"label-check": {"min_score": 0.25}}
+    assert "label-check" not in approved.skills  # nobody may use it without the user
+    searched = given.search("hpo", model, "data", given.work.extra_gears["hpo"]["space"])[0]
+    assert (searched.steps, searched.settings) == ({}, {})
+
+
+def test_what_the_user_agreed_to_later_comes_on_top_for_such_a_step(desk):
+    desk.own_skills(CHECK)
+    agreed = {
+        "label-check": {"words": "hats", "runtime": {"env": {"A": "1"}}},
+        "deft-mine": {"max_samples": 9},
+    }
+    given, model = values(desk, settings=agreed, **OWN)
+    assert given.data_gear("data", model)[0].settings == {
+        "label-check": {"min_score": 0.25, "words": "hats", "runtime": {"env": {"A": "1"}}},
+        "deft-mine": {"max_samples": 9},
+    }
+    agreed["label-check"] = {"min_score": 0.5}
+    given, model = values(desk, settings=agreed, **OWN)
+    assert given.data_gear("data", model)[0].settings["label-check"] == {"min_score": 0.5}
 
 
 # ---- the search for better training settings ---------------------------------------------------------------

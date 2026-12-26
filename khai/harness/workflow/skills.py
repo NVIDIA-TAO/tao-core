@@ -26,6 +26,10 @@ class SkillFolders:
     def __init__(self, *roots: Path) -> None:
         self.roots = roots
 
+    def names(self) -> list[str]:
+        """The names of all skills. ``ValidationError`` (``invalid_step_card``) when two share one."""
+        return list(self._folders())
+
     def cards(self) -> dict[str, StepCard]:
         """Every step card by the name that a workflow uses, read anew. ``ValidationError``
         (``invalid_step_card``) for a wrong card or two skills with one name."""
@@ -33,7 +37,7 @@ class SkillFolders:
         for name, folder in self._folders().items():
             file = folder / CARDS_FILE
             if file.is_file():
-                document = read_yaml(file.read_text(encoding="utf-8"), f"{name}/{CARDS_FILE}")
+                document = read_yaml(_text(file, f"{name}/{CARDS_FILE}"), f"{name}/{CARDS_FILE}")
                 found.update({card.uses: card for card in parse_cards(document, name)})
         return found
 
@@ -79,6 +83,13 @@ class SkillFolders:
                     if path.is_file() and not any(_ignored(part) for part in inside.parts)
                 }
         raise StepFailed(Cause.BAD_REQUEST, f"This site has no skill {skill}", {"skill": skill})
+
+
+def _text(file: Path, name: str) -> str:
+    try:
+        return file.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ValidationError("invalid_step_card", f"{name} is not UTF-8 text") from None
 
 
 def _fingerprint(files: Mapping[str, Path]) -> str:

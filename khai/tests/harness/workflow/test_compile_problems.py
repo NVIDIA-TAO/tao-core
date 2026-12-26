@@ -388,8 +388,14 @@ def test_no_step_replaces_a_value_that_the_user_approved():
 @pytest.mark.parametrize(
     ("lacks", "text"),
     [
-        ({"images": {"tools": "x"}}, "baseline: this site has no image gpu_tools. It has tools"),
-        ({"rules": frozenset({"toy.collect", "toy.check"})}, "rounds.keep: this KHAI has no rule toy.keep"),
+        (
+            {"images": {"tools": "x"}},
+            "baseline: this site has no image gpu_tools. It has tools. Leave the step out",
+        ),
+        (
+            {"rules": frozenset({"toy.collect", "toy.check"})},
+            "rounds.keep: this KHAI has no rule toy.keep. Leave the step out",
+        ),
         (
             {"runs": frozenset({StepType.DOCKER, StepType.CODE})},
             "rounds.advice: this site cannot run agent steps. Leave the step out",

@@ -18,9 +18,13 @@ The instructions follow the front matter. Any other files in the folder (referen
 served one at a time. Every file must be UTF-8 text of at most 32 KiB (`MAX_FILE_BYTES`); hidden
 files and `__pycache__` are skipped.
 
-- `load_skills(root=SKILLS_ROOT)` reads every skill folder once, at start-up, in name order. A
-  folder that is not a valid skill raises `invalid_skill`, so the gateway does not start. Nothing
-  outside `khai/skills/` is loaded: an installation cannot add or override skills.
+- `load_skills(root=SKILLS_ROOT, *more)` reads every skill folder once, at start-up, in name order. A
+  folder that is not a valid skill raises `invalid_skill`, so the gateway does not start.
+- **`more` are the folders with a site's own skills** (`skills.extra` in the site file, `cv/site_skills.py`).
+  They are loaded only when plans run as workflows. A site can add a skill, but not replace one: a name
+  that is there already raises `invalid_skill`. In these folders, a program may be larger than 32 KiB or no
+  text at all. Then no agent sees it. Only the step that runs it does. How to write such a skill:
+  [Add a step of your own](add-your-own.md).
 - `Skills.add_to(definition, names)` appends the index of the agent's own skills (`names`) to its
   instructions and adds the `skill_load` tool; a name the bundle lacks raises `invalid_skill`. The
   index gives each skill's name and description and tells the agent to load a skill before it acts
@@ -57,10 +61,12 @@ files, and has these skills instead (`PROCEDURES` and `Skills.of_gears()`):
 | `workflow-yaml` | before it writes a workflow file or repairs one: the format, the values of the plan, the answers of the compile step, and what to do about each kind of failure |
 | `plan-command` | the user wants a change: `replan` |
 | `deft`, `hpo`, `model-gear`, and `deft-data`, `deft-mine`, `model-quantize`… | it writes the file of a gear: the skill that `next_gears` in the status names, and the skills of the steps in its ready file |
+| a skill of the site, such as `label-check` | the plan has a step of it: a sentence of `change` in the status says so |
 
-`Skills.of_gears()` finds the skills of the last row by themselves: each one with step cards (`skill.yaml`)
+`Skills.of_gears()` finds the skills of the last two rows by themselves: each one with step cards (`skill.yaml`)
 or with a ready file (`workflow.yaml`). So a new gear or step is in the supervisor's index as soon as its
-folder is in the bundle. The four or five skills that a DEFT file needs fit into one `skill_load` call.
+folder is in the bundle or in the site's own folder. The four or five skills that a DEFT file needs fit into one
+`skill_load` call.
 
 With a code sandbox (`tools/sandbox.py`), Intake, the CV agent and the plan supervisor also get
 `exec_bash`, `exec_python` and the `run-code` skill, which says what the sandbox holds (Python's

@@ -120,7 +120,10 @@ def test_a_plan_with_a_target_less_needs_no_approval(desk):
         ({"kpi": {"objectives": [{"target": 0.9}]}}, "the target for retrieval_map goes from 0.85 to 0.9"),
         ({"kpi": {"guards": [LATENCY]}}, "a new target: latency_ms has to be 40 or less"),
         ({"methods": {"gap_analysis": {"name": "task_metrics"}}}, "methods.gap_analysis.name changes from"),
-        ({"deft_mining": {"routed_kinds": ["attribute.violation"]}}, "deft_mining.routed_kinds changes from"),
+        (
+            {"deft_mining": {"routed_kinds": ["attribute.violation", "retrieval.miss_at_1"]}},
+            "deft_mining.routed_kinds changes from nothing to attribute.violation, retrieval.miss_at_1",
+        ),
         ({"deployment": {"device": "thor"}}, "deployment.device changes from orin to thor"),
     ],
 )
@@ -195,6 +198,106 @@ def test_what_can_cost_more_is_among_the_differences(desk):
 )
 def test_the_steps_are_the_same_as_long_as_they_would_give_the_same(desk, change, same):
     assert same_steps(*both(desk, change)) is same
+
+
+# ---- the steps of the site's own skills --------------------------------------------------------------------
+CHECK = """
+name: label-check
+description: Remove mined rows whose caption does not fit the image.
+task: {type: docker, image: tools, command: [check, "${inputs.rows}", "${with.min_score}", "${with.words}"]}
+requirements: {gpu: 1}
+inputs: {rows: {format: khai.selection}}
+params:
+  min_score: {type: number, default: 0.25}
+  words: {type: string, required: false}
+outputs: {rows: {format: khai.selection, path: rows.json}}
+"""
+OWN = {"uses": "label-check", "purpose": "Check the captions"}
+
+
+def own(**settings):
+    """What a request says about that step."""
+    return {"extra_steps": [{**OWN, **({"settings": settings} if settings else {})}]}
+
+
+@pytest.fixture
+def adding(desk):
+    """The desk of a site that has the step."""
+    desk.own_skills(CHECK)
+    return desk
+
+
+def test_a_step_that_a_plan_gets_later_is_something_new(adding):
+    assert reasons(adding, own()) == [
+        "the plan also runs the step label-check of this site: Check the captions"
+    ]
+
+
+@pytest.mark.parametrize("nothing", [None, []])
+def test_a_plan_can_do_without_a_step(adding, nothing):
+    old, new = both(adding, {"extra_steps": nothing}, **own())
+    assert (list(old.extra_steps), list(new.extra_steps)) == (["label-check"], [])
+    assert differences(old, new) == ["the plan does not run the step label-check any more"]
+    assert not same_steps(old, new)
+    assert reasons(adding, {"extra_steps": nothing}, **own()) == []
+
+
+def test_a_change_of_something_else_leaves_the_steps_as_they_are(adding):
+    old, new = both(adding, {"deft_mining": {"iterations": 1}}, **own(min_score=0.5))
+    assert new.extra_steps == old.extra_steps and old.extra_steps["label-check"]["settings"] == {
+        "min_score": 0.5
+    }
+    assert same_steps(old, new)
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (own(min_score=0.5), "the setting min_score of the step label-check changes from 0.25 to 0.5"),
+        (own(words="hats"), "the setting words of the step label-check changes from nothing to hats"),
+        (
+            {"extra_steps": [{**OWN, "purpose": "Another one"}]},
+            "the purpose of the step label-check changes from Check the captions to Another one",
+        ),
+    ],
+)
+def test_the_user_approves_what_else_a_step_does(adding, change, why):
+    assert reasons(adding, change, **own()) == [why]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "why"),
+    [
+        ("image: tools", "image: pytorch", "the image of the step label-check changes from tools to pytorch"),
+        (
+            "{gpu: 1}",
+            "{gpu: 1, network: [vision_model]}",
+            "the servers of the step label-check changes from nothing to vision_model",
+        ),
+        ("{gpu: 1}", "{gpu: 2}", "the number of GPUs for the step label-check goes from 1 to 2"),
+        (
+            "{gpu: 1}",
+            "{gpu: 1, gpu_type: rtx-pro-6000}",
+            "the gpu_type of the step label-check changes from nothing to rtx-pro-6000",
+        ),
+    ],
+    ids=["image", "servers", "more GPUs", "a kind of GPU"],
+)
+def test_the_user_approves_what_an_admin_has_changed_since(adding, old, new, why):
+    """The gateway has started again with another step card, and the user changes something else."""
+    before = adding.plan(**own())
+    adding.own_skills(CHECK.replace(old, new))
+    task = adding.requests.changed(
+        adding.requests.draft(cv_request(adding.data, **own())), {"budget": {"gpu_hours": 2}}
+    )
+    assert adding.requests.costs_more(before.spec, adding.requests.draft(task)) == [why]
+
+
+def test_fewer_gpus_for_a_step_need_no_approval(desk):
+    desk.own_skills(CHECK.replace("gpu: 1", "gpu: plan"))
+    old, new = both(desk, {"gpu_count": 1}, **own(), gpu_count=2)
+    assert "the number of GPUs for the step label-check goes from 2 to 1" in differences(old, new)
+    assert reasons(desk, {"gpu_count": 1}, **own(), gpu_count=2) == []
 
 
 # ---- the search for better training settings ---------------------------------------------------------------

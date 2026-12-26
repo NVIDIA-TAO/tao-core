@@ -34,10 +34,27 @@ PATIENCE = "no_gain_patience"  # under ``decisions``: how many rounds in a row m
 SERVERS = "servers"  # in the limits that the user sees: the servers that the work calls
 TEST_SET_HOURS = "test_set_gpu_hours"  # in their ``budget``: what the score of the test set has on top
 EXTRA_GEARS = "gears"  # in a request, and in the limits: what the plan may do after its Data Gear
+EXTRA_STEPS = "extra_steps"  # the same for steps of the site's own skills in its Data Gears
 MINED_ROWS = "mined_rows"  # in the limits, under ``rounds``: an agent may limit the rows (``review``)
 CALIBRATION = "calibration"  # in the limits of the Model Gear: the role of the data for its INT8 copy
 WHY_NOT = "why_not"  # in the limits, under ``deployment``: why KHAI cannot build an engine for it here
 NEXT_MODEL = "propose"  # the action that only the DEFT loop has, in a plan profile (``Workflow.profile``)
+ROUNDS = "rounds"  # the plan value that limits the loop of a Data Gear
+# What ``${plan.…}`` can name in a Data Gear, by its first name (``khai.harness.cv.plan.values``)
+PLAN_VALUES = frozenset(
+    {
+        "model",
+        "task",
+        "data_format",
+        "start_checkpoint",
+        "data",
+        "target",
+        "methods",
+        ROUNDS,  # only the DEFT loop has it
+        "epochs",
+        "patience",
+    }
+)
 
 
 def kind_of(gear: str) -> str:
@@ -177,8 +194,14 @@ class PlannedWork:
     @property
     def extra_gears(self) -> Mapping[str, Mapping[str, Any]]:
         """What it may do after its Data Gear, each gear with all of its settings, as the user has seen them
-        (``khai.harness.cv.plan.extra``)."""
+        (``khai.harness.cv.plan.extra_gears``)."""
         return self.constraints.get(EXTRA_GEARS) or {}
+
+    @property
+    def extra_steps(self) -> Mapping[str, Mapping[str, Any]]:
+        """The steps of the site's own skills that each Data Gear also runs, by step card, with everything
+        that the user has seen of them (``khai.harness.cv.plan.extra_steps``)."""
+        return self.constraints.get(EXTRA_STEPS) or {}
 
     # ---- its targets and limits ----------------------------------------------------------------------------
     @property
@@ -219,11 +242,14 @@ __all__ = [
     "CALIBRATION",
     "DATA_GEAR",
     "EXTRA_GEARS",
+    "EXTRA_STEPS",
     "HPO_GEAR",
     "MINED_ROWS",
     "MODEL_GEAR",
     "PATIENCE",
+    "PLAN_VALUES",
     "PlannedWork",
+    "ROUNDS",
     "SERVERS",
     "TEST_SET_HOURS",
     "WHY_NOT",

@@ -50,7 +50,7 @@ def goes_on(desk, change, *runs, rounds=None, status=PlanStatus.EXHAUSTED, **bef
     asked = {"task": plan.spec["source_task"], "defaults_applied": plan.spec["defaults_applied"]}
     draft = desk.requests.draft(desk.requests.changed(asked, change))
     store = Ended(runs, {"data": 2, "hpo": 6} if rounds is None else rounds)
-    offers = Offers(desk.context, store, desk.requests.models, desk.requests.extra)
+    offers = Offers(desk.context, store, desk.requests.models, desk.requests.extra_gears)
     old, new = PlannedWork.of_plan(plan.spec, workflows), PlannedWork.of_draft(draft, workflows)
     return Continuation(offers, desk.facts(plan, *runs, status=status), old, new)
 
@@ -213,6 +213,59 @@ def test_copies_that_all_miss_something_need_another_one_or_other_targets(desk, 
 def test_small_copies_of_a_model_that_is_good_enough_are_something_new(desk):
     more = {"gears": {"model": {}}}
     assert needs(desk, more, MET, deployment=HERE, **FIVE) is None
+
+
+# ---- the steps of the site's own skills --------------------------------------------------------------------
+CHECK = """
+name: label-check
+description: Remove mined rows whose caption does not fit the image.
+task: {type: docker, image: tools, command: [check, "${inputs.rows}", "${with.min_score}", "${with.words}"]}
+requirements: {gpu: 1}
+inputs: {rows: {format: khai.selection}}
+params:
+  min_score: {type: number, default: 0.25}
+  words: {type: string, required: false}
+outputs: {rows: {format: khai.selection, path: rows.json}}
+"""
+
+
+def own(**settings):
+    """What a request says about that step."""
+    step = {"uses": "label-check", "purpose": "Check the captions"}
+    return {"extra_steps": [{**step, **({"settings": settings} if settings else {})}]}
+
+
+@pytest.mark.parametrize(
+    ("before", "change", "something_new"),
+    [
+        ({}, own(), True),
+        (own(), {"extra_steps": None}, True),
+        (own(), own(min_score=0.5), True),
+        (own(min_score=0.5), {}, False),
+    ],
+    ids=["one more", "without it", "another setting", "the same"],
+)
+def test_other_steps_of_the_site_are_something_new(desk, before, change, something_new):
+    desk.own_skills(CHECK)
+    found = needs(desk, change, best(0.6), **before)
+    assert found == (None if something_new else {"data": ["more than 2 rounds"]})
+
+
+@pytest.mark.parametrize(
+    ("change", "stays"),
+    [
+        (rounds(4), True),
+        (SMALLER_BATCH, True),
+        (own(min_score=0.5), False),
+        ({"extra_steps": None}, False),
+    ],
+    ids=["more rounds", "the model", "another setting", "without the step"],
+)
+def test_an_agreed_setting_of_such_a_step_holds_while_the_request_says_the_same_about_it(desk, change, stays):
+    desk.own_skills(CHECK)
+    found = goes_on(desk, change, best(0.6), **own())
+    agreed = {"label-check": {"words": "hats"}}
+    assert kept_settings(agreed, found.old, found.new) == (agreed if stays else {})
 
 
 # ---- what the user is told ---------------------------------------------------------------------------------

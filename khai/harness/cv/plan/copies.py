@@ -49,7 +49,7 @@ class SmallCopies:
     def complete(
         self, task: dict[str, Any], work: PlannedWork, host: HostBinding, as_shown: bool
     ) -> tuple[list[str], list[str]]:
-        """Fill in what the request leaves out, and check it (``khai.harness.cv.task.GearCheck``). ``host``:
+        """Fill in what the request leaves out, and check it (``khai.harness.cv.task.ExtrasCheck``). ``host``:
         the model that the plan starts with. ``as_shown``: the user has approved the request as it is, so no
         limit adds the gear any more."""
         gears, deployment = task.get(EXTRA_GEARS) or {}, task.get("deployment")

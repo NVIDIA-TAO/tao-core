@@ -2,8 +2,9 @@
 name: workflow-yaml
 description: >-
   Write, check, start and repair the workflow file of a gear: which ready file to start from, how the steps
-  are connected, what to leave to KHAI, how to fix the problems that KHAI lists, and what to do about a step
-  that failed. Load it when the next gear has no workflow file yet, or when a step has failed.
+  are connected, how to add a step of this site, what to leave to KHAI, how to fix the problems that KHAI
+  lists, and what to do about a step that failed. Load it when the next gear has no workflow file yet, or when
+  a step has failed.
 ---
 
 # The workflow file of a gear
@@ -34,7 +35,8 @@ gear, you start from its file, and have even less to do. When a step has failed,
 4. **Take out every step in `leave_out`, and every line that reads it.** Search the whole file for
    `steps.<its id>.`: other steps, `vars` and `deliver` can have such a line. When no step is left under
    `final:`, take `final:` out too.
-5. **Do what each sentence in `change` says.** An empty list means that nothing else changes.
+5. **Do what each sentence in `change` says.** An empty list means that nothing else changes. For a sentence
+   that starts with `Add a step`, see "Add a step of this site".
 6. **Check it** with `workflow_compile`: `gear`, and the whole text of the file as `workflow`. It gives a
    `version`, or every problem of the file. Fix all of them, and check it again. After three wrong files in a
    row the plan has failed, so never send the same mistake twice.
@@ -55,6 +57,36 @@ KHAI does not run a finished step again when it would do the same work: it takes
 earlier plan. A step with another input or setting has to run again, and so has every step that reads what it
 makes. So change nothing in the file without a reason. When the earlier plan has failed, the step that failed
 there has its turn again now. If it fails again, repair it as below.
+
+## Add a step of this site
+
+A site can have steps of its own, besides those of KHAI. The user has approved each one with the plan, so a file
+without it is refused. A sentence in `change` names the step, and says what it is for:
+`Add a step that uses label-check: Check the captions of the mined rows before training`.
+
+1. **Load its skill**, together with this one: the part of the name before a `/`, here `label-check`. Its
+   `SKILL.md` says where the step goes, and its step card has its inputs and outputs.
+2. **Write the step** there: an `id` of your choice, its `uses`, and a reference for each input. Leave its settings
+   out, as always.
+3. **Let the steps after it read what it gives.** A step that nothing reads changes nothing. `label-check` takes
+   the mined rows and gives back the good ones, so `collect` now has to read them from there:
+
+   ```yaml
+        - id: clean                                      # new, after mine
+          uses: label-check
+          inputs:
+            selection: ${steps.mine.outputs.selection}
+            pool: ${steps.pool.outputs.dataset}
+        - id: collect
+          uses: deft-train/accumulate
+          inputs:
+            pool: ${steps.pool.outputs.dataset}
+            before: ${vars.rows}
+            mined: ${steps.clean.outputs.selection}      # was ${steps.mine.outputs.selection}
+            generated: ${steps.generate.outputs.rows}
+   ```
+
+Everything else in the file stays as it is. Never add a step that no sentence names.
 
 ## How the steps are connected
 

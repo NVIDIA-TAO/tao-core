@@ -24,6 +24,9 @@
   that only an engine shows, such as `latency_ms`, unless the request has `{"model": null}`. A site that does not run its
   plans as workflows refuses the block. See
   [the plans on the workflow engine](cv-workflow-plans.md#more-than-the-data-gear-the-block-gears).
+- `extra_steps` (optional) names steps of the site's own skills that the user wants, each with its `purpose` and perhaps
+  `settings`. The draft fills in the settings that the step card has a default for. `catalog.planning.extra_steps` lists the
+  steps of the site. See [the plans on the workflow engine](cv-workflow-plans.md#steps-of-the-sites-own-skills).
 - The completed TaskSpec has the same fields whichever defaults the agent wrote out: `methods`
   (`{}` when the request chooses none), `decisions` and `target` are always given, so two models
   that write the same request differently propose the same TaskSpec and digest. Completed request validation still rejects an unknown workflow, a missing device for

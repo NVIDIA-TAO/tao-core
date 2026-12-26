@@ -23,6 +23,8 @@ and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one
     # gpu_count: 2            # ... or how many GPUs of the worker they use (with gpu_devices: as many)
     gears: {hpo: {trials: 8}, model: {precisions: [fp16]}}   # optional: what the plan may do after its Data
                               # Gear (``ExtraGears``)
+    extra_steps:              # optional: steps of the site's own skills, run too (``ExtraStep``)
+      - {uses: label-check, purpose: Check the captions of the mined rows before training}
 
 Your own workflow: put its config (``khai.cv.workflow.v1``) under ``workflow:`` and its settings under a block
 named after its ``id``; it must not reuse a predefined id. Role names other documents use (``validation``,
@@ -231,6 +233,17 @@ class ExtraGears(Document):
     model: Optional[ModelGear] = None
 
 
+class ExtraStep(Document):
+    """A step of the site's own skills that the plan also runs, because the user asks for it. The user
+    approves it with the plan: what it is for, and every setting. A setting that is left out gets the default
+    of its step card."""
+
+    uses: Text  # its step card: ``label-check``, or ``<skill>/<step>`` when the skill has several
+    # what the user wants it for, and when: "Check the captions of the mined rows before training"
+    purpose: Annotated[str, Field(min_length=1, max_length=500)]
+    settings: Optional[Object] = None
+
+
 class Requirements(Document):
     """What a user asked for so far: every field of a CV request, each optional (a partial request; the
     harness planner's input determination completes it). A settings block named after the workflow (or
@@ -267,6 +280,7 @@ class Requirements(Document):
     gpu_count: Optional[GpuCount] = None
     # Only for a site that runs its plans as workflows (``khai.harness.cv.plan``)
     gears: Optional[ExtraGears] = None
+    extra_steps: Optional[list[ExtraStep]] = None  # an empty list: none
     target: Optional[Target] = None
     preferences: Optional[Object] = None
     decisions: Optional[Decisions] = None
@@ -294,6 +308,9 @@ class Requirements(Document):
                 raise ValueError(f"settings block {key!r} must be a mapping")
         if self.gpu_devices is not None and len(set(self.gpu_devices)) != len(self.gpu_devices):
             raise ValueError("gpu_devices must name each GPU once")
+        steps = [step.uses for step in self.extra_steps or ()]
+        if len(set(steps)) != len(steps):
+            raise ValueError("extra_steps must name each step once")
         named = len(self.gpu_devices) if self.gpu_devices is not None else None
         if named is not None and self.gpu_count is not None and named != self.gpu_count:
             raise ValueError(

@@ -124,6 +124,10 @@ def test_all_mistakes_are_listed_at_once():
         (changed(task__command=["run"]), "task: a docker step has either a command or a job"),
         (changed(task__job=None), "task: a docker step has either a command or a job"),
         (changed(task__type="ssh"), "task.type: must be one of docker, code, agent, not ssh"),
+        (
+            changed(task__image="registry.example/tools:1"),
+            "task.image: must be the name of an image of the site, such as pytorch",
+        ),
         (changed(task__job__operationn="x"), 'there is no field "operationn" here'),
         (changed(outputs__selection={"format": "a"}), "a job's output says where it is in the result"),
         (changed(outputs__selection={"format": "a", "from": "other.x"}), "from: must start with result"),
@@ -251,6 +255,10 @@ def test_an_agent_has_limits_that_the_card_can_change():
             "requirements.shm: a step with sandbox: gpu cannot have it",
         ),
         (changed(ON_GPU, task__image=None), "task.image: sandbox: gpu needs the image of the sandbox"),
+        (
+            changed(ON_GPU, task__image="GPU-tools"),
+            "task.image: must be the name of an image of the site, such as pytorch",
+        ),
         (
             changed(REVIEW, task__tools=["exec_python", "submit_result"]),
             "outputs.rows: an agent saves an output with a format with write_output, so its tools must list"

@@ -123,7 +123,7 @@ def test_a_model_that_takes_no_number_of_epochs_says_so(desk):
     work = desk.work()
     task = {**work.task, "gears": {"hpo": {"epochs": 2}}}
     host = other_model(desk.context.host(MODEL), supports_epochs=False)
-    _, found = desk.requests.extra.complete(task, work.workflow, host, 2)
+    _, found = desk.requests.extra_gears.complete(task, work.workflow, host, 2)
     assert found == ["gears/hpo/epochs: siglip2-pas does not take a number of epochs"]
 
 
@@ -145,7 +145,7 @@ def test_a_grid_that_the_trials_cannot_finish_gets_a_warning(desk, search, found
 
 def test_each_model_is_searched_with_settings_of_its_own(desk):
     desk.change(bindings=[SECOND])
-    work, extra = desk.work(**TWO, gears={"hpo": {"trials": 3}}), desk.requests.extra
+    work, extra = desk.work(**TWO, gears={"hpo": {"trials": 3}}), desk.requests.extra_gears
     first, second = desk.context.host(MODEL), desk.context.host(SECOND["id"])
     seen = work.extra_gears["hpo"]["space"]
     assert extra.space(work, first) == extra.space(work, second) == seen

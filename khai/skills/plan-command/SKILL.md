@@ -31,6 +31,7 @@ change: that is your own decision.)
    | a search for better training settings | `{"gears": {"hpo": {}}}`, with `trials` or a `space` in it when the user said so; `{"gears": {"hpo": null}}` takes the search out |
    | a limit on the speed | `{"kpi": {"guards": [{"task": "system", "metric": "latency_ms", "max": 5}]}}`. KHAI then adds small copies of the model by itself, when it can build an engine for the user's GPU |
    | small copies of the model | `{"gears": {"model": {}}}`, with `precisions` in it when the user said so; `{"gears": {"model": null}}` takes them out |
+   | one more step, which this site has added | `{"extra_steps": [{"uses": "label-check", "purpose": "<what the user wants it for>"}]}`, with `settings` in it when the user said so. `planning.extra_steps` in `catalog` lists these steps. The new list takes the place of the old one, so also write the steps that stay; an empty list takes all of them out |
 
    A `data`, `model`, `task` or `workflow` in the change replaces that block whole, so write all of it. So
    does a list, such as `guards`. Every other block keeps what you leave out. Never change a number that the

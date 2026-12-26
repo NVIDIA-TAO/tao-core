@@ -7,10 +7,11 @@ from dataclasses import replace
 import pytest
 from workflow_support import A100, RTX, Clock, Workers, lock, step, worker
 
+from khai.core.contracts.worker_channels import NO_SANDBOXES
 from khai.core.workflow.files import parse_lock
 from khai.core.workflow.names import StepState
 from khai.harness.workflow.store import NewRun, StepKey, TryRecord, WorkflowStore
-from khai.harness.workflow.workers import NoPlace, Placement, Placer
+from khai.harness.workflow.workers import NoPlace, Placement, Placer, no_worker
 
 
 class Desk:
@@ -117,6 +118,28 @@ def test_a_step_that_runs_alone_gets_what_its_card_says(tmp_path):
 
 def test_no_worker_at_all(tmp_path):
     assert Desk(tmp_path).place() == NoPlace("a worker (none is connected)")
+
+
+@pytest.mark.parametrize(
+    "wanted, text",
+    [
+        ({"gpu": 2}, None),
+        ({"gpu": 0}, None),
+        ({"gpu": 1, "gpu_type": "RTX"}, None),
+        ({"gpu": 3}, "a worker with 3 GPUs (none of the connected workers has that)"),
+        ({"gpu": 1, "gpu_type": "A100"}, "a worker with a A100 GPU (none of the connected workers has that)"),
+        (
+            {"gpu": 1, "sandbox": "gpu"},
+            "a worker that can run the scripts of its agent (w1: it was set up without sandboxes)",
+        ),
+        ({"gpu": 0, "sandbox": "gateway"}, None),
+    ],
+)
+def test_what_no_connected_worker_has_can_be_told_before_a_plan_starts(wanted, text):
+    """Also while its GPUs are busy."""
+    said = no_worker(wanted, [replace(worker("w1", RTX, RTX), sandbox_error=NO_SANDBOXES)])
+    assert (said or "").replace(NO_SANDBOXES, "it was set up without sandboxes") == (text or "")
+    assert no_worker(wanted, []) == "a worker (none is connected)"
 
 
 def test_a_worker_that_could_not_take_a_step_is_passed_over_and_then_comes_last(tmp_path):

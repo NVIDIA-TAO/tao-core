@@ -5,15 +5,16 @@
 
 A skill is a folder ``khai/skills/<name>/`` whose ``SKILL.md`` starts with YAML front matter
 (``name``, the folder's name, and ``description``, which says when to use the skill) followed by
-its instructions. Any other files in the folder (references, scripts) are served on request.
+its instructions. Any other files in the folder (references, scripts) are served on request. A site
+can have skills of its own in other folders (``khai.harness.cv.site_skills``).
 
 An agent never gets a skill's instructions up front. ``Skills.add_to`` appends the index of the
 agent's own skills (each one's name and description) to its instructions and gives it the
 ``skill_load`` tool, which returns the instructions of one or several skills, with their step cards
 (``skill.yaml``) when they have any and the names of their other files, or one of those files.
-``load_skills`` reads the bundle once at start-up and refuses it if any skill is invalid; nothing
-outside ``khai/skills/`` is loaded. The bundle's digest is the ``skill_load`` binding's
-implementation version, so a changed skill changes the fingerprint of every agent that loads it.
+``load_skills`` reads the bundle once at start-up and refuses it if any skill is invalid. The
+bundle's digest is the ``skill_load`` binding's implementation version, so a changed skill changes
+the fingerprint of every agent that loads it.
 """
 
 import hashlib
@@ -35,6 +36,7 @@ from khai.harness.tools.registry import DEFAULT_MAX_OUTPUT_BYTES, BoundTool, Too
 
 SKILLS_ROOT = Path(__file__).resolve().parents[1] / "skills"
 SKILL_FILE = "SKILL.md"
+FOR_AGENTS = (".md", ".yaml", ".yml")  # the files of a site's skill that an agent has to be able to read
 SKILL_LOAD = "skill_load"
 SKILL_LOAD_REF = ToolRef(name=SKILL_LOAD, version="2")
 MAX_FILE_BYTES = 32 * 1024  # once JSON-encoded, a served file stays under the 64 KiB tool output limit
@@ -159,18 +161,25 @@ class Skills:
         return {"skill": skill.name, "file": file, "content": skill.files[file]}
 
 
-def load_skills(root: Path = SKILLS_ROOT) -> Skills:
-    """Read every skill folder under ``root``, in name order. Raises ``invalid_skill`` for a folder
-    that is not a valid skill (a missing ``SKILL.md``, bad front matter, a ``name`` that differs
-    from the folder's, an empty description or instructions, a file over ``MAX_FILE_BYTES`` or not
-    UTF-8), so an invalid bundle stops start-up."""
-    if not root.is_dir():
-        raise ValidationError("invalid_skill", "The skills folder does not exist", {"path": str(root)})
+def load_skills(root: Path = SKILLS_ROOT, *more: Path) -> Skills:
+    """Read every skill folder under ``root``, in name order, and then those under ``more``, the
+    folders with a site's own skills. Raises ``invalid_skill`` for a folder that is not a valid skill
+    (a missing ``SKILL.md``, bad front matter, a ``name`` that differs from the folder's or that
+    another skill has, an empty description or instructions, a file over ``MAX_FILE_BYTES`` or not
+    UTF-8), so an invalid bundle stops start-up.
+
+    A program in a site's skill may be larger than that, or no text: then it is only for the step that
+    runs it, and no agent sees it."""
     digest = hashlib.sha256()
     skills: dict[str, Skill] = {}
-    for folder in sorted(path for path in root.iterdir() if path.is_dir() and not _ignored(path.name)):
-        skill = _load_skill(folder, digest)
-        skills[skill.name] = skill
+    for one in (root, *more):
+        if not one.is_dir():
+            raise ValidationError("invalid_skill", "The skills folder does not exist", {"path": str(one)})
+        for folder in sorted(path for path in one.iterdir() if path.is_dir() and not _ignored(path.name)):
+            skill = _load_skill(folder, digest, hides_programs=one != root)
+            if skill.name in skills:
+                raise _invalid(folder, "another skill has the same name")
+            skills[skill.name] = skill
     return Skills(skills=MappingProxyType(skills), digest=digest.hexdigest())
 
 
@@ -180,21 +189,21 @@ def instructions_of(file: Path) -> str:
     return _front_matter(file.parent, file.read_text(encoding="utf-8"))[1].strip()
 
 
-def _load_skill(folder: Path, digest: Any) -> Skill:
+def _load_skill(folder: Path, digest: Any, hides_programs: bool = False) -> Skill:
+    """``hides_programs``: a file that no agent has to read may be one that no agent can read."""
     files: dict[str, str] = {}
     for path in sorted(folder.rglob("*")):
         relative = path.relative_to(folder)
         if not path.is_file() or any(_ignored(part) for part in relative.parts):
             continue
         data = path.read_bytes()
-        if len(data) > MAX_FILE_BYTES:
-            raise _invalid(folder, f"{relative.as_posix()} is larger than {MAX_FILE_BYTES} bytes")
-        try:
-            files[relative.as_posix()] = data.decode("utf-8")
-        except UnicodeDecodeError:
-            raise _invalid(folder, f"{relative.as_posix()} is not UTF-8 text") from None
         digest.update(f"{folder.name}/{relative.as_posix()}\0".encode())
         digest.update(hashlib.sha256(data).digest())
+        text, wrong = _readable(data)
+        if text is not None:
+            files[relative.as_posix()] = text
+        elif not hides_programs or path.suffix in FOR_AGENTS:
+            raise _invalid(folder, f"{relative.as_posix()} is {wrong}")
     text = files.pop(SKILL_FILE, None)
     if text is None:
         raise _invalid(folder, f"it has no {SKILL_FILE}")
@@ -212,6 +221,16 @@ def _load_skill(folder: Path, digest: Any) -> Skill:
         instructions=instructions.strip("\n") + "\n",
         files=MappingProxyType(files),
     )
+
+
+def _readable(data: bytes) -> tuple[str | None, str]:
+    """The text of a file that an agent can read, or None and why it cannot."""
+    if len(data) > MAX_FILE_BYTES:
+        return None, f"larger than {MAX_FILE_BYTES} bytes"
+    try:
+        return data.decode("utf-8"), ""
+    except UnicodeDecodeError:
+        return None, "not UTF-8 text"
 
 
 def _whole(skill: Skill) -> dict[str, Any]:

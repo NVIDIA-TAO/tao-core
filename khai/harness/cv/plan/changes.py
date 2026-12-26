@@ -17,10 +17,11 @@ from khai.core.cv.schema import workflow_id
 from khai.harness.cv.approval import duration_text
 from khai.harness.cv.defaults import DATA_ROOT_FIELD
 from khai.harness.cv.plan.copies import PRECISIONS
-from khai.harness.cv.plan.extra import SPACE
+from khai.harness.cv.plan.extra_gears import SPACE
 from khai.harness.cv.plan.spec import (
     CALIBRATION,
     EXTRA_GEARS,
+    EXTRA_STEPS,
     HPO_GEAR,
     MODEL_GEAR,
     PATIENCE,
@@ -38,7 +39,7 @@ REPLACED_BLOCKS = ("data", "model", "task", "workflow")
 # does something that the approved plan does not
 Difference = tuple[bool, str]
 # The parts of a request that have a rule of their own below
-_RULED_BLOCKS = ("schema_version", "budget", "kpi", "workflow", "gpu_count", EXTRA_GEARS)
+_RULED_BLOCKS = ("schema_version", "budget", "kpi", "workflow", "gpu_count", EXTRA_GEARS, EXTRA_STEPS)
 _RULED_SETTINGS = ("iterations", "epochs")
 _RULED_VALUES = ("model.max_candidates", f"decisions.{PATIENCE}")
 
@@ -170,11 +171,33 @@ def _other_work(before: PlannedWork, after: PlannedWork) -> Iterator[Difference]
         yield True, "an agent may limit how many rows a round mines"
     elif before.mined_rows is not None and after.mined_rows is None:
         yield False, "no agent limits how many rows a round mines any more"
+    yield from _extra_steps(before.extra_steps, after.extra_steps)
     old, new = (work.constraints.get(SERVERS) or {} for work in (before, after))
     for name in sorted({*old, *new} if same_work else new):  # other work may need fewer servers
         if old.get(name) != new.get(name):
             was, now = server_text(old.get(name)), server_text(new.get(name))
             yield True, f"the server {name} changes from {was} to {now}"
+
+
+def _extra_steps(before: Mapping[str, Any], after: Mapping[str, Any]) -> Iterator[Difference]:
+    """The steps of the site's own skills, each with all that the user has seen of it. A plan that does
+    without one only gets smaller."""
+    for uses, now in after.items():
+        was = before.get(uses)
+        if was is None:
+            yield True, f"the plan also runs the step {uses} of this site: {now['purpose']}"
+            continue
+        yield from _counts({f"GPUs for the step {uses}": (was["gpus"], now["gpus"])})
+        old, new = (
+            {**one, **{f"setting {name}": value for name, value in one["settings"].items()}}
+            for one in (was, now)
+        )
+        for name in sorted((old.keys() | new.keys()) - {"settings", "gpus"}):
+            if old.get(name) != new.get(name):
+                values = f"from {_shown(old.get(name))} to {_shown(new.get(name))}"
+                yield True, f"the {name} of the step {uses} changes {values}"
+    for uses in sorted(before.keys() - after.keys()):
+        yield False, f"the plan does not run the step {uses} any more"
 
 
 def _search(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> Iterator[Difference]:
@@ -244,6 +267,8 @@ def _values(work: PlannedWork) -> dict[str, Any]:
 
 
 def _shown(value: Any) -> str:
+    if isinstance(value, (list, tuple)):
+        return ", ".join(map(str, value)) or "an empty list"
     return "nothing" if value is None else str(value)
 
 

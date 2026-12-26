@@ -383,8 +383,15 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
     follow the summary as the agent read them; code keeps only skills that exchange loaded (or that
     the previous summary kept), and keeps all of them when the summary names none. It replaced
     keeping the two newest skill reads, which could drop the procedure the agent was following.
-  - Neither ever changes the stored exchange. Skills live only in `khai/skills/` and are read once
-    at start-up; an invalid skill stops the gateway. See [skills](skills.md).
+  - Neither ever changes the stored exchange. Skills are read once at start-up, and an invalid skill
+    stops the gateway. See [skills](skills.md).
+- **A site can add steps, and the user decides about each one.** The admin names folders with skills and
+  their images in the site file; a new step then needs no change of KHAI ([how](add-your-own.md)). Such a
+  step runs a program of somebody else on the user's data, so no agent chooses it: the request names it,
+  and the user approves its purpose, settings, image, GPUs and servers. Code holds the workflow file to
+  exactly that. What the user does not see is the digest of the image: the admin may repair a program
+  without asking everybody again, but not make it need more. A site can only add. Neither a skill nor an
+  image can take the name of one of KHAI's, because KHAI's own workflows count on what is there.
 - **Agents compute with scripts, in a sandbox.** Intake, the CV agent and the plan supervisor can
   run a bash or Python script they write (`exec_bash`, `exec_python`) when one answers better than
   the model's arithmetic: counting dataset files, parsing results. Intake has them too, because the

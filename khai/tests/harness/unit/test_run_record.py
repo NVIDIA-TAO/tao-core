@@ -1090,7 +1090,7 @@ def test_the_model_card_and_the_report_give_the_kpis_change_from_the_baseline(tm
     headline = record["header"]["headline"]
     assert (headline["start"], headline["end"], headline["end_is"]) == (0.70, 0.77, "r1")
     assert (headline["absolute_change"], headline["relative_change"]) == pytest.approx((0.07, 0.10))
-    assert record["header"]["schema_version"] == "khai.run-record.v0.15"
+    assert record["header"]["schema_version"] == "khai.run-record.v0.16"
     assert record["outcome"] is None  # the DEFT loop reports its rounds instead
     report = Path(finished["delivery"]["report"]).read_text()
     assert "- **miou on the tuning set:** 0.700 → 0.770" in report
@@ -1656,6 +1656,87 @@ def test_a_record_from_before_there_were_small_copies_can_still_be_shown():
     run_record.check(older)
     assert run_record.render(older) == run_record.render(record)
     assert run_record.copies(older) == []
+
+
+# ---- the steps of the site's own skills --------------------------------------------------------------------
+def _added(*results, **changes):
+    """A step of the site's own that has given these ``results``: the gear, the round, and what it gave."""
+    step = {
+        "uses": "label-check",
+        "purpose": "Check the captions\nof the mined rows",
+        "settings": {"min_score": 0.25, "words": "${plan.model}"},
+        "type": "docker",
+        "gpus": 1,
+    }
+    given = [{"gear": gear, "round": round, "gave": gave} for gear, round, gave in results]
+    return {**step, **changes, "results": given}
+
+
+def test_the_report_shows_what_each_step_of_the_site_gave():
+    counts = {"rows": 3, "share": 0.33333, "names": ["é", "b"]}
+    first = {"selection": {"rows": 2}, "report": counts, "note": "two\nlines", "seen": True}
+    step = _added(("data", 1, first), ("data", 2, {"note": "none"}), ("data", None, {}))
+    plan = {**_plan([]), "extra_steps": [step, _added(uses="advice", settings={})]}
+    rounds = [_of_workflow(_round(number, [], 0.60, 0.62)) for number in (1, 2)]
+    plan["attempts"] = [_gear(1, "data", rounds, "max_rounds", 0.62)]
+    record = run_record.build(plan, run_record.FINAL)
+
+    assert [one["uses"] for one in record["extra_steps"]] == ["label-check", "advice"]
+    assert record["extra_steps"][0]["settings"] == step["settings"]
+    assert record["extra_steps"][0]["results"] == [
+        {"gear": "data", "round": "r1", "gave": first},
+        {"gear": "data", "round": "r2", "gave": {"note": "none"}},
+        {"gear": "data", "round": None, "gave": {}},
+    ]
+    assert "extra_steps" in record["vocabulary"]
+    lines = run_record.render(record).splitlines()
+    at = lines.index("## Steps that this site has added")
+    assert lines[at + 2 : at + 8] == [
+        "- label-check (min_score 0.25): Check the captions of the mined rows",
+        '  - r1: selection: rows 2; report: rows 3, share 0.333, names ["é", "b"]; note: two lines;'
+        " seen: true",
+        "  - r2: note: none",
+        "  - data: done",
+        "- advice: Check the captions of the mined rows",
+        "  - it has no result",
+    ]
+
+
+def test_the_rounds_of_such_a_step_have_the_names_of_the_report():
+    step = _added(("data", 2, {"note": "a"}), ("data-2", 1, {"note": "b"}))
+    plan = _searched(*TRIALS, extra_steps=[step])
+    plan["attempts"].append(_gear(3, "data-2", [_of_workflow(_round(1, [], 0.7, 0.71))], "max_rounds", 0.71))
+    record = run_record.build(plan, run_record.FINAL)
+    named = [one["round"] for one in record["extra_steps"][0]["results"]]
+    assert named == ["data.r2", "data-2.r1"]
+    assert set(named) <= set(record["iterations"])
+
+
+def test_the_record_says_whom_such_a_step_can_ask():
+    asks = _added(uses="ask", type="agent", servers=["image_checker", "vision_model"])
+    looks, advises = _added(uses="look", servers=["vision_model"]), _added(uses="advice", type="agent")
+    plan = {**_plan([]), "extra_steps": [_added(), looks, advises, asks]}
+    record = run_record.build(plan, run_record.FINAL)
+    program, agent = run_record.SENT_BY_PROGRAM, run_record.SENT_BY_AGENT
+    sent = [(one["method"], one["sends"]) for one in record["constraints"]["data_sent_off_site"]]
+    assert sent[1:] == [  # the first is KHAI's own gap analysis
+        ("look", program.format("vision_model")),
+        ("advice", agent),
+        ("ask", agent),
+        ("ask", program.format("image_checker and vision_model")),
+    ]
+
+
+def test_a_record_without_such_steps_has_no_section_for_them():
+    record = run_record.build(_plan([_round(1, [], 0.60, 0.62)]), run_record.FINAL)
+    assert record["extra_steps"] == []
+    text = run_record.render(record)
+    assert "this site has added" not in text
+    older = json.loads(json.dumps(record))
+    older["header"]["schema_version"] = "khai.run-record.v0.15"
+    del older["extra_steps"]
+    run_record.check(older)
+    assert run_record.render(older) == text
 
 
 def test_the_test_set_says_what_the_copy_has_lost():

@@ -20,7 +20,7 @@ import worker_image
 from agent_support import Models, ScriptSandbox
 from container_support import STORAGE_URL, Machine
 from cv_bench_support import CvBench
-from cv_plan_support import FILES, SITE_CONFIG, drop, endpoint, inner, workflow_file
+from cv_plan_support import FILES, SITE_CONFIG, drop, endpoint, inner, step_lists, workflow_file
 from cv_request_support import cv_request
 from plan_support import ANNA, PlanBench
 from script_support import Script, call
@@ -31,11 +31,12 @@ from khai.harness.cv.methods import IMAGE_CHECKER, IMAGE_GENERATOR, VISION_MODEL
 from khai.harness.cv.plan.data import VOCABULARY
 from khai.harness.cv.plan.gateway import CvPlans
 from khai.harness.cv.registries.bindings import BindingCatalog, catalog_bindings
-from khai.harness.cv.site import CvConfig
+from khai.harness.cv.site import WORKFLOWS, CvConfig
 from khai.harness.workflow.documents import read_yaml, write_yaml
 from khai.harness.workflow.engine import WorkflowEngine
 from khai.harness.workflow.plans.parts import PlanOptions
 
+EXAMPLES = Path(__file__).resolve().parents[2] / "examples" / "skills"  # skills that a site can copy
 STORES = ("data", "models")
 TRAINING = ("proxy", "training", "benchmark")  # the data of a plan that only trains
 NOT_A_NUMBER = {"code": "op_failed", "message": "the loss is not a number"}  # how a training can fail
@@ -98,12 +99,22 @@ class _Plans(CvPlans):
         return replace(context, bindings=catalog)
 
 
-def site_config(folder: Path, *, stores: bool = True, **data_gear: Any) -> CvConfig:
+def site_config(
+    folder: Path,
+    *,
+    stores: bool = True,
+    skills: Sequence[Path] = (),
+    images: Mapping[str, str] | None = None,
+    **data_gear: Any,
+) -> CvConfig:
     """KHAI's own configuration for a site in ``folder``, with the site file as an admin writes it.
-    ``stores``: it names the folders for data and models. ``data_gear``: that section of the file."""
+    ``stores``: it names the folders for data and models. ``skills``, ``images``: the site's own, for plans
+    that run as workflows. ``data_gear``: that section of the file."""
     site: dict[str, Any] = {"data_gear": data_gear}
     if stores:
         site["stores"] = {name: {"backend": "local", "root": str(folder / name)} for name in STORES}
+    if skills or images:
+        site |= {"plans": WORKFLOWS, "skills": {"extra": list(map(str, skills))}, "images": images or {}}
     (folder / "site.json").write_text(json.dumps(site))
     return CvConfig.load(SITE_CONFIG, folder)
 
@@ -113,7 +124,8 @@ class GatewayBench(CvBench):
     settings name now. ``used``: what a plan has used of the planning model. ``files``: where model files come
     from. ``bindings``: more models for the catalog. ``execution``: what the site file says about containers.
     ``plan_options``: see ``PlanOptions``. ``agents``: the language model for the agents of steps, and
-    ``sandbox`` where their scripts run (``agent_support``); None: the gateway has none."""
+    ``sandbox`` where their scripts run (``agent_support``); None: the gateway has none. ``own_skills``,
+    ``own_images``: what the site adds to KHAI's."""
 
     STATE, JOBS = "gears", "steps"  # as KHAI's own configuration has it
 
@@ -126,10 +138,13 @@ class GatewayBench(CvBench):
         execution: Mapping[str, Any] | None = None,
         agents: Models | None = None,
         sandbox: ScriptSandbox | None = None,
+        own_skills: Sequence[Path] = (),
+        own_images: Mapping[str, str] | None = None,
         **options: Any,
     ) -> None:
         self.plan_options, self.bindings, self.execution = plan_options, bindings, dict(execution or {})
         self.agents, self.sandbox = agents, sandbox
+        self.own_skills, self.own_images = own_skills, dict(own_images or {})
         self.used: dict[str, int] | None = None
         self.files = ModelFolder(folder / "models")
         self.servers = SimpleNamespace(
@@ -145,7 +160,12 @@ class GatewayBench(CvBench):
 
     def _engine(self) -> WorkflowEngine:
         storage = {"transfers_url": STORAGE_URL} if self.storage else {}
-        config = site_config(self.folder, execution={"min_free_gb": 0, **storage, **self.execution})
+        config = site_config(
+            self.folder,
+            skills=self.own_skills,
+            images=self.own_images,
+            execution={"min_free_gb": 0, **storage, **self.execution},
+        )
         self.computes = self._computes()
         self.plans = plans = _Plans(
             config,
@@ -286,7 +306,10 @@ def writes_the_next_file(plan_id: str) -> Script:
         text = earlier["workflow"]
     else:
         ready = yield from call("skill_load", name=choice["skill"], file=choice["start_from"])
-        document = follow(choice, read_yaml(ready["content"], choice["start_from"]))
+        own = {}
+        for uses in [found[1] for found in map(_ADDS.fullmatch, choice["change"]) if found]:
+            own[uses] = (yield from call("skill_load", name=uses))["instructions"]
+        document = follow(choice, read_yaml(ready["content"], choice["start_from"]), own)
         document["metadata"] |= {"plan": plan_id, "gear": choice["gear"], "skill": choice["skill"]}
         text = write_yaml(document)
     checked = yield from call(
@@ -297,9 +320,14 @@ def writes_the_next_file(plan_id: str) -> Script:
     return "Nothing had run yet, so I started the Data Gear."
 
 
-def follow(choice: Mapping[str, Any], document: dict[str, Any] | None = None) -> dict[str, Any]:
+def follow(
+    choice: Mapping[str, Any],
+    document: dict[str, Any] | None = None,
+    skills: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """The workflow file that a choice of the next gear describes (``GearChoice``), made of its ready file.
-    ``document``: that file, when an agent has read it already."""
+    ``document``: that file, and ``skills``: the ``SKILL.md`` of each step of the site, when an agent has read
+    them already."""
     if document is None:
         file = f"{choice['skill']}/{choice['start_from']}"
         document = workflow_file(next(name for name, path in FILES.items() if str(path).endswith(file)))
@@ -311,8 +339,15 @@ def follow(choice: Mapping[str, Any], document: dict[str, Any] | None = None) ->
     if not document.get("final"):
         document.pop("final", None)
     for sentence in choice["change"]:
-        _change(document, sentence)
+        if match := _ADDS.fullmatch(sentence):
+            text = (skills or {}).get(match[1]) or (EXAMPLES / match[1] / "SKILL.md").read_text()
+            _add_example(document, match[1], text)
+        else:
+            _change(document, sentence)
     return document
+
+
+_ADDS = re.compile(r"Add a step that uses (\S+): .+\. Its skill says where it goes")
 
 
 def _change(document: dict[str, Any], sentence: str) -> None:
@@ -353,9 +388,26 @@ def _change(document: dict[str, Any], sentence: str) -> None:
         raise AssertionError(f"nobody knows how to do this: {sentence}")
 
 
+def _add_example(document: dict[str, Any], uses: str, skill: str) -> None:
+    """Put a step of the site into a file just as its ``skill`` (the ``SKILL.md``) shows it: the new step, and
+    after it the one that reads it now."""
+    shown = re.search(r"```yaml\n(.*?)```", skill, re.DOTALL)[1]
+    new, reader = read_yaml(shown, uses)
+    assert new["uses"] == uses
+    ids = [[step["id"] for step in steps] for steps in step_lists(document)]
+    there = {new["id"], *sum(ids, [])}  # the example also reads steps that this file may not have
+    for name, value in list(reader["inputs"].items()):
+        if (source := re.match(r"\$\{steps\.([\w-]+)\.", value)) and source[1] not in there:
+            del reader["inputs"][name]
+    [steps] = [one for one, names in zip(step_lists(document), ids, strict=True) if reader["id"] in names]
+    place = [step["id"] for step in steps].index(reader["id"])
+    steps[place : place + 1] = [new, reader]
+
+
 __all__ = [
     "ALWAYS",
     "CvGateway",
+    "EXAMPLES",
     "FAILURES",
     "Folder",
     "GatewayBench",

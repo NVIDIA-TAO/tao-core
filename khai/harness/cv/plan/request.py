@@ -9,7 +9,8 @@ the complete request with its limits, and approves exactly that:
 - how many GPUs the steps get is fixed in the proposal, because the GPU budget counts each of them
 - so are the servers that the work calls; when the site changes one before the approval, the plan has to be
   proposed again
-- what the plan may do after its Data Gear is part of the limits, with every setting (``extra``)
+- what the plan may do after its Data Gear is part of the limits, with every setting (``extra_gears``), and
+  so are the steps of the site's own skills that the user asks for (``extra_steps``)
 - the plan keeps the limits as the proposal showed them
 """
 
@@ -26,17 +27,19 @@ from khai.core.cv.vocab import Module, Role
 from khai.core.errors import ConflictError, ValidationError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
-from khai.harness.cv.methods import called_servers
+from khai.harness.cv.methods import called_servers, site_servers
 from khai.harness.cv.plan import review
 from khai.harness.cv.plan.changes import changed_task, costs_more, server_text
-from khai.harness.cv.plan.choices import problems
+from khai.harness.cv.plan.choices import allowed_skills, problems
 from khai.harness.cv.plan.copies import ADDED
 from khai.harness.cv.plan.data import folder, held_out
-from khai.harness.cv.plan.extra import ExtraGears, grid_warnings
+from khai.harness.cv.plan.extra_gears import ExtraGears, grid_warnings
+from khai.harness.cv.plan.extra_steps import ExtraSteps, servers_of
 from khai.harness.cv.plan.models import GearModel, PlanModels
 from khai.harness.cv.plan.prepare import CHECKPOINT_CHANGED
 from khai.harness.cv.plan.spec import (
     EXTRA_GEARS,
+    EXTRA_STEPS,
     MINED_ROWS,
     PATIENCE,
     SERVERS,
@@ -46,6 +49,8 @@ from khai.harness.cv.plan.spec import (
 )
 from khai.harness.cv.plan.texts import limits_text
 from khai.harness.cv.plan.values import bind_model
+from khai.harness.cv.registries.bindings import HostBinding
+from khai.harness.cv.registries.workflows import Workflow
 from khai.harness.cv.targets import MEASURED, own_kpi, wanted
 from khai.harness.cv.task import PlanCompiler, PlanHeader, Replan
 from khai.harness.workflow.plans.domain import Header, NewPlan
@@ -61,7 +66,8 @@ _AGAIN = "Propose the plan again, and show the new proposal before the approval.
 
 class Requests:
     """The requests on a site as it is configured now. ``workers``: the workers that are connected.
-    ``vlm_check``: raises a ``KhaiError`` for a vision model that the user may not or cannot use."""
+    ``vlm_check``: raises a ``KhaiError`` for a vision model that the user may not or cannot use.
+    ``extra_steps``: the steps of the site's own skills; None: it has none."""
 
     def __init__(
         self,
@@ -69,12 +75,13 @@ class Requests:
         defaults: SiteDefaults,
         workers: Callable[[], Sequence[WorkerRegistration]] | None = None,
         vlm_check: Callable[[str, str], None] | None = None,
+        extra_steps: ExtraSteps | None = None,
     ) -> None:
         self.context, self.workers, self.models = context, workers, PlanModels(context, defaults)
-        self.extra = ExtraGears(context, workers)
+        self.extra_gears, self.extra_steps = ExtraGears(context, workers), extra_steps or ExtraSteps()
         compiler = partial(PlanCompiler, context, defaults, vlm_check, workers, fixed_gpus=True)
-        self.compiler = compiler(extra_gears=self.extra.complete)
-        self._as_shown = compiler(extra_gears=partial(self.extra.complete, as_shown=True))
+        self.compiler = compiler(extras=self._complete_extras)
+        self._as_shown = compiler(extras=partial(self._complete_extras, as_shown=True))
 
     # ---- the proposal ------------------------------------------------------------------------------------
     def draft(self, task: Any, rows: Mapping[str, int] | None = None) -> dict[str, Any]:
@@ -86,8 +93,9 @@ class Requests:
         found, summary = problems(work), draft["summary"]
         if not found:
             model = self.models.model(work, self.models.first(work))
-            gears = self.extra.shown(work, model.host)
-            limits = {**work.constraints, **({EXTRA_GEARS: gears} if gears else {})}
+            gears = self.extra_gears.shown(work, model.host)
+            extras = {EXTRA_GEARS: gears, EXTRA_STEPS: self.extra_steps.shown(work)}
+            limits = {**work.constraints, **{name: one for name, one in extras.items() if one}}
             work = replace(work, constraints=limits)
             found = list(self._refusals(work, model))
         if found:
@@ -99,7 +107,7 @@ class Requests:
             constraints["budget"] = {**constraints["budget"], TEST_SET_HOURS: hours}
         if rows is not None and work.is_loop and review.is_open(model.methods, {}):
             constraints["rounds"] = {**constraints["rounds"], MINED_ROWS: review.shown(rows)}
-        why_not = self.extra.copies.why_not(work, model.host)
+        why_not = self.extra_gears.copies.why_not(work, model.host)
         if (deployment := constraints.get("deployment")) and not work.makes_copies:
             reasons = {WHY_NOT: why_not} if why_not else {}
             constraints["deployment"] = {**deployment, "model_gear": NO_MODEL_GEAR, **reasons}
@@ -116,6 +124,20 @@ class Requests:
         }
         return {**draft, "summary": shown}
 
+    def _complete_extras(
+        self,
+        task: dict[str, Any],
+        workflow: Workflow,
+        host: HostBinding,
+        gpus: int | None,
+        as_shown: bool = False,
+    ) -> tuple[list[str], list[str]]:
+        """Fill in and check what the request says of other gears and of extra steps
+        (``khai.harness.cv.task.ExtrasCheck``). ``as_shown``: the user has approved the request as it is."""
+        filled, found = self.extra_gears.complete(task, workflow, host, gpus, as_shown)
+        more, wrong = self.extra_steps.complete(task)
+        return filled + more, found + wrong
+
     def _refusals(self, work: PlannedWork, model: GearModel) -> Iterator[str]:
         """What the workflow engine cannot do of a request that is fine otherwise."""
         for role, entry in work.task["data"].items():
@@ -127,6 +149,9 @@ class Requests:
                 yield f"data/{role}: KHAI needs a folder on the gateway's machine (its full path), not {path}"
         if type(work.patience) is not int or work.patience < 1:
             yield f"decisions/{PATIENCE}: must be a whole number of rounds, 1 or more; it is {work.patience}"
+        test_set = Role.BENCHMARK.value in work.data
+        skills = allowed_skills(work, test_set=test_set, generates=model.generates, reviews=True)
+        yield from self.extra_steps.problems(work, skills)
         spec = model.host.binding.spec
         if work.epochs is not None and not spec.manifest.get("supports_epochs"):
             yield f"{workflow_id(work.task)}/epochs: {model.host.id} does not take a number of epochs"
@@ -149,6 +174,11 @@ class Requests:
             if used.get(module):
                 for server, (_, endpoint) in called_servers(module, methods[module][method["name"]]).items():
                     found[server] = {"model": endpoint.get("model"), "base_url": _url(endpoint["base_url"])}
+        known = site_servers(self.context)
+        for server in servers_of(work):
+            if server in known:
+                own = {"model": known[server].model, "base_url": _url(known[server].url)}
+                found.setdefault(server, own)
         return dict(sorted(found.items()))
 
     # ---- the approval ------------------------------------------------------------------------------------
@@ -187,7 +217,7 @@ class Requests:
         }
 
     def _deployment_gpu_gone(self, work: PlannedWork) -> dict[str, Any] | None:
-        lost = self.extra.copies.lost_worker(work)
+        lost = self.extra_gears.copies.lost_worker(work)
         if lost is None:
             return None
         return {
@@ -277,10 +307,11 @@ def with_proposed_gpu(task: Any, draft: Mapping[str, Any]) -> Any:
 
 
 def _as_proposed(task: Any, draft: Mapping[str, Any]) -> Any:
-    """The request as it was written, with everything that its ``draft`` got from the workers and the defaults
-    of that moment: the GPU type, and the gears after the Data Gear."""
+    """The request as it was written, with everything that its ``draft`` got from the workers, the defaults
+    and the step cards of that moment: the GPU type, the gears after the Data Gear and the extra steps."""
     task = with_proposed_gpu(task, draft)
-    return {**task, EXTRA_GEARS: draft["task"][EXTRA_GEARS]} if EXTRA_GEARS in draft["task"] else task
+    completed = {name: draft["task"][name] for name in (EXTRA_GEARS, EXTRA_STEPS) if name in draft["task"]}
+    return {**task, **completed} if completed else task
 
 
 def refuse_changed_checkpoint(draft: Mapping[str, Any], spec: Mapping[str, Any]) -> None:

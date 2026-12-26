@@ -85,6 +85,22 @@ def test_the_files_of_a_skill_and_their_fingerprint(tmp_path):
         skills.files({"fingerprint": before}, "other")
 
 
+def test_the_names_of_the_skills_of_several_folders(tmp_path):
+    skill(tmp_path / "khai", "deft-mine")
+    skill(tmp_path / "site", "label-check")
+    (tmp_path / "site" / "README.md").write_text("what these are")
+    (tmp_path / "site" / ".git").mkdir()
+    assert SkillFolders(tmp_path / "khai", tmp_path / "site").names() == ["deft-mine", "label-check"]
+
+
+def test_a_step_card_that_is_no_text_is_refused(tmp_path):
+    (skill(tmp_path, "label-check") / "skill.yaml").write_bytes(b"name: \xff")
+    with pytest.raises(ValidationError) as refused:
+        SkillFolders(tmp_path).cards()
+    assert refused.value.code == "invalid_step_card"
+    assert refused.value.message == "label-check/skill.yaml is not UTF-8 text"
+
+
 def test_two_skills_with_one_name_are_refused(tmp_path):
     skill(tmp_path / "khai", "label-check")
     skill(tmp_path / "site", "label-check")

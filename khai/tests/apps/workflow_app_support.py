@@ -108,11 +108,13 @@ class ModelServers:
 
 
 # ---- the site and its worker -------------------------------------------------------------------------------
-def write_site(work: Path, plans: str = "workflows") -> None:
-    """The site file in the gateway's working folder ``work``, as an admin writes it."""
+def write_site(work: Path, plans: str = "workflows", **sections: Any) -> None:
+    """The site file in the gateway's working folder ``work``, as an admin writes it. ``sections``: more of
+    it, such as the site's own ``skills``."""
     stores = {name: {"backend": "local", "root": name} for name in ("data", "models")}
     gears = {"execution": {"min_free_gb": 0}}
-    (work / "site.json").write_text(json.dumps({"plans": plans, "stores": stores, "data_gear": gears}))
+    site = {"plans": plans, "stores": stores, "data_gear": gears, **sections}
+    (work / "site.json").write_text(json.dumps(site))
 
 
 def settings(work: Path, **changes: str) -> dict[str, str]:

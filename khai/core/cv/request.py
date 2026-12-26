@@ -30,7 +30,8 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
     out and requests that spell out their defaults have the same fields. The canonical form is itself a
     valid request, so normalizing it again changes nothing. ``max_candidates`` and ``orientation`` stay
     unset unless given, so the planner's defaults apply; a ``null`` model, KPI, deployment or extra gear
-    counts as omitted, but for ``gears.model``, where it says that the user wants no Model Gear.
+    counts as omitted, but for ``gears.model``, where it says that the user wants no Model Gear. So does an
+    empty list of extra steps.
     ``defaults`` are the caller's loaded khai.op defaults (the shipped ones when omitted). Raises
     ``ValueError`` naming the first invalid field.
     """
@@ -54,6 +55,8 @@ def normalize(request: Mapping[str, Any], *, defaults: Mapping[str, Any] | None 
     gears = _canonical_gears(value.pop("gears", None) or {})
     if gears:
         value["gears"] = gears
+    if not value.get("extra_steps"):
+        value.pop("extra_steps", None)
     value.setdefault("methods", {})
     value.setdefault("decisions", {"answerer": Answerer.AGENT.value})
     value.setdefault("target", {"kind": TargetKind.LOCAL.value})

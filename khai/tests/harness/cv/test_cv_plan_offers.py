@@ -46,7 +46,7 @@ def after(desk, request, *runs, **prepared):
     new = desk.plan(**request)
     facts = desk.facts(new, *runs, prepared={GEARS: prepared})
     work = PlannedWork.of_plan(new.spec, desk.context.workflows)
-    return Offers(desk.context, Made(), desk.requests.models, desk.requests.extra), work, facts
+    return Offers(desk.context, Made(), desk.requests.models, desk.requests.extra_gears), work, facts
 
 
 def offers(desk, request, *runs, **prepared):
@@ -172,7 +172,7 @@ def test_each_best_model_gets_one_search(desk):
 
 
 def test_a_model_without_these_settings_is_not_searched(desk, monkeypatch):
-    monkeypatch.setattr(desk.requests.extra, "space", lambda work, host: None)
+    monkeypatch.setattr(desk.requests.extra_gears, "space", lambda work, host: None)
     assert offers(desk, SEARCH, made(0.6, rows=True), data=MODEL) == []
 
 

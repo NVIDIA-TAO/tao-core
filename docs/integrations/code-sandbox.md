@@ -38,7 +38,7 @@ Only an agent step with `sandbox: gpu` on its card needs this. All other steps r
    WORKDIR /
    ```
 
-   Push it to a registry. Then give it a name on the site's image list, with its digest (`data_gear.execution.images` in the khai-cv config), and put its repository in the worker's `KHAI_ALLOWED_IMAGES` ([Launch policy](compute.md#launch-policy)).
+   Push it to a registry. Then give it a name in the site file, with its digest (`images`, see [Tell the site](../harness/add-your-own.md#5-tell-the-site)), and put its repository in the worker's `KHAI_ALLOWED_IMAGES` ([Launch policy](compute.md#launch-policy)).
 4. **Set the worker up again** with `KHAI_AGENT_SANDBOXES=true` and its other settings ([Installing a worker](compute.md#installing-a-worker)). The setup then also installs the extra `sandbox`. At its end, the line `agents` says whether the worker may run scripts, or what is missing.
 5. **Check it**, as the account that runs the worker, with a GPU that nothing uses:
 

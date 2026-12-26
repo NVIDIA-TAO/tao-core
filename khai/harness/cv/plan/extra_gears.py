@@ -47,7 +47,7 @@ class ExtraGears:
         gpus: int | None,
         as_shown: bool = False,
     ) -> tuple[list[str], list[str]]:
-        """Fill in what the request leaves out, and check it (``khai.harness.cv.task.GearCheck``).
+        """Fill in what the request leaves out, and check it (``khai.harness.cv.task.ExtrasCheck``).
         ``as_shown``: the user has approved the request as it is, so KHAI adds no gear by itself."""
         work = PlannedWork(task, {}, {"budget": {"gpu_count": gpus}}, 1, workflow)
         filled, found = self._complete_search(task, work, host, gpus)

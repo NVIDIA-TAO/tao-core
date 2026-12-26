@@ -10,12 +10,14 @@ short paragraphs: the result, and then what it took and where it is.
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any
 
-from khai.core.workflow.names import PlanStatus
+from khai.core.workflow.names import PlanStatus, StepType
+from khai.core.workflow.references import has_reference
 from khai.harness.cv.approval import duration_text
 from khai.harness.cv.plan.copies import LOCAL, PRECISIONS
 from khai.harness.cv.plan.results import misses_text, number_text, target_text
 from khai.harness.cv.plan.spec import (
     EXTRA_GEARS,
+    EXTRA_STEPS,
     HPO_GEAR,
     MINED_ROWS,
     MODEL_GEAR,
@@ -75,6 +77,7 @@ def limits_text(constraints: Mapping[str, Any]) -> str:
             f" takes, to between {mined['min']:,} and {mined['max']:,}. It has no say when you give a number"
             " yourself, or say that you want no limit."
         )
+    text += [_step_text(uses, one) for uses, one in (constraints.get(EXTRA_STEPS) or {}).items()]
     gears, deployment = constraints.get(EXTRA_GEARS) or {}, constraints.get("deployment")
     if search := gears.get(HPO_GEAR):
         text.append(_search_text(search, gpus))
@@ -91,6 +94,20 @@ def limits_text(constraints: Mapping[str, Any]) -> str:
         else:
             text.append("If you want an engine for it, ask for small copies of the model (the Model Gear).")
     return " ".join(text)
+
+
+def _step_text(uses: str, step: Mapping[str, Any]) -> str:
+    """What the plan does with a step of the site's own skills."""
+    settings = {name: one for name, one in step["settings"].items() if not has_reference(one)}
+    said = [
+        settings_text(settings) if settings else "",
+        _count(step["gpus"], "GPU") if step["gpus"] else "no GPU",
+        "an agent does it" if step["type"] == StepType.AGENT.value else "",
+        f"it calls {_and(step['servers'])}" if step.get("servers") else "",
+    ]
+    purpose = " ".join(step["purpose"].split()).rstrip(".")
+    details = "; ".join(filter(None, said))
+    return f'It also runs {uses}, a step that this site has added: "{purpose}" ({details}).'
 
 
 def _search_text(search: Mapping[str, Any], gpus: int | None) -> str:

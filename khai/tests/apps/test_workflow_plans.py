@@ -8,13 +8,15 @@ import json
 import logging
 import re
 import shlex
+import shutil
 import sqlite3
 import tempfile
 from dataclasses import replace
 
 import pytest
-from container_support import fast_folder
-from cv_gateway_support import writes_the_next_file
+import worker_image
+from container_support import IMAGE, fast_folder
+from cv_gateway_support import EXAMPLES, writes_the_next_file
 from cv_plan_support import IMAGES
 from cv_request_support import ANALYSIS, cv_request, write_site_data
 from script_support import call
@@ -41,6 +43,7 @@ from khai.integrations.sandbox import confine
 QUESTION, YES, PAST = "Where does my model fail?", "Yes, run it.", "What did my plans reach so far?"
 HOW_GOOD, MORE = "How good is my model?", "Go on from {} and find out where the model fails."
 BETTER = "Make my model better."
+CHECKED = "Make my model better. Check the captions of the mined rows with label-check."
 SCORE = {"workflow": {"intent": {"evaluate": True}}}  # the quickest plan: it only scores the start model
 
 
@@ -79,13 +82,25 @@ def cv_agent(request):
     """The CV agent proposes this request, or says why it cannot."""
 
     def script(text):
-        assert json.loads(text)["intent"] in (QUESTION, HOW_GOOD, BETTER)
+        assert json.loads(text)["intent"] in (QUESTION, HOW_GOOD, BETTER, CHECKED)
         draft = yield from call("task_draft", task=request)
         given = yield (
             "plan_propose",
             {"task": draft["task"], "digest": draft["digest"], "idempotency_key": "propose-1"},
         )
         return "It scores your model." if given.ok else given.failure.details["error"]["code"]
+
+    return script
+
+
+def checks_captions(request):
+    """The CV agent finds the site's own step in the catalog, and asks for it."""
+
+    def script(text):
+        [step] = (yield from call("catalog"))["planning"]["extra_steps"]
+        assert (step["uses"], "why_not" in step) == ("label-check", False)
+        own = {"uses": step["uses"], "purpose": "Check the captions of the mined rows"}
+        return (yield from cv_agent({**request, "extra_steps": [own]})(text))
 
     return script
 
@@ -212,6 +227,33 @@ def test_a_new_plan_goes_on_from_one_that_another_conversation_has_made(work):
         assert ran == [(first, "proxy"), (first, "baseline"), (second, "proxy"), (second, "gap")]
 
 
+def test_a_site_adds_a_step_of_its_own(work):
+    """The admin copies the example of KHAI and names it in the site file, and the user asks for it. The CV
+    agent finds it in the catalog, and the plan supervisor reads in its skill where it goes."""
+    shutil.copytree(EXAMPLES, work / "my-skills")
+    write_site(work, skills={"extra": ["my-skills"]}, images={"label_check": IMAGE})
+    pool = work / "data" / "mining_pool" / worker_image.MANIFEST
+    rows = [{**json.loads(line), "caption": "a black hat"} for line in pool.read_text().splitlines()]
+    rows[0]["caption"] = "hat"  # the example wants two words
+    pool.write_text("".join(f"{json.dumps(row)}\n" for row in rows))
+    one_round = {"roles": ("proxy", "mining_pool"), "deft_mining": {"iterations": 1}}
+    request = cv_request(work / "data", **one_round)
+    servers = models(request)
+    servers.scripts["cv_agent"] = checks_captions(request)
+    with serve(work, servers) as gateway:
+        assert (
+            'It also runs label-check, a step that this site has added: "Check the captions of the mined rows"'
+            " (min_score 0.25; 1 GPU)."
+        ) in gateway.say(CHECKED)
+        plan_id = re.search("plan-[0-9a-f]{12}", gateway.say(YES)).group()
+        told = until(lambda: len(gateway.told()) == 3 and gateway.told(), "the plan has ended")
+        assert "round 1 of 1 has trained a model on 2 rows" in told[1]
+        report = (work / "state" / "work" / plan_id / "delivery" / "report.md").read_text()
+        assert "\n  - r1: selection: rows 2; report: removed 1, rows 3, scored_with " in report
+        images = [one["spec"].image for one in gateway.worker.docker.programs.values()]
+        assert images.count(IMAGE) == 1
+
+
 @pytest.mark.skipif(not confine.supported(), reason="no Landlock: a gateway runs no scripts")
 def test_an_agent_decides_how_many_rows_a_round_mines(work, monkeypatch):
     """The user reads before the approval that it may do so. It has the model of the plan supervisor, and
@@ -321,6 +363,15 @@ def test_a_gateway_without_a_worker_listener_does_not_start(work):
         open_application(settings(work, KHAI_WORKER_LISTENER_ENABLED="false"))
     assert refused.value.code == "worker_listener_disabled"
     assert "KHAI_WORKER_LISTENER_ENABLED" in refused.value.message
+
+
+def test_a_site_cannot_keep_its_skills_where_the_scripts_of_agents_may_change_them(work):
+    (work / "derived" / "my-skills").mkdir(parents=True)
+    write_site(work, skills={"extra": ["derived/my-skills"]})
+    with made_up(work), pytest.raises(ValidationError) as refused:
+        open_application(settings(work))
+    assert refused.value.code == "invalid_config"
+    assert "agents' scripts may change what is in" in refused.value.message
 
 
 def test_a_gateway_does_not_start_while_plans_run_the_other_way(work):

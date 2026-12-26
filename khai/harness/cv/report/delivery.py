@@ -44,7 +44,7 @@ from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, MODEL_GEAR, PlannedWo
 from khai.harness.cv.report import record, root_causes
 from khai.harness.cv.report.layout import GAP_REPORT_FILE, MODEL_CARD
 from khai.harness.cv.report.rounds import RunRounds, mined_by_kind
-from khai.harness.cv.report.steps import Tries, gears_read, run_steps
+from khai.harness.cv.report.steps import Tries, gears_read, in_short, run_steps
 from khai.harness.cv.targets import ACCURACY, MEASURED
 from khai.harness.logs import log_event
 from khai.harness.workflow.objects import bare, is_artifact
@@ -176,6 +176,7 @@ class _Delivery:
             **({"rounds": rounds} if rounds else {}),
             **({"trials": trials} if trials else {}),
             **({"copies": copies} if copies else {}),
+            **({"extra_steps": made["extra_steps"]} if made["extra_steps"] else {}),
         }
 
     # ---- the report --------------------------------------------------------------------------------------
@@ -213,6 +214,7 @@ class _Delivery:
             "stop": self._stop_case(),
             "delivered": card,
             "agreed": _agreed(plan.settings),
+            "extra_steps": self._extra_steps(),
             "unjudged": not work.keeps_best,
             "trains": work.trains,
             "can_search": self._can_search(),
@@ -245,6 +247,21 @@ class _Delivery:
             "score": None if found is None else found.metrics.get(metric),
             "gpu_hours": used / SECONDS_PER_HOUR,
         }
+
+    def _extra_steps(self) -> list[dict[str, Any]]:
+        """The steps of the site's own skills, each with what it gave every time that it ran."""
+        given: dict[str, list[dict[str, Any]]] = {uses: [] for uses in self.work.extra_steps}
+        for run in self.facts.runs if given else ():
+            steps, last = run_steps(self.site.store, run), {}
+            for one in self.site.store.tries(run.run_id):
+                if one.outputs is not None and steps[one.key.step].uses in given:
+                    last[one.key.step, one.key.round] = one
+            for (name, round), one in last.items():
+                step = steps[name]
+                gave = {"gear": run.gear, "round": round or None, "gave": in_short(step, one.outputs)}
+                given[step.uses].append(gave)
+        shown = self.work.extra_steps.items()
+        return [{"uses": uses, **one, "results": given[uses]} for uses, one in shown]
 
     def _budget(self) -> dict[str, Any]:
         limits, shown = self.plan.limits, self.work.constraints["budget"]

@@ -10,6 +10,7 @@ change, so the supervisor can repair the whole file at once.
 Whatever a file says, a compiled file has these properties:
 
 - it uses only skills that the plan allows, and only images, servers and rules that the site has
+- it has every step that the user has asked for by its name, with exactly what they have approved for it
 - each setting has the value that was approved, or a step gives it where the card allows that
 - its loop has the approved number of rounds
 
@@ -63,11 +64,35 @@ from khai.harness.workflow.values import check_outputs, value_problem
 from khai.harness.workflow.workers import runs_scripts, without_sandboxes
 
 _ANY = "any"  # the kind of a value whose step has a problem of its own already
+_RUNS = {StepType.DOCKER: "a program", StepType.CODE: "a rule of KHAI", StepType.AGENT: "an agent"}
 _PLAIN = frozenset(VALUE_TYPES) - {"json"}
 _CHECKED = ("type", "enum", "min", "max", "default", "required")  # what is checked again when a step starts
 
 
 # ---- what the compile step is given ------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ApprovedStep:
+    """A step that the user has asked for by its name, and approved with the plan. ``purpose``: what the user
+    wants it for, in words. ``type``, ``gpus`` and ``servers``: what it runs, on how many GPUs, and which
+    servers it calls, as the user has seen it."""
+
+    purpose: str
+    type: StepType = StepType.DOCKER
+    gpus: int = 0
+    servers: frozenset[str] = frozenset()
+
+    def more_than(self, type: StepType, gpus: int, servers: Iterable[str]) -> list[str]:
+        """What the user has not approved of a step that is like this now. Its card may have changed."""
+        found = []
+        if type is not self.type:
+            found.append(f"runs {_RUNS[type]} instead of {_RUNS[self.type]}")
+        if gpus > self.gpus:
+            found.append(f"takes {_count(gpus, 'GPU')} instead of {self.gpus}")
+        if more := sorted(set(servers) - self.servers):
+            found.append(f"calls {_listed(more)}")
+        return found
+
+
 @dataclass(frozen=True)
 class Approved:
     """What the approved plan allows one workflow file.
@@ -75,10 +100,10 @@ class Approved:
     ``values``: what ``${plan.…}`` names, with only the numbers of this gear in it. ``kinds``: the format of
     each plan value that a step can take as an input, by its dotted name (``data.proxy``). ``gears``: the
     earlier gears that the file may read, each with the kind of every value that it handed on. ``skills``: the
-    skills that the file may use. ``gpus``: how many GPUs a step with ``gpu: plan`` gets. ``gpu_type``,
-    ``worker``, ``gpu_devices``: where the user wants the steps to run. ``rounds``: the name of the plan value
-    that limits the loop; None: no loop. ``settings``: the settings of single steps that the user approved, by
-    step card.
+    skills that the file may use. ``steps``: the steps that it has to use besides, by step card. ``gpus``: how
+    many GPUs a step with ``gpu: plan`` gets. ``gpu_type``, ``worker``, ``gpu_devices``: where the user wants
+    the steps to run. ``rounds``: the name of the plan value that limits the loop; None: no loop.
+    ``settings``: the settings of single steps that the user approved, by step card.
     """
 
     plan_id: str
@@ -87,12 +112,17 @@ class Approved:
     kinds: Mapping[str, str] = field(default_factory=dict)
     gears: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     skills: frozenset[str] = frozenset()
+    steps: Mapping[str, ApprovedStep] = field(default_factory=dict)
     gpus: int = 1
     gpu_type: str | None = None
     worker: str | None = None
     gpu_devices: tuple[int, ...] | None = None
     rounds: str | None = None
     settings: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+    def allows(self, card: StepCard) -> bool:
+        """Whether the file may use a step card."""
+        return card.skill in self.skills or card.uses in self.steps
 
 
 @dataclass(frozen=True)
@@ -244,7 +274,7 @@ def settings_problems(
     found = []
     for uses, values in settings.items():
         card = offer.cards.get(uses)
-        if card is None or card.skill not in approved.skills:
+        if card is None or not approved.allows(card):
             found.append(f"{uses} is no step that this plan can use")
             continue
         rules = _setting_rules(card, kit.settings(card, approved))
@@ -257,6 +287,30 @@ def settings_problems(
         if not found and (problem := kit.settings_problem(card, together)):
             found.append(f"{uses}: {problem}")
     return found
+
+
+def site_problems(
+    kind: StepType, task: Mapping[str, Any], requirements: Mapping[str, Any], offer: Offer
+) -> Iterator[str]:
+    """Why a site cannot run a step at all. ``task`` and ``requirements``: those of its card."""
+    sandbox, image = requirements.get("sandbox"), task.get("image")
+    if kind not in offer.runs:
+        yield f"this site cannot run {kind.value} steps"
+    elif sandbox is not None and sandbox not in offer.sandboxes:
+        yield f"this site has no {sandbox} sandbox for the scripts of its agent"
+    if image is not None and image not in offer.images:
+        yield f"this site has no image {image}. It has {_listed(offer.images)}"
+    if kind is StepType.CODE and task["function"] not in offer.rules:
+        yield f"this KHAI has no rule {task['function']}"
+    for name in called(requirements):
+        if name not in offer.servers:
+            yield f"this site has no server {name}"
+
+
+def called(requirements: Mapping[str, Any]) -> tuple[str, ...]:
+    """The servers that a step calls, by the names of its card."""
+    network = requirements.get("network", NO_NETWORK)
+    return () if network == NO_NETWORK else tuple(network)
 
 
 def joined_settings(before: Mapping[str, Any], more: Mapping[str, Any]) -> dict[str, Any]:
@@ -337,6 +391,7 @@ class _Compiler:
         self.found += self.kit.finish(draft, self.approved)
         for step in self.steps:
             self._check_site(step)
+        self._check_approved_steps()
         needs = self._order()
         refuse(
             "invalid_workflow_file",
@@ -483,7 +538,9 @@ class _Compiler:
     def _card(self, step: FileStep, place: str) -> StepCard | None:
         """The card that a step uses, if the plan and the site have it."""
         card = self.offer.cards.get(step.uses)
-        allowed = [uses for uses, one in self.offer.cards.items() if one.skill in self.approved.skills]
+        if card is None and step.uses in self.approved.steps:
+            return None  # ``_check_approved_steps`` says that the site does not have it any more
+        allowed = [uses for uses, one in self.offer.cards.items() if self.approved.allows(one)]
         if card is not None and step.uses in allowed:
             return card
         skill = step.uses.partition("/")[0]
@@ -586,6 +643,9 @@ class _Compiler:
                 self._add(place, f'{card.uses} has no setting "{name}". It has {_listed(open_ones)}')
             elif setting.rule.get("added_by"):
                 self._add(place, f'KHAI itself sets "{name}". Leave the line out')
+            elif card.uses in self.approved.steps and not setting.approved:
+                text = f'the user has approved no value for "{name}", so no file can choose it'
+                self._add(place, f"{text}. Leave the line out, or ask the user to change the plan")
             elif any(reference.source != "plan" for reference in references(written)):
                 if self._check_given(name, written, setting, reader, place):
                     settings[name] = written
@@ -825,31 +885,53 @@ class _Compiler:
 
     def _check_site(self, step: DraftStep) -> None:
         """Whether the site can run the step at all, and whether KHAI set all that it sets itself."""
-        kind, task, sandbox = step.card.type, step.task, step.requirements.get("sandbox")
-        if kind not in self.offer.runs:
-            self._add(step.name, f"this site cannot run {kind.value} steps. Leave the step out")
-        elif sandbox is not None and sandbox not in self.offer.sandboxes:
-            self._add(
-                step.name,
-                f"this site has no {sandbox} sandbox for the scripts of its agent. Leave the step out",
-            )
-        if "image" in task:
-            pinned = self.offer.images.get(task["image"])
-            if pinned is None:
-                self._add(
-                    step.name, f"this site has no image {task['image']}. It has {_listed(self.offer.images)}"
-                )
-            else:
-                step.task = {**task, "image": pinned}
-        if kind is StepType.CODE and task["function"] not in self.offer.rules:
-            self._add(step.name, f"this KHAI has no rule {task['function']}")
-        network = step.requirements.get("network", NO_NETWORK)
-        for name in () if network == NO_NETWORK else network:
-            if name not in self.offer.servers:
-                self._add(step.name, f"this site has no server {name}. Leave the step out")
+        named = step.card.uses in self.approved.steps
+        advice = "The user has approved this step, so ask the user" if named else "Leave the step out"
+        for text in site_problems(step.card.type, step.task, step.requirements, self.offer):
+            self._add(step.name, f"{text}. {advice}")
+        if step.task.get("image") in self.offer.images:
+            step.task = {**step.task, "image": self.offer.images[step.task["image"]]}
         for name, rule in step.card.params.items():
             if rule.get("added_by") and rule.get("required", True) and name not in step.settings:
                 self._add(step.name, f'KHAI has no value for "{name}"')
+
+    def _check_approved_steps(self) -> None:
+        """Each step that the user has asked for by its name is in the file, is still what they have approved,
+        and changes something."""
+        written = {step.uses for step, _ in self.written.values()}
+        for uses, approved in self.approved.steps.items():
+            text = f'the user has approved the step {uses} ("{approved.purpose}")'
+            if uses not in self.offer.cards:
+                self._add("steps", f"{text}, but this site does not have it any more. Ask the user")
+            elif uses not in written:
+                self._add("steps", f"{text}, but no step of the file uses it. Its skill says where it goes")
+            for step in self.steps:
+                if step.card.uses != uses:
+                    continue
+                needs = step.requirements
+                if more := approved.more_than(step.card.type, needs["gpu"], called(needs)):
+                    text = f"{uses} has changed since the user has approved it: now it {' and '.join(more)}"
+                    self._add(step.name, f"{text}. Ask the user")
+                if unread := self._unread(step):
+                    self._add(
+                        step.name,
+                        f"no step reads its result, so it changes nothing. Let a later step take its output"
+                        f" {_listed(unread)} in place of what it takes now",
+                    )
+
+    def _unread(self, step: DraftStep) -> list[str]:
+        """The outputs of the step that others are made to read, when nothing in the file reads any of them.
+        A step that only writes a report has none."""
+        others = [one for name, (one, _) in self.written.items() if name != step.id]
+        lines = [[one.inputs, one.settings] for one in others]
+        lines += [self.file.deliver, self.loop.variables if self.loop else {}]
+        if any(one.source == "steps" and one.path[0] == step.id for one in references(lines)):
+            return []
+        return [
+            name
+            for name, rule in step.card.outputs.items()
+            if rule.get("format") not in (None, FOLDER_FORMAT)
+        ]
 
     # ---- the order -----------------------------------------------------------------------------------------
     def _order(self) -> dict[str, list[str]]:
@@ -967,17 +1049,18 @@ class _Compiler:
 
     def _notes(self) -> Iterator[str]:
         """What no connected worker has now: the steps would wait for it."""
-        wanted: dict[tuple[int, str | None, str | None, bool], list[str]] = {}
+        wanted: dict[tuple[int, str | None, str | None, bool], list[DraftStep]] = {}
         for step in self.steps:
             needs, scripts = step.requirements, runs_scripts(step.requirements)
             program = step.card.type is StepType.DOCKER and (needs["gpu"] or not self.offer.workers)
             if program or scripts:
                 key = (needs["gpu"], needs.get("gpu_type"), needs.get("worker"), scripts)
-                wanted.setdefault(key, []).append(step.name)
+                wanted.setdefault(key, []).append(step)
         if wanted and not self.offer.workers:
             yield "No worker is connected now, so the steps that run on one would wait for it"
             return
-        for (count, gpu_type, worker, scripts), names in wanted.items():
+        for (count, gpu_type, worker, scripts), steps in wanted.items():
+            names = _listed(step.name for step in steps)
             able = [
                 one
                 for one in self.offer.workers
@@ -986,12 +1069,13 @@ class _Compiler:
             gpus = _count(count, f"{gpu_type} GPU" if gpu_type else "GPU")
             if not able:
                 which = f"The worker {worker} with {gpus} is not" if worker else f"No worker with {gpus} is"
-                yield f"{which} connected now, so {_listed(names)} would wait for it"
+                yield f"{which} connected now, so {names} would wait for it"
             elif scripts and all(one.sandbox_error for one in able):
+                asked_for = any(step.card.uses in self.approved.steps for step in steps)
+                advice = "" if asked_for else ". Leave the step out if the file works without it"
                 yield (
                     f"No connected worker with {gpus} can run the scripts of agents"
-                    f" ({without_sandboxes(able)}), so {_listed(names)} would wait for one. Leave the step"
-                    " out if the file works without it"
+                    f" ({without_sandboxes(able)}), so {names} would wait for one{advice}"
                 )
 
 
@@ -1069,6 +1153,7 @@ def _listed(names: Iterable[Any]) -> str:
 
 __all__ = [
     "Approved",
+    "ApprovedStep",
     "Compiled",
     "Draft",
     "DraftStep",
@@ -1076,7 +1161,9 @@ __all__ = [
     "Offer",
     "OwnSettings",
     "Part",
+    "called",
     "compile_workflow",
     "joined_settings",
     "settings_problems",
+    "site_problems",
 ]

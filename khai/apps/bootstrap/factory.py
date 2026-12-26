@@ -567,6 +567,13 @@ def _workflow_plans(
     refuse_unfinished(config)
     if config.plans != WORKFLOWS:
         return None
+    changeable = Path(cv.work_dir).resolve() / DERIVED_DIR
+    if open_to_agents := [one for one in config.skill_folders if one.resolve().is_relative_to(changeable)]:
+        raise ValidationError(
+            "invalid_config",
+            f"{config.site}: skills.extra names {open_to_agents[0]}, but agents' scripts may change what is in"
+            f" {changeable}. Put the skills into another folder",
+        )
     if listener is None:
         raise ValidationError(
             "worker_listener_disabled",
@@ -805,7 +812,8 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             definition = replace(definition, compaction=policy)
         return _Agents(intake=intake_agent(definition))
     internal = cv.limits(*context)
-    skills = load_skills()  # khai/skills/: an invalid skill stops start-up
+    # khai/skills/, and the site's own skills: an invalid one stops start-up
+    skills = load_skills(*(plans.skills.folders.roots if workflows else ()))
     registry.register(skills.binding())
     cv_definition = cv_agent_definition(
         agent_model,

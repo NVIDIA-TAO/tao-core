@@ -24,10 +24,13 @@ averages; ``header.test_set`` says it in words). It is never trained on and neve
 Not in this version: planning-model tokens per plan, and a root cause status outside the model.
 """
 
+import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from khai.core.cv.vocab import Operation
+from khai.core.workflow.names import StepType
+from khai.core.workflow.references import has_reference
 from khai.harness.cv.plan.review import MAX_ROWS, REVIEW_NOTE, REVIEW_SKILL
 from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, MODEL_GEAR, kind_of
 
@@ -49,8 +52,9 @@ from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, MODEL_GEAR, kind_of
 # v0.14 the plans that this one builds on (``header.parent_plan_id`` and ``continues``) and what it has taken
 # over from them (``taken_over``, an iteration's ``taken_from``), how often the test set was used
 # (``final.test.times_used``), and how to go on after the plan (``resume.new_plan``, ``header.replaced_by``);
-# v0.15 what an agent said about the rows of a round before it mined (an iteration's ``review``)
-SCHEMA_VERSION = "khai.run-record.v0.15"
+# v0.15 what an agent said about the rows of a round before it mined (an iteration's ``review``); v0.16 the
+# steps of the site's own skills that the plan has run, and what they gave (``extra_steps``)
+SCHEMA_VERSION = "khai.run-record.v0.16"
 # the steps a round's router sends failures to
 MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
@@ -93,6 +97,9 @@ SENT_BY_REVIEW = (
     "the failure groups with their sizes, and what it reads of the scores of single searches, to the "
     "language model of KHAI's agents"
 )
+# ... and for a step of the site's own skills, of which KHAI only knows whom it may ask
+SENT_BY_AGENT = "what it reads of its inputs, to the language model of KHAI's agents"
+SENT_BY_PROGRAM = "what its program sends (KHAI does not know it), to {}"
 TEST_NOT_GIVEN = "not scored (no benchmark was given)"
 TEST_PENDING = "not scored yet: the benchmark scores the final checkpoint once, after it is chosen"
 TEST_SCORING = "being scored: the final checkpoint is chosen, and the benchmark scores it once"
@@ -205,6 +212,9 @@ VOCABULARY = {
     "failures: the most pool rows that the round may take (max_samples; none: no limit), and why, in its own "
     "words (note). The plan that the user approved says that an agent may do this. None for a round without "
     "such an agent",
+    "extra_steps": "the steps of the site's own skills that the plan ran because the user asked for them: "
+    "what each is for (purpose), its settings, and what it gave each time that it ran (gave), with the "
+    "round, or None for a step outside the rounds. Of rows it says only how many (rows)",
     "added": "the samples (rows) a round added to training: the pool rows it mined plus the synthetic rows "
     "it generated (pas-sdg writes three captioned rows for each image it accepts)",
     "training_set": "the samples (rows) a round's training read, as its train Job counts them: every pool "
@@ -268,13 +278,16 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
     ``attempts`` (each ``number``, ``teacher``, the Data Gear ``methods`` and ``rounds``; of a plan that runs
     workflow files also the name of its ``gear``, why it has ended, ``stop``, None while it runs, its
     ``gpu_hours`` and the ``score`` of the best model that it had), ``agreed`` (the settings that the user
-    has agreed to while the plan ran, by step card), the plan whose place it took (``parent_plan_id``) or that
-    it goes on from (``continues``), what it did not have to do again (``taken_over``: for each earlier plan
-    its ``plan_id``, how many ``steps`` and their ``gpu_hours``), ``replaced_by`` (the plan that took its
-    place), ``can_continue`` (a new plan can go on from it; False when not given), ``can_search`` (it has no
-    search for better training settings and could have one, so the report may suggest that; False when not
-    given), ``stop`` (the stop case, such as a name in ``STOP_RULES``, when the one who ran the plan knows it;
-    else ``stop_case`` finds it from the status and the budget), ``delivered`` (the model card, or None while
+    has agreed to while the plan ran, by step card), ``extra_steps`` (the steps of the site's own skills: each
+    ``uses``, ``purpose``, ``settings``, ``type``, the ``servers`` that it calls and its ``results``: the
+    ``gear``, the ``round`` or None, and what it ``gave``), the plan whose place it took
+    (``parent_plan_id``) or that it goes on from (``continues``), what it did not have to do again
+    (``taken_over``: for each earlier plan its ``plan_id``, how many ``steps`` and their ``gpu_hours``),
+    ``replaced_by`` (the plan that took its place), ``can_continue`` (a new plan can go on from it; False when
+    not given), ``can_search`` (it has no search for better training settings and could have one, so the
+    report may suggest that; False when not given), ``stop`` (the stop case, such as a name in
+    ``STOP_RULES``, when the one who ran the plan knows it; else ``stop_case`` finds it from the status and
+    the budget), ``delivered`` (the model card, or None while
     the plan runs), ``unjudged`` (the workflow judges no candidate: it
     keeps what it trained, ``Workflow.profile``), ``trains`` (the workflow has a training step; True
     when not given), ``planning_model`` (its ``calls`` and tokens tagged
@@ -365,7 +378,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
         "vocabulary": VOCABULARY,
         "constraints": {
             "datasets": {role: dict(ROLES[role]) for role in plan["data"]},
-            "data_sent_off_site": _sent_off_site(plan["attempts"]),
+            "data_sent_off_site": _sent_off_site(plan["attempts"], plan.get("extra_steps") or ()),
             "budget": {
                 "unit": "GPU-hours",
                 "limit": budget["gpu_hours"],
@@ -391,6 +404,7 @@ def build(plan: Mapping[str, Any], state: str) -> dict[str, Any]:
         "gears": _gears(plan["attempts"], unjudged),
         "taken_over": [dict(one) for one in plan.get("taken_over") or ()],
         "agreed_settings": {card: dict(settings) for card, settings in (plan.get("agreed") or {}).items()},
+        "extra_steps": [_extra_step(one, plan["attempts"]) for one in plan.get("extra_steps") or ()],
         "failure_base": base,
         "root_causes": causes,
         "unexplained_share": unexplained,
@@ -750,6 +764,7 @@ def render(record: Mapping[str, Any]) -> str:
             lines.append("| " + " | ".join(cells) + " |")
     lines += _trial_lines(record)
     lines += _copy_lines(record)
+    lines += _extra_step_lines(record)
     budget = record["constraints"]["budget"]
     lines += [
         "",
@@ -792,9 +807,11 @@ def render(record: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _sent_off_site(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+def _sent_off_site(
+    attempts: Sequence[Mapping[str, Any]], extra_steps: Sequence[Mapping[str, Any]]
+) -> list[dict[str, str]]:
     """What the attempts' CV methods send off the worker (``SENT_BY_METHOD``), and what an agent of a round
-    gets to see (``SENT_BY_REVIEW``)."""
+    gets to see (``SENT_BY_REVIEW``). Of the steps of the site's own skills KHAI only knows whom they ask."""
     sent = {
         (module, method["name"]): SENT_BY_METHOD[(module, method["name"])]
         for attempt in attempts
@@ -804,7 +821,27 @@ def _sent_off_site(attempts: Sequence[Mapping[str, Any]]) -> list[dict[str, str]
     found = [{"method": f"{module}.{name}", "sends": what} for (module, name), what in sorted(sent.items())]
     if any(record.get("review") for attempt in attempts for record in attempt["rounds"]):
         found.append({"method": REVIEW_SKILL, "sends": SENT_BY_REVIEW})
+    for one in extra_steps:
+        if one["type"] == StepType.AGENT.value:
+            found.append({"method": one["uses"], "sends": SENT_BY_AGENT})
+        if one.get("servers"):
+            sends = SENT_BY_PROGRAM.format(" and ".join(one["servers"]))
+            found.append({"method": one["uses"], "sends": sends})
     return found
+
+
+def _extra_step(step: Mapping[str, Any], attempts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """A step of the site's own skills, with the round of each result by the name that it has in the
+    record."""
+    of_gear = {attempt.get("gear"): attempt for attempt in attempts}
+
+    def named(result: Mapping[str, Any]) -> dict[str, Any]:
+        round = result["round"]
+        key = round and _round_key(of_gear[result["gear"]], {"iteration": round}, attempts)
+        return {**result, "round": key}
+
+    shown = {name: step[name] for name in ("uses", "purpose", "settings")}
+    return {**shown, "results": [named(one) for one in step["results"]]}
 
 
 def _round_key(attempt: Mapping[str, Any], record: Mapping[str, Any], attempts: Sequence[Any]) -> str:
@@ -1743,6 +1780,39 @@ def _review_lines(iterations: Mapping[str, Mapping[str, Any]]) -> list[str]:
         "",
         *(f"- {key}: {limits[key]}. {' '.join(said[REVIEW_NOTE].split())}" for key, said in found.items()),
     ]
+
+
+def _extra_step_lines(record: Mapping[str, Any]) -> list[str]:
+    """The section on the steps of the site's own skills: what the user wants each one for, and what it gave
+    each time."""
+    steps = record.get("extra_steps") or ()
+    if not steps:
+        return []
+    lines = ["", "## Steps that this site has added", ""]
+    for step in steps:
+        settings = {name: one for name, one in step["settings"].items() if not has_reference(one)}
+        said = f" ({settings_text(settings)})" if settings else ""
+        lines.append(f"- {step['uses']}{said}: {' '.join(step['purpose'].split())}")
+        lines += [f"  - {one['round'] or one['gear']}: {_gave(one['gave'])}" for one in step["results"]]
+        if not step["results"]:
+            lines.append("  - it has no result")
+    return lines
+
+
+def _gave(outputs: Mapping[str, Any]) -> str:
+    """The outputs of a step in one line: ``selection: rows 6; report: rows 8, removed 2``."""
+    said = []
+    for name, value in outputs.items():
+        parts = [f"{key} {_plain(one)}" for key, one in value.items()] if isinstance(value, Mapping) else []
+        said.append(f"{name}: {', '.join(parts) or _plain(value)}")
+    return "; ".join(said) or "done"
+
+
+def _plain(value: Any) -> str:
+    """A value as text in one line; a list or a mapping as JSON."""
+    if isinstance(value, float):
+        return f"{value:.3g}"
+    return " ".join((value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)).split())
 
 
 def _outcome_lines(record: Mapping[str, Any]) -> list[str]:

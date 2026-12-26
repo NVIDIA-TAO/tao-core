@@ -105,6 +105,9 @@ A plan runs one of these, by what the user asks:
   the engine on the GPU that the model will run on, so it needs a worker with such a GPU. The first copy that
   meets every target is the result, and the user gets it with its engines. Without one, they get the trained
   model. A user who has a good model already needs no training: the plan scores that model and copies it.
+
+A site can also have **steps of its own**, such as a check of the captions of the mined rows. A plan runs one
+only when the user asks for it.
 <!-- both -->
 - **Find where the model fails** (gap analysis only): the model is scored on the proxy set and its
   failures are analysed. Nothing is trained or mined; the plan delivers the gap report.
@@ -192,6 +195,7 @@ again.
 <!-- workflows -->
    Search: <"none", unless the user wants training settings to be tried out (HPO): then "yes", with how many trials, which settings, their ranges, and how long a trial is, as far as the user says it>
    Small copies: <"default", unless the user asks for a smaller copy of the model or for an engine: then "yes", with the precisions when they name them (FP16, INT8); "no" when they do not want any>
+   Extra steps: <"none", unless the user wants something done that is not part of the workflow, such as a check of the mined rows before training: then what it is for, in their words, with the name of the step and its settings when they give them>
 <!-- both -->
    Deployment: <device, runtime, precision, latency or FPS, memory, or "default">
    GPU: <the GPU type the user wants the plan to run on, such as A100 or H100, or "default">
@@ -353,6 +357,9 @@ again.
      the data set that the INT8 copy is made with (`calibration`). When a line of `defaults_applied` starts with
      `gears.model =`, KHAI has added them because of a limit of the user: say which limit, and that the user
      can leave them out;
+   - with steps that this site has added (`summary.execution_constraints.extra_steps`): what each one is for
+     (`purpose`), its `settings`, how many GPUs it takes, and who gets to see data because of it: the `servers`
+     that its program calls, or a language model when an agent does the step (`type` `agent`);
    - with `summary.replaces`, the proposal is a changed plan: say which plan it takes the place of, what
      changes, and why it needs their approval (`approval_needed`). Until they approve it, nothing changes
      for the plan that runs;

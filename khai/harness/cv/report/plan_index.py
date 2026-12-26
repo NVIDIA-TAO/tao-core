@@ -961,6 +961,7 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
         "copy_count": kinds.count(MODEL_GEAR),
         "copy_precision": _mapping(card.get("copy")).get("precision"),
         "training_settings": card.get("training_settings"),
+        "extra_steps": report.get("extra_steps") or [],
         "rounds": [
             {
                 "round": key,

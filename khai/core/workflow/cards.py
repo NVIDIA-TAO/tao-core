@@ -19,6 +19,7 @@ from khai.core.errors import ValidationError
 from khai.core.workflow.names import (
     CARD_NAME,
     CARD_VERSION,
+    IMAGE_NAME,
     SKILL_NAME,
     STEP_NAME,
     VALUE_NAME,
@@ -81,6 +82,11 @@ def _named(value: Mapping[str, Any], pattern: str = VALUE_NAME) -> dict[str, Any
 
 
 _TEXT = {"type": "string", "minLength": 1}
+_IMAGE = {
+    "type": "string",
+    "pattern": f"^{IMAGE_NAME}$",
+    "description": "must be the name of an image of the site, such as pytorch",
+}
 _TEMPLATE = {}  # any JSON value; its references are checked apart
 _DURATION_SCHEMA = {
     "anyOf": [{"type": "string", "pattern": f"^{_DURATION.pattern}$"}, {"type": "integer", "minimum": 1}],
@@ -125,7 +131,7 @@ _TASKS = {
     StepType.DOCKER.value: _mapping(
         {
             "type": {"const": StepType.DOCKER.value},
-            "image": _TEXT,
+            "image": _IMAGE,
             "command": {"type": "array", "items": _TEXT, "minItems": 1},
             "job": _JOB,
             "env": _named({"type": "string"}, "[A-Za-z_][A-Za-z0-9_]*"),
@@ -141,7 +147,7 @@ _TASKS = {
     StepType.AGENT.value: _mapping(
         {
             "type": {"const": StepType.AGENT.value},
-            "image": _TEXT,
+            "image": _IMAGE,
             "tools": {
                 "type": "array",
                 "items": {"enum": [tool.value for tool in AgentTool]},

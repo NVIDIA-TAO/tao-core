@@ -15,7 +15,8 @@ host and for a GPU worker, the OpenShell sandboxes were only tested with a stand
 
 ## Write one
 
-An agent step is a skill with two files, and the scripts that its agent needs.
+An agent step is a skill with two files, and the scripts that its agent needs. Where a site puts such a skill, and how the user
+asks for it, is in [Add a step of your own](add-your-own.md).
 
 **`skill.yaml`**, the step card. This is the one of `deft-review`:
 

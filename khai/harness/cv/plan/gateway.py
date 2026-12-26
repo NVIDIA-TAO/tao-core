@@ -17,8 +17,9 @@ language model and the sandboxes of the agents that do steps.
                                       sandboxes see them
     <data_gear root>/files.sqlite     which files the object storage and the workers have
 
-The site's folders stay as they are until the gateway starts again. Its servers can change at any time
-(``/model``): a request takes the ones of that moment, and a plan keeps those that it was approved with.
+The site's folders, skills and images stay as they are until the gateway starts again. Its servers can change
+at any time (``/model``): a request takes the ones of that moment, and a plan keeps those that it was approved
+with.
 """
 
 import json
@@ -55,9 +56,9 @@ from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.report.delivery import PlanReports, Usage
 from khai.harness.cv.report.plan_index import PastPlans, index_path
 from khai.harness.cv.site import CvConfig, site_context, site_stores, store_paths
+from khai.harness.cv.site_skills import SiteSkills
 from khai.harness.cv.stores import Stores
 from khai.harness.readers import LogReader
-from khai.harness.skills import SKILLS_ROOT
 from khai.harness.workflow.compile import Offer
 from khai.harness.workflow.containers import Computes
 from khai.harness.workflow.driver import DriverOptions
@@ -72,7 +73,6 @@ from khai.harness.workflow.plans.store import PlanStore
 from khai.harness.workflow.plans.work import PlanWork
 from khai.harness.workflow.services import Services
 from khai.harness.workflow.site_containers import ContainerSite, SiteContainers
-from khai.harness.workflow.skills import SkillFolders
 from khai.harness.workflow.steps.agent import AgentSteps
 from khai.harness.workflow.steps.code import CodeSteps
 from khai.harness.workflow.steps.command import CommandTask
@@ -108,6 +108,7 @@ class CvPlans:
     ``usage``: what a plan has used of the language model. ``log_dir``: the gateway's log files; None: it
     keeps none. ``driver``: how often the engine looks at what runs.
 
+    ``skills`` has the skills and the images that the plans can use, KHAI's own and those of the site.
     ``service`` is what one can do with the plans, and ``backend`` what the plan threads see of them.
     ``evidence`` explains what went wrong with one, and ``past_plans`` searches and compares all.
     ``closed_folders`` is what the scripts of the agents may not read."""
@@ -131,12 +132,11 @@ class CvPlans:
         self.stores, self._defaults = _checked(config)
         self._computes, self._settings, self._keys = computes, settings, keys
         self._agent_model, self._sandbox = agent_model, sandbox
-        self._images, self._machine_id = config.gear_execution.images, machine_identity()
+        self.skills, self._machine_id = SiteSkills.of(config), machine_identity()
         self._domains: dict[str, CvDomain] = {}  # of the plans, by the servers that they were approved with
         self._test_sets: dict[str, list[str]] = {}  # the folders of each plan's, which never change
         self._lock = threading.Lock()
-        self._skills = SkillFolders(SKILLS_ROOT)
-        self._cards = self._skills.cards()
+        self._cards = self.skills.folders.cards()
 
         database = config.db.with_name(DATABASE)
         self.objects = ObjectStore(config.data_gear_root / OBJECTS_FOLDER)
@@ -148,7 +148,7 @@ class CvPlans:
         self.containers = SiteContainers(computes, _container_site(config, self.stores))
         self.steps = DockerSteps(self.containers, self._tasks(models))
         self.agents = AgentSteps(
-            self.containers, self._exchange, self._skills, agent_model, sandbox, self.closed_folders
+            self.containers, self._exchange, self.skills.folders, agent_model, sandbox, self.closed_folders
         )
         self.engine = WorkflowEngine(
             self.engine_store,
@@ -170,6 +170,8 @@ class CvPlans:
             model_store(self.stores.models, self.stores.sources) if model_store else None,
             computes.workers,
             self._mined_rows,
+            self.skills.own,
+            self._offer,
         )
         self.parts = PlanParts(
             self.store,
@@ -228,16 +230,22 @@ class CvPlans:
         return Services(found, self._machine_id)
 
     def offer(self, plan_id: str) -> Offer:
-        """What the site has for a workflow file of a plan. A sandbox with GPUs is on a worker, and one that
-        can make them may only be away for a moment."""
+        """What the site has for a workflow file of a plan."""
+        found = self._offer(self.domain(plan_id).context)
+        return replace(found, runs=found.runs - {StepType.AGENT}) if self._without_agents(plan_id) else found
+
+    def _offer(self, context: CvContext) -> Offer:
+        """What the site has for a workflow file, with the servers of ``context``. A sandbox with GPUs is on a
+        worker, and one that can make them may only be away for a moment. Whether there is a language model
+        for the agents of steps can only be told for a plan."""
         here = frozenset() if self._sandbox() is None else frozenset({GATEWAY_SANDBOX})
         return Offer(
             cards=self._cards,
-            fingerprint=self._skills.fingerprint,
-            images=self._images,
-            servers=frozenset(site_servers(self.domain(plan_id).context)),
+            fingerprint=self.skills.folders.fingerprint,
+            images=self.skills.images,
+            servers=frozenset(site_servers(context)),
             rules=frozenset(self._rules),
-            runs=frozenset(StepType) - ({StepType.AGENT} if self._without_agents(plan_id) else set()),
+            runs=frozenset(StepType),
             sandboxes=here | {GPU_SANDBOX},
             workers=tuple(self._computes.workers()),
         )
@@ -271,7 +279,7 @@ class CvPlans:
     def _tasks(self, models: ModelRegistry) -> dict[str, Any]:
         """What runs in the containers, by the word on a step card."""
         return {
-            "command": CommandTask(self._exchange, self._skills, self.services),
+            "command": CommandTask(self._exchange, self.skills.folders, self.services),
             "job": JobTask(self.objects, self.services, models),
         }
 

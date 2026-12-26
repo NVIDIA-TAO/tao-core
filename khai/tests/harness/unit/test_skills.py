@@ -261,6 +261,47 @@ def test_missing_skill_file_and_missing_folder_stop_loading(tmp_path):
         load_skills(tmp_path / "absent")
 
 
+# ---- the skills of a site
+def test_the_skills_of_a_site_come_on_top_of_those_of_khai(tmp_path):
+    write_skill(tmp_path / "khai", "mining")
+    folder = write_skill(tmp_path / "site", "label-check", files={"scripts/check.py": "print()"})
+    both = load_skills(tmp_path / "khai", tmp_path / "site")
+
+    assert list(both.skills) == ["mining", "label-check"]
+    assert load(both, name="label-check").to_dict()["output"]["files"] == ["scripts/check.py"]
+    assert both.digest != load_skills(tmp_path / "khai").digest
+    (folder / "scripts" / "check.py").write_text("print(1)")
+    assert load_skills(tmp_path / "khai", tmp_path / "site").digest != both.digest
+
+
+def test_a_site_cannot_replace_a_skill_of_khai(tmp_path):
+    write_skill(tmp_path / "khai", "mining")
+    write_skill(tmp_path / "site", "mining")
+    with pytest.raises(ValidationError, match="another skill has the same name") as error:
+        load_skills(tmp_path / "khai", tmp_path / "site")
+    assert error.value.code == "invalid_skill"
+    with pytest.raises(ValidationError, match="does not exist"):
+        load_skills(tmp_path / "khai", tmp_path / "gone")
+
+
+@pytest.mark.parametrize(
+    "content", [b"x" * (MAX_FILE_BYTES + 1), b"\xff\xfe binary"], ids=["large", "no text"]
+)
+def test_a_program_of_a_sites_skill_may_be_one_that_no_agent_can_read(tmp_path, content):
+    """Only the step reads it. But a change of it still changes the digest."""
+    write_skill(tmp_path / "khai", "mining")
+    folder = write_skill(tmp_path / "site", "label-check")
+    before = load_skills(tmp_path / "khai", tmp_path / "site")
+    (folder / "model.bin").write_bytes(content)
+    skills = load_skills(tmp_path / "khai", tmp_path / "site")
+    assert load(skills, name="label-check").to_dict()["output"]["files"] == []
+    assert skills.digest != before.digest
+
+    (folder / "model.bin").rename(folder / "notes.md")  # which an agent has to be able to read
+    with pytest.raises(ValidationError, match="notes.md is"):
+        load_skills(tmp_path / "khai", tmp_path / "site")
+
+
 def test_the_shipped_skills_load_and_the_supervisor_names_only_shipped_skills():
     skills = load_skills()
 

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.handed_on import COLLECTED
-from khai.harness.cv.plan.extra import ExtraGears
+from khai.harness.cv.plan.extra_gears import ExtraGears
 from khai.harness.cv.plan.models import PlanModels
 from khai.harness.cv.plan.results import (
     GearResult,

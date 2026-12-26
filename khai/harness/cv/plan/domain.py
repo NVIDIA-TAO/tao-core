@@ -6,6 +6,7 @@ The plan layer knows how a plan is proposed, approved, run and ended, but nothin
 that it asks this class. Most answers are in the modules beside this one:
 
 - ``request``: from what the user asks for to the approved plan, and what a change of a plan costs
+- ``extra_gears``, ``extra_steps``: what a plan may do after its Data Gear, and with the site's own skills
 - ``continued``: what the user should know of a new plan that goes on from an ended one
 - ``offers``, ``models``, ``choices``: which gears may run next, on which model, and from which ready file
 - ``prepare``, ``values``: what a gear needs on this site, and what its workflow file may use
@@ -15,6 +16,7 @@ that it asks this class. Most answers are in the modules beside this one:
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from khai.core.cv.vocab import Role
@@ -33,16 +35,25 @@ from khai.harness.cv.plan.choices import (
 )
 from khai.harness.cv.plan.continued import Continuation, kept_settings
 from khai.harness.cv.plan.copies import COPY_MODULES, PRECISIONS, copy_methods
+from khai.harness.cv.plan.extra_steps import ExtraSteps, to_add
 from khai.harness.cv.plan.models import GearModel
 from khai.harness.cv.plan.offers import Offer, Offers
 from khai.harness.cv.plan.prepare import ModelFiles, Preparation, Workers
 from khai.harness.cv.plan.request import Requests
 from khai.harness.cv.plan.results import gear_result, judged_targets, verdict
-from khai.harness.cv.plan.spec import DATA_GEAR, HPO_GEAR, MODEL_GEAR, PlannedWork, kind_of
+from khai.harness.cv.plan.spec import (
+    DATA_GEAR,
+    EXTRA_STEPS,
+    HPO_GEAR,
+    MODEL_GEAR,
+    PlannedWork,
+    kind_of,
+)
 from khai.harness.cv.plan.values import GearValues, given_data
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.report.delivery import PlanReports, stop_name
 from khai.harness.workflow.compile import Approved
+from khai.harness.workflow.compile import Offer as SiteOffer
 from khai.harness.workflow.plans.domain import GearChoice, Header, NewPlan, PlanFacts, Verdict
 from khai.harness.workflow.plans.records import Plan, Proposal
 from khai.harness.workflow.store import RoundRecord, RunRecord, WorkflowStore
@@ -53,7 +64,8 @@ class CvSite:
     """What all CV plans of a gateway share. ``files``: the folder of model files and where they come from;
     None on a site without one. ``workers``: the workers that are connected now. ``mined_rows``: between
     which numbers (``min``, ``max``) an agent may limit how many rows a round mines; None: it cannot run here
-    now."""
+    now. ``own_skills``: the names of the skills that the site has added to those of KHAI. ``offer``: what the
+    site has for a workflow file now, with the servers of a ``CvContext``."""
 
     store: WorkflowStore
     objects: ObjectStore
@@ -61,6 +73,8 @@ class CvSite:
     files: ModelFiles | None = None
     workers: Workers | None = None
     mined_rows: Callable[[], Mapping[str, int] | None] = lambda: None
+    own_skills: frozenset[str] = frozenset()
+    offer: Callable[[CvContext], SiteOffer] | None = None
 
 
 class CvDomain:
@@ -76,16 +90,20 @@ class CvDomain:
         vlm_check: Callable[[str, str], None] | None = None,
     ) -> None:
         self.context, self.site = context, site
-        self.requests = Requests(context, defaults, site.workers, vlm_check)
-        self.models, self.extra = self.requests.models, self.requests.extra
+        steps = ExtraSteps(site.own_skills, partial(site.offer, context) if site.offer else None)
+        self.requests = Requests(context, defaults, site.workers, vlm_check, steps)
+        self.models, self.extra = self.requests.models, self.requests.extra_gears
         self.offers = Offers(context, site.store, self.models, self.extra)
         self._preparation = Preparation(context, site.objects, site.files, site.workers)
 
     # ---- what a request can ask for ------------------------------------------------------------------------
     def catalog(self, task_profile: str | None = None) -> dict[str, Any]:
-        """The site's models, all or those for a task, and what a request has to say (``planning``)."""
+        """The site's models, all or those for a task, and what a request has to say (``planning``). There,
+        ``extra_steps`` has the steps of the site's own skills, if it has any."""
         models = CvModelCatalog(self.context).for_agent(task_profile)
-        return {"models": models, "planning": self.requests.compiler.input_requirements(task_profile)}
+        planning, steps = self.requests.compiler.input_requirements(task_profile), self.requests.extra_steps
+        own = steps.catalog()
+        return {"models": models, "planning": {**planning, **({EXTRA_STEPS: own} if own else {})}}
 
     def model(self, model_id: str) -> dict[str, Any]:
         """One model of the site, with its settings."""
@@ -155,6 +173,7 @@ class CvDomain:
             reviews = review.has_review(work, model.methods, facts.plan.settings)
             may = {"generates": model.generates, "reviews": reviews and self.site.mined_rows() is not None}
             skill, file = SKILL, ready_file(work, test_set=test_set, **may)
+            file["change"] += to_add(work)
         return GearChoice(offer.gear, skill, **file, why=offer.why)
 
     def prepare(self, facts: PlanFacts, report: Callable[[str], None]) -> Mapping[str, Any]:

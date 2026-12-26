@@ -27,22 +27,23 @@ from khai.harness.cv.plan.choices import (
 )
 from khai.harness.cv.plan.copies import LOCAL, PRECISIONS, copy_methods
 from khai.harness.cv.plan.data import folder
-from khai.harness.cv.plan.extra import SPACE
+from khai.harness.cv.plan.extra_gears import SPACE
+from khai.harness.cv.plan.extra_steps import approved_settings, approved_steps
 from khai.harness.cv.plan.models import GearModel
 from khai.harness.cv.plan.prepare import MODELS, SKIPPED, WORKER
 from khai.harness.cv.plan.review import has_review
-from khai.harness.cv.plan.spec import EXTRA_GEARS, HPO_GEAR, MODEL_GEAR, PlannedWork
+from khai.harness.cv.plan.spec import EXTRA_GEARS, HPO_GEAR, MODEL_GEAR, ROUNDS, PlannedWork
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.registries.models import BindingRequest, ModelBinding
 from khai.harness.cv.roles import DATA
 from khai.harness.cv.schema import merged
 from khai.harness.cv.targets import deployment_limits, own_kpi
-from khai.harness.workflow.compile import Approved
+from khai.harness.workflow.compile import Approved, joined_settings
 from khai.harness.workflow.plans.domain import PlanFacts
 from khai.harness.workflow.store import WorkflowStore
 
-# The plan value that limits the loop of a gear: of a Data Gear, of a search and of the Model Gear
-ROUNDS, TRIALS, MAX_PRECISIONS = "rounds", "trials", "max_precisions"
+# The plan value that limits the loop of a gear: ``ROUNDS`` of a Data Gear, and of a search and a Model Gear
+TRIALS, MAX_PRECISIONS = "trials", "max_precisions"
 START = "start_checkpoint"
 TRAINING_STEPS = ("deft-train/train", "deft-train/train_on_set")  # the step cards that train a model
 
@@ -86,7 +87,8 @@ class GearValues:
         self.data = given_data(work, facts.plan.prepared)
 
     def data_gear(self, gear: str, model: GearModel) -> tuple[Approved, CvKit]:
-        """The gear that makes a model better with data."""
+        """The gear that makes a model better with data. It also has the steps of the site's own skills that
+        the user has asked for."""
         work, files = self.work, self._files(model)
         methods = _with_detector(model.methods, files.get("detector"))
         binding = bind_model(self.context, model.host, files["config"], work.gpus)
@@ -96,6 +98,9 @@ class GearValues:
             "epochs": work.epochs,
             "patience": work.patience,
         }
+        settings = dict(self.facts.plan.settings)
+        for uses, own in approved_settings(work).items():
+            settings[uses] = joined_settings(own, settings.get(uses, {}))  # agreed to since the approval
         approved = self._approved(
             gear,
             files,
@@ -109,9 +114,10 @@ class GearValues:
                 generates=model.generates,
                 reviews=has_review(work, methods, self.facts.plan.settings),
             ),
+            steps=approved_steps(work),
             gpus=work.gpus,
             rounds=ROUNDS if work.is_loop else None,
-            settings=self.facts.plan.settings,
+            settings=settings,
         )
         kit = CvKit(
             self.context.defaults,
@@ -270,7 +276,6 @@ def _hands_on(store: WorkflowStore, run_id: str) -> Mapping[str, str]:
 __all__ = [
     "GearValues",
     "MAX_PRECISIONS",
-    "ROUNDS",
     "START",
     "TRAINING_STEPS",
     "TRIALS",
