@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run a command narrowed first: the launcher of ``LocalSandbox``'s scripts.
+"""Run a command narrowed first: the launcher of agents' scripts, in place (``LocalSandbox``) and in their
+OpenShell sandboxes (``OpenShellSandbox``).
 
     python3 -I confine.py RULES -- COMMAND [ARGUMENT]...
 
 ``RULES`` is JSON: ``read`` (the folders and files the command may read and execute), ``closed`` (the
 folders and files in those that it may only list), ``write`` (those it may also change) and
-``memory_bytes`` (its address-space limit). The launcher limits its own process, then replaces itself
-with the command, which keeps the limits, as its children do:
+``memory_bytes`` (its address-space limit, or null for none). The launcher limits its own process, then
+replaces itself with the command, which keeps the limits, as its children do:
 
 - Landlock (Linux 5.13 or later): nothing outside ``read`` and ``write`` can be opened, listed or
   executed, and only what is under ``write`` can be changed. Landlock also keeps the command from
@@ -21,7 +22,8 @@ with the command, which keeps the limits, as its children do:
 - ``RLIMIT_AS`` at ``memory_bytes``, and no core files.
 
 It never runs the command unnarrowed: when a step fails it ends with exit code 125 (``FAILED``)
-and says why on stderr. Standard library only: it runs as a script, outside the ``khai`` package.
+and says why on stderr. Standard library only: it runs as a script, outside the ``khai`` package, and in
+an OpenShell sandbox with the Python of that sandbox's image.
 """
 
 import ctypes
@@ -76,11 +78,12 @@ def landlock_abi() -> int:
         return 0
 
 
-def narrow(read: list[str], closed: list[str], write: list[str], memory_bytes: int) -> None:
+def narrow(read: list[str], closed: list[str], write: list[str], memory_bytes: "int | None") -> None:
     """Narrow this process, and every process it starts from now on, as the module says."""
-    _, hard = resource.getrlimit(resource.RLIMIT_AS)
-    limit = memory_bytes if hard == resource.RLIM_INFINITY else min(memory_bytes, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    if memory_bytes is not None:
+        _, hard = resource.getrlimit(resource.RLIMIT_AS)
+        limit = memory_bytes if hard == resource.RLIM_INFINITY else min(memory_bytes, hard)
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if _prctl(PR_SET_NO_NEW_PRIVS, 1):
         raise OSError(ctypes.get_errno(), "no_new_privs could not be set")

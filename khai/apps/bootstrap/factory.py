@@ -4,6 +4,7 @@
 """ApplicationFactory: compose core contracts, harness and integration providers."""
 
 import asyncio
+import hashlib
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Mapping
@@ -453,35 +454,37 @@ def _code_sandbox(config: AppConfig, cv_plans: CvPlans | None = None) -> "CodeSa
     """Where agents run their scripts, with the CV service: the site's datasets and the plans'
     folders readable, nothing else of the host. What no decision may depend on stays closed in them
     (``CvPlans.closed_folders``). For a gateway in an OpenShell sandbox
-    (``config.exec_in_place``) on a kernel with Landlock, in place, each script narrowed first. What
-    another gateway left is deleted in the background. None otherwise: agents then have no
-    ``exec_bash`` or ``exec_python``. A gateway on the host (``config.exec_image``) runs none for now:
-    its OpenShell sandboxes (``OpenShellSandbox``, made with the openshell SDK) are disabled until that
-    SDK is an approved dependency."""
-    if config.cv is None:
+    (``config.exec_in_place``) on a kernel with Landlock, in place, each script narrowed first. For a
+    gateway on the host (``config.exec_image``), in OpenShell sandboxes, when the SDK (the extra
+    ``sandbox``) and an OpenShell gateway are there; whether it answers is seen when a script runs. What
+    another gateway left is deleted in the background. None otherwise: agents then have no ``exec_bash`` or
+    ``exec_python``."""
+    if config.cv is None or not (config.exec_in_place or config.exec_image):
         return None
-    if not config.exec_in_place:
-        if config.exec_image is not None:
-            _LOGGER.warning(
-                "Agents run no scripts: OpenShell sandboxes for a gateway on the host are disabled until "
-                "the openshell SDK is an approved dependency"
-            )
-        return None
-    from khai.integrations.sandbox import confine
+    from khai.integrations.sandbox import confine, local, openshell
 
-    if not confine.supported():
-        _LOGGER.warning("Agents run no scripts: this kernel has no Landlock to narrow them with")
+    if config.exec_in_place:
+        missing = None if confine.supported() else "this kernel has no Landlock to narrow them with"
+    else:
+        missing = openshell.missing()
+    if missing is not None:
+        _LOGGER.warning("Agents run no scripts: %s", missing)
         return None
-    from khai.integrations.sandbox import LocalSandbox, LocalSandboxSettings
-
     try:
         paths = _cv_paths(config.cv)
     except KhaiError:  # the CV service reports it where it loads its config
         paths = {}
-    writable = _derived_folder(Path(config.cv.work_dir))
-    read_only = tuple(paths[name] for name in ("datasets", "plans") if name in paths)
-    closed = cv_plans.closed_folders if cv_plans is not None else tuple
-    sandbox = LocalSandbox(LocalSandboxSettings(read_only=read_only, closed=closed, writable=writable))
+    folders = {
+        "read_only": tuple(paths[name] for name in ("datasets", "plans") if name in paths),
+        "closed": cv_plans.closed_folders if cv_plans is not None else tuple,
+        "writable": _derived_folder(Path(config.cv.work_dir)),
+    }
+    if config.exec_in_place:
+        sandbox: Any = local.LocalSandbox(local.LocalSandboxSettings(**folders))
+    else:
+        site = hashlib.sha256(str(Path(config.cv.work_dir).resolve()).encode()).hexdigest()[:16]
+        settings = openshell.OpenShellSandboxSettings(image=config.exec_image, site=site, **folders)
+        sandbox = openshell.OpenShellSandbox(settings)
     threading.Thread(target=_reap_sandboxes, args=(sandbox,), name="sandbox-reaper", daemon=True).start()
     return sandbox
 
@@ -502,7 +505,7 @@ def _reap_sandboxes(sandbox: Any) -> None:
     try:
         if reaped := sandbox.reap():
             _LOGGER.info("Deleted %d agents' sandboxes or working folders that earlier gateways left", reaped)
-    except Exception as error:  # OpenShell unreachable: the first script reports it
+    except Exception as error:  # OpenShell does not answer: so no script can run either, and each says so
         _LOGGER.warning("Could not delete the agents' sandboxes earlier gateways left: %s", error)
 
 

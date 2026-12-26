@@ -382,7 +382,9 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   The script runs in the owner's sandbox (khai.core `CodeSandbox`: no network, the datasets and
   plans' folders read-only, nothing else of the host): for a gateway on the host, an OpenShell
   sandbox; for a gateway in an OpenShell sandbox, which may not create one, a child process narrowed
-  by Landlock and a seccomp filter before it starts. Never in the gateway's own process. A script that passes its timeout or prints too much is stopped and killed, and only the
+  by Landlock and a seccomp filter before it starts. Never in the gateway's own process, and an agent has
+  these tools only when the gateway has a sandbox. No script can read the test set of a plan that runs as a
+  workflow. A script that passes its timeout or prints too much is stopped and killed, and only the
   start and end of its output reach the model. Scripts check and compute; they change no plan: every
   plan change still goes through the khai-cv actions and their guarantees. See
   [code sandbox](../integrations/code-sandbox.md).

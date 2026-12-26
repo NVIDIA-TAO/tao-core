@@ -2,24 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """OpenShellSandbox: one OpenShell sandbox per owner, scripts on stdin, the start and end of their
-output, and every way a script is stopped. A fake SDK client stands in for the OpenShell gateway;
-the sandbox spec is checked against the real SDK when it is installed."""
+output, and every way a script is stopped. No OpenShell gateway is asked: a fake SDK client stands in
+for it, or one that runs the commands on this machine, under the launcher's real limits. The sandbox's
+spec is made of the real SDK's types."""
 
 import asyncio
 import hashlib
+import json
+import os
+import subprocess
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
 from khai.core.errors import ProviderError, ValidationError
-from khai.integrations.sandbox import openshell
+from khai.integrations.sandbox import confine, openshell
 from khai.integrations.sandbox.openshell import OpenShellSandbox, OpenShellSandboxSettings
 
-# The module is disabled until the openshell SDK is an approved dependency; it builds each sandbox's
-# spec from the SDK's types, so without the SDK there is nothing to test it against.
+# The SDK is an optional extra (khai[sandbox], Python 3.11 or later). Each sandbox's spec is made of its
+# types, so without it there is nothing to test.
 pytest.importorskip("openshell")
 
 
@@ -77,8 +82,9 @@ class FakeClient:
         self.deleted.append(name)
 
     def list_all(self, *, workspace, label_selector):
-        assert label_selector == "app=khai-exec"
-        return self.listed
+        wanted = dict(one.split("=") for one in label_selector.split(","))
+        assert wanted["app"] == "khai-exec"
+        return [one for one in self.listed if wanted.items() <= one.labels.items()]
 
     def close(self):
         self.closed = True
@@ -86,6 +92,16 @@ class FakeClient:
 
 def sandbox_with(client, **settings):
     return OpenShellSandbox(OpenShellSandboxSettings(**settings), client_factory=lambda: client)
+
+
+def command(run):
+    """A script's own command, behind the launcher that starts it."""
+    return run.argv[run.argv.index("--") + 1:]
+
+
+def rules(run):
+    """What the launcher of a script was told to open and close."""
+    return json.loads(run.argv[run.argv.index("--") - 1])
 
 
 def eventually(predicate, seconds=5.0):
@@ -120,11 +136,12 @@ def test_each_owner_gets_one_sandbox_kept_for_its_next_scripts():
     alice = client.created[0]
     assert alice.labels == {
         "app": "khai-exec",
+        "site": "",
         "gateway": sandbox._gateway,
         "owner": hashlib.sha256(b"alice").hexdigest()[:16],  # never the owner's own name
     }
     python, bash = client.runs[0], client.runs[1]
-    assert python.argv[:2] == ["python3", "-"] and bash.argv[:3] == ["bash", "-s", "--"]
+    assert command(python)[:2] == ["python3", "-"] and command(bash)[:3] == ["bash", "-s", "--"]
     assert python.argv[-1] != bash.argv[-1]  # each script has its own run id
     assert python.stdin == b"print(1 + 2)"
     assert (python.workdir, python.no_login_shell, python.timeout_seconds) == ("/sandbox", True, 30)
@@ -152,7 +169,7 @@ def test_a_script_past_its_timeout_is_stopped_and_killed():
     assert (result["exit_code"], result["stopped"], result["stdout"]) == (124, "timeout", "started\n")
     kill = client.kills[0]
     assert kill.name == client.created[0].name
-    assert kill.argv[:2] == ["bash", "-c"] and kill.argv[-1] == " ".join(client.runs[0].argv)
+    assert kill.argv[:2] == ["bash", "-c"] and kill.argv[-1] == " ".join(command(client.runs[0]))
 
 
 def test_a_scripts_own_exit_code_124_is_not_a_timeout():
@@ -176,7 +193,7 @@ def test_a_script_that_prints_too_much_is_stopped_without_reading_the_rest():
 
     assert (result["exit_code"], result["stopped"], result["truncated"]) == (None, "output_limit", True)
     assert client.consumed == 11  # reading stopped at the chunk that passed the limit
-    assert client.kills[0].argv[-1] == " ".join(client.runs[0].argv)
+    assert client.kills[0].argv[-1] == " ".join(command(client.runs[0]))
 
 
 def test_a_cancelled_script_is_killed():
@@ -198,7 +215,7 @@ def test_a_cancelled_script_is_killed():
 
     asyncio.run(scenario())
     eventually(lambda: client.kills)
-    assert client.kills[0].argv[-1] == " ".join(client.runs[0].argv)
+    assert client.kills[0].argv[-1] == " ".join(command(client.runs[0]))
 
 
 def test_a_sandbox_that_fails_a_script_is_replaced_for_the_next_one():
@@ -244,14 +261,15 @@ def test_a_bad_interpreter_or_an_oversized_script_is_refused_before_any_sandbox(
     assert client.created == []
 
 
-def test_reap_deletes_only_the_sandboxes_another_gateway_left():
+def test_reap_deletes_only_the_sandboxes_that_an_earlier_gateway_of_the_same_site_left():
     client = FakeClient([done(0)])
-    sandbox = sandbox_with(client)
+    sandbox = sandbox_with(client, site="ours")
     asyncio.run(sandbox.run("alice", "bash", "true", 30))
-    mine = client.created[0].name
+    earlier = {"app": "khai-exec", "gateway": "earlier"}
     client.listed = [
-        SimpleNamespace(name=mine, labels={"app": "khai-exec", "gateway": sandbox._gateway}),
-        SimpleNamespace(name="khai-exec-old", labels={"app": "khai-exec", "gateway": "earlier"}),
+        *client.created,
+        SimpleNamespace(name="khai-exec-old", labels={**earlier, "site": "ours"}),
+        SimpleNamespace(name="khai-exec-theirs", labels={**earlier, "site": "another gateway here"}),
     ]
 
     assert sandbox.reap() == 1
@@ -272,8 +290,189 @@ def test_close_deletes_its_sandboxes_and_closes_the_client():
     assert client.closed
 
 
+def test_without_an_openshell_gateway_a_script_says_so():
+    def no_gateway():
+        raise RuntimeError("gateway 'openshell' not found")
+
+    sandbox = OpenShellSandbox(OpenShellSandboxSettings(), client_factory=no_gateway)
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(sandbox.run("alice", "bash", "true", 30))
+    assert caught.value.code == "sandbox_unavailable"
+    assert "gateway 'openshell' not found" in caught.value.info.message
+
+
+def test_what_a_machine_lacks_for_its_sandboxes(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENSHELL_GATEWAY", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    assert openshell.missing().startswith("no OpenShell gateway was found: ")
+
+    registered = tmp_path / "openshell" / "gateways" / "here"
+    registered.mkdir(parents=True)
+    (registered / "metadata.json").write_text(json.dumps({"gateway_endpoint": "http://127.0.0.1:1"}))
+    (tmp_path / "openshell" / "active_gateway").write_text("here")
+    assert openshell.missing() is None  # nothing listens there: the first script finds out
+
+    with mock.patch.object(openshell.importlib.util, "find_spec", return_value=None):
+        assert "khai[sandbox]" in openshell.missing()
+
+
+def test_a_script_is_narrowed_to_the_folders_of_its_sandbox_without_what_is_closed_now():
+    closed = []
+    client = FakeClient([done(0)], [done(0)])
+    sandbox = sandbox_with(
+        client, read_only=("/data", "/plans"), writable=("/derived",), closed=lambda: closed
+    )
+
+    async def scenario():
+        await sandbox.run("alice", "bash", "true", 30)
+        closed.append("/data/pas/test")  # a plan was approved, and the sandbox is kept
+        await sandbox.run("alice", "python", "pass", 30)
+
+    asyncio.run(scenario())
+
+    first, second = client.runs
+    assert first.name == second.name
+    assert first.argv[:3] == ["python3", "-I", "-c"] and first.argv[3] == Path(confine.__file__).read_text()
+    policy = sandbox._spec().policy.filesystem
+    assert rules(first) == {
+        "read": list(policy.read_only),
+        "closed": [],
+        "write": ["/sandbox", *policy.read_write],
+        "memory_bytes": None,  # the sandbox has a limit of its own
+    }
+    assert rules(second) == {**rules(first), "closed": ["/data/pas/test"]}
+
+
+def test_what_is_closed_stays_closed_where_a_link_of_this_machine_leads_to_it(tmp_path):
+    """A sandbox has the mounted folder, but not the links that lead to it on this machine."""
+    (tmp_path / "disk" / "data" / "pas" / "test").mkdir(parents=True)
+    (tmp_path / "home").symlink_to(tmp_path / "disk")
+    real, linked = tmp_path / "disk" / "data", tmp_path / "home" / "data"
+
+    def closed(mounted, named):
+        client = FakeClient([done(0)])
+        sandbox = sandbox_with(client, read_only=(str(mounted),), closed=lambda: [str(named)])
+        asyncio.run(sandbox.run("alice", "bash", "true", 30))
+        return rules(client.runs[0])["closed"]
+
+    assert str(real / "pas" / "test") in closed(real, linked / "pas" / "test")
+    assert str(linked / "pas" / "test") in closed(linked, real / "pas" / "test")
+    assert closed(real, real / "pas" / "test") == [str(real / "pas" / "test")]
+
+
+# ---- the launcher and the kill, for real -------------------------------------------------------------------
+class ThisMachine(FakeClient):
+    """Runs each command here instead of in a sandbox, as OpenShell does it: in a process group of its own,
+    and without stopping it when nobody waits for it any more."""
+
+    def __init__(self):
+        super().__init__()
+        self.processes = []
+
+    def exec_stream(self, name, argv, *, workspace, stdin, timeout_seconds, no_login_shell, workdir, env):
+        process = subprocess.Popen(
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=workdir,
+            env={**os.environ, **env}, start_new_session=True,
+        )
+        self.processes.append(process)
+
+        def items():
+            try:
+                stdout, stderr = process.communicate(stdin, timeout_seconds)
+            except subprocess.TimeoutExpired:
+                yield done(openshell.TIMEOUT_EXIT_CODE)
+                return
+            yield from (chunk("stdout", stdout), chunk("stderr", stderr), done(process.returncode))
+
+        return items()
+
+    def exec(self, name, argv, *, workspace, timeout_seconds, no_login_shell):
+        subprocess.run(argv, timeout=timeout_seconds, check=True)
+        return super().exec(name, argv)
+
+
+@pytest.fixture
+def here(tmp_path, monkeypatch):
+    """A client that runs scripts on this machine, in a working folder that takes the place of /sandbox."""
+    if not confine.supported():
+        pytest.skip("no Landlock: a script cannot be narrowed")
+    (tmp_path / "sandbox").mkdir()
+    monkeypatch.setattr(openshell, "WORKDIR", str(tmp_path / "sandbox"))
+    # A sandbox has only what is mounted into it; this machine's /tmp holds the test's own folders.
+    monkeypatch.setattr(openshell, "READ_WRITE", ("/dev/null", "/dev/shm"))
+    monkeypatch.setattr(openshell, "SYSTEM_READ_ONLY", (*openshell.SYSTEM_READ_ONLY, "/lib64"))
+    client = ThisMachine()
+    yield client
+    for process in client.processes:
+        process.kill()
+        process.communicate()
+
+
+def test_a_script_reads_the_mounted_folders_but_not_what_is_closed_in_them(here, tmp_path):
+    data, derived = tmp_path / "data", tmp_path / "derived"
+    for name in ("train", "test"):
+        (data / name).mkdir(parents=True)
+        (data / name / "rows.json").write_text(f"the rows of {name}")
+    derived.mkdir()
+    closed = [str(data / "test")]
+    sandbox = sandbox_with(
+        here, read_only=(str(data),), writable=(str(derived),), closed=lambda: closed
+    )
+
+    def run(interpreter, script):
+        return asyncio.run(sandbox.run("alice", interpreter, script, 30))
+
+    shown = run("bash", f"cat {data}/*/rows.json; ls {data}/test; echo ok > note; echo ok > {derived}/copy")
+    assert shown["stdout"] == "the rows of trainrows.json\n"
+    assert shown["stderr"].count("Permission denied") == 1
+    assert (derived / "copy").read_text() == "ok\n"
+    python = run("python", f"print(open('note').read(), open('{data}/test/rows.json').read())")
+    assert python["exit_code"] == 1 and "PermissionError" in python["stderr"]
+    refused = run("bash", f"echo more >> {data}/train/rows.json")
+    assert "Permission denied" in refused["stderr"]
+    closed.clear()
+    assert run("bash", f"cat {data}/test/rows.json")["stdout"] == "the rows of test"
+
+
+@pytest.mark.parametrize("interpreter, script", [
+    ("bash", "sleep 300 & echo $! > child; wait"),
+    ("python", "import subprocess\np = subprocess.Popen(['sleep', '300'])\n"
+               "print(p.pid, file=open('child', 'w'), flush=True)\np.wait()"),
+])
+def test_a_script_past_its_timeout_dies_with_all_that_it_has_started(here, interpreter, script):
+    result = asyncio.run(sandbox_with(here).run("alice", interpreter, script, 2))
+    assert (result["exit_code"], result["stopped"]) == (124, "timeout")
+    assert here.processes[0].wait(5) == -9
+    child = int((Path(openshell.WORKDIR) / "child").read_text())
+    eventually(lambda: ended(child))
+
+
+def test_a_script_that_is_cancelled_while_its_launcher_starts_is_killed_too(here, monkeypatch):
+    monkeypatch.setattr(openshell, "_launcher", lambda: "import time; time.sleep(300)")
+    sandbox = sandbox_with(here)
+
+    async def scenario():
+        task = asyncio.create_task(sandbox.run("alice", "bash", "true", 600))
+        while not here.processes:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert here.processes[0].wait(5) == -9
+
+
+def ended(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except OSError:
+        return True
+
+
+# ---- what OpenShell is told about a sandbox ----------------------------------------------------------------
 def test_a_writable_folder_is_mounted_read_write_and_the_policy_lets_the_sandbox_change_it():
-    pytest.importorskip("openshell")
     from google.protobuf.json_format import MessageToDict
 
     spec = OpenShellSandbox(
@@ -290,7 +489,6 @@ def test_a_writable_folder_is_mounted_read_write_and_the_policy_lets_the_sandbox
 
 
 def test_the_spec_has_no_network_and_mounts_the_read_only_folders():
-    pytest.importorskip("openshell")
     from google.protobuf.json_format import MessageToDict
     from openshell.sandbox import ExecChunk
 

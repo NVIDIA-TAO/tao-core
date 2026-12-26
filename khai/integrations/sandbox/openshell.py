@@ -3,17 +3,20 @@
 
 """Agents' scripts in NVIDIA OpenShell sandboxes, through the OpenShell Python SDK (``openshell``).
 
-Disabled for now: the openshell SDK is not a dependency until it is approved, and the gateway does not
-use this module (``khai.apps.bootstrap.factory._code_sandbox`` gives a gateway on the host no sandbox).
-To turn it back on, restore the ``sandbox`` extra in pyproject.toml and uv.lock and the factory's
-branch that builds an ``OpenShellSandbox`` from ``AppConfig.exec_image``.
+The SDK is optional: the extra ``khai[sandbox]``, for Python 3.11 or later. It is pinned to one version,
+because each sandbox's spec is made of types that are private to it (``openshell._proto``).
 
 For a gateway on the host, not itself in a sandbox. Each owner gets one sandbox, created from the
 settings' image on its first script and kept for the next ones, so files in ``/sandbox`` (its
 working folder) and ``/tmp`` persist. A sandbox has no network; it reads the system folders and the
-``read_only`` folders (bind-mounted at their own paths) and writes only ``/sandbox``, ``/tmp`` and
-``/dev/shm``. Each sandbox carries the label ``app=khai-exec`` and its gateway's id: ``reap``
-deletes those another gateway left, ``close`` those this one created.
+``read_only`` folders (bind-mounted at their own paths) and writes only ``/sandbox``, ``/tmp``,
+``/dev/shm`` and the ``writable`` folders. Each sandbox carries the label ``app=khai-exec``, its site and
+its gateway's id: ``reap`` deletes those an earlier gateway of the site left, ``close`` those this one
+created.
+
+What is ``closed`` changes while a sandbox lives, and its mounts do not. So in the sandbox too, each script
+is started by the launcher ``confine.py``, which closes what is closed at that moment and leaves the script
+the folders above. The sandbox's image runs the launcher with its own Python.
 
 A script runs with its source on stdin, tagged with a run id. OpenShell stops waiting at the
 timeout but leaves the script running, so a script that times out, prints more than
@@ -30,18 +33,23 @@ uses. The client finds the active OpenShell gateway, its endpoint and mTLS bundl
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
+import importlib.util
+import json
 import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from khai.core.errors import ProviderError, ValidationError
 from khai.core.interfaces.sandbox import INTERPRETERS
+from khai.integrations.sandbox import confine
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,10 +65,12 @@ SYSTEM_READ_ONLY = ("/bin", "/usr", "/lib", "/proc", "/dev/urandom", "/etc", "/v
 READ_WRITE = ("/tmp", "/dev/null", "/dev/shm")
 COMMANDS = {"bash": ("bash", "-s", "--"), "python": ("python3", "-")}
 # Kill every process of the run's process group: its leader is the process whose command line is
-# the run's (`$1`), and its children keep that group. One by one, twice: a group signal is refused.
+# the run's (`$1`), or still the launcher's with the run's behind it, and its children keep that group.
+# One by one, twice: a group signal is refused.
 KILL_RUN = r"""want="$1 "; leader=
 for p in /proc/[0-9]*; do
-  c=$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null) || continue; [ "$c" = "$want" ] || continue
+  c=$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null) || continue
+  case $c in "$want"|*" -- $want") ;; *) continue ;; esac
   s=$(cat "$p/stat" 2>/dev/null) || continue; set -- ${s##*) }; [ "$3" = "${p#/proc/}" ] && leader=$3
 done
 [ -n "$leader" ] || exit 0
@@ -76,12 +86,16 @@ exit 0"""
 @dataclass(frozen=True)
 class OpenShellSandboxSettings:
     """``image`` must have bash and python3 and a working directory the sandbox user can use (an
-    unset or ``/`` WORKDIR, not a root-owned folder); ``read_only`` are absolute host folders, and
-    ``writable`` absolute host folders bind-mounted read-write at their own paths."""
+    unset or ``/`` WORKDIR, not a root-owned folder); ``read_only`` are absolute host folders; ``closed``
+    gives the absolute host folders and files in those that scripts may only list, asked for each script;
+    ``writable`` are absolute host folders bind-mounted read-write at their own paths; ``site`` names what
+    the gateway serves (letters and digits), since several sites may share the machine's OpenShell."""
 
     image: str = "python:3.12-slim-bookworm"
     read_only: tuple[str, ...] = ()
+    closed: Callable[[], Sequence[str]] = tuple
     writable: tuple[str, ...] = ()
+    site: str = ""
     cpu: str = "2"
     memory: str = "4Gi"
     ready_timeout_seconds: float = 300.0
@@ -100,6 +114,7 @@ class OpenShellSandbox:
         self._client_lock = threading.Lock()
         self._names: dict[str, str] = {}  # owner -> sandbox name
         self._locks: dict[str, asyncio.Lock] = {}
+        self._labels = {**LABELS, "site": settings.site}
         self._gateway = uuid.uuid4().hex[:12]  # labels this gateway's sandboxes, which reap keeps
         self._executor = ThreadPoolExecutor(MAX_RUNNING, thread_name_prefix="khai-exec")
 
@@ -114,7 +129,8 @@ class OpenShellSandbox:
                 "script_too_large", f"A script is at most {MAX_SCRIPT_BYTES} bytes; write a long one in parts"
             )
         name = await self._sandbox(owner)
-        argv = [*COMMANDS[interpreter], uuid.uuid4().hex[:12]]
+        command = [*COMMANDS[interpreter], uuid.uuid4().hex[:12]]
+        argv = [*await asyncio.to_thread(self._narrowing), *command]
         started = time.monotonic()
         loop = asyncio.get_running_loop()
         try:
@@ -122,7 +138,7 @@ class OpenShellSandbox:
                 self._executor, self._stream, name, argv, source, timeout_seconds
             )
         except asyncio.CancelledError:
-            threading.Thread(target=self._kill, args=(name, argv), daemon=True).start()
+            threading.Thread(target=self._kill, args=(name, command), daemon=True).start()
             raise
         except Exception as error:
             self._names.pop(owner, None)  # the next script gets a new sandbox
@@ -136,7 +152,7 @@ class OpenShellSandbox:
         elif code == TIMEOUT_EXIT_CODE and time.monotonic() - started >= timeout_seconds:
             stopped = "timeout"
         if stopped:
-            await asyncio.to_thread(self._kill, name, argv)
+            await asyncio.to_thread(self._kill, name, command)
         return {
             "exit_code": code,
             "stopped": stopped,
@@ -154,8 +170,8 @@ class OpenShellSandbox:
             self._client = None
 
     def reap(self) -> int:
-        """Delete the sandboxes (label ``app=khai-exec``) that another gateway left; how many."""
-        selector = ",".join(f"{key}={value}" for key, value in LABELS.items())
+        """Delete the sandboxes that an earlier gateway of this site left; how many."""
+        selector = ",".join(f"{key}={value}" for key, value in self._labels.items())
         names = [
             ref.name
             for ref in self._connect().list_all(workspace=WORKSPACE, label_selector=selector)
@@ -171,22 +187,49 @@ class OpenShellSandbox:
                 self._names[owner] = await asyncio.to_thread(self._create, owner)
             return self._names[owner]
 
+    def _narrowing(self) -> list[str]:
+        """What starts a script's command in the sandbox: the launcher, with the folders of the sandbox and
+        what is closed in them now."""
+        settings = self._settings
+        rules = {
+            "read": [*SYSTEM_READ_ONLY, *settings.read_only],
+            "closed": self._closed(),
+            "write": [WORKDIR, *READ_WRITE, *settings.writable],
+            "memory_bytes": None,  # the sandbox has a limit of its own
+        }
+        return ["python3", "-I", "-c", _launcher(), json.dumps(rules), "--"]
+
+    def _closed(self) -> list[str]:
+        """What is closed now, by its paths in the sandbox. Those are the paths of the mounted folders: a link
+        of this machine that leads into one is not there, so what it leads to is named as well."""
+        mounted = [Path(path) for path in (*self._settings.read_only, *self._settings.writable)]
+        closed = set()
+        for path in self._settings.closed():
+            target = Path(path).resolve()
+            closed.add(str(path))
+            closed.update(
+                str(folder / target.relative_to(folder.resolve()))
+                for folder in mounted
+                if target.is_relative_to(folder.resolve())
+            )
+        return sorted(closed)
+
     def _connect(self) -> Any:
         with self._client_lock:
             if self._client is None:
-                if self._client_factory is None:
-                    from openshell import SandboxClient
-
-                    self._client = SandboxClient.from_active_cluster()
-                else:
-                    self._client = self._client_factory()
+                try:
+                    self._client = (self._client_factory or _active_gateway)()
+                except Exception as error:
+                    raise ProviderError(
+                        "sandbox_unavailable", f"No OpenShell gateway was found: {_describe(error)}"
+                    ) from None
             return self._client
 
     def _create(self, owner: str) -> str:
         client = self._connect()
         name = f"khai-exec-{uuid.uuid4().hex[:8]}"  # OpenShell refuses a name over 19 characters
         owner_hash = hashlib.sha256(owner.encode()).hexdigest()[:16]
-        labels = {**LABELS, "gateway": self._gateway, "owner": owner_hash}
+        labels = {**self._labels, "gateway": self._gateway, "owner": owner_hash}
         try:
             client.create(workspace=WORKSPACE, name=name, labels=labels, spec=self._spec())
             client.wait_ready(name, workspace=WORKSPACE, timeout_seconds=self._settings.ready_timeout_seconds)
@@ -254,10 +297,10 @@ class OpenShellSandbox:
         truncated = code is None or bool(stdout.omitted or stderr.omitted)
         return code, stdout.text(), stderr.text(), truncated
 
-    def _kill(self, name: str, argv: list[str]) -> None:
+    def _kill(self, name: str, command: list[str]) -> None:
         try:
             self._connect().exec(
-                name, ["bash", "-c", KILL_RUN, "kill_run", " ".join(argv)],
+                name, ["bash", "-c", KILL_RUN, "kill_run", " ".join(command)],
                 workspace=WORKSPACE, timeout_seconds=15, no_login_shell=True,
             )
         except Exception as error:  # the sandbox may be gone; close or reap deletes it
@@ -297,6 +340,31 @@ class OutputCapture:
     def text(self) -> str:
         middle = f"\n[... {self.omitted} bytes left out ...]\n" if self.omitted else ""
         return self.head.decode("utf-8", "replace") + middle + self.tail.decode("utf-8", "replace")
+
+
+def missing() -> str | None:
+    """What this machine lacks to make OpenShell sandboxes: the SDK, or an OpenShell gateway that is
+    registered here. None when it has both; whether the gateway answers is not asked."""
+    if importlib.util.find_spec("openshell") is None:
+        return "the OpenShell SDK is not installed (khai[sandbox], with Python 3.11 or later)"
+    try:
+        _active_gateway().close()
+    except Exception as error:
+        return f"no OpenShell gateway was found: {_describe(error)}"
+    return None
+
+
+def _active_gateway() -> Any:
+    """A client of the machine's active OpenShell gateway. It connects with its first call."""
+    from openshell import SandboxClient
+
+    return SandboxClient.from_active_cluster()
+
+
+@functools.cache
+def _launcher() -> str:
+    """The source of ``confine.py``: a sandbox does not have the file."""
+    return Path(confine.__file__).read_text()
 
 
 def _describe(error: Exception) -> str:
