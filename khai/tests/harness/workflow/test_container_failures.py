@@ -268,7 +268,7 @@ def test_a_step_moves_to_another_worker_when_its_own_is_gone(bench):
     assert len(site.docker(lost).open_containers()) == 1
     site.machines[lost].start()
     until(lambda: lost in site.connected(), "the worker is back")
-    site.steps.close_plan("plan-1")
+    site.containers.close_plan("plan-1")
     until(lambda: site.docker(lost).open_containers() == [], "the container is closed")
 
 

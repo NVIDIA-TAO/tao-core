@@ -8,17 +8,19 @@ import contextlib
 import json
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from script_support import Script, Scripted
-from workflow_support import step
+from workflow_support import Workers, step
 
 from khai.core.contracts.llm import AgentModelConfig, LLMRequest, LLMTurn, ModelCapabilities, ModelRef
 from khai.core.errors import ProviderError, ValidationError
 from khai.core.llm.retry import RetryPolicy
 from khai.harness.agents.step_agent import AgentModel
+from khai.harness.workflow.files import SiteFolder
 from khai.harness.workflow.objects import ObjectStore
+from khai.harness.workflow.site_containers import ContainerSite, SiteContainers
 from khai.harness.workflow.skills import SkillFolders
 from khai.harness.workflow.steps.agent import AgentSteps
 from khai.harness.workflow.steps.exchange import Exchange
@@ -139,7 +141,8 @@ class Models:
 
 
 class Agents:
-    """What a gateway has for its agent steps. Called, it gives a new runner for them."""
+    """What a gateway has for its agent steps. Called, it gives a new runner for them; ``containers`` are
+    those of a site with workers."""
 
     def __init__(self, folder: Path, *scripts: Callable[[], Script], at_once: int = 4) -> None:
         self.folder, self.model, self.at_once = folder, Models(*scripts), at_once
@@ -152,10 +155,10 @@ class Agents:
         self.sandbox: ScriptSandbox | None = ScriptSandbox(folder / "sandboxes")
         self.closed: list[str] = []
 
-    def __call__(self) -> AgentSteps:
+    def __call__(self, containers: SiteContainers | None = None) -> AgentSteps:
+        data = SiteFolder(self.data, PurePosixPath("/khai/data"))
         return AgentSteps(
-            self.jobs,
-            [self.data],
+            containers or SiteContainers(Workers(), ContainerSite(self.jobs, (data,))),
             Exchange(self.store),
             SkillFolders(self.folder / "skills"),
             self.model,
@@ -165,20 +168,30 @@ class Agents:
         )
 
     def step(
-        self, *, tools: Sequence[str] = TOOLS, limits: Mapping[str, int] | None = None, **more: Any
+        self,
+        id: str = "review",
+        *,
+        tools: Sequence[str] = TOOLS,
+        limits: Mapping[str, int] | None = None,
+        image: str | None = None,
+        gpus: int = 1,
+        **more: Any,
     ) -> Any:
-        """The agent step ``review`` of a compiled file."""
+        """The agent step ``review`` of a compiled file. ``image``: its scripts run on a worker, in a sandbox
+        with this image and so many ``gpus``."""
         scripts = {"exec_python", "exec_bash"} & set(tools)
         limits = {"model_turns": 12, "tool_calls": 32, "seconds": 600, **(limits or {})}
+        requirements = {"sandbox": "gateway"} if scripts else {}
         document = step(
-            "review",
+            id,
             type="agent",
-            task={"tools": list(tools), "limits": limits},
-            requirements={"sandbox": "gateway"} if scripts else {},
+            task={"tools": list(tools), "limits": limits, **({"image": image} if image else {})},
+            requirements={"sandbox": "gpu", "gpu": gpus} if image else requirements,
             **{"outputs": {"out": {"type": "integer", "min": 1, "max": 100}}, "timeout": 900, **more},
         )
         fingerprint = SkillFolders(self.folder / "skills").fingerprint("test-review")
-        return {**document, "skill": {"version": "1.0.0", "fingerprint": fingerprint}}
+        skill = {"version": "1.0.0", "fingerprint": fingerprint}
+        return {**document, "uses": "test-review", "skill": skill}
 
 
 __all__ = ["Agents", "CAPABILITIES", "MODEL", "Models", "ScriptSandbox"]

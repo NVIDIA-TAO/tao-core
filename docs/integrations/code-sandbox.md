@@ -1,13 +1,14 @@
 # Code sandbox
 
-Agents run the scripts they write (the harness `exec_bash` and `exec_python` tools) through the khai.core `CodeSandbox` (`core/interfaces/sandbox.py`). It has two implementations in `khai/integrations/sandbox/`, one for each place the gateway runs:
+Agents run the scripts they write (the harness `exec_bash` and `exec_python` tools) through the khai.core `CodeSandbox` (`core/interfaces/sandbox.py`). It has three implementations, one for each place where scripts run:
 
-- **A gateway on the host:** `OpenShellSandbox` (`openshell.py`) creates NVIDIA OpenShell sandboxes with the OpenShell Python SDK. This is an optional part of the install: see [Turn it on](#turn-it-on-for-a-gateway-on-the-host).
-- **A gateway in an OpenShell sandbox:** `LocalSandbox` (`local.py`) runs each script in place, as a child of the gateway. A gateway in a sandbox may not create sandboxes: the only OpenShell credential that could is an admin bundle able to bind-mount any host path, which would let code in the sandbox escape it. See [In place](#in-place).
+- **For a gateway on the host:** `OpenShellSandbox` (`khai/integrations/sandbox/openshell.py`) creates NVIDIA OpenShell sandboxes with the OpenShell Python SDK. This is an optional part of the install: see [Turn it on](#turn-it-on-for-a-gateway-on-the-host).
+- **For a gateway in an OpenShell sandbox:** `LocalSandbox` (`local.py`) runs each script in place, as a child of the gateway. A gateway in a sandbox may not create sandboxes: the only OpenShell credential that could is an admin bundle able to bind-mount any host path, which would let code in the sandbox escape it. See [In place](#in-place).
+- **On a GPU worker:** `WorkerSandbox` (khai.harness `workflow/steps/worker_sandbox.py`) sends each script to a worker, which runs it in an OpenShell sandbox with GPUs. It is only for the agent of a workflow step whose card says `sandbox: gpu`. This is optional too: see [Turn it on for a GPU worker](#turn-it-on-for-a-gpu-worker) and [On a GPU worker](#on-a-gpu-worker).
 
-In both, the launcher `confine.py` narrows each script before it starts ([The launcher](#the-launcher)). Both return the same results (`exit_code`, `stopped`, `stdout`, `stderr`, `truncated`), keep each owner's files between scripts and keep only the start and end of each output stream.
+Wherever it runs, the launcher `confine.py` narrows each script before it starts, and ends what it leaves running ([The launcher](#the-launcher)). All of them return the same results (`exit_code`, `stopped`, `stdout`, `stderr`, `truncated`), keep each owner's files between scripts and keep only the start and end of each output stream.
 
-The agents that talk about plans (Intake, the CV agent and the plan supervisor) share these sandboxes, one for each owner. The agent of a [workflow step](../harness/agent-steps.md) gets [one of its own](#a-sandbox-for-one-piece-of-work).
+The agents that talk about plans (Intake, the CV agent and the plan supervisor) share the gateway's sandboxes, one for each owner. The agent of a [workflow step](../harness/agent-steps.md) gets [one of its own](#a-sandbox-for-one-piece-of-work).
 
 ## Turn it on for a gateway on the host
 
@@ -22,10 +23,41 @@ The factory (`_code_sandbox`) then builds the sandbox when the CV service is con
 
 The SDK is pinned to one version, that of `scripts/install_openshell.sh`, because KHAI builds each sandbox's spec from types that are private to the SDK. It is in no other extra and not in the `dev` group, which `uv sync` always installs: whoever installs it decides that agents run scripts on the host. The tests in `tests/integrations/unit/test_openshell_sandbox.py` are skipped without it.
 
+## Turn it on for a GPU worker
+
+Only an agent step with `sandbox: gpu` on its card needs this. All other steps run on a worker without it, and none of KHAI's own skills needs it so far.
+
+**This was not tried in a real OpenShell sandbox yet.** Step 5 below is that test. What was tried is under [Limitations](#limitations).
+
+1. **The machine** has Linux 6.2 or later (Ubuntu 24.04 does), Python 3.11 or 3.12 for the worker (`KHAI_PYTHON`), and Docker 28 or later with NVIDIA's CDI devices: `nvidia-ctk cdi list` must show `nvidia.com/gpu=0` and so on.
+2. **OpenShell**, installed for the account that runs the worker: `khai/scripts/install_openshell.sh`, and `~/.config/openshell/gateway.toml` as in step 1 of [Gear-session Jobs under OpenShell](../../Knowledge.md#gear-session-jobs-under-openshell). When the CDI devices came later than OpenShell, restart it (`systemctl --user restart openshell-gateway`). OpenShell is a service of the user. The worker also runs while nobody is logged in, so OpenShell must too: `loginctl enable-linger`.
+3. **An image** with bash, python3, PyTorch with CUDA, and everything else that the scripts import, because they cannot download anything. Its WORKDIR must be `/`. KHAI's own images do not qualify as they are. An image that only lacks the right WORKDIR needs two lines:
+
+   ```dockerfile
+   FROM <an image with PyTorch and CUDA>
+   WORKDIR /
+   ```
+
+   Push it to a registry. Then give it a name on the site's image list, with its digest (`data_gear.execution.images` in the khai-cv config), and put its repository in the worker's `KHAI_ALLOWED_IMAGES` ([Launch policy](compute.md#launch-policy)).
+4. **Set the worker up again** with `KHAI_AGENT_SANDBOXES=true` and its other settings ([Installing a worker](compute.md#installing-a-worker)). The setup then also installs the extra `sandbox`. At its end, the line `agents` says whether the worker may run scripts, or what is missing.
+5. **Check it**, as the account that runs the worker, with a GPU that nothing uses:
+
+   ```sh
+   docker pull <image>@sha256:<digest>
+   "$KHAI_TARGET_ROOT/venv/bin/python" -m khai.integrations.compute.workers.sandbox_check \
+     <image>@sha256:<digest> --gpus 0
+   ```
+
+   It makes a sandbox with the worker's own code, lets a script compute on the GPU with PyTorch, brings a file in and one out, and deletes the sandbox. It needs no gateway and no plan. At its end it says `Agents can run scripts here`, or why not.
+
+A worker that was set up for scripts but cannot run them says why in its log, and tells the gateway each time it registers. Its other work goes on. An agent step then waits for a worker that can, and the plan's status says so.
+
 ## Sandboxes
 
+This part is about the sandboxes of a gateway on the host. Those of a worker are made the same way; what is different there is in [On a GPU worker](#on-a-gpu-worker).
+
 - **One per owner.** An owner's first script creates its sandbox from `OpenShellSandboxSettings.image` (`KHAI_EXEC_IMAGE`, default `python:3.12-slim-bookworm`), and its next scripts reuse it, so files in `/sandbox` (the working folder) and `/tmp` persist between scripts and between the owner's agents. A sandbox lives until the gateway closes it.
-- **Policy.** No network policy, so no egress. It reads the system folders (`/bin`, `/usr`, `/lib`, `/proc`, `/etc`, ...) and the `read_only` folders, which are bind-mounted read-only at their host paths. It writes only `/sandbox`, `/tmp`, `/dev/shm` and `/dev/null`. Landlock is `best_effort`. Each sandbox is limited to `cpu` (2) and `memory` (4Gi).
+- **Policy.** No network policy, so no egress. It reads the system folders (`/bin`, `/usr`, `/lib`, `/opt`, `/proc`, `/etc`, ...) and the `read_only` folders, which are bind-mounted read-only at their host paths. It writes only `/sandbox`, `/tmp`, `/dev/shm` and `/dev/null`. Landlock is `best_effort`. Each sandbox is limited to `cpu` (2) and `memory` (4Gi). It has no GPU, also when its image or Docker's setup would give it all of them (`NVIDIA_VISIBLE_DEVICES=void`).
 - **The user.** Scripts run with the user and group number of the gateway (`process.run_as_user`, `run_as_group`), because the gateway keeps many files for itself alone, such as the inputs of a workflow step. OpenShell runs nothing as root, so for a gateway of root the image says who the user is.
 - **The image** must have bash and python3, and a WORKDIR the sandbox user can use: an image whose WORKDIR is a root-owned folder fails with `WorkspaceValidationFailed`. The gear images (`tao-pytorch`, `tao-deploy`, `tao-data-services`) do not qualify as they are.
 - **Labels.** Each sandbox is labelled `app=khai-exec`, its site (`site`, a hash of `KHAI_WORK_DIR`), the gateway's run id (`gateway`) and a hash of its owner (`owner`, never the owner's id itself). At start the gateway deletes, in a background thread, the sandboxes that an earlier gateway of the same site left (`reap`); `close` deletes its own, and one that is still being made as soon as it is there. So several KHAI gateways can share one OpenShell.
@@ -33,10 +65,10 @@ The SDK is pinned to one version, that of `scripts/install_openshell.sh`, becaus
 
 ## Scripts
 
-- The script is sent on stdin (`bash -s --` or `python3 -`, with a run id as the last argument), run in `/sandbox` without a login shell, with `PYTHONUNBUFFERED=1`. A script is at most 512 KiB (`script_too_large`), so the request stays under the gateway's limit of about 1 MiB.
+- The script is sent on stdin (`bash -s --` or `python3 -`, with a run id as the last argument), run in `/sandbox` without a login shell, with `PYTHONUNBUFFERED=1` and `/sandbox` as its `HOME`. A script is at most 512 KiB (`script_too_large`), so the request stays under the gateway's limit of about 1 MiB.
 - **Closed folders** are closed inside the sandbox. What is closed changes while a sandbox lives, and its mounts do not, so each script starts through [the launcher](#the-launcher): `python3 -I -c <the source of confine.py> RULES -- bash -s -- <run id>`. The rules name the folders of the sandbox and what is closed in them at that moment. The launcher needs the image's `python3` and Landlock on the kernel; without them no script runs (exit code 125, with the reason). OpenShell 0.1.6 takes at most 32 KiB for one argument, so about 250 closed folders; beyond that every script is refused.
 - **Result.** `exit_code`, `stopped`, `stdout`, `stderr` and `truncated`. Only the first 4 KiB and last 4 KiB of each stream are kept (`HEAD_BYTES`, `TAIL_BYTES`), with `[... N bytes left out ...]` between them.
-- **Stopping.** OpenShell stops waiting at the timeout (exit code 124) but leaves the script running, and the SDK keeps all it reads in memory. So a script is killed when it passes its timeout (`stopped: "timeout"`; a script's own exit 124 before its timeout is not one), when it prints more than 16 MiB (`stopped: "output_limit"`, `exit_code` None; reading stops at once) and when its tool call is cancelled. The kill runs a second command in the sandbox that finds the run's process group (its leader's command line carries the run id) and kills each process in it, twice: the sandbox refuses a signal to a process group.
+- **Stopping.** OpenShell stops waiting at the timeout (exit code 124) but leaves the script running, and the SDK keeps all it reads in memory. So KHAI stops a script itself: when it passes its timeout (`stopped: "timeout"`; a script's own exit 124 before its timeout is not one), when it prints more than 16 MiB (`stopped: "output_limit"`, `exit_code` None; reading stops at once) and when its tool call is cancelled. A second command in the sandbox (`KILL_RUN`) finds the script's launcher, whose command line carries the run id, and asks it to end (SIGTERM). The launcher then ends the script with all that it has started. If it is still there after two seconds, the command kills its process group, one process after the other, twice: the sandbox refuses a signal to a process group.
 - **Threads.** The SDK is synchronous. Scripts run in the sandbox's own threads (`MAX_RUNNING`, 16 at a time; more wait), so a long script holds none of the threads the rest of the gateway uses for its databases; the other SDK calls run in `asyncio.to_thread`.
 - **Failures.** A machine without an OpenShell gateway, and a sandbox that cannot be started (it is deleted), are reported as `sandbox_unavailable`, with OpenShell's reason. A script whose call fails (the sandbox was deleted, the connection dropped) is reported as `sandbox_failed`, and the owner's sandbox is replaced on its next script. The harness tools turn both into tool errors the agent reads.
 
@@ -46,6 +78,33 @@ The SDK is pinned to one version, that of `scripts/install_openshell.sh`, becaus
 
 `read(owner, path, offset, size)` gets a part of a file out of a sandbox (at most 8 MiB, `MAX_READ_BYTES`). It is a script like any other, so it can read only what a script of that owner can read, whatever links there are. The agent of a workflow step saves its files this way.
 
+## On a GPU worker
+
+The agent works in the gateway. Only its scripts go to the worker.
+
+1. **A container holds the place.** The step gets a container on the worker, as a `docker` step does, with the image of its card and the booked GPUs. Nothing runs in it. So the worker checks the image, the folders and the GPUs as always, and nobody else gets these GPUs meanwhile.
+2. **The worker makes the sandbox beside it** (`WorkerSandboxes`, `compute/workers/sandboxes.py`), with the same image, files and GPUs. The files are only to read, also where the container could change them.
+3. **A first script shows that it works:** CUDA must start in it and see exactly the booked GPUs. Otherwise the step fails with the reason (`sandbox_unavailable`). From the first request until then it may take 7 minutes, without the time that the worker needs to fetch the image.
+4. **Each script is sent once and then asked about.** So it can run for longer than a message may take, and a connection that breaks for a moment costs nothing. A script that is sent twice runs once.
+5. **The sandbox goes before the container.** The worker deletes it and asks OpenShell until it is gone. Only then does the container end, and only then can another step have the GPUs.
+
+| Command to the worker | What it does |
+| --- | --- |
+| `open_sandbox` | Makes the sandbox of a Project (the step's container). Asked again until it is ready |
+| `run_code` | Starts a script, with an id |
+| `get_code` | What is known of a script: how long it has been running, or its result |
+| `read_file` | A part of a file, 512 KiB at most |
+
+There is no command that deletes a sandbox: closing or cancelling the Project does. The commands name only the Project. What the sandbox gets comes from the worker's own record of it, which its [launch policy](compute.md#launch-policy) has checked.
+
+- **GPUs** are given by their numbers (`cdi_devices`). To let CUDA start, the launcher leaves a script `/dev` and `/proc` to write to. OpenShell's own policy still limits what it can do there.
+- **CPU and memory** are those of the card (`cpus`, `memory`). Without them a sandbox gets at most 8 CPUs and 32 GiB.
+- **The user** of the scripts is the site's `container_user` when there is one, as numbers (`1000:1000`). OpenShell takes no names. Otherwise it is the gateway's user when the worker has the gateway's folders, and the worker's own when the files came over object storage.
+- **Only the time that scripts run counts as GPU time**, for all GPUs of the step. The GPUs stay booked while the agent thinks.
+- **When the worker service restarts**, it first deletes the sandboxes that the one before has left. The step fails with `worker_lost`, and is tried again when its card says so (`retry: {on: [worker_lost]}`).
+- **When the worker loses the gateway** for 15 minutes, it ends all its containers and their sandboxes.
+- **Closed files** are closed here too. They go along with each script, by their paths in the sandbox. Over object storage they are not sent to the worker at all.
+
 ## In place
 
 `LocalSandbox(LocalSandboxSettings)`, built when `KHAI_DEPLOY_MODE=openshell` (`config.exec_in_place`) and the kernel has Landlock (`confine.supported()`; otherwise the gateway logs a warning and agents get no script tools).
@@ -53,18 +112,20 @@ The SDK is pinned to one version, that of `scripts/install_openshell.sh`, becaus
 - **Working folders.** Each owner's folder is `root/<the gateway's run id>/<a hash of the owner>` (`root` defaults to `/tmp/khai-exec`), created with mode 0700 and kept for the owner's next scripts until the gateway restarts. A script starts there, with `HOME` and `TMPDIR` set to it. At start the gateway deletes, in a background thread, the run folders an earlier gateway left (`reap`); `close` kills the scripts still running and deletes its own.
 - **The launcher.** A script runs as `python3 -I confine.py RULES -- bash -s --` (or `python3 -`), with its source on stdin, in a process group of its own (see [the launcher](#the-launcher)). It reads and executes only the system folders (`/usr`, `/bin`, `/lib`, `/lib64`, `/etc`, `/proc`, `/dev`) and the CV service's `datasets` and `plans` folders, and changes only its working folder and `/dev/null`. The gateway's database, logs, `KHAI_WORK_DIR` (with its credential files), `/app` and other owners' folders cannot be opened or listed. Its address space is limited to 4 GiB (`memory_bytes`).
 - **Environment.** Only `PATH` (`/usr/local/bin:/usr/bin:/bin`, so `python3` is the image's Python with its standard library, not the gateway's virtual environment), `HOME`, `TMPDIR`, `LANG`, `PYTHONUNBUFFERED` and `PYTHONDONTWRITEBYTECODE`: none of the gateway's settings or keys.
-- **Stopping.** A script that passes its timeout (`stopped: "timeout"`), prints more than 16 MiB (`"output_limit"`) or whose tool call is cancelled is killed: a signal to its process group, then to each process of the group, one by one, twice, because an OpenShell sandbox refuses a signal to a process group. `exit_code` is None for a stopped script. At most `MAX_RUNNING` (4) scripts run at a time; more wait.
+- **Stopping.** A script that passes its timeout (`stopped: "timeout"`), prints more than 16 MiB (`"output_limit"`) or whose tool call is cancelled is stopped: its launcher is asked to end it with all that it has started. After two seconds, what is left of its process group is killed: a signal to the group, then to each of its processes, one by one, twice, because an OpenShell sandbox refuses a signal to a process group. `exit_code` is None for a stopped script. At most `MAX_RUNNING` (4) scripts run at a time; more wait.
 
 Verified in the gateway's OpenShell sandbox (OpenShell 0.1.6, Linux 6.8, Landlock ABI 4): a narrowed script could not open the plan database, list `/var/lib/khai`, read `KHAI_WORK_DIR` itself, open the gateway's `/proc/<pid>/environ`, write outside its folder or create an IPv4 or IPv6 socket; it could read the datasets, write its folder and `/dev/null`, create a Unix socket and start child processes. The tests (`tests/integrations/unit/test_local_sandbox.py`) run real scripts under the real limits and are skipped on a kernel without Landlock.
 
 ## The launcher
 
-`confine.py` narrows its own process, then replaces itself with the script's interpreter, which keeps the limits, as its children do. It never runs a script unnarrowed: a failed step ends it with exit code 125 and a message on stderr. It is the outer wall for a gateway that runs scripts in place, and a second one inside an OpenShell sandbox, which has a policy of its own.
+`confine.py` narrows its own process, then starts the script's interpreter, which has the same limits, as its children do. It never runs a script unnarrowed: a failed step ends it with exit code 125 and a message on stderr. It is the outer wall for a gateway that runs scripts in place, and a second one inside an OpenShell sandbox, which has a policy of its own.
+
+**A script ends with all that it has started.** The launcher waits for the script, then kills every program that the script has left in the background, also one with a session of its own (`setsid`). It does the same when the script is stopped. So nothing uses a GPU without being counted. The launcher ends with the script's exit code (128 and the number of the signal for one that was killed).
 
 - **Landlock** (Linux 5.13 or later, every file right the kernel's ABI handles): the script reads and executes only the folders that its rules name as `read`, and changes only those named as `write`. Landlock also keeps a script from reading other processes' memory or environment, the gateway's included.
 - **Closed folders** (`closed` in the settings of both sandboxes, asked again for each script): a script can list them, but not read what is in them. In a site that runs its plans as workflows they are the test sets of all its plans, for good, and the folders of the steps that score a test set, until their plan has ended (`CvPlans.closed_folders`): no decision may depend on either. Landlock rules can only allow, and each holds for all that is below its path. So the launcher gives a readable folder that holds something closed only the right to list names, and a rule of its own to everything beside the closed part. It follows no links there, so a link never opens what it leads to. A closed folder need not exist yet. Something new beside it is closed to the scripts that were already running.
 - **A seccomp filter:** `socket` fails with EACCES for every family but `AF_UNIX`, so a script reaches neither the network nor the gateway's own API; so do `io_uring_setup` and the calls of another ABI (x86 and x32 on x86_64). Landlock's TCP rules are not used: in an OpenShell sandbox, OpenShell makes connections on the process's behalf, outside its Landlock domain, and a test showed they did not block a connection there.
-- **Limits:** an address-space limit (`memory_bytes`; none in an OpenShell sandbox, which has its own memory limit) and no core files.
+- **Limits:** an address-space limit (`memory_bytes`; none in an OpenShell sandbox, which has its own memory limit, and CUDA needs a large address space) and no core files.
 
 ## The derived folder
 
@@ -82,6 +143,16 @@ Besides an owner's working folder, scripts may read and change one folder, `<KHA
 - In place, a script runs as the gateway's user. Landlock on this kernel (ABI 4) cannot stop it signalling the gateway's processes; that needs Landlock's signal scoping (ABI 6, Linux 6.12). Its CPU and disk use are those of the gateway's sandbox, limited only by its timeout.
 - In place, a script cannot list `/` or read anything outside the folders above, so tools that walk the whole file system fail.
 - A closed folder is closed by its path. A test set stays readable where its files also have another name (hard links, or images that it shares with other sets through links), in the `derived` folder, which scripts may change, and for a script that was started before its plan was approved. In a site that runs its plans as segments, nothing is closed.
-- Python's standard library only; scripts cannot install packages (no network).
+- On the gateway's machine: Python's standard library only. Scripts cannot install packages anywhere (no network).
 - Everything printed before a kill is returned, but a script killed for its output has no exit code.
-- The kill depends on `/proc` inside the sandbox; a script that starts a new process group escapes it, and is only deleted with its sandbox.
+- The launcher and the kill find programs through `/proc`. A script runs as the same user as its launcher, so it could kill the launcher. A program that has also left the script's process group then goes on until the sandbox is deleted.
+
+On a GPU worker:
+
+- **Tested with a stand-in for OpenShell**, never in a real one: the messages, the worker's records, restarts and lost connections, with the scripts really running under the launcher. On 2026-12-26 PyTorch 2.16 trained a small model on an RTX PRO 6000 under the launcher's limits, outside of OpenShell.
+- **`torch.distributed` does not work**, because a script has no network, not even to its own machine. Use one process, with `torch.nn.DataParallel` for several GPUs.
+- **Nobody can choose the size of the shared memory** (`/dev/shm`), and OpenShell does not document it. A card with `shm` is refused. Data loaders with workers need it, so use `num_workers=0` when they fail.
+- A script is at most 512 KiB, counted as JSON, and runs for at most 10 minutes (the limit of the tool).
+- Files come back in parts of 512 KiB, so a model of some GB takes long. Let a `docker` step make large files.
+- At most 256 closed files or folders inside the folders of one step.
+- The time that the worker takes to pull the image counts for nobody, but the agent holds one of the gateway's four places for agents.

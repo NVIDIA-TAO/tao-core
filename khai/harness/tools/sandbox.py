@@ -64,7 +64,8 @@ def _definition(name: str, language: str, place: str) -> ToolDefinition:
         version="1",
         description=(
             f"Run a {language} script in {place}. "
-            "Returns its exit code and the start and end of its stdout and stderr."
+            "Returns its exit code and the start and end of its stdout and stderr. "
+            "A program that it leaves running in the background ends with it."
         ),
         input_schema={
             "type": "object",

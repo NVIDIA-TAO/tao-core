@@ -9,7 +9,7 @@ OpenShell sandboxes (``OpenShellSandbox``).
 ``RULES`` is JSON: ``read`` (the folders and files the command may read and execute), ``closed`` (the
 folders and files in those that it may only list), ``write`` (those it may also change) and
 ``memory_bytes`` (its address-space limit, or null for none). The launcher limits its own process, then
-replaces itself with the command, which keeps the limits, as its children do:
+starts the command, which has the same limits, as its children do:
 
 - Landlock (Linux 5.13 or later): nothing outside ``read`` and ``write`` can be opened, listed or
   executed, and only what is under ``write`` can be changed. Landlock also keeps the command from
@@ -22,8 +22,15 @@ replaces itself with the command, which keeps the limits, as its children do:
 - ``RLIMIT_AS`` at ``memory_bytes``, and no core files.
 
 It never runs the command unnarrowed: when a step fails it ends with exit code 125 (``FAILED``)
-and says why on stderr. Standard library only: it runs as a script, outside the ``khai`` package, and in
-an OpenShell sandbox with the Python of that sandbox's image.
+and says why on stderr.
+
+It ends when the command ends, with the same exit code (128 and the number of the signal that ended it).
+Before that it ends all that the command has left running, also a program that has left the command's session.
+So nothing goes on in the background, where nobody counts its time. SIGTERM asks it to end the command now,
+and all of that.
+
+Standard library only: it runs as a script, outside the ``khai`` package, and in an OpenShell sandbox with
+the Python of that sandbox's image.
 """
 
 import ctypes
@@ -31,6 +38,7 @@ import json
 import os
 import platform
 import resource
+import signal
 import stat
 import struct
 import sys
@@ -45,6 +53,7 @@ LIST = 8  # read a folder: the names in it and in those below it
 READ = 1 | 4 | LIST  # execute, read a file, read a folder
 ON_FILE = 1 | 2 | 4 | 1 << 14 | 1 << 15  # the rights a rule on a file, not a folder, may hold
 PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 38, 22, 2
+PR_SET_CHILD_SUBREAPER = 36
 # seccomp: each architecture's audit value and its numbers for socket and io_uring_setup
 ARCHITECTURES = {"x86_64": (0xC000003E, 41, 425), "aarch64": (0xC00000B7, 198, 425)}
 ALLOW, DENY = 0x7FFF0000, 0x00050000 | 13  # SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO with EACCES
@@ -178,6 +187,54 @@ def _filter_calls() -> None:
         raise OSError(ctypes.get_errno(), "the seccomp filter could not be set")
 
 
+def run(command: list[str]) -> int:
+    """Run the command until it ends, or until SIGTERM. End what it leaves behind; its exit code."""
+    _prctl(PR_SET_CHILD_SUBREAPER, 1)  # who loses its parent among its children becomes one of this process
+    main = os.fork()
+    if main == 0:
+        try:
+            os.execvp(command[0], command)
+        except OSError as error:
+            why = f"The script was not run: {command[0]} could not start ({error})"
+            print(why, file=sys.stderr, flush=True)
+        os._exit(FAILED)
+
+    def stop(*_: object) -> None:
+        try:
+            os.kill(main, signal.SIGKILL)
+        except ProcessLookupError:  # it has just ended
+            pass
+
+    signal.signal(signal.SIGTERM, stop)
+    ended = 0
+    while ended != main:
+        ended, status = os.wait()
+    while left := _children():
+        for process in left:
+            os.kill(process, signal.SIGKILL)  # not reaped yet, so it is still there
+            os.waitpid(process, 0)
+    return 128 + os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+
+
+def _children() -> list[int]:
+    """The processes that this one has started, or that have become its own. None can be found where the rules
+    do not open ``/proc``."""
+    own, found = str(os.getpid()), []
+    try:
+        processes = [name for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return []
+    for name in processes:
+        try:
+            with open(f"/proc/{name}/stat") as file:
+                parent = file.read().rsplit(")", 1)[1].split()[1]  # after the command: its state, its parent
+        except (OSError, IndexError):  # it has just ended
+            continue
+        if parent == own:
+            found.append(int(name))
+    return found
+
+
 def _prctl(option: int, *arguments: object) -> int:
     values = [ctypes.c_ulong(value) if isinstance(value, int) else value for value in arguments]
     return _libc().prctl(option, *values, *[ctypes.c_ulong(0)] * (4 - len(values)))
@@ -207,11 +264,7 @@ def main(argv: list[str]) -> None:
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"The script was not run: it could not be narrowed ({error})", file=sys.stderr)
         sys.exit(FAILED)
-    try:
-        os.execvp(argv[3], argv[3:])
-    except OSError as error:
-        print(f"The script was not run: {argv[3]} could not start ({error})", file=sys.stderr)
-        sys.exit(FAILED)
+    sys.exit(run(argv[3:]))
 
 
 if __name__ == "__main__":

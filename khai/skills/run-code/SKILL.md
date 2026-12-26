@@ -43,7 +43,8 @@ parsing a result, computing a number.
    need (`head`, `tail`, `grep`, `wc -l`); the file stays for the next script.
 4. The default timeout is 120 s (`timeout_seconds`, at most 600). A script that passes it, or
    prints more than 16 MiB, is stopped (`stopped` says why), and what it printed before is
-   returned. Split long work into steps.
+   returned. Split long work into steps. A program started in the background (`&`, `nohup`) ends
+   with its script, so wait for it there.
 5. When a script fails, read `stderr`, fix the cause and run it again; never rerun it unchanged.
 
 ## Rules

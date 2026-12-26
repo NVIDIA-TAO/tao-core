@@ -28,8 +28,10 @@ from khai.core.contracts.jobs import (
     JobState,
     job_handle,
 )
+from khai.core.contracts.sandboxes import MAX_PART_BYTES, CodeResult, CodeRun, FilePart
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import (
+    MAX_FILE_DATA_CHARS,
     MAX_MOUNT_TOKEN_CHARS,
     MAX_PROGRESS_CHARS,
     MAX_READINESS_ERROR_CHARS,
@@ -43,6 +45,14 @@ from khai.core.errors import ErrorCategory, ErrorInfo, SchemaVersionError, Valid
 
 JOBS_MOUNT = BindMount(source="/srv/khai/jobs", target="/khai/jobs", read_only=False)
 DATA_MOUNT = BindMount(source="/srv/khai/data", target="/khai/data")
+OF_A_SANDBOX = {  # what each command to a Project's sandbox names, besides the Project
+    WorkerAction.OPEN_SANDBOX: {},
+    WorkerAction.RUN_CODE: {
+        "code": CodeRun(run_id="r1", interpreter="python", script="print(1)", timeout_seconds=60)
+    },
+    WorkerAction.GET_CODE: {"code_id": "r1"},
+    WorkerAction.READ_FILE: {"file_part": FilePart(path="out.json", offset=0, size=MAX_PART_BYTES)},
+}
 
 
 @pytest.fixture
@@ -87,6 +97,8 @@ def _request(spec, action):
         payload = {"project_spec": replace(project, container=mounted)}
     elif action is WorkerAction.CHECK_READINESS:
         payload = {"project_spec": _project(spec)}
+    elif action in OF_A_SANDBOX:
+        payload = {"project_handle": project_handle(_project(spec)), **OF_A_SANDBOX[action]}
     return WorkerRequest(request_id="request", action=action, **payload)
 
 
@@ -133,18 +145,24 @@ def _reply(spec, action):
             "readiness_errors": {READINESS_IMAGE: "registry_login_required: log in on the worker"},
             "free_bytes": 250 * 10**9,
         },
+        WorkerAction.OPEN_SANDBOX: {"sandbox_ready": False},
+        WorkerAction.RUN_CODE: {"code_result": CodeResult(run_id="r1", ended=False, seconds=0.0)},
+        WorkerAction.GET_CODE: {
+            "code_result": CodeResult(run_id="r1", ended=True, seconds=1.5, exit_code=0, stdout="1\n")
+        },
+        WorkerAction.READ_FILE: {"file_data": ""},  # nothing more is in the file
     }
     return WorkerReply(request_id="request", action=action, **fields[action])
 
 
 @pytest.mark.parametrize("action", list(WorkerAction))
-def test_all_actions_round_trip_in_schema_seven(spec, action):
+def test_all_actions_round_trip_in_schema_eight(spec, action):
     for record in (_request(spec, action), _reply(spec, action)):
         payload = record.to_dict()
-        assert payload["schema_version"] == 7
+        assert payload["schema_version"] == 8
         assert type(record).from_dict(payload) == record
-        # An older peer (version 6 cannot say how far a Job is) and a future version are both refused.
-        for version in (6, 8):
+        # An older peer (version 7 has no sandboxes for agents) and a future version are both refused.
+        for version in (7, 9):
             with pytest.raises(SchemaVersionError):
                 type(record).from_dict({**payload, "schema_version": version})
         with pytest.raises(ValidationError):
@@ -384,3 +402,26 @@ def test_storage_payloads_are_gone_from_worker_commands(spec):
     for name in ("storage_access", "storage_key", "worker_path"):
         with pytest.raises(ValidationError):
             WorkerRequest.from_dict({**payload, name: None})
+
+
+@pytest.mark.parametrize("action", list(OF_A_SANDBOX))
+def test_a_command_to_a_sandbox_names_its_project_and_what_it_is_about(spec, action):
+    request = _request(spec, action)
+    with pytest.raises(ValidationError):
+        replace(request, project_handle=None)
+    for other, payload in OF_A_SANDBOX.items():
+        if other is not action and payload:
+            with pytest.raises(ValidationError):
+                replace(request, **payload)
+
+
+def test_a_script_is_asked_about_by_its_id(spec):
+    with pytest.raises(ValidationError):
+        replace(_request(spec, WorkerAction.GET_CODE), code_id="no such id")
+
+
+def test_a_part_of_a_file_has_a_limit_in_a_reply_too(spec):
+    reply = _reply(spec, WorkerAction.READ_FILE)
+    assert replace(reply, file_data="A" * MAX_FILE_DATA_CHARS).file_data
+    with pytest.raises(ValidationError):
+        replace(reply, file_data="A" * (MAX_FILE_DATA_CHARS + 1))

@@ -214,11 +214,18 @@ def test_a_script_has_no_network_and_none_of_the_gateways_environment(sandbox, m
     assert run(sandbox, script, "python")["stdout"] == "[]\nrefused\nrefused\n"
 
 
-def test_a_script_past_its_timeout_is_stopped_with_every_process_it_started(sandbox):
-    result = run(sandbox, "sleep 60 & echo $$ $!; sleep 60", timeout=1)
+@pytest.mark.parametrize("script", [
+    "sleep 60 & echo $$ $!; sleep 60",
+    "setsid sleep 60 & echo $$ $!; sleep 60",
+    "echo $$ $PPID; kill -STOP $PPID; sleep 60",
+], ids=["in its group", "in a session of its own", "with a launcher that does not answer"])
+def test_a_script_past_its_timeout_is_stopped_with_every_process_it_started(sandbox, script):
+    started = time.monotonic()
+    result = run(sandbox, script, timeout=1)
     pids = [int(pid) for pid in result["stdout"].split()]
     assert result["stopped"] == "timeout" and result["exit_code"] is None
     assert len(pids) == 2 and all(gone(pid) for pid in pids)
+    assert time.monotonic() - started < 10
 
 
 def test_a_script_that_prints_too_much_is_stopped(sandbox):
@@ -230,18 +237,36 @@ def test_a_script_that_prints_too_much_is_stopped(sandbox):
 
 def test_a_cancelled_call_kills_its_script(sandbox):
     async def cancel_while_running():
-        call = asyncio.ensure_future(sandbox.run("alice", "bash", "echo $$ > pid; sleep 60", 30))
+        script = "setsid sleep 60 & echo $$ $! > pids; sleep 60"
+        call = asyncio.ensure_future(sandbox.run("alice", "bash", script, 30))
         folder = next((sandbox._settings.root).glob("*/*"), None)
-        while folder is None or not (folder / "pid").exists() or not (folder / "pid").read_text():
+        while folder is None or not (folder / "pids").exists() or not (folder / "pids").read_text():
             await asyncio.sleep(0.05)
             folder = next((sandbox._settings.root).glob("*/*"), None)
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call
-        return int((folder / "pid").read_text())
+        return [int(pid) for pid in (folder / "pids").read_text().split()]
 
-    pid = asyncio.run(cancel_while_running())
-    assert gone(pid)
+    pids = asyncio.run(cancel_while_running())
+    assert len(pids) == 2 and all(gone(pid) for pid in pids)
+
+
+def test_closing_the_sandbox_stops_the_scripts_that_run(sandbox):
+    async def close_while_running():
+        script = "setsid sleep 60 & echo $$ $! > pids; sleep 60"
+        call = asyncio.ensure_future(sandbox.run("alice", "bash", script, 30))
+        while not (written := [file for file in sandbox._settings.root.glob("*/*/pids") if file.read_text()]):
+            await asyncio.sleep(0.05)
+        pids = [int(pid) for pid in written[0].read_text().split()]
+        await sandbox.close()
+        return pids, (await call)["exit_code"]
+
+    started = time.monotonic()
+    pids, code = asyncio.run(close_while_running())
+    assert code == 137 and time.monotonic() - started < 20
+    assert len(pids) == 2 and all(gone(pid) for pid in pids)
+    assert list(sandbox._settings.root.iterdir()) == []
 
 
 def test_unknown_interpreters_and_overlong_scripts_are_refused(sandbox):
@@ -336,7 +361,7 @@ def test_a_private_sandbox_waits_for_no_script_of_the_gateway(sandbox, private):
 
     async def scenario():
         long = [asyncio.ensure_future(sandbox.run("alice", "bash", "sleep 60", 90)) for _ in range(6)]
-        while len(sandbox._groups) < local.MAX_RUNNING:
+        while len(sandbox._launchers) < local.MAX_RUNNING:
             await asyncio.sleep(0.02)
         result = await asyncio.to_thread(run, private, "echo mine")
         for call in long:
@@ -407,6 +432,54 @@ def test_the_launcher_never_runs_a_command_it_could_not_narrow(tmp_path):
     )
     assert without_landlock.returncode == confine.FAILED and "no Landlock" in without_landlock.stderr
     assert not (tmp_path / "ran").exists()
+
+
+SYSTEM = {"read": ["/usr", "/bin", "/lib", "/lib64", "/proc", "/etc"], "closed": [], "memory_bytes": None}
+
+
+@pytest.mark.parametrize("leaves", [
+    "sleep 300 & echo $! > left",  # it holds the output of the script open
+    "sleep 300 > /dev/null 2>&1 & echo $! > left",
+    "setsid bash -c 'echo $$ > left; exec sleep 300' > /dev/null 2>&1 &",
+    "setsid bash -c 'sleep 300 & echo $! > left; wait' > /dev/null 2>&1 &",
+], ids=["with the output", "without the output", "in its own session", "the child of another"])
+def test_what_a_script_leaves_running_ends_with_it(tmp_path, leaves):
+    """Nobody would count the time of a program in the background, and it may use a GPU."""
+    script = f"{leaves}\nuntil [ -s left ]; do sleep 0.05; done; exit 3"
+    rules = {**SYSTEM, "write": [str(tmp_path), "/dev/null"]}
+    started = time.monotonic()
+    ran = launch(rules, "bash", "-c", script, cwd=tmp_path)
+    assert (ran.returncode, ran.stderr) == (3, "") and time.monotonic() - started < 20
+    assert gone(int((tmp_path / "left").read_text()))
+
+
+def test_a_launcher_that_is_asked_to_end_ends_all_that_its_command_has_started(tmp_path):
+    script = "setsid sleep 300 & echo $$ $! > pids; wait"
+    rules = {**SYSTEM, "write": [str(tmp_path), "/dev/null"]}
+    launcher = subprocess.Popen(
+        [sys.executable, "-I", confine.__file__, json.dumps(rules), "--", "bash", "-c", script], cwd=tmp_path
+    )
+    pids = tmp_path / "pids"
+    deadline = time.monotonic() + 10
+    while not (pids.is_file() and pids.read_text().endswith("\n")):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    launcher.terminate()
+    assert launcher.wait(10) == 137
+    assert all(gone(int(pid)) for pid in pids.read_text().split())
+
+
+@pytest.mark.parametrize(("command", "code"), [
+    (("true",), 0),
+    (("bash", "-c", "exit 7"), 7),
+    (("bash", "-c", "kill -KILL $$"), 137),
+    (("bash", "-c", "(true &); sleep 0.5; exit 7"), 7),  # the launcher sees the end of another one first
+    (("nothing-of-this-name",), confine.FAILED),
+])
+def test_the_launcher_ends_as_its_command_does(tmp_path, command, code):
+    ran = launch({**SYSTEM, "write": [str(tmp_path)]}, *command, cwd=tmp_path)
+    assert ran.returncode == code
+    assert ("nothing-of-this-name could not start" in ran.stderr) == (code == confine.FAILED)
 
 
 def test_the_launcher_limits_memory_and_keeps_its_limits_across_exec(tmp_path):

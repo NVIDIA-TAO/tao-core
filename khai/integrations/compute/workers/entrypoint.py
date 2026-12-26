@@ -45,6 +45,7 @@ from khai.core.contracts.jobs import (
     ObjectTransfer,
     job_handle,
 )
+from khai.core.contracts.sandboxes import CodeResult, CodeRun, FilePart
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import (
     MAX_MOUNT_TOKEN_CHARS,
@@ -93,6 +94,7 @@ from khai.integrations.compute.workers.settings import (
 from khai.integrations.telemetry import resources as system_state
 
 if TYPE_CHECKING:
+    from khai.integrations.compute.workers.sandboxes import WorkerSandboxes
     from khai.integrations.compute.workers.transfers import WorkerTransfers
     from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring
 
@@ -358,6 +360,11 @@ class ExecutionWorker:
     of this worker may use one of them (``worker_gpu_busy``) or a program this worker did not start
     holds memory there (``gpu_in_use``), and other Projects are refused those GPUs until it ends.
 
+    A Project can have a sandbox beside its container, in which ``sandboxes`` runs the scripts of an agent
+    with the image, the files and the GPUs of the container. That it may exist is saved before it is made,
+    and such a Project ends only when its sandbox is gone. A worker without ``sandboxes`` makes none
+    (``sandboxes_unsupported``).
+
     A container operation's output (its stdout and stderr) is kept with its Job, bounded (``logs``) and
     with the operation's credential values masked (``_masked``). With ``forward_output`` it is also
     written to this service's log line by line (``JOB_OUTPUT``, ``_forwarded``), so ``journalctl -u
@@ -384,6 +391,7 @@ class ExecutionWorker:
         credentials: CredentialResolver | None = None,
         forward_output: bool = True,
         finished_plan_retention_seconds: float = DEFAULT_FINISHED_PLAN_RETENTION_SECONDS,
+        sandboxes: "WorkerSandboxes | None" = None,
     ) -> None:
         if not isinstance(scope, AccessScope) or not isinstance(target_id, str) or not target_id.strip():
             raise ValidationError("invalid_worker_identity", "Worker scope and target are required")
@@ -480,6 +488,8 @@ class ExecutionWorker:
         self.runtime = runtime
         self.launch_policy = launch_policy
         self.transfers = transfers
+        self.sandboxes = sandboxes
+        self._sandboxes_unknown: set[str] = set()  # Projects whose sandbox this worker cannot look for
         self.credentials = credentials
         self.max_active_projects = max_active_projects
         self.stop_timeout_seconds = stop_timeout_seconds
@@ -593,6 +603,8 @@ class ExecutionWorker:
             guard.close()
             raise ConflictError("worker_already_running", "Another service owns this worker state") from error
         self._guard = guard
+        if self.sandboxes is not None:
+            self.sandboxes.start()
         try:
             for project in await asyncio.to_thread(self.projects.entries):
                 self._scope(project.handle.key)
@@ -697,6 +709,8 @@ class ExecutionWorker:
                     stop_reason="accounting_unavailable",
                     accounting_uncertain=True,
                 )
+        if any([not self._sandbox_gone(entry) for entry in entries]) and self.sandboxes is not None:
+            await self.sandboxes.settle()  # this service ends now, so no later look can go on
         for entry in entries:
             try:
                 if not entry.snapshot.state.terminal:
@@ -1265,8 +1279,11 @@ class ExecutionWorker:
             )
 
     async def _cleanup_container(self, entry: ProjectEntry) -> None:
-        """Remove only this journal's stopped container, after preserving Job evidence."""
+        """Remove only this journal's stopped container, after preserving Job evidence. Its sandbox goes
+        first."""
         self._cleanup_pending[entry.handle.request_digest] = entry.handle
+        if not self._sandbox_gone(entry):
+            return  # the next safety pass goes on
         observation = await asyncio.to_thread(
             self.runtime.inspect_container,
             entry.snapshot.container_id or "khai-project-" + project_identity(entry.handle.key)[:40],
@@ -1294,6 +1311,8 @@ class ExecutionWorker:
     async def _container_gone(self, entry: ProjectEntry) -> None:
         """What waited until a Project has no container any more."""
         self._cleanup_pending.pop(entry.handle.request_digest, None)
+        if self.sandboxes is not None:
+            self.sandboxes.forget(entry.handle)
         await asyncio.to_thread(self._discard_scratch, entry)
         await self._finish_resource_project(project_identity(entry.handle.key))
 
@@ -1362,7 +1381,7 @@ class ExecutionWorker:
             ProjectState.STOP_REQUESTED,
             error=_error(
                 "stop_confirmation_pending",
-                "Container stop still requires confirmation",
+                "The end of the container, or of its sandbox, still requires confirmation",
                 retryable=True,
                 details={"cause_code": cause},
             ),
@@ -1375,6 +1394,8 @@ class ExecutionWorker:
             return entry.snapshot
         kind = entry.stop_kind or kind
         await self._project_update(handle, ProjectState.STOP_REQUESTED, error=entry.snapshot.error)
+        if not self._sandbox_gone(entry):
+            return (await self._stop_pending(handle, "sandbox_still_open")).snapshot
         if self.telemetry is not None:
             self.telemetry.record(
                 "compute.project.submission_gate_closed",
@@ -2448,6 +2469,74 @@ class ExecutionWorker:
             self.launch_policy.last_line, container, container.progress_file, MAX_PROGRESS_CHARS
         )
 
+    # ---- the scripts of an agent -------------------------------------------------------------------------
+    @_accepted
+    async def open_sandbox(self, handle: ProjectHandle) -> bool:
+        """Make the sandbox of a ready Project; whether it can be used. Ask again until it can."""
+        sandboxes = self._sandboxes(handle)
+        async with self._lock:
+            self._ready()
+            entry = await self._active_project(handle)
+            container = entry.spec.container
+            if not entry.sandbox_requested:
+                await self._require_fresh_contact()
+                await asyncio.to_thread(self.launch_policy.validate, container)
+                await asyncio.to_thread(
+                    self.projects.change, handle, lambda old: replace(old, sandbox_requested=True)
+                )
+            return sandboxes.open(handle, self.launch_policy.mounted(container))
+
+    async def run_code(self, handle: ProjectHandle, code: CodeRun) -> CodeResult:
+        """Start a script in the Project's sandbox, once for its id; what is known of it."""
+        sandboxes = self._sandboxes(handle)
+        await self._active_project(handle)
+        return sandboxes.run(handle, code)
+
+    async def get_code(self, handle: ProjectHandle, run_id: str) -> CodeResult:
+        """What is known of a script, or why it could not run."""
+        return self._sandboxes(handle).result(handle, run_id)
+
+    async def read_file(self, handle: ProjectHandle, part: FilePart) -> bytes:
+        """One part of a file, as a script in the Project's sandbox would read it."""
+        sandboxes = self._sandboxes(handle)
+        await self._active_project(handle)
+        return await sandboxes.read(handle, part)
+
+    def _sandboxes(self, handle: ProjectHandle) -> "WorkerSandboxes":
+        self._scope(getattr(handle, "key", None))
+        self._ready()
+        if self.sandboxes is None:
+            raise CapabilityError(
+                "sandboxes_unsupported", "This worker was set up without sandboxes for the scripts of agents"
+            )
+        return self.sandboxes
+
+    async def _active_project(self, handle: ProjectHandle) -> ProjectEntry:
+        """A Project whose container runs, and which nobody has asked to stop."""
+        entry = await asyncio.to_thread(self.projects.load, handle)
+        if entry.stop_kind or entry.snapshot.state.terminal:
+            raise ConflictError("project_stopping", "The Project has ended, or is being stopped")
+        if entry.snapshot.state not in (ProjectState.READY, ProjectState.RUNNING):
+            raise ConflictError("project_not_ready", "Project container is not running")
+        return entry
+
+    def _sandbox_gone(self, entry: ProjectEntry) -> bool:
+        """Whether nothing is left of the sandbox of a Project that ends. Asking begins its deletion. Only a
+        Project that asked for one ever waits here."""
+        if not entry.sandbox_requested:
+            return True
+        if self.sandboxes is not None:
+            return self.sandboxes.gone(entry.handle)
+        if entry.handle.request_digest not in self._sandboxes_unknown:
+            self._sandboxes_unknown.add(entry.handle.request_digest)
+            _LOGGER.warning(
+                "Project %s/%s had a sandbox, and this worker was set up without them since:"
+                " OpenShell may still have it",
+                entry.handle.key.plan_id,
+                entry.handle.key.project_id,
+            )
+        return True
+
     def _close_runtime(self) -> None:
         """Defer SDK close until image-only I/O stops using its client."""
         with self._pull_io_lock:
@@ -2486,6 +2575,8 @@ class ExecutionWorker:
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+            if self.sandboxes is not None:
+                await self.sandboxes.close()
             try:
                 await asyncio.to_thread(self._close_runtime)
             except Exception:

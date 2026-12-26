@@ -8,12 +8,14 @@ WorkerService never opens a target listener or starts the host-side DEFT loop.
 """
 
 import asyncio
+import base64
 import logging
 from time import monotonic
 from typing import TYPE_CHECKING, Protocol
 
-from khai.core.contracts.compute_projects import ProjectSpec
+from khai.core.contracts.compute_projects import ProjectHandle, ProjectSpec
 from khai.core.contracts.jobs import JobAdmission, JobAdmissionState, JobSpec
+from khai.core.contracts.sandboxes import CodeResult, CodeRun, FilePart
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
 from khai.core.errors import ConflictError, ErrorInfo, KhaiError, ProviderError
 from khai.core.interfaces.compute import ComputePort
@@ -53,6 +55,22 @@ class WorkerExecutor(ComputePort, Protocol):
     async def check_readiness(self, spec: ProjectSpec) -> tuple[dict[str, str], int]:
         """Check the Project's container could run now: each failed readiness check's reason, and
         the bytes free on the disk holding the worker's state."""
+        ...
+
+    async def open_sandbox(self, handle: ProjectHandle) -> bool:
+        """Make the sandbox for the scripts of an agent; whether it is ready."""
+        ...
+
+    async def run_code(self, handle: ProjectHandle, code: CodeRun) -> CodeResult:
+        """Start a script there, once for its id; what is known of it."""
+        ...
+
+    async def get_code(self, handle: ProjectHandle, run_id: str) -> CodeResult:
+        """What is known of a script."""
+        ...
+
+    async def read_file(self, handle: ProjectHandle, part: FilePart) -> bytes:
+        """One part of a file, as a script would read it."""
         ...
 
 
@@ -191,6 +209,15 @@ class WorkerService:
             elif action is WorkerAction.CHECK_READINESS:
                 errors, free_bytes = await self.worker.check_readiness(request.project_spec)
                 response.update(readiness_errors=errors, free_bytes=free_bytes)
+            elif action is WorkerAction.OPEN_SANDBOX:
+                response["sandbox_ready"] = await self.worker.open_sandbox(request.project_handle)
+            elif action is WorkerAction.RUN_CODE:
+                response["code_result"] = await self.worker.run_code(request.project_handle, request.code)
+            elif action is WorkerAction.GET_CODE:
+                response["code_result"] = await self.worker.get_code(request.project_handle, request.code_id)
+            elif action is WorkerAction.READ_FILE:
+                data = await self.worker.read_file(request.project_handle, request.file_part)
+                response["file_data"] = base64.b64encode(data).decode("ascii")
             return WorkerReply(**response)
         except KhaiError as error:
             return WorkerReply(request_id=request.request_id, action=request.action, error=error.info)

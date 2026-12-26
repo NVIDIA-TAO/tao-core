@@ -6,8 +6,9 @@
     -> its sandbox and its files are deleted
 
 The loop of the agent runs here, in the gateway. Only its scripts run in the sandbox, which sees the inputs
-of the step and nothing else (``CodeSandbox.private``). What the agent said, ran and got stays in the try's
-folder as its log.
+of the step and nothing else. It is on this machine (``GatewaySandbox.private``), or on a worker when the card
+asks for GPUs (``steps.worker_sandbox``). What the agent said, ran and got stays in the try's folder as its
+log.
 
 After a restart of the gateway a try starts again from the beginning. Nothing can happen twice: an agent
 changes nothing outside its sandbox before its answer is taken.
@@ -23,13 +24,13 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 from khai.core.contracts.llm import Message, Role, pending_tool_calls
 from khai.core.contracts.tools import ToolCall, ToolResult
 from khai.core.cv.validation import atomic_json
 from khai.core.errors import KhaiError, ValidationError
-from khai.core.interfaces.sandbox import CodeSandbox
+from khai.core.interfaces.sandbox import CodeSandbox, GatewaySandbox, closed_in
 from khai.core.workflow.names import CARDS_FILE, Cause, StepState
 from khai.harness.agents.step_agent import AgentModel, StepAgent
 from khai.harness.context.checkpoints import LoopCheckpoint
@@ -38,6 +39,7 @@ from khai.harness.skills import SKILL_FILE, instructions_of
 from khai.harness.tools.registry import ToolContext
 from khai.harness.workflow.containers import try_name
 from khai.harness.workflow.files import SharedFolders, SiteFolder, StepFiles
+from khai.harness.workflow.site_containers import SiteContainers
 from khai.harness.workflow.skills import SkillFolders
 from khai.harness.workflow.steps import (
     LOG_FILE,
@@ -50,6 +52,7 @@ from khai.harness.workflow.steps import (
 from khai.harness.workflow.steps.agent_tools import StepTools, given_inputs
 from khai.harness.workflow.steps.command import SKILL_FOLDER
 from khai.harness.workflow.steps.exchange import Exchange
+from khai.harness.workflow.steps.worker_sandbox import WorkerSandbox
 
 _LOGGER = logging.getLogger(__name__)
 AT_ONCE = 4  # agents that work at the same time; more wait for one to end
@@ -57,43 +60,57 @@ SANDBOX_WAIT_SECONDS = 60  # for the first, empty script in a new sandbox
 CLOSE_SECONDS = 60.0  # how long the gateway waits for an agent when it closes
 LOGGED_CHARS = 10_000  # of one result or one argument. A script is logged whole
 RATE_LIMIT_STATUS = 429
+OUT_OF_TIME = "run_timeout"  # the error of an agent whose time was over
 
 
 class AgentSteps:
     """Runs the agent steps of all plans.
 
-    ``jobs``: the folder with the tries' own folders. ``folders``: the site's folders that steps may read.
-    ``model``: the language model for the steps of a plan, by its id; None when there is none. ``sandbox``:
-    where scripts run, asked when a step needs it; None: nowhere. ``closed``: what no agent may read.
+    ``containers``: those of the site, which also hold the sandboxes on workers. ``model``: the language model
+    for the steps of a plan, by its id; None when there is none. ``sandbox``: where scripts run on the
+    gateway's machine, asked when a step needs it; None: nowhere. ``closed``: what no agent may read.
     """
 
     def __init__(
         self,
-        jobs: Path,
-        folders: Sequence[Path],
+        containers: SiteContainers,
         exchange: Exchange,
         skills: SkillFolders,
         model: Callable[[str], AgentModel | None],
-        sandbox: Callable[[], CodeSandbox | None] = lambda: None,
+        sandbox: Callable[[], GatewaySandbox | None] = lambda: None,
         closed: Callable[[], Sequence[str]] = tuple,
         at_once: int = AT_ONCE,
     ) -> None:
-        self.way = SharedFolders(jobs)
-        self.folders = tuple(SiteFolder(folder, PurePosixPath(folder)) for folder in folders)
+        site = containers.site
+        self.containers, self.way = containers, SharedFolders(site.jobs)
+        # its files have the same paths for the tools of an agent here and for its scripts, wherever they run
+        self.folders = tuple(SiteFolder(one.source, PurePosixPath(one.source)) for one in site.folders)
         self.exchange, self.skills, self.model = exchange, skills, model
         self.sandbox, self.closed, self.at_once = sandbox, closed, at_once
         self._tries: dict[Any, _Try] = {}  # by their key, until the engine has their outputs
         self._lock, self._closing = threading.Lock(), False
 
     def start(self, call: StepCall) -> None:
-        """Start the agent of a try."""
+        """Start the agent of a try, once its sandbox on a worker is there if it needs one."""
         with self._lock:
             if self._closing or call.key in self._tries:
                 return
-            if sum(one.thread.is_alive() for one in self._tries.values()) >= self.at_once:
+            if sum(not one.over for one in self._tries.values()) >= self.at_once:
                 raise StepDeferred("one of the agents that work now to end")
             self._tries[call.key] = one = _Try(self, call)
-            one.thread.start()
+        try:
+            if call.placement is not None:
+                one.open()
+        except Exception:
+            self._forget(call)
+            if self._closing:  # the next gateway starts it again
+                return
+            raise
+        with self._lock:
+            if not self._closing:
+                one.thread.start()
+                return
+        one.let_go()
 
     def poll(self, call: StepCall) -> StepStatus:
         """How the agent of a try is."""
@@ -106,8 +123,8 @@ class AgentSteps:
         """Stop the agent, and wait until its sandbox is deleted. One that has answered already keeps its
         answer for ``outputs``."""
         one = self._tries.get(call.key)
-        if one is None:
-            shutil.rmtree(self.way.jobs / try_name(call), ignore_errors=True)  # from a gateway that broke off
+        if one is None:  # it never worked here, but a gateway that broke off may have left something
+            _Try(self, call).let_go()
             return StepStatus(StepState.CANCELLED)
         one.stop()
         one.thread.join()
@@ -127,11 +144,21 @@ class AgentSteps:
         for one in tries:
             one.stop()
         for one in tries:
-            one.thread.join(CLOSE_SECONDS)
+            if one.thread.is_alive():
+                one.thread.join(CLOSE_SECONDS)
 
     def _forget(self, call: StepCall) -> "_Try":
         with self._lock:
             return self._tries.pop(call.key)
+
+
+class _Prepared(NamedTuple):
+    """What an agent has to do, and with what."""
+
+    files: StepFiles
+    tools: StepTools
+    instructions: str
+    task: dict[str, Any]
 
 
 class _Try:
@@ -141,23 +168,64 @@ class _Try:
         self.site, self.call, self.name = site, call, try_name(call)
         self.folder = site.way.jobs / self.name
         self.record = _Record(call)
+        self.prepared: _Prepared | None = None
         self.sandbox: CodeSandbox | None = None
         self.waiting_for: str | None = "its files"
         self.outputs: Mapping[str, Any] | None = None
         self.error: StepFailed | None = None
+        self._lost: StepFailed | None = None  # why its sandbox is of no use any more
         self._lock, self._stopped = threading.Lock(), False
         self._cancel: Callable[[], None] | None = None  # ends its work, once there is some
         self.thread = threading.Thread(target=self._run, name=f"khai-agent {call.key}", daemon=True)
 
     # ---- from outside ------------------------------------------------------------------------------------
+    @property
+    def over(self) -> bool:
+        """Whether nothing of it runs any more. One whose sandbox is still being made has not begun."""
+        return self.thread.ident is not None and not self.thread.is_alive()
+
+    def open(self) -> None:
+        """Lay out the files, and let the worker of the try make its sandbox. An image can take long to get
+        there, so this comes before the time of the step begins to count."""
+        try:
+            self._model()  # without one the agent could not begin
+            self.prepared = self._prepare()
+            tools = self.prepared.tools
+            self.sandbox = WorkerSandbox(
+                self.site.containers,
+                self.call,
+                lambda: closed_in([(path, path) for path in tools.readable], self.site.closed()),
+                self._give_up,
+            )
+            self.sandbox.open(self.prepared.files)
+        except Exception:
+            self.let_go()
+            raise
+        tools.sandbox, self.waiting_for = self.sandbox, None
+
+    def let_go(self) -> None:
+        """Delete what is left of a try whose agent does not work: its container and sandbox, its files."""
+        if self.call.placement is not None:
+            containers = self.site.containers
+            containers.let_go(self.call, containers.of(self.call))
+        self._delete()
+
     def status(self) -> StepStatus:
         """Where the try is now."""
         if self.thread.is_alive():
-            return StepStatus(StepState.RUNNING, waiting_for=self.waiting_for)
+            return self._status(StepState.RUNNING, waiting_for=self.waiting_for)
         if self.error is None:
-            return StepStatus(StepState.SUCCEEDED)
+            return self._status(StepState.SUCCEEDED)
         cancelled = self.error.cause is Cause.CANCELLED
-        return StepStatus(StepState.CANCELLED if cancelled else StepState.FAILED, error=self.error)
+        return self._status(StepState.CANCELLED if cancelled else StepState.FAILED, error=self.error)
+
+    def _status(self, state: StepState, **more: Any) -> StepStatus:
+        """``state``, with the time that scripts have run on a worker. Only that time counts for GPUs."""
+        if not isinstance(self.sandbox, WorkerSandbox):
+            return StepStatus(state, **more)
+        before = self.call.used_seconds  # until the gateway stopped, as it was seen last
+        uncertain = self.sandbox.uncertain or before > 0
+        return StepStatus(state, before + self.sandbox.seconds, uncertain, **more)
 
     def stop(self) -> None:
         """End the work of the agent. Its thread then deletes the sandbox and ends."""
@@ -169,7 +237,6 @@ class _Try:
     # ---- in the thread -----------------------------------------------------------------------------------
     def _run(self) -> None:
         try:
-            self._delete()  # what a gateway that broke off has left
             self.record.begin()
             self.outputs = asyncio.run(self._main())
         except StepFailed as error:
@@ -198,17 +265,25 @@ class _Try:
         try:
             return await work
         except asyncio.CancelledError:
+            if self._lost is not None and not self._stopped:
+                raise self._lost from None
             raise StepFailed(Cause.CANCELLED, "The step was stopped") from None
         finally:
             with self._lock:  # the loop ends soon, and there is nothing left to stop
                 self._cancel = None
             await self._close_sandbox()
 
+    def _give_up(self, error: StepFailed) -> None:
+        """End the work because of its sandbox. It is called in the event loop of the thread."""
+        self._lost = error
+        if self._cancel is not None:
+            self._cancel()
+
     async def _work(self) -> Mapping[str, Any]:
         call, started = self.call, time.monotonic()
         model = self._model()
-        tools, instructions, task = await asyncio.to_thread(self._prepare)
-        if tools.scripts:
+        _, tools, instructions, task = self.prepared or await asyncio.to_thread(self._prepare)
+        if tools.scripts and tools.sandbox is None:
             self.waiting_for = "its sandbox"
             tools.sandbox = await self._made_sandbox(tools.readable)
         self.waiting_for = None
@@ -223,6 +298,8 @@ class _Try:
         try:
             await agent.run(task, ToolContext(owner=self.name, checkpoint=self.record.save))
         except KhaiError as error:
+            if error.code == OUT_OF_TIME and call.placement is not None:
+                self.site.containers.worker(call)  # a worker that has gone away is the reason then
             raise _failure(error, cut_short) from None
         return tools.outputs
 
@@ -235,10 +312,11 @@ class _Try:
             raise StepFailed(Cause.AGENT_FAILED, "This KHAI has no language model for the agent of a step")
         return model
 
-    def _prepare(self) -> tuple[StepTools, str, dict[str, Any]]:
-        """Lay out the agent's files; its tools, the instructions of its skill, and its task."""
+    def _prepare(self) -> _Prepared:
+        """Lay out the agent's files, and say what it has to do."""
+        self._delete()  # what a gateway that broke off has left
         call, site, step = self.call, self.site, self.call.step
-        files = StepFiles(self.name, PurePosixPath(site.way.jobs), site.folders)
+        files = StepFiles(self.name, PurePosixPath(site.way.jobs), site.folders, site.closed())
         given = given_inputs(call, site.exchange, files)
         skill = step.uses.partition("/")[0]
         own = site.skills.files(step.skill, skill)
@@ -267,7 +345,7 @@ class _Try:
         }
         readable = site.way.readable(files)
         tools = StepTools(step, self.name, given, site.exchange, self.folder, readable, closed=site.closed)
-        return tools, instructions, task
+        return _Prepared(files, tools, instructions, task)
 
     async def _made_sandbox(self, readable: Sequence[Path]) -> CodeSandbox:
         """A new sandbox that reads these files and folders, once it runs a first script."""
@@ -374,7 +452,7 @@ def _failure(error: KhaiError, cut_short: bool) -> StepFailed:
     """Why an agent gave no answer, as the engine knows it. ``cut_short``: the plan left it less time than its
     card."""
     code, details = error.code, {**error.info.to_dict()["details"], "code": error.code}
-    if code == "run_timeout" and cut_short:
+    if code == OUT_OF_TIME and cut_short:
         return StepFailed(Cause.TIMEOUT, "The time that the plan had left for the step was used up", details)
     if code == "provider_http_error" and details.get("status_code") == RATE_LIMIT_STATUS:
         return StepFailed(Cause.RATE_LIMITED, "The language model takes no more requests for now", details)

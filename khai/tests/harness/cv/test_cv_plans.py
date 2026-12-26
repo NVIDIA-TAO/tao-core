@@ -30,6 +30,7 @@ from workflow_support import RunningClock, until
 from khai.core.cv.validation import file_sha256
 from khai.core.workflow.names import CommandKind, StepState
 from khai.harness.cv.report import delivery
+from khai.harness.workflow.site_containers import SiteContainers
 from khai.harness.workflow.store import FINAL, OPEN
 
 SLOW = {"gain": 0.0001}
@@ -157,6 +158,16 @@ def test_a_plan_that_trains_nothing_delivers_what_it_has_found(cv_gateway, wishe
     [(_, text)] = gateway.told(plan_id)
     assert said in text
     assert "train" not in text
+
+
+def test_a_plan_that_has_ended_closes_what_its_steps_have_left_open(cv_gateway, monkeypatch):
+    """A worker may not answer when a step wants to close its container."""
+    left = []
+    monkeypatch.setattr(SiteContainers, "let_go", lambda self, call, container: left.append(container.name))
+    gateway = cv_gateway()
+    plan_id = gateway.start(**intent(evaluate=True))
+    assert gateway.finish(plan_id)["status"] == "completed" and left
+    until(lambda: not gateway.site.docker().open_containers(), "the worker closes them")
 
 
 def test_a_plan_that_only_mines_delivers_the_mined_rows(cv_gateway):

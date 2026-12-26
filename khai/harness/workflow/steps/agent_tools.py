@@ -41,8 +41,8 @@ MAX_FILE_BYTES = 256 * 1024 * 1024  # of one file that the agent wrote
 MAX_FILES = 200  # that one JSON output names
 READ_SECONDS, WRITE_SECONDS = 60, 300
 SANDBOX = (
-    "the sandbox of this step: no network, the files of your inputs read-only, and the files in your working "
-    "folder kept until the step ends"
+    "the sandbox of this step: {gpus}no network, the files of your inputs read-only, and the files in your "
+    "working folder kept until the step ends"
 )
 _TEXT = {"type": "string", "minLength": 1}
 
@@ -123,9 +123,14 @@ class StepTools:
             AgentTool.WRITE_OUTPUT: self._write_output,
             AgentTool.SUBMIT_RESULT: self._submit_result,
         }
-        scripts = sandbox_bindings(self.sandbox, SANDBOX) if self.scripts else ()
+        scripts = sandbox_bindings(self.sandbox, self._place_of_scripts()) if self.scripts else ()
         by_name = {one.ref.name: one for one in scripts}
         return tuple(by_name[tool.value] if tool.runs_scripts else make[tool]() for tool in self.tools)
+
+    def _place_of_scripts(self) -> str:
+        """The sandbox of the step in the words of its tools."""
+        count = self.step.gpus
+        return SANDBOX.format(gpus=f"{count} GPU{'s' if count > 1 else ''}, " if count else "")
 
     # ---- reading -----------------------------------------------------------------------------------------
     def _read_input(self) -> BoundTool:
@@ -363,4 +368,4 @@ def _empty(folder: Path) -> None:
     folder.mkdir(parents=True)
 
 
-__all__ = ["Given", "SANDBOX", "SHORT_BYTES", "StepTools", "given_inputs"]
+__all__ = ["Given", "SHORT_BYTES", "StepTools", "given_inputs"]

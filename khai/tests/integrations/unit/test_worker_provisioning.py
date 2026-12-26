@@ -108,6 +108,7 @@ class FakeSystem:
         self.watch = None
         # Other units' (UnitFileState, ActiveState); a unit not listed is enabled.
         self.units = {}
+        self.sandbox_answer = ""  # why the installed worker can run no agents' scripts; None: it fails
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -127,6 +128,8 @@ class FakeSystem:
             self.active = True
         if argv[:4] == ["sudo", "-n", "systemctl", "stop"]:
             self.active = False
+        if "-c" in argv and "unavailable" in argv[-2]:
+            return result(int(self.sandbox_answer is None), (self.sandbox_answer or "").encode() + b"\n")
         if "-c" in argv:
             return result(1 if self.probe_code else 0, (self.probe_code or "").encode())
         if argv[0] == "systemd-analyze":
@@ -1340,6 +1343,60 @@ def test_install_builds_the_environment_from_exactly_this_checkout(machine):
     assert resolve[-2:] == ["--no-input", f"{checkout}[compute]"]
     assert resolve.count("--force-reinstall") == 0
     assert reinstall[-3:] == ["--force-reinstall", "--no-deps", checkout]
+
+
+@pytest.mark.parametrize(
+    "said, shown",
+    [
+        ("", "may run scripts here, in OpenShell sandboxes"),
+        ("no OpenShell gateway was found", "run no scripts here: no OpenShell gateway was found"),
+    ],
+)
+def test_a_worker_for_agents_scripts_gets_the_openshell_sdk_and_says_whether_it_can_run_them(
+    machine, monkeypatch, capsys, said, shown
+):
+    monkeypatch.setenv("KHAI_AGENT_SANDBOXES", "true")
+    machine.system.sandbox_answer = said
+
+    machine.install()
+
+    resolve = next(argv for argv in machine.system.calls if argv[1:4] == ["-m", "pip", "install"])
+    assert resolve[-1] == f"{machine.checkout}[compute,sandbox]"
+    assert worker_json(machine)["agent_sandboxes"] is True
+    assert f"  agents      {shown}\n" in capsys.readouterr().out
+
+
+def test_a_worker_whose_sandboxes_nobody_can_check_is_installed_all_the_same(machine, monkeypatch, capsys):
+    """It does all its other work without them."""
+    monkeypatch.setenv("KHAI_AGENT_SANDBOXES", "true")
+    machine.system.sandbox_answer = None
+
+    machine.install()
+
+    output = capsys.readouterr().out
+    assert output.startswith("KHAI worker ready.\n") and "agents      not known, see the setup log" in output
+
+
+def test_the_check_of_the_sandboxes_asks_the_installed_worker(machine, monkeypatch):
+    monkeypatch.setenv("KHAI_AGENT_SANDBOXES", "true")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(machine.base / "no-openshell-here"))
+    monkeypatch.delenv("OPENSHELL_GATEWAY", raising=False)
+    machine.install()
+    (probe,) = (argv for argv in machine.system.calls if "-c" in argv and "unavailable" in argv[-2])
+
+    checked = machine.system.real_run([sys.executable, *probe[1:]], capture_output=True, text=True)
+
+    assert checked.returncode == 0, checked.stderr
+    assert checked.stdout.strip() in (
+        "no OpenShell gateway was found",
+        "the OpenShell SDK is not installed (khai[sandbox], with Python 3.11 or later)",
+        "its Linux is too old for OpenShell, which needs 6.2 or later",
+    )
+
+
+def test_a_worker_that_runs_no_agents_scripts_says_how_to_change_that(machine, capsys):
+    machine.install()
+    assert "agents      run no scripts here (KHAI_AGENT_SANDBOXES is not set)" in capsys.readouterr().out
 
 
 def test_install_fetches_and_installs_nothing_but_python_packages(machine):

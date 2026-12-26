@@ -3,8 +3,9 @@
 """Which worker runs a step, and on which GPUs.
 
 A worker is chosen for each step, not for a plan. The choice looks at these things in this order: the worker
-the plan names, the GPU type and enough free GPUs, where the files of the step are, and the least work. When
-the user has said how many GPUs a plan may use, steps that could run side by side wait for each other.
+the plan names, sandboxes if the step needs one for the scripts of its agent, the GPU type and enough free
+GPUs, where the files of the step are, and the least work. When the user has said how many GPUs a plan may
+use, steps that could run side by side wait for each other.
 
 GPUs are booked: the choice writes them into the engine's database before anything starts, one row for each
 GPU, so two steps never get the same one, whichever plans they belong to. The worker checks again before it
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from khai.core.contracts.worker_channels import WorkerRegistration, gpu_indexes
+from khai.core.workflow.cards import GPU_SANDBOX
 from khai.core.workflow.files import LockedStep
 from khai.harness.workflow.store import StepKey, WorkflowStore
 
@@ -131,7 +133,19 @@ def _fits(worker: WorkerRegistration, wanted: Mapping[str, Any]) -> bool:
     """Whether the worker could run the step if nothing else ran on it."""
     if wanted.get("worker") and worker.worker_id != wanted["worker"]:
         return False
+    if runs_scripts(wanted) and worker.sandbox_error is not None:
+        return False
     return len(_usable(worker, wanted)) >= wanted["gpu"]
+
+
+def runs_scripts(wanted: Mapping[str, Any]) -> bool:
+    """Whether a step with these requirements needs a sandbox on its worker, for the scripts of its agent."""
+    return wanted.get("sandbox") == GPU_SANDBOX
+
+
+def without_sandboxes(workers: Iterable[WorkerRegistration]) -> str:
+    """Why each of these workers cannot run the scripts of agents, in words; empty when all of them can."""
+    return "; ".join(f"{one.worker_id}: {one.sandbox_error}" for one in workers if one.sandbox_error)
 
 
 def _usable(worker: WorkerRegistration, wanted: Mapping[str, Any]) -> tuple[int, ...]:
@@ -154,6 +168,10 @@ def _missing(wanted: Mapping[str, Any], connected: Sequence[WorkerRegistration])
         return "a worker (none is connected)"
     if wanted.get("worker") and all(worker.worker_id != wanted["worker"] for worker in connected):
         return f"the worker {wanted['worker']} (it is not connected)"
+    if runs_scripts(wanted):
+        able = [worker for worker in connected if _fits(worker, {**wanted, "sandbox": None})]
+        if able:
+            return f"a worker that can run the scripts of its agent ({without_sandboxes(able)})"
     return f"a worker with {_gpus(wanted, wanted['gpu'])} (none of the connected workers has that)"
 
 
@@ -178,4 +196,4 @@ def _gpus(wanted: Mapping[str, Any], count: int, *, free: bool = False) -> str:
     return f"{'a' if count == 1 else count}{state}{kind} GPU{'' if count == 1 else 's'}"
 
 
-__all__ = ["Fleet", "NoPlace", "Placement", "Placer"]
+__all__ = ["Fleet", "NoPlace", "Placement", "Placer", "runs_scripts", "without_sandboxes"]

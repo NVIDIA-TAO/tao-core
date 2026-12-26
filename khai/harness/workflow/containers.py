@@ -5,6 +5,9 @@
 For KHAI's worker module a container is a Project and what runs in it is a Job. Both have the name of the try
 (``try_name``), and the gateway's compute journals keep them, so a gateway that starts again finds them. Every
 call here goes through the gateway's compute, which waits for a lost worker to come back.
+
+The scripts of an agent do not run in the container. The worker makes a sandbox beside it, with its image, its
+files and its GPUs, and closing the container deletes that too.
 """
 
 import time
@@ -16,6 +19,7 @@ from typing import Any, Protocol
 from khai.core.contracts.artifacts import ArtifactRef
 from khai.core.contracts.callbacks import ExecutionRef
 from khai.core.contracts.compute_projects import (
+    ProjectHandle,
     ProjectKey,
     ProjectSnapshot,
     ProjectSpec,
@@ -33,6 +37,7 @@ from khai.core.contracts.jobs import (
     ObjectLinks,
     ObjectTransfer,
 )
+from khai.core.contracts.sandboxes import CodeResult, CodeRun, FilePart
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.cv.validation import digest
 from khai.core.errors import KhaiError
@@ -47,6 +52,7 @@ LOG_LINES, LOG_BYTES = 10_000, 262_144  # the most that a worker gives at once
 
 CALL_SECONDS = 120.0  # one question to a worker
 SLICE_SECONDS = 15.0  # a call that waits for the worker comes back this often, to see whether to stop
+MAKE_SANDBOX_SECONDS = 600.0  # how long a worker may take for it; it gives up by itself before
 STOP_SECONDS = 180.0  # how long a worker may take to confirm that a container has stopped
 MOVE_SECONDS = 6 * 3600.0  # how long one batch of files may take
 
@@ -70,7 +76,12 @@ _BUSY = {  # the worker is fine, but it cannot take the step now: what the step 
     "host_contact_expired": "the worker {worker} to hear from the gateway again",
 }
 _WRONG_SETTINGS = frozenset(
-    {"unsupported_docker_option", "invalid_docker_option", "invalid_container_request"}
+    {
+        "unsupported_docker_option",
+        "invalid_docker_option",
+        "invalid_container_request",
+        "invalid_sandbox_user",
+    }
 )
 _NO_IMAGE = "none@sha256:" + "0" * 64  # for a question about folders, which runs no container
 
@@ -123,6 +134,7 @@ class Container:
         self.compute, self.call, self.name = compute, call, try_name(call)
         self.worker_id = call.placement.worker_id
         self.poll_seconds = compute.timings.poll_seconds
+        self._handle: ProjectHandle | None = None  # once it was opened here
 
     def _ask(self, work: Callable[[Any], Any], seconds: float = CALL_SECONDS) -> Any:
         return self.compute.call(work, seconds)
@@ -230,15 +242,14 @@ class Container:
 
         deadline = time.monotonic() + self.compute.timings.project_ready_seconds
         while True:
-            try:
-                handle = self._ask(
-                    prepare
-                )  # a worker that started again goes on with a pull when asked again
+            try:  # a worker that started again goes on with a pull when it is asked again
+                handle = self._ask(prepare)
             except KhaiError as error:
                 if error.code != "project_identity_conflict":
                     raise
                 self.stop()  # the site's settings have changed since this try opened its container
                 handle = self._ask(prepare)
+            self._handle = handle
             try:
                 self._ask(
                     lambda controller: controller.wait_project_ready(
@@ -291,6 +302,31 @@ class Container:
                 if not not_taken or time.monotonic() > deadline:
                     raise
             self._stop_if_asked()
+
+    # ---- the scripts of an agent -------------------------------------------------------------------------
+    def open_sandbox(self) -> None:
+        """Let the worker make the sandbox beside the open container, and wait until scripts can run there."""
+        deadline = time.monotonic() + MAKE_SANDBOX_SECONDS
+        while not self._ask(lambda controller: _plugin(controller).open_sandbox(self._handle)):
+            if time.monotonic() > deadline:
+                raise StepFailed(
+                    Cause.WORKER_NOT_READY,
+                    f"The worker {self.worker_id} made no sandbox within {MAKE_SANDBOX_SECONDS:.0f} s",
+                    {"worker_id": self.worker_id},
+                )
+            self._stop_if_asked(self.poll_seconds)
+
+    def run_code(self, code: CodeRun) -> CodeResult:
+        """Start a script in the sandbox; what is known of it. Called again, it does not start twice."""
+        return self._ask(lambda controller: _plugin(controller).run_code(self._handle, code))
+
+    def code_result(self, run_id: str) -> CodeResult:
+        """What is known of a script that was started."""
+        return self._ask(lambda controller: _plugin(controller).get_code(self._handle, run_id))
+
+    def read_file(self, part: FilePart) -> bytes:
+        """A part of a file, as a script would read it; shorter than asked for only at the file's end."""
+        return self._ask(lambda controller: _plugin(controller).read_file(self._handle, part))
 
     # ---- ending it ---------------------------------------------------------------------------------------
     def ask_to_end(self) -> bool:

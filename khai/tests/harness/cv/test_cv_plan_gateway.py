@@ -96,14 +96,15 @@ def test_a_gateway_offers_agents_when_it_has_a_model_and_a_sandbox_for_them(cv_g
         offer = gateway.plans.offer(plan_id)
         return StepType.AGENT in offer.runs, offer.sandboxes
 
-    assert offered() == (False, frozenset())
+    # a worker that makes sandboxes with GPUs may be away now: the compile step says when none is there
+    assert offered() == (False, frozenset({"gpu"}))
     gateway.site.agents = Models(iter)
-    assert offered() == (True, frozenset())
+    assert offered() == (True, frozenset({"gpu"}))
     gateway.site.sandbox = ScriptSandbox(gateway.site.folder)
-    assert offered() == (True, frozenset({"gateway"}))
+    assert offered() == (True, frozenset({"gateway", "gpu"}))
     # the step that needs the model says what is wrong with it. The plan can still be looked at
     gateway.site.agents.error = ValidationError("deft_profile_unavailable", "Its key is gone")
-    assert offered() == (True, frozenset({"gateway"}))
+    assert offered() == (True, frozenset({"gateway", "gpu"}))
 
 
 def test_an_agent_reads_the_sites_folders_and_nothing_that_is_closed(cv_gateway):

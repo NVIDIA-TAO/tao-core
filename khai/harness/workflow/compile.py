@@ -60,6 +60,7 @@ from khai.core.workflow.references import (
 )
 from khai.harness.workflow.steps import StepFailed
 from khai.harness.workflow.values import check_outputs, value_problem
+from khai.harness.workflow.workers import runs_scripts, without_sandboxes
 
 _ANY = "any"  # the kind of a value whose step has a problem of its own already
 _PLAIN = frozenset(VALUE_TYPES) - {"json"}
@@ -98,8 +99,8 @@ class Approved:
 class Offer:
     """What the site has: the step ``cards`` by the name that a file uses, the ``fingerprint`` of a skill's
     files, the ``images`` (name to pinned reference), the ``servers`` that steps may call, the ``rules`` of
-    ``code`` steps, the types of step that it ``runs``, the ``sandboxes`` for the scripts of agents (as a
-    card names them), and the ``workers`` connected now."""
+    ``code`` steps, the types of step that it ``runs``, the ``sandboxes`` that it can have for the scripts of
+    agents (as a card names them), and the ``workers`` connected now."""
 
     cards: Mapping[str, StepCard]
     fingerprint: Callable[[str], str]
@@ -966,25 +967,32 @@ class _Compiler:
 
     def _notes(self) -> Iterator[str]:
         """What no connected worker has now: the steps would wait for it."""
-        wanted: dict[tuple[int, str | None, str | None], list[str]] = {}
+        wanted: dict[tuple[int, str | None, str | None, bool], list[str]] = {}
         for step in self.steps:
-            needs = step.requirements
-            if step.card.type is StepType.DOCKER and (needs["gpu"] or not self.offer.workers):
-                key = (needs["gpu"], needs.get("gpu_type"), needs.get("worker"))
+            needs, scripts = step.requirements, runs_scripts(step.requirements)
+            program = step.card.type is StepType.DOCKER and (needs["gpu"] or not self.offer.workers)
+            if program or scripts:
+                key = (needs["gpu"], needs.get("gpu_type"), needs.get("worker"), scripts)
                 wanted.setdefault(key, []).append(step.name)
         if wanted and not self.offer.workers:
-            yield "No worker is connected now, so the steps in containers would wait for one"
+            yield "No worker is connected now, so the steps that run on one would wait for it"
             return
-        for (count, gpu_type, worker), names in wanted.items():
+        for (count, gpu_type, worker, scripts), names in wanted.items():
             able = [
                 one
                 for one in self.offer.workers
                 if worker in (None, one.worker_id) and len(gpu_indexes(one, gpu_type)) >= count
             ]
+            gpus = _count(count, f"{gpu_type} GPU" if gpu_type else "GPU")
             if not able:
-                gpus = _count(count, f"{gpu_type} GPU" if gpu_type else "GPU")
                 which = f"The worker {worker} with {gpus} is not" if worker else f"No worker with {gpus} is"
                 yield f"{which} connected now, so {_listed(names)} would wait for it"
+            elif scripts and all(one.sandbox_error for one in able):
+                yield (
+                    f"No connected worker with {gpus} can run the scripts of agents"
+                    f" ({without_sandboxes(able)}), so {_listed(names)} would wait for one. Leave the step"
+                    " out if the file works without it"
+                )
 
 
 # ---- small helpers -----------------------------------------------------------------------------------------

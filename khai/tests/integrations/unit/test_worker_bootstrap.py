@@ -422,23 +422,23 @@ def test_cancelled_worker_construction_releases_worker_and_runtime(configuration
 
 
 @pytest.mark.parametrize(
-    ("failure_point", "host_tls", "channel"),
+    ("failure_point", "host_tls", "channel", "sandbox_error"),
     [
-        (None, None, "plain text"),
-        (None, HostTls(name="gateway.example.com"), "encrypted"),
-        ("worker_constructor", None, None),
-        ("worker_start", None, None),
-        ("connection_constructor", None, None),
-        ("service_run", None, None),
-        ("service_close", None, None),
+        (None, None, "plain text", "it was set up without them"),
+        (None, HostTls(name="gateway.example.com"), "encrypted", None),
+        ("worker_constructor", None, None, None),
+        ("worker_start", None, None, None),
+        ("connection_constructor", None, None, None),
+        ("service_run", None, None, None),
+        ("service_close", None, None, None),
     ],
 )
 def test_service_startup_and_shutdown_release_owned_resources(
-    configuration, monkeypatch, caplog, failure_point, host_tls, channel
+    configuration, monkeypatch, caplog, failure_point, host_tls, channel, sandbox_error
 ):
-    configuration = replace(configuration, host_tls=host_tls)
+    configuration = replace(configuration, host_tls=host_tls, agent_sandboxes=sandbox_error is None)
     from khai.integrations.compute import connections
-    from khai.integrations.compute.workers import docker, entrypoint, service
+    from khai.integrations.compute.workers import docker, entrypoint, sandboxes, service
     from khai.integrations.compute.workers.transfers import WorkerTransfers
 
     caplog.set_level(logging.INFO, logger="khai.integrations")
@@ -466,6 +466,8 @@ def test_service_startup_and_shutdown_release_owned_resources(
             assert settings["host_disconnect_timeout_seconds"] == 900
             assert settings["launch_policy"].docker_socket == Path("/var/run/docker.sock")
             assert isinstance(settings["transfers"], WorkerTransfers)
+            made = settings["sandboxes"]
+            assert (made is None) if sandbox_error else (made == ("sandboxes", configuration.state_dir))
             self.transfers = settings["transfers"]
             self.runtime = settings["runtime"]
             if failure_point == "worker_constructor":
@@ -521,6 +523,7 @@ def test_service_startup_and_shutdown_release_owned_resources(
             assert registration.instance_id
             assert (registration.gpus, registration.gpu_error) == (GPUS, None)  # what the worker listed
             assert registration.machine_id == "c" * 64  # its machine, for the host to tell its own
+            assert registration.sandbox_error == sandbox_error
             assert host == configuration.host
             assert port == configuration.host_port
             assert settings["dispatch"].__self__.__class__ is Service
@@ -555,6 +558,12 @@ def test_service_startup_and_shutdown_release_owned_resources(
     monkeypatch.setattr(bootstrap, "require_docker_group", lambda: calls.append("docker.group"))
     monkeypatch.setattr(bootstrap, "machine_identity", lambda: "c" * 64)
 
+    def unavailable(wanted):
+        assert wanted is configuration.agent_sandboxes
+        return sandbox_error
+
+    monkeypatch.setattr(sandboxes, "unavailable", unavailable)
+    monkeypatch.setattr(sandboxes, "WorkerSandboxes", lambda state_dir: ("sandboxes", state_dir))
     monkeypatch.setattr(docker, "DockerRuntime", Runtime)
     monkeypatch.setattr(entrypoint, "ExecutionWorker", Worker)
     monkeypatch.setattr(service, "WorkerService", Service)
@@ -577,6 +586,7 @@ def test_service_startup_and_shutdown_release_owned_resources(
         assert lifecycle == [
             f"Starting worker worker for target target; host 192.0.2.10:43123 ({channel})",
             "Docker ready; required GPU devices: none",
+            *([] if sandbox_error else ["This worker runs the scripts of agents in OpenShell sandboxes"]),
             "Received SIGINT; stopping the worker service",
             "Received SIGTERM; stopping the worker service",
             "Worker service stopped",
@@ -971,6 +981,17 @@ def test_job_output_is_forwarded_to_the_log_unless_the_worker_is_set_not_to(tmp_
     with pytest.raises(ValidationError) as error:
         worker_document({**ENV, "KHAI_FORWARD_JOB_OUTPUT": "sometimes"}, hostname="h")
     assert "KHAI_FORWARD_JOB_OUTPUT must be true or false" in error.value.info.message
+
+
+def test_a_worker_runs_agents_scripts_only_when_it_was_set_up_for_it(tmp_path):
+    for given, wanted in ((None, False), ("", False), ("false", False), (" True ", True)):
+        environment = ENV if given is None else {**ENV, "KHAI_AGENT_SANDBOXES": given}
+        document = worker_document(environment, hostname="h")
+        assert document.get("agent_sandboxes", False) is wanted
+        assert load_configuration(write(tmp_path / "worker.json", document)).agent_sandboxes is wanted
+    with pytest.raises(ValidationError) as error:
+        worker_document({**ENV, "KHAI_AGENT_SANDBOXES": "openshell"}, hostname="h")
+    assert "KHAI_AGENT_SANDBOXES must be true or false" in error.value.info.message
 
 
 @pytest.mark.parametrize("capacity", ["0", "1001", "two", "1.5"])

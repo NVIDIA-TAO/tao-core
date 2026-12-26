@@ -394,10 +394,16 @@ Record decisions with the implementation and tests. Do not treat a placeholder p
   sandbox; for a gateway in an OpenShell sandbox, which may not create one, a child process narrowed
   by Landlock and a seccomp filter before it starts. Never in the gateway's own process, and an agent has
   these tools only when the gateway has a sandbox. No script can read the test set of a plan that runs as a
-  workflow. A script that passes its timeout or prints too much is stopped and killed, and only the
-  start and end of its output reach the model. Scripts check and compute; they change no plan: every
-  plan change still goes through the khai-cv actions and their guarantees. See
+  workflow. A script that passes its timeout or prints too much is stopped, all that it has started ends
+  with it, and only the start and end of its output reach the model. Scripts check and compute; they change
+  no plan: every plan change still goes through the khai-cv actions and their guarantees. See
   [code sandbox](../integrations/code-sandbox.md).
+- **An agent's code that needs a GPU runs on a worker, and only the code goes there.** The agent of a
+  workflow step, its limits and its answer stay in the gateway. The worker runs each script in an OpenShell
+  sandbox that belongs to a container of the step. So the checks of the worker, the booking of the GPUs, the
+  recovery after a restart and the end of a plan are those of every other step, and the worker needs four
+  more commands but no second set of rules. The sandbox has what the container has: nothing in the commands
+  can widen it. See [on a GPU worker](../integrations/code-sandbox.md#on-a-gpu-worker).
 
 ## Limitations
 

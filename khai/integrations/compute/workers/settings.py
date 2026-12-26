@@ -208,7 +208,7 @@ def worker_document(environment: Mapping[str, str], *, hostname: str, own_key: b
     the worker may start are KHAI's own and those of ``KHAI_ALLOWED_IMAGES``.
     ``own_key``: the worker logs in with a key of its own (``is_worker_key``), so it uses the encrypted
     channel. It checks the gateway's certificate with its copy of ``KHAI_HOST_CA_FILE`` and against
-    ``KHAI_HOST_CERTIFICATE_NAME``.
+    ``KHAI_HOST_CERTIFICATE_NAME``. With ``KHAI_AGENT_SANDBOXES`` it also runs the scripts of agents.
     Raises :class:`SettingsError` with a message naming the variable at fault.
     """
     missing = [name for name in REQUIRED_VARIABLES if not str(environment.get(name, "")).strip()]
@@ -257,6 +257,9 @@ def worker_document(environment: Mapping[str, str], *, hostname: str, own_key: b
     capacity = (environment.get("KHAI_MAX_ACTIVE_PROJECTS") or "").strip()
     if capacity:
         document["max_active_projects"] = _project_capacity(capacity)
+    sandboxes = (environment.get("KHAI_AGENT_SANDBOXES") or "").strip()
+    if sandboxes and _switch(sandboxes, "KHAI_AGENT_SANDBOXES"):
+        document["agent_sandboxes"] = True
     forward = (environment.get("KHAI_FORWARD_JOB_OUTPUT") or "").strip()
     if forward:  # unset: the worker forwards its Jobs' output to its own log
         document["forward_job_output"] = _switch(forward, "KHAI_FORWARD_JOB_OUTPUT")

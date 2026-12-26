@@ -36,14 +36,16 @@ def rows(value):
 class Desk:
     """The tools of one try of a step with these ``inputs`` and ``outputs``."""
 
-    def __init__(self, folder, inputs=None, outputs=None, *, tools=ALL, folders=()):
+    def __init__(self, folder, inputs=None, outputs=None, *, tools=ALL, folders=(), gpu=0):
         self.data, self.steps = folder / "data", folder / "steps"
         self.data.mkdir(exist_ok=True)
         self.store = ObjectStore(folder / "objects")
         self.exchange = Exchange(self.store, {"test.rows": rows})
         self.closed: list[str] = []
         outputs = outputs or {"count": CHOICE}
-        document = step("review", type="agent", inputs=inputs, outputs=outputs, task={"tools": list(tools)})
+        document = step(
+            "review", type="agent", inputs=inputs, outputs=outputs, task={"tools": list(tools)}, gpu=gpu
+        )
         document["folders"] = list(folders)
         delivered = f"${{steps.review.outputs.{next(iter(outputs))}}}"
         [locked] = parse_lock(lock(document, deliver={"x": delivered})).steps
@@ -189,9 +191,24 @@ def test_a_script_runs_in_the_sandbox_of_the_step(tmp_path):
     assert desk("exec_python", script=count)["stdout"] == "3\n"
     assert desk("exec_bash", script="echo kept > note.txt; cat note.txt")["stdout"] == "kept\n"
     assert {owner for owner, _ in desk.sandbox.scripts} == {"the try"}
-    [python] = [one for one in desk.tools.bindings() if one.ref.name == "exec_python"]
-    assert "until the step ends" in python.definition.description
-    assert "run-code" not in python.definition.description  # it has no skills to load
+    text = says(desk, "exec_python")
+    assert "until the step ends" in text
+    assert "run-code" not in text  # it has no skills to load
+
+
+def says(desk, tool):
+    """What the agent reads about a tool."""
+    [binding] = [one for one in desk.tools.bindings() if one.ref.name == tool]
+    return binding.definition.description
+
+
+@pytest.mark.parametrize(
+    ("gpu", "words"),
+    [(0, "step: no network"), (1, "step: 1 GPU, no network"), (2, "step: 2 GPUs, no network")],
+)
+def test_the_agent_knows_whether_its_scripts_have_gpus(tmp_path, gpu, words):
+    desk = Desk(tmp_path, gpu=gpu)
+    assert words in says(desk, "exec_python") and words in says(desk, "exec_bash")
 
 
 def test_the_agent_gets_the_tools_of_its_card_and_no_others(tmp_path):

@@ -9,8 +9,9 @@ Transport security and connection ownership are implemented by providers.
 Registration version 2 added the worker's GPUs (``gpus``, or ``gpu_error`` when it could list none),
 which the host plans and routes by: a plan runs on a worker that has a GPU of its type
 (``has_gpu_type``, by ``gpu_matches``). Version 3 added the worker's machine (``machine_id``,
-``machine_identity``), by which the host tells a worker on its own machine. Peers of different versions
-reject each other's registration, so the host and its workers upgrade together.
+``machine_identity``), by which the host tells a worker on its own machine. Version 4 added whether the worker
+can run the scripts of agents (``sandbox_error``). Peers of different versions reject each other's
+registration, so the host and its workers upgrade together.
 """
 
 import hashlib
@@ -25,7 +26,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.errors import ValidationError
 from khai.core.validation import require_non_empty
 
-REGISTRATION_VERSION = 3
+REGISTRATION_VERSION = 4
 # systemd's machine ID: the same for every process of one machine (and its system services), another on
 # another machine. Only its digest (``machine_identity``) leaves the machine.
 MACHINE_ID_FILE = Path("/etc/machine-id")
@@ -33,6 +34,8 @@ _MACHINE_DIGEST = re.compile(r"[0-9a-f]{64}")
 # A registration lists at most MAX_GPUS GPUs, each named in at most MAX_GPU_TEXT_CHARS characters.
 MAX_GPUS = 64
 MAX_GPU_TEXT_CHARS = 128
+NO_SANDBOXES = "it was set up without sandboxes for the scripts of agents"
+MAX_SANDBOX_ERROR_CHARS = 512
 _WORDS = re.compile(r"[a-z0-9]+")
 
 
@@ -75,7 +78,8 @@ class WorkerRegistration(WireRecord):
     ``gpus``: each GPU the worker listed when it started, by index; ``gpu_error``: why it could list
     none (an error code; ``gpus`` is then empty). ``machine_id``: the worker's machine
     (``machine_identity``; None when it could not read it), which the host compares with its own to know
-    a worker on its own machine.
+    a worker on its own machine. ``sandbox_error``: why the worker cannot run the scripts of agents, in words
+    that follow its name; None when it can.
     """
 
     WIRE_VERSION: ClassVar[int] = REGISTRATION_VERSION
@@ -87,6 +91,7 @@ class WorkerRegistration(WireRecord):
     gpus: tuple[GpuInfo, ...] = ()
     gpu_error: str | None = None
     machine_id: str | None = None
+    sandbox_error: str | None = NO_SANDBOXES
 
     def _validate(self) -> None:
         if self.machine_id is not None and _MACHINE_DIGEST.fullmatch(self.machine_id) is None:
@@ -107,6 +112,14 @@ class WorkerRegistration(WireRecord):
                 raise ValidationError(
                     "invalid_worker_gpus", "A worker that lists its GPUs gives no gpu_error"
                 )
+        why = self.sandbox_error
+        if why is not None and (
+            not why.strip() or len(why) > MAX_SANDBOX_ERROR_CHARS or not why.isprintable()
+        ):
+            raise ValidationError(
+                "invalid_worker_sandboxes",
+                f"sandbox_error must be printable text of 1 to {MAX_SANDBOX_ERROR_CHARS} characters",
+            )
 
 
 def machine_identity(path: Path = MACHINE_ID_FILE) -> str | None:

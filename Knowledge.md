@@ -358,9 +358,10 @@ GPU-hours) and `max_wall_clock_s` (2592000 s, 30 days). A larger, or a non-posit
 runtime is refused (`invalid_task`). `budget.max_model_operations` is refused too: no plan counts model
 operations. KHAI has no cost (money) limit: it has no pricing to enforce one.
 
-The worker registration carries the GPUs since its version 2, and the worker's machine since version 3
-(a digest of `/etc/machine-id`, by which the gateway tells a worker on its own machine): upgrade the
-gateway and its workers together, since each refuses the other's version.
+The worker registration carries the GPUs since its version 2, the worker's machine since version 3
+(a digest of `/etc/machine-id`, by which the gateway tells a worker on its own machine), and why the worker
+cannot run the scripts of agents since version 4: upgrade the gateway and its workers together, since each
+refuses the other's version.
 
 ## Gear-session Jobs on a worker
 
@@ -573,7 +574,7 @@ The command prints `passed: ...` and exits 0, or prints `error [<code>]: ...` an
 
 Limits:
 - **The secret stays on the gateway.** The S3 access key and secret travel in the request to the gateway (loopback) and stay in its memory; the worker only gets a presigned URL for the probe object, over the worker channel. The secret is visible in the CLI's shell history and process list, so prefer a key limited to the test bucket.
-- **Host and workers upgrade together.** Worker messages are at schema version 7 (progress of a running step, and a stop that asks its program to end); a worker running an earlier version rejects every request.
+- **Host and workers upgrade together.** Worker messages are at schema version 8 (a sandbox on the worker for the scripts of agents); a worker running an earlier version rejects every request.
 - **Files stay.** Each run leaves its PNG in the Job folders, the model in the models store, a `.khai-mount-check` file in each gear folder and its probe object under `khai-gpu-smoke/` in the bucket (in transfers mode also the model and the PNG under `transfers_url` and in the worker's data directory); nothing deletes them.
 
 ### GPU smoke test in an OpenShell sandbox

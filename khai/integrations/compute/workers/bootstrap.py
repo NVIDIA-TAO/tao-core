@@ -65,6 +65,8 @@ class WorkerConfiguration:
     own machine. ``token_file`` holds the token that the worker logs in with, read
     again for each attempt; without one the host refuses it. ``host_tls``: the channel
     is encrypted, and how the worker checks the host; without it the channel is plain text.
+    ``agent_sandboxes``: the worker also runs the scripts of agents, in sandboxes of the OpenShell on its
+    machine, when it finds all that this needs.
     ``data_dir`` is where transfers save and read files and what containers mount
     on request; it lies inside an approved mount root. A worker without one runs
     no transfers. ``allowed_images`` are the only images that the worker starts.
@@ -96,6 +98,7 @@ class WorkerConfiguration:
     token_file: Path | None = None
     allowed_images: tuple[str, ...] = ()
     host_tls: HostTls | None = None
+    agent_sandboxes: bool = False
 
     def __post_init__(self) -> None:
         resources = ResourceRequirements(gpu_devices=self.required_gpu_devices)
@@ -273,7 +276,8 @@ class _HostTlsDocument(BaseModel):
 
 class WorkerDocument(_Document):
     """worker.json version 3. It names the file with the token that the worker logs in with, and the images
-    that it may start. ``host_tls`` is there when the channel to the host is encrypted.
+    that it may start. ``host_tls`` is there when the channel to the host is encrypted, ``agent_sandboxes``
+    when the worker was set up to run the scripts of agents.
 
     The earlier versions have neither. Such a worker still loads and looks after the containers
     that it runs, but the host refuses its login and it starts no image until it is set up again.
@@ -283,6 +287,7 @@ class WorkerDocument(_Document):
     token_file: Path
     allowed_images: tuple[StrictStr, ...] = WorkerConfiguration.allowed_images
     host_tls: _HostTlsDocument | None = None
+    agent_sandboxes: StrictBool = WorkerConfiguration.agent_sandboxes
 
     def configuration(self) -> WorkerConfiguration:
         tls = self.host_tls
@@ -291,6 +296,7 @@ class WorkerDocument(_Document):
             token_file=self.token_file,
             allowed_images=self.allowed_images,
             host_tls=None if tls is None else HostTls(ca_file=tls.ca_file, name=tls.name),
+            agent_sandboxes=self.agent_sandboxes,
         )
 
 
@@ -417,6 +423,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
     from khai.integrations.compute.logins import read_token
     from khai.integrations.compute.workers.docker import DockerRuntime
     from khai.integrations.compute.workers.entrypoint import ExecutionWorker
+    from khai.integrations.compute.workers.sandboxes import WorkerSandboxes, unavailable
     from khai.integrations.compute.workers.service import WorkerService
     from khai.integrations.compute.workers.transfers import WorkerTransfers
     from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring, SystemHealth
@@ -470,6 +477,9 @@ async def run_service(configuration: WorkerConfiguration) -> None:
         except asyncio.CancelledError:
             await listing
             raise
+        sandbox_error = await asyncio.to_thread(unavailable, configuration.agent_sandboxes)
+        if sandbox_error is None:
+            _LOGGER.info("This worker runs the scripts of agents in OpenShell sandboxes")
         data_dir = configuration.data_dir
         transfers = None if data_dir is None else WorkerTransfers(data_dir)
         construction = asyncio.create_task(
@@ -486,6 +496,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                 transfers=transfers,
                 forward_output=configuration.forward_job_output,
                 finished_plan_retention_seconds=configuration.finished_plan_retention_seconds,
+                sandboxes=WorkerSandboxes(configuration.state_dir) if sandbox_error is None else None,
             )
         )
         try:
@@ -546,6 +557,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                 gpus=gpus,
                 gpu_error=gpu_error,
                 machine_id=machine_identity(),
+                sandbox_error=sandbox_error,
             ),
             configuration.host,
             configuration.host_port,

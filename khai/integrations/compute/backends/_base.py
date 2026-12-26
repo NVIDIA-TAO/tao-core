@@ -3,6 +3,8 @@
 
 """Shared identity enforcement for transport-backed compute plugins."""
 
+import base64
+import binascii
 from collections.abc import Mapping
 from uuid import uuid4
 
@@ -23,6 +25,7 @@ from khai.core.contracts.jobs import (
     JobSpec,
     job_handle,
 )
+from khai.core.contracts.sandboxes import CodeResult, CodeRun, FilePart
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
 from khai.core.errors import KhaiError, ProviderError, ValidationError
@@ -251,3 +254,56 @@ class TransportComputePlugin:
             WorkerRequest(request_id=uuid4().hex, action=WorkerAction.CHECK_READINESS, project_spec=spec)
         )
         return reply.readiness_errors, reply.free_bytes
+
+    async def open_sandbox(self, handle: ProjectHandle) -> bool:
+        """Ask the worker for the sandbox of a ready Project, for the scripts of an agent; whether it is
+        ready. Ask again until it is."""
+        self._check_project(handle.key)
+        reply = await self._call(
+            WorkerRequest(request_id=uuid4().hex, action=WorkerAction.OPEN_SANDBOX, project_handle=handle)
+        )
+        return reply.sandbox_ready
+
+    async def run_code(self, handle: ProjectHandle, code: CodeRun) -> CodeResult:
+        """Start a script in the Project's sandbox; what is known of it so far. Sent again, it does not start
+        twice."""
+        self._check_project(handle.key)
+        reply = await self._call(
+            WorkerRequest(
+                request_id=uuid4().hex, action=WorkerAction.RUN_CODE, project_handle=handle, code=code
+            )
+        )
+        return self._checked_code(reply.code_result, code.run_id)
+
+    async def get_code(self, handle: ProjectHandle, run_id: str) -> CodeResult:
+        """What is known of a script that was started."""
+        self._check_project(handle.key)
+        reply = await self._call(
+            WorkerRequest(
+                request_id=uuid4().hex, action=WorkerAction.GET_CODE, project_handle=handle, code_id=run_id
+            )
+        )
+        return self._checked_code(reply.code_result, run_id)
+
+    @staticmethod
+    def _checked_code(received: CodeResult, run_id: str) -> CodeResult:
+        if received.run_id != run_id:
+            raise ProviderError("worker_reply_mismatch", "Worker answered about another script than asked")
+        return received
+
+    async def read_file(self, handle: ProjectHandle, part: FilePart) -> bytes:
+        """One part of a file in the Project's sandbox, as a script there would read it; shorter than asked
+        for only at the end of the file."""
+        self._check_project(handle.key)
+        reply = await self._call(
+            WorkerRequest(
+                request_id=uuid4().hex, action=WorkerAction.READ_FILE, project_handle=handle, file_part=part
+            )
+        )
+        try:
+            data = base64.b64decode(reply.file_data, validate=True)
+        except (binascii.Error, ValueError):
+            data = None
+        if data is None or len(data) > part.size:
+            raise ProviderError("worker_reply_mismatch", "Worker sent another part of the file than asked")
+        return data

@@ -11,8 +11,7 @@ KHAI has one such step so far: [`deft-review`](../../khai/skills/deft-review/SKI
 
 Status: implemented, and tested through the real engine with a made-up language model. No real language model has done
 such a step yet. Scripts were tested in the sandbox of a gateway that itself runs in OpenShell. For a gateway on the
-host, the OpenShell sandboxes were only tested with a stand-in. Scripts on a GPU worker (`sandbox: gpu`) are not
-implemented yet: the compile step refuses such a step.
+host and for a GPU worker, the OpenShell sandboxes were only tested with a stand-in.
 
 ## Write one
 
@@ -56,7 +55,8 @@ The rules for the card, checked when KHAI starts (`parse_cards`):
 | --- | --- |
 | `tools` | Only the five tools below. `submit_result` is always there. `write_output` belongs to outputs with a `format:` |
 | `limits` | At most 100 turns, 500 tool calls and a day. They take the place of `timeout:` |
-| `sandbox` | Needed for `exec_python` and `exec_bash`, and only for them |
+| `sandbox` | Needed for `exec_python` and `exec_bash`, and only for them. `gateway`: they run on the gateway's machine. `gpu`: on a [GPU worker](#scripts-that-need-a-gpu) |
+| `gpu`, `gpu_type`, `memory`, `cpus`, `image` | Only with `sandbox: gpu`, which needs `gpu` and `image` |
 | `network`, `secrets` | None. An agent step calls nobody and gets no keys |
 | `on_error: {use: …}` | The outputs that count when the agent gives none. With this line an agent can never stop a workflow |
 
@@ -68,6 +68,38 @@ Then add the step to a workflow file, and use its outputs in a later step, as `m
   inputs: {…}
   with: {max_samples: "${steps.review.outputs.max_samples}"}
 ```
+
+## Scripts that need a GPU
+
+For small experiments of the agent on a GPU, its card names the GPUs and the image. Everything else stays the same:
+
+```yaml
+task:
+  type: agent
+  tools: [read_input, exec_python, exec_bash, submit_result]
+  image: agent-pytorch                # a name on the site's image list
+requirements: {sandbox: gpu, gpu: 1, network: none}
+retry: {max_attempts: 2, on: [worker_lost]}
+```
+
+The agent still works in the gateway. Its scripts run on a worker, in an
+[OpenShell sandbox there](../integrations/code-sandbox.md#on-a-gpu-worker) with this image. The step gets its GPUs like
+any other step: the engine picks a worker that has them free and can run such scripts, and nobody else uses them until
+the step has ended. As GPU time counts only the time that scripts run, not the time that the agent thinks.
+
+Such a step runs only on a worker that was [set up for it](../integrations/code-sandbox.md#turn-it-on-for-a-gpu-worker).
+When no connected worker is, the compile step gives the supervisor a note. The file is still valid, because such a worker
+can come back. Until then the step waits, and the plan's status says for what.
+
+What to know before you write one:
+
+- **The tool tells the agent** how many GPUs it has, and that it has no network.
+- **A script runs for 10 minutes at most**, and the whole step for the `seconds` of its `limits` (10 minutes when the
+  card says nothing). Give a step that trains something more: `limits: {seconds: 3600}`.
+- **A training with a program that you have** belongs in a `docker` step. It has no such limit, and its log and progress
+  are in the status.
+- **The rest of the GPU budget** ends the step too, as if its scripts ran all the time. So a plan whose budget is nearly
+  used up may stop an agent that only thinks.
 
 ## What the agent gets
 
@@ -87,7 +119,7 @@ And these tools, as far as its card lists them (`steps/agent_tools.py`):
 | Tool | What it does |
 | --- | --- |
 | `read_input` | A value, a part of a text (20,000 bytes), or the names in a folder |
-| `exec_python`, `exec_bash` | A script in the [sandbox](../integrations/code-sandbox.md) of this try. The files of the inputs have the same paths there, read-only. What a script writes to its working folder stays until the step ends |
+| `exec_python`, `exec_bash` | A script in the [sandbox](../integrations/code-sandbox.md) of this try. The files of the inputs have the same paths there, read-only. What a script writes to its working folder stays until the step ends. A program that it leaves in the background ends with it |
 | `write_output` | Saves an output with a `format:`, from a text or from a file in the sandbox. It is checked at once |
 | `submit_result` | Gives the outputs with a `type:` and ends the step |
 
@@ -104,8 +136,9 @@ most.
 
 1. **Its files are laid out** in `<data_gear root>/steps/<try>/`: the JSON inputs, links to the stored files, and the
    skill's other files, such as scripts.
-2. **Its sandbox is made**, only for this try, and a first empty script shows that it works. A card without scripts has
-   no sandbox.
+2. **Its sandbox is made**, only for this try, and a first script shows that it works. A card without scripts has no
+   sandbox. For `sandbox: gpu` the worker does it, and gets the files that it lacks. This does not count as time of the
+   step, because an image can take long to get there.
 3. **The agent works.** Its tool loop runs in the gateway. Only its scripts run in the sandbox.
 4. **Its answer is checked** against the card.
 5. **The sandbox and the files are deleted**, however the try ended.
@@ -115,8 +148,9 @@ At most four agents work at the same time in a gateway. The others wait, and the
 The language model is the one of the plan's supervisor, which stays the same for the whole plan. Its tokens count for
 the plan.
 
-**After a restart** of the gateway the try starts again from the beginning. Nothing can happen twice, because an agent
-changes nothing outside its sandbox before its answer is taken.
+**After a restart** of the gateway the try starts again from the beginning, in a new sandbox. Nothing can happen twice,
+because an agent changes nothing outside its sandbox before its answer is taken. The GPU time of its scripts from before
+the restart still counts.
 
 ## What it cannot do
 
@@ -133,14 +167,18 @@ changes nothing outside its sandbox before its answer is taken.
 | No valid answer, a limit of the card, or an error of the language model | `agent_failed` |
 | The language model takes no more requests for now | `rate_limited`. With `retry: {on: [rate_limited]}` the step is tried again after a minute |
 | There is no sandbox, or it cannot be made | `worker_not_ready` |
+| The worker has lost the sandbox, was started again, or is away for more than 15 minutes | `worker_lost` |
+| The worker cannot fetch the image, or may not start it | `image_pull_failed` |
+| The site's `container_user` is a name. OpenShell takes only numbers | `bad_request` |
 | The skill has changed since the workflow was compiled | `bad_request` |
 | The plan's time is over | The run ends with that reason |
 
 The card's `retry:` comes first, then `on_error:`. Without either, the plan supervisor decides, as with any failed step.
 What counts because of `on_error:` is no result of the step: it is not used again for the same work.
 
-A site without a language model for the plan supervisor, or without a sandbox for its gateway, cannot run every agent
-step. The compile step then says so and asks to leave the step out (`Offer.runs`, `Offer.sandboxes`).
+A site without a language model for the plan supervisor cannot run any agent step, and one whose gateway has no sandbox
+none with `sandbox: gateway`. The compile step then says so and asks to leave the step out (`Offer.runs`,
+`Offer.sandboxes`).
 
 ## What is kept
 

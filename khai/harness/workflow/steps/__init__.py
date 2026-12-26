@@ -45,8 +45,10 @@ class StepCall:
     ``inputs`` and ``settings``: the values, references already followed. ``scope``: what else the step's own
     references read (``loop``). ``folder``: the try's folder in the plan's folder, for its request, its log
     and its result. ``placement``: its worker and its GPUs, for a step that runs on one. ``limit_seconds``:
-    how long its program may run. ``stopping`` is set when the step has to stop: a call that waits (for an
-    image, for a rate limit) looks at it, and tells the user with ``say`` what it waits for.
+    how long its program may run. ``used_seconds``: how long programs of this try have run before the gateway
+    started again, for a runner that then begins from the start. ``stopping`` is set when the step has to
+    stop: a call that waits (for an image, for a rate limit) looks at it, and tells the user with ``say`` what
+    it waits for.
     """
 
     key: StepKey
@@ -59,6 +61,7 @@ class StepCall:
     folder: Path
     limit_seconds: float
     placement: Placement | None = None
+    used_seconds: float = 0.0
     stopping: threading.Event = field(default_factory=threading.Event, compare=False)
     say: Callable[[str], None] = field(default=lambda waiting_for: None, compare=False)
 

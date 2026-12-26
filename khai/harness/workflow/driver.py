@@ -556,6 +556,7 @@ class Driver:
             folder=self._folder(record.key),
             limit_seconds=request["limit_seconds"],
             placement=placement,
+            used_seconds=record.program_seconds,
         )
         thread = TryThread(
             self.parts.runners[step.type],

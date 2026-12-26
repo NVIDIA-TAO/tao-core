@@ -33,8 +33,8 @@ from khai.core.contracts.worker_channels import machine_identity
 from khai.core.cv.container import Root
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import KhaiError, ValidationError
-from khai.core.interfaces.sandbox import CodeSandbox
-from khai.core.workflow.cards import GATEWAY_SANDBOX
+from khai.core.interfaces.sandbox import GatewaySandbox
+from khai.core.workflow.cards import GATEWAY_SANDBOX, GPU_SANDBOX
 from khai.core.workflow.names import StepType
 from khai.harness.agents.step_agent import AgentModel
 from khai.harness.cv.context import CvContext
@@ -71,11 +71,12 @@ from khai.harness.workflow.plans.service import PlanService
 from khai.harness.workflow.plans.store import PlanStore
 from khai.harness.workflow.plans.work import PlanWork
 from khai.harness.workflow.services import Services
+from khai.harness.workflow.site_containers import ContainerSite, SiteContainers
 from khai.harness.workflow.skills import SkillFolders
 from khai.harness.workflow.steps.agent import AgentSteps
 from khai.harness.workflow.steps.code import CodeSteps
 from khai.harness.workflow.steps.command import CommandTask
-from khai.harness.workflow.steps.docker import ContainerSite, DockerSteps
+from khai.harness.workflow.steps.docker import DockerSteps
 from khai.harness.workflow.steps.exchange import Exchange
 from khai.harness.workflow.store import WorkflowStore
 
@@ -103,9 +104,9 @@ class CvPlans:
     whose values it gives to workers; a server whose key is not among them is called without one.
     ``model_store``: makes the folder of model files, with the places where they come from. ``agent_model``:
     the language model for the agents that do steps of a plan, by its id; None: it has none. ``sandbox``:
-    where the scripts of these agents run, as far as it is known; None: nowhere. ``usage``: what a plan has
-    used of the language model. ``log_dir``: the gateway's log files; None: it keeps none. ``driver``: how
-    often the engine looks at what runs.
+    where the scripts of these agents run on the gateway's machine, as far as it is known; None: nowhere.
+    ``usage``: what a plan has used of the language model. ``log_dir``: the gateway's log files; None: it
+    keeps none. ``driver``: how often the engine looks at what runs.
 
     ``service`` is what one can do with the plans, and ``backend`` what the plan threads see of them.
     ``evidence`` explains what went wrong with one, and ``past_plans`` searches and compares all.
@@ -120,7 +121,7 @@ class CvPlans:
         *,
         model_store: ModelStore | None = None,
         agent_model: Callable[[str], AgentModel | None] = lambda plan_id: None,
-        sandbox: Callable[[], CodeSandbox | None] = lambda: None,
+        sandbox: Callable[[], GatewaySandbox | None] = lambda: None,
         usage: Usage | None = None,
         log_dir: Path | None = None,
         clock: Callable[[], float] = time.time,
@@ -144,15 +145,10 @@ class CvPlans:
         self.store = PlanStore(self.engine_store)
         models = ModelRegistry(catalog_specs(), defaults=load_cv_defaults())
         self._rules = {**deft_rules(self.objects), **hpo_rules(models), **ladder_rules()}
-        self.steps = DockerSteps(computes, _container_site(config, self.stores), self._tasks(models))
+        self.containers = SiteContainers(computes, _container_site(config, self.stores))
+        self.steps = DockerSteps(self.containers, self._tasks(models))
         self.agents = AgentSteps(
-            config.data_gear_root / STEPS_FOLDER,
-            (self.stores.data, self.stores.models),
-            self._exchange,
-            self._skills,
-            agent_model,
-            sandbox,
-            self.closed_folders,
+            self.containers, self._exchange, self._skills, agent_model, sandbox, self.closed_folders
         )
         self.engine = WorkflowEngine(
             self.engine_store,
@@ -182,7 +178,7 @@ class CvPlans:
             self.offer,
             config.workspace,
             options or PlanOptions(overdue_seconds=config.decision_overdue_seconds),
-            self.steps.close_plan,
+            self.containers.close_plan,
         )
         self.work = PlanWork(self.parts)
         self.driver = PlanDriver(self.work)
@@ -232,7 +228,9 @@ class CvPlans:
         return Services(found, self._machine_id)
 
     def offer(self, plan_id: str) -> Offer:
-        """What the site has for a workflow file of a plan."""
+        """What the site has for a workflow file of a plan. A sandbox with GPUs is on a worker, and one that
+        can make them may only be away for a moment."""
+        here = frozenset() if self._sandbox() is None else frozenset({GATEWAY_SANDBOX})
         return Offer(
             cards=self._cards,
             fingerprint=self._skills.fingerprint,
@@ -240,7 +238,7 @@ class CvPlans:
             servers=frozenset(site_servers(self.domain(plan_id).context)),
             rules=frozenset(self._rules),
             runs=frozenset(StepType) - ({StepType.AGENT} if self._without_agents(plan_id) else set()),
-            sandboxes=frozenset() if self._sandbox() is None else frozenset({GATEWAY_SANDBOX}),
+            sandboxes=here | {GPU_SANDBOX},
             workers=tuple(self._computes.workers()),
         )
 

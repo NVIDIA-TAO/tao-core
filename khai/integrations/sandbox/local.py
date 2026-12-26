@@ -13,10 +13,10 @@ credentials. Each owner's working folder
 gateway restarts, and one owner's scripts cannot read another's. A ``private`` sandbox keeps its folders in
 the gateway's (``root/<the gateway's run id>/<its own run id>``), so a restart deletes them as well.
 
-A script runs in a process group of its own. Its processes are killed when it passes its timeout,
-prints more than ``MAX_OUTPUT_BYTES`` or its tool call is cancelled: one by one, twice, since an
-OpenShell sandbox refuses a signal to a process group. Only the start and end of each output stream
-are returned, as from ``OpenShellSandbox``.
+A script is stopped when it passes its timeout, prints more than ``MAX_OUTPUT_BYTES`` or its tool call is
+cancelled. Its launcher ends it, with all that it has started. If the launcher does not, the script's process
+group is killed: one process after the other, twice, since an OpenShell sandbox refuses a signal to a group.
+Only the start and end of each output stream are returned, as from ``OpenShellSandbox``.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -53,6 +54,7 @@ SYSTEM_READ = ("/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev")
 COMMANDS = {"bash": ("bash", "-s", "--"), "python": ("python3", "-")}
 PATH = "/usr/local/bin:/usr/bin:/bin"  # the image's Python, not the gateway's virtual environment
 MAX_RUNNING = 4  # scripts at a time; more wait for one to end
+STOP_SECONDS = 2.0  # how long a launcher may take to end its script
 KILL_WAIT_SECONDS = 5.0  # after a kill, how long its output may take to close
 
 
@@ -77,7 +79,7 @@ class LocalSandbox:
         self._settings = settings
         self.writable = settings.writable
         self._running = asyncio.Semaphore(MAX_RUNNING)
-        self._groups: set[int] = set()  # the process groups of the scripts running now
+        self._launchers: set[int] = set()  # of the scripts running now; each leads a process group
         self._run = uuid.uuid4().hex[:12]  # this gateway's folder under root, which reap keeps
 
     async def run(
@@ -128,15 +130,14 @@ class LocalSandbox:
                 )
             except OSError as error:
                 raise ProviderError("sandbox_failed", f"The script could not be started: {error}") from None
-            self._groups.add(process.pid)
+            self._launchers.add(process.pid)
             try:
                 return await _finish(process, source, timeout_seconds, stdout, stderr)
             finally:
-                self._groups.discard(process.pid)
+                self._launchers.discard(process.pid)
 
     async def close(self) -> None:
-        for group in list(self._groups):
-            _kill(group)
+        await asyncio.gather(*(asyncio.to_thread(_stop, launcher) for launcher in list(self._launchers)))
         await asyncio.to_thread(shutil.rmtree, self._settings.root / self._run, True)
 
     def reap(self) -> int:
@@ -166,11 +167,11 @@ async def _finish(
     why it was stopped."""
     received, stopped = 0, None
 
-    def stop(reason: str) -> None:
+    async def stop(reason: str) -> None:
         nonlocal stopped
         if stopped is None:
             stopped = reason
-            _kill(process.pid)
+            await asyncio.to_thread(_stop, process.pid)
 
     async def feed() -> None:
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
@@ -184,7 +185,7 @@ async def _finish(
             output.add(data)
             received += len(data)
             if received > MAX_OUTPUT_BYTES:
-                stop("output_limit")
+                await stop("output_limit")
                 return
 
     async def communicate() -> int:
@@ -195,16 +196,28 @@ async def _finish(
     try:
         code: int | None = await asyncio.wait_for(asyncio.shield(task), timeout_seconds)
     except TimeoutError:
-        stop("timeout")
-        try:  # a process that left the group may hold the output open
+        await stop("timeout")
+        try:  # what a launcher has not ended may hold the output open
             code = await asyncio.wait_for(task, KILL_WAIT_SECONDS)
         except TimeoutError:
             code = None
     except asyncio.CancelledError:
-        stop("cancelled")
-        task.cancel()
+        await stop("cancelled")
         raise
+    finally:
+        task.cancel()
     return None if stopped else code, stopped
+
+
+def _stop(launcher: int) -> None:
+    """End a script: its launcher does it, with all that the script has started. Then kill what is still
+    there of its process group. It blocks for as long as this takes."""
+    with contextlib.suppress(OSError):
+        os.kill(launcher, signal.SIGTERM)
+    deadline = time.monotonic() + STOP_SECONDS
+    while _fields(launcher)[:1] not in ([], ["Z"]) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    _kill(launcher)
 
 
 def _kill(group: int) -> None:
@@ -218,14 +231,14 @@ def _kill(group: int) -> None:
 
 
 def _members(group: int) -> list[int]:
-    members = []
-    for entry in os.scandir("/proc"):
-        if not entry.name.isdigit():
-            continue
-        try:
-            fields = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
-        except (OSError, IndexError):
-            continue
-        if fields[2:3] == [str(group)]:  # after the command: state, parent, group
-            members.append(int(entry.name))
-    return members
+    processes = [int(name) for name in os.listdir("/proc") if name.isdigit()]
+    return [process for process in processes if _fields(process)[2:3] == [str(group)]]
+
+
+def _fields(process: int) -> list[str]:
+    """What the kernel says of a process after its command: its state, its parent, its group, and more. Empty
+    when there is none."""
+    try:
+        return Path(f"/proc/{process}/stat").read_text().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return []

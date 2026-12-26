@@ -147,6 +147,7 @@ def test_scope_and_target_are_part_of_project_identity(journal, spec):
         {"start_requested": True},
         {"create_verified": True},
         {"create_verified": 1},
+        {"sandbox_requested": 1},
         {"stop_kind": "kill"},
     ],
 )
@@ -283,6 +284,22 @@ def test_private_container_exit_evidence_roundtrips_and_can_only_be_appended_onc
         journal.change(handle, lambda old: replace(old, exit_evidence=None))
     with pytest.raises(ValidationError):
         ContainerExitEvidence(log_tail=b"x" * 65537)
+
+
+def test_that_a_sandbox_may_exist_is_kept_and_an_older_worker_can_read_every_other_project(journal, spec):
+    handle = journal.reserve(spec).handle
+
+    def saved():
+        with sqlite3.connect(journal.path) as db:
+            return json.loads(db.execute("SELECT record FROM compute_projects").fetchone()[0])
+
+    assert journal.load(handle).sandbox_requested is False and "sandbox_requested" not in saved()
+    journal.change(handle, lambda old: replace(old, sandbox_requested=True))
+    assert ProjectJournal(journal.path).load(handle).sandbox_requested is True
+    assert saved()["sandbox_requested"] is True
+    with pytest.raises(ConflictError) as caught:
+        journal.change(handle, lambda old: replace(old, sandbox_requested=False))
+    assert caught.value.code == "project_attempt_immutable"
 
 
 def _project(spec, *, plan_id="plan", project_id="project", target_id=None):

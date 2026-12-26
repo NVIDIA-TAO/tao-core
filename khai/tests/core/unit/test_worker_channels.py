@@ -10,6 +10,8 @@ import pytest
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import (
     MAX_GPUS,
+    MAX_SANDBOX_ERROR_CHARS,
+    NO_SANDBOXES,
     GpuInfo,
     WorkerRegistration,
     gpu_matches,
@@ -53,7 +55,7 @@ def test_bad_registration_identity(field, value):
 
 def test_schema_unknown_fields_and_nested_scope_fail_closed():
     wire = registration().to_dict()
-    for version in (2, 4):  # version 3 added the machine: peers of other versions reject each other
+    for version in (3, 5):  # version 4 added the sandboxes: peers of other versions reject each other
         with pytest.raises(SchemaVersionError):
             WorkerRegistration.from_dict({**wire, "schema_version": version})
     with pytest.raises(ValidationError):
@@ -71,10 +73,10 @@ def test_a_registration_carries_the_workers_gpus_or_why_it_lists_none():
     unlisted = registration(gpu_error="nvidia_driver_missing")
     for record in (listed, shared, unlisted, registration()):
         wire = record.to_dict()
-        assert wire["schema_version"] == 3
+        assert wire["schema_version"] == 4
         assert WorkerRegistration.from_dict(wire) == record
     assert shared.to_dict()["gpus"][0] == {
-        "schema_version": 3,
+        "schema_version": 4,
         "index": 0,
         "name": "NVIDIA GB10",
         "memory_mib": 122_571,
@@ -170,3 +172,16 @@ def test_a_machine_id_that_is_not_a_digest_is_refused(machine_id):
     with pytest.raises(ValidationError) as refused:
         registration(machine_id=machine_id)
     assert refused.value.code == "invalid_worker_identity"
+
+
+def test_a_worker_says_whether_it_can_run_the_scripts_of_agents():
+    assert registration().sandbox_error == NO_SANDBOXES  # one that knows nothing of it cannot
+    for why in (None, "its Linux is too old"):
+        sent = registration(sandbox_error=why)
+        assert WorkerRegistration.from_dict(sent.to_dict()).sandbox_error == why
+
+
+@pytest.mark.parametrize("why", ["", "  ", "two\nlines", "x" * (MAX_SANDBOX_ERROR_CHARS + 1), 3])
+def test_a_reason_that_is_no_short_text_is_refused(why):
+    with pytest.raises(ValidationError):
+        registration(sandbox_error=why)

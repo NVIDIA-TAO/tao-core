@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Which worker a step gets, which GPUs, and what a waiting step says it waits for."""
 
+from dataclasses import replace
+
 import pytest
 from workflow_support import A100, RTX, Clock, Workers, lock, step, worker
 
@@ -77,6 +79,23 @@ def test_what_a_step_waits_for_when_the_right_gpus_are_in_use(tmp_path):
     assert desk.place("c", gpu=2, worker="w1") == NoPlace("2 free GPUs on the worker w1")
     assert desk.place("d", gpu=1, gpu_devices=[1]) == NoPlace("GPU 1 to be free")
     assert desk.place("e", gpu=1, gpu_devices=[0, 1]) == NoPlace("1 of the GPUs 0, 1 to be free")
+
+
+def test_the_scripts_of_an_agent_need_a_worker_that_has_sandboxes(tmp_path):
+    desk = Desk(tmp_path, worker("w1", RTX, RTX))
+    wait = NoPlace(
+        "a worker that can run the scripts of its agent"
+        " (w1: it was set up without sandboxes for the scripts of agents)"
+    )
+    assert desk.place("a", sandbox="gpu") == wait
+    desk.fleet.connected.append(replace(worker("w2", RTX), sandbox_error=None))
+    assert desk.place("b", sandbox="gpu") == Placement("w2", (0,))
+    assert desk.place("c", sandbox="gpu") == NoPlace("a free GPU")
+    assert desk.place("d", sandbox="gpu", gpu=2) == wait  # only the worker without them has two
+    assert desk.place("e", sandbox="gpu", gpu=3) == NoPlace(
+        "a worker with 3 GPUs (none of the connected workers has that)"
+    )
+    assert desk.place("f", sandbox="gateway", gpu=0) == Placement("w1", ())  # these scripts stay here
 
 
 def test_a_plan_has_no_more_gpus_at_a_time_than_the_user_allows(tmp_path):

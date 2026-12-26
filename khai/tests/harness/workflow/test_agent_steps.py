@@ -345,6 +345,18 @@ def test_a_stop_after_a_restart_leaves_no_files(made):
     nothing_is_left(agents)
 
 
+def test_an_agent_finds_nothing_that_an_earlier_start_has_left(made):
+    def looks():
+        assert not left.exists() and left.parent.is_dir()
+        yield from call("submit_result", out=3)
+
+    site, agents = made(looks)
+    left = agents.jobs / "run-1.review.r0.t1" / "old.csv"
+    left.parent.mkdir(parents=True)
+    left.write_text("the gateway that made it broke off")
+    assert site.run(lock(agents.step())).state is RunState.ENDED
+
+
 def test_what_a_closing_gateway_stops_has_not_ended(made):
     """The one who watches a step may look once more after the agent was stopped. "Cancelled" would be saved,
     and nobody has asked for that."""

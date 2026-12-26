@@ -10,6 +10,7 @@
 #   export KHAI_HOST=<gateway address> KHAI_HOST_PORT=2333
 #   export KHAI_WORKER_TOKEN=<what `khai worker token` prints on the gateway's machine>
 #   export KHAI_ALLOWED_IMAGES=<repository>,...   # only for images that are not KHAI's own
+#   export KHAI_AGENT_SANDBOXES=true              # only to run agents' scripts here; it needs OpenShell
 #   bash khai/integrations/compute/scripts/setup_worker.sh
 #
 # When the gateway's channel is encrypted, the worker has a key of its own instead:

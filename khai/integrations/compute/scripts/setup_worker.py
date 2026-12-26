@@ -260,6 +260,33 @@ def readiness_probe(interpreter, configuration):
         fail(code if MAXIMUM_REASON_CODE.fullmatch(code) else "readiness_probe_failed")
 
 
+def sandbox_state(interpreter, configuration):
+    """What the installed worker says about running the scripts of agents. It only reports: the worker does
+    all its other work without sandboxes too."""
+    probe = (
+        "import sys\nfrom pathlib import Path\n"
+        "from khai.integrations.compute.workers.bootstrap import load_configuration\n"
+        "from khai.integrations.compute.workers.sandboxes import unavailable\n"
+        "print(unavailable(load_configuration(Path(sys.argv[1])).agent_sandboxes) or '')\n"
+    )
+    try:
+        with diagnostic_log() as log:
+            result = subprocess.run(
+                [interpreter, "-c", probe, str(configuration)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=log,
+                timeout=READINESS_TIMEOUT_SECONDS,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        return "not known, see the setup log"
+    if result.returncode:
+        return "not known, see the setup log"
+    why = result.stdout.decode("utf-8", errors="replace").strip()
+    return f"run no scripts here: {why}" if why else "may run scripts here, in OpenShell sandboxes"
+
+
 def atomic_write(path, content, mode=SHARED_FILE_MODE):
     """Replace a setup file, shared with the root's group by default, after flushing its complete content."""
     if path.is_symlink():
@@ -591,8 +618,9 @@ def deployment_receipt(checkout, configuration_bytes):
     ).encode()
 
 
-def install_environment(root, checkout, python_executable):
-    """Build the virtual environment and install exactly this checkout."""
+def install_environment(root, checkout, python_executable, sandboxes=False):
+    """Build the virtual environment and install exactly this checkout. ``sandboxes``: with what the worker
+    needs to run the scripts of agents."""
     virtualenv = root / "venv"
     if virtualenv.is_symlink():
         fail("unsafe_target_path")
@@ -602,7 +630,7 @@ def install_environment(root, checkout, python_executable):
     pip = [interpreter, "-m", "pip", "install", "--disable-pip-version-check", "--no-input"]
     # Workers move objects over presigned URLs with requests (compute extra), so they need
     # no S3 SDK.
-    command([*pip, str(checkout) + "[compute]"])
+    command([*pip, str(checkout) + ("[compute,sandbox]" if sandboxes else "[compute]")])
     # A source checkout can retain its package version while its contents change.
     # Resolve dependencies above, then reinstall exactly this tree without letting
     # the resolver substitute another KHAI release.
@@ -650,6 +678,9 @@ def install_service(root, configuration, interpreter):
 def report_ready(root, configuration):
     """Print an operator-facing summary of the installed deployment."""
     name = service_name()
+    agents = "run no scripts here (KHAI_AGENT_SANDBOXES is not set)"
+    if configuration.get("agent_sandboxes"):
+        agents = sandbox_state(str(root / "venv/bin/python"), root / "worker.json")
     print("KHAI worker ready.")
     print(f"  service     {name}")
     print(f"  worker id   {configuration['worker_id']}")
@@ -657,6 +688,7 @@ def report_ready(root, configuration):
     print(f"  host        {configuration['host']}:{configuration['host_port']}")
     encrypted = "host_tls" in configuration
     print(f"  channel     {'encrypted' if encrypted else 'plain text, only for a trusted network'}")
+    print(f"  agents      {agents}")
     print(f"  status      systemctl status {name}")
     print(f"  logs        journalctl -u {name} -f")
 
@@ -702,7 +734,8 @@ def install_deployment(root, python_executable):
     install_login(root, configuration, token, certificate)
     for name, content in installed.items():
         atomic_write(root / name, content)
-    interpreter = install_environment(root, checkout, python_executable)
+    sandboxes = configuration.get("agent_sandboxes", False)
+    interpreter = install_environment(root, checkout, python_executable, sandboxes)
     readiness_probe(interpreter, root / "worker.json")
     install_service(root, configuration, interpreter)
     atomic_write(receipt_path, receipt)

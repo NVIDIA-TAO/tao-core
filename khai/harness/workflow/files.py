@@ -94,11 +94,19 @@ class StepFiles:
     """What the container of one try sees. The builder of its program fills it: every call returns the path
     under which the program finds the thing.
 
-    ``name``: the name of the step's own folder; ``jobs``: where a container sees those folders.
+    ``name``: the name of the step's own folder; ``jobs``: where a container sees those folders. ``closed``:
+    what in the site's folders the step may not read, so that object storage never carries it.
     """
 
-    def __init__(self, name: str, jobs: PurePosixPath, folders: Iterable[SiteFolder] = ()) -> None:
+    def __init__(
+        self,
+        name: str,
+        jobs: PurePosixPath,
+        folders: Iterable[SiteFolder] = (),
+        closed: Iterable[str] = (),
+    ) -> None:
         self.name, self.folder, self.folders = name, jobs / name, tuple(folders)
+        self.closed = tuple(Path(path).resolve() for path in closed)
         self.inputs: dict[str, Path] = {}  # name below ``inputs/`` -> the file here
         self.digests: dict[str, str] = {}  # the SHA-256 of an input, where it is known
         self.documents: dict[str, Any] = {}  # name in the step's folder -> the JSON value to write
@@ -386,7 +394,10 @@ class ObjectStorage:
                 (number, one) for number, one in enumerate(files.folders) if inside.is_relative_to(one.target)
             )
             for file in _files_under(path):
-                if not file.resolve().is_relative_to(folder.source.resolve()):
+                real = file.resolve()
+                if any(real.is_relative_to(one) for one in files.closed):
+                    continue
+                if not real.is_relative_to(folder.source.resolve()):
                     raise StepFailed(
                         Cause.BAD_REQUEST,
                         f"{file} links to a file outside {folder.source}",

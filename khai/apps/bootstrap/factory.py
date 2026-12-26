@@ -88,7 +88,7 @@ from khai.apps.config.workspace import RESTART
 from khai.apps.host.gpu_smoke import GpuSmokeRunner
 
 if TYPE_CHECKING:
-    from khai.core.interfaces.sandbox import CodeSandbox
+    from khai.core.interfaces.sandbox import GatewaySandbox
     from khai.integrations.compute.backends.registered import WorkerComputes
     from khai.integrations.compute.connections import HostWorkerListener
 
@@ -132,7 +132,7 @@ class Application:
     # The gateway's system health check (its probe file in the work folder), run by the app's lifespan.
     health: SystemHealth | None = None
     # The sandboxes agents run their scripts in (exec_bash, exec_python); None: agents have no sandbox.
-    sandbox: "CodeSandbox | None" = None
+    sandbox: "GatewaySandbox | None" = None
 
     async def close_resources(self) -> None:
         """Close application-owned plans, RAG resources and agents' sandboxes after chat/plan work has
@@ -463,7 +463,7 @@ def _job_credentials(llm: LLMSettings) -> dict[str, str]:
     return {**sdg, **({profile.api_key_env_var: profile.base_url} if profile and profile.api_key_set else {})}
 
 
-def _code_sandbox(config: AppConfig, cv_plans: CvPlans | None = None) -> "CodeSandbox | None":
+def _code_sandbox(config: AppConfig, cv_plans: CvPlans | None = None) -> "GatewaySandbox | None":
     """Where agents run their scripts, with the CV service: the site's datasets and the plans'
     folders readable, nothing else of the host. What no decision may depend on stays closed in them
     (``CvPlans.closed_folders``). For a gateway in an OpenShell sandbox
@@ -556,7 +556,7 @@ def _workflow_plans(
     listener: "HostWorkerListener | None",
     settings: Callable[[], KhaiCvToolSettings],
     agent_model: Callable[[str], AgentModel | None],
-    sandbox: Callable[[], "CodeSandbox | None"],
+    sandbox: Callable[[], "GatewaySandbox | None"],
 ) -> CvPlans | None:
     """The plans of a site that runs them as workflows (``CvConfig.plans``), or None. ``settings``: the CV
     settings as they are now. ``agent_model`` and ``sandbox``: for the agents that do steps (``CvPlans``). No
@@ -697,7 +697,7 @@ class _AgentSettings:
     restart_command: str = ""
     rag: KnowledgeSettings | None = None
     telemetry: TelemetryRecorder | None = None
-    sandbox: "CodeSandbox | None" = None
+    sandbox: "GatewaySandbox | None" = None
     plans: CvPlans | None = None
     supervised: Callable[[], bool] = lambda: True
 

@@ -115,6 +115,14 @@ inputs: {score: {format: toy.score}, rows: {format: toy.rows, required: false}}
 outputs: {max_rows: {type: integer, min: 1, required: false}, note: {type: string}}
 on_error: {use: {max_rows: null, note: none}}
 """,
+    "toy-try": """
+name: toy-try
+description: Try the model on a few rows with small programs on a GPU.
+task: {type: agent, image: gpu_tools, tools: [exec_python, submit_result]}
+requirements: {sandbox: gpu, gpu: 1}
+inputs: {model: {format: toy.model}}
+outputs: {note: {type: string}}
+""",
     "toy-draw": """
 name: toy-draw
 description: Make rows with a server.

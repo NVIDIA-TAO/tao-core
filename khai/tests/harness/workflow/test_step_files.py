@@ -3,6 +3,7 @@
 """The rules for the files of a container step: names, paths, links, archives and what is remembered."""
 
 import io
+import json
 import subprocess
 import tarfile
 from pathlib import Path, PurePosixPath
@@ -137,6 +138,30 @@ def test_over_object_storage_a_link_out_of_the_sites_folder_is_refused(files, da
     with pytest.raises(StepFailed, match="links to a file outside") as failed:
         way.send(files, lambda transfers, links: ())
     assert failed.value.cause == "bad_request"
+
+
+def test_over_object_storage_a_closed_file_never_leaves_this_machine(data, tmp_path):
+    """Neither by its own name nor through a link. A mounted folder is closed by the sandbox itself."""
+    for name in ("pool/rows.csv", "pool/test/rows.csv", "sets/test.csv"):
+        (data / name).parent.mkdir(parents=True, exist_ok=True)
+        (data / name).write_text(name)
+    (data / "pool" / "linked.csv").symlink_to("../sets/test.csv")
+    (tmp_path / "same").symlink_to(data)  # the plan may name the folder in another way
+    sent = {}
+    files = StepFiles(
+        "own",
+        PurePosixPath(tmp_path / "jobs"),
+        [SiteFolder(data, PurePosixPath(data))],
+        closed=[str(tmp_path / "same" / "pool" / "test"), str(data / "sets" / "test.csv")],
+    )
+    files.site(data / "pool")
+    record = FileRecord(tmp_path / "files.sqlite")
+    way = ObjectStorage(tmp_path / "jobs", "s3://b/x/", "w1", record, sent.update, lambda _: None)
+    way.prepare(files)
+    way.send(files, lambda transfers, links: ())
+    names = json.loads((tmp_path / "jobs" / "own" / "files.json").read_text())
+    assert list(names) == ["site-0/pool/rows.csv"]
+    assert sorted(path.name for path in sent.values()) == ["files.json", "rows.csv"]
 
 
 def test_an_output_cannot_name_another_file_of_this_machine(tmp_path):

@@ -122,6 +122,8 @@ class ProjectEntry:
     start_requested: bool = False
     create_verified: bool = False
     exit_evidence: ContainerExitEvidence | None = field(default=None, repr=False)
+    # A sandbox for the scripts of an agent may exist beside the container (saved before it is made).
+    sandbox_requested: bool = False
 
     def __post_init__(self) -> None:
         """Reject inconsistent identity, configuration and lifecycle evidence."""
@@ -143,7 +145,9 @@ class ProjectEntry:
             )
         if any(
             type(flag) is not bool
-            for flag in (self.create_requested, self.start_requested, self.create_verified)
+            for flag in (
+                self.create_requested, self.start_requested, self.create_verified, self.sandbox_requested
+            )
         ):
             raise ValidationError("invalid_project_entry", "Project attempt flags must be booleans")
         if self.create_verified and (not self.create_requested or self.snapshot.container_id is None):
@@ -266,6 +270,8 @@ class ProjectJournal:
                 }
                 if entry.exit_evidence is not None
                 else None,
+                # Only when it is so: a worker of an earlier KHAI can read every other record.
+                **({"sandbox_requested": True} if entry.sandbox_requested else {}),
             }
         )
 
@@ -283,7 +289,7 @@ class ProjectJournal:
                 "start_requested",
                 "create_verified",
             }
-            if type(data) is not dict or set(data) - {"exit_evidence"} != expected:
+            if type(data) is not dict or set(data) - {"exit_evidence", "sandbox_requested"} != expected:
                 raise ValueError("Invalid record fields")
             if type(data["schema_version"]) is not int or data["schema_version"] != 1:
                 raise SchemaVersionError(
@@ -303,6 +309,7 @@ class ProjectJournal:
                 data["start_requested"],
                 data["create_verified"],
                 evidence,
+                data.get("sandbox_requested", False),
             )
             return entry
         except SchemaVersionError:
@@ -577,6 +584,7 @@ class ProjectJournal:
                 (old.create_requested and not new.create_requested)
                 or (old.start_requested and not new.start_requested)
                 or (old.create_verified and not new.create_verified)
+                or (old.sandbox_requested and not new.sandbox_requested)
             ):
                 raise ConflictError(
                     "project_attempt_immutable", "Container attempt evidence cannot be cleared"

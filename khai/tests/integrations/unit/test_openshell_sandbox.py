@@ -7,6 +7,7 @@ for it, or one that runs the commands on this machine, under the launcher's real
 spec is made of the real SDK's types."""
 
 import asyncio
+import gc
 import hashlib
 import json
 import os
@@ -18,7 +19,20 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from openshell_support import (
+    FakeClient,
+    OpenShellHere,
+    ThisMachine,
+    chunk,
+    command,
+    done,
+    ended,
+    eventually,
+    rules,
+    sandboxes_here,
+)
 
+from khai.core.contracts.jobs import BindMount
 from khai.core.errors import ProviderError, ValidationError
 from khai.integrations.sandbox import confine, openshell
 from khai.integrations.sandbox.openshell import OpenShellSandbox, OpenShellSandboxSettings
@@ -28,90 +42,8 @@ from khai.integrations.sandbox.openshell import OpenShellSandbox, OpenShellSandb
 pytest.importorskip("openshell")
 
 
-def chunk(stream, data):
-    return SimpleNamespace(stream=stream, data=data)
-
-
-def done(code):
-    return SimpleNamespace(exit_code=code, stdout="", stderr="")
-
-
-class FakeClient:
-    """The SDK calls OpenShellSandbox makes. ``replies`` holds, per script, its items or an error."""
-
-    def __init__(self, *replies):
-        self.replies = list(replies)
-        self.created, self.deleted, self.runs, self.kills = [], [], [], []
-        self.listed, self.conditions = [], ()
-        self.consumed = 0
-        self.not_ready = None
-        self.starting = None  # what happens while a sandbox gets ready
-        self.killed = threading.Event()
-        self.closed = False
-
-    def create(self, *, workspace, name, labels, spec):
-        assert len(name) <= 19, "OpenShell refuses a sandbox name over 19 characters"
-        self.created.append(SimpleNamespace(name=name, labels=dict(labels), workspace=workspace))
-
-    def wait_ready(self, name, *, workspace, timeout_seconds):
-        if self.starting is not None:
-            self.starting(name)
-        if self.not_ready is not None:
-            raise self.not_ready
-
-    def get(self, name, *, workspace):
-        return SimpleNamespace(status=SimpleNamespace(conditions=self.conditions))
-
-    def exec_stream(self, name, argv, **options):
-        self.runs.append(SimpleNamespace(name=name, argv=list(argv), **options))
-        reply = self.replies.pop(0)
-        if isinstance(reply, Exception):
-            raise reply
-
-        def items():
-            for item in reply() if callable(reply) else reply:
-                self.consumed += 1
-                yield item
-
-        return items()
-
-    def exec(self, name, argv, **options):
-        self.kills.append(SimpleNamespace(name=name, argv=list(argv), **options))
-        self.killed.set()
-        return done(0)
-
-    def delete(self, name, *, workspace, allow_missing):
-        assert allow_missing
-        self.deleted.append(name)
-
-    def list_all(self, *, workspace, label_selector):
-        wanted = dict(one.split("=") for one in label_selector.split(","))
-        assert wanted["app"] == "khai-exec"
-        return [one for one in self.listed if wanted.items() <= one.labels.items()]
-
-    def close(self):
-        self.closed = True
-
-
 def sandbox_with(client, **settings):
     return OpenShellSandbox(OpenShellSandboxSettings(**settings), client_factory=lambda: client)
-
-
-def command(run):
-    """A script's own command, behind the launcher that starts it."""
-    return run.argv[run.argv.index("--") + 1:]
-
-
-def rules(run):
-    """What the launcher of a script was told to open and close."""
-    return json.loads(run.argv[run.argv.index("--") - 1])
-
-
-def eventually(predicate, seconds=5.0):
-    deadline = time.monotonic() + seconds
-    while not predicate():
-        assert time.monotonic() < deadline, "timed out waiting"
-        time.sleep(0.01)
 
 
 def clock(*times):
@@ -279,6 +211,32 @@ def test_reap_deletes_only_the_sandboxes_that_an_earlier_gateway_of_the_same_sit
     assert client.deleted == ["khai-exec-old"]
 
 
+def test_reap_deletes_the_sandboxes_of_one_owner_until_openshell_has_none():
+    """OpenShell takes some time to delete a sandbox, so who must know that it is gone asks again."""
+    client = OpenShellHere()
+    sandbox = sandbox_with(client, site="ours")
+    for owner in ("alice", "bob"):
+        client.add(f"of-{owner}", **sandbox._labels_of(owner))
+    client.add("of-an-earlier-alice", **{**sandbox._labels_of("alice"), "gateway": "earlier"})
+
+    client.slow = True
+    assert (sandbox.reap("alice"), sandbox.reap("alice")) == (1, 1)
+    client.slow = False
+    assert (sandbox.reap("alice"), sandbox.reap("alice")) == (1, 0)
+    assert set(client.sandboxes) == {"of-bob", "of-an-earlier-alice"}
+
+
+def test_reap_says_when_openshell_does_not_answer():
+    """Without an answer nobody knows what is left, so there is no number to return."""
+    client = OpenShellHere()
+    client.down = RuntimeError("connection refused")
+    for owner in (None, "alice"):
+        with pytest.raises(ProviderError) as failed:
+            sandbox_with(client).reap(owner)
+        assert failed.value.code == "sandbox_unavailable"
+        assert "connection refused" in failed.value.info.message
+
+
 def test_close_deletes_its_sandboxes_and_closes_the_client():
     client = FakeClient([done(0)], [done(0)])
     sandbox = sandbox_with(client)
@@ -331,11 +289,12 @@ class Starting:
             await call
 
 
-def test_a_sandbox_that_is_still_being_made_is_deleted_as_well():
+def test_a_sandbox_that_is_still_being_made_is_deleted_as_well(caplog):
     starting = Starting()
-    client, sandbox = starting.client, sandbox_with(starting.client)
+    client = starting.client
 
     async def scenario():
+        sandbox = sandbox_with(client)
         await starting.cancelled(sandbox)
         started = time.monotonic()
         await sandbox.close()
@@ -345,6 +304,8 @@ def test_a_sandbox_that_is_still_being_made_is_deleted_as_well():
     (made,) = client.created
     assert set(client.deleted) == {made.name}
     assert client.closed and not client.runs
+    gc.collect()  # also what has made the sandbox
+    assert "never retrieved" not in caplog.text  # nobody waits for it, so its failure is no news
 
 
 def test_a_sandbox_that_is_made_after_all_when_everything_is_closed_is_deleted():
@@ -497,57 +458,44 @@ def test_what_is_closed_stays_closed_where_a_link_of_this_machine_leads_to_it(tm
         asyncio.run(sandbox.run("alice", "bash", "true", 30))
         return rules(client.runs[0])["closed"]
 
-    assert str(real / "pas" / "test") in closed(real, linked / "pas" / "test")
-    assert str(linked / "pas" / "test") in closed(linked, real / "pas" / "test")
+    assert closed(real, linked / "pas" / "test") == [str(real / "pas" / "test")]
+    assert closed(linked, real / "pas" / "test") == [str(linked / "pas" / "test")]
     assert closed(real, real / "pas" / "test") == [str(real / "pas" / "test")]
+    # a folder in something that is closed is closed as a whole, by whichever path it was mounted
+    assert closed(linked / "pas", real) == [str(linked / "pas")]
+    assert closed(real / "pas", tmp_path / "home" / "other") == []
+
+
+def test_what_is_closed_to_one_script_is_closed_besides_what_is_closed_to_all():
+    """A worker does not know which files are closed: whoever sends a script says it."""
+    client = FakeClient([done(0)], [chunk("stdout", b"rows"), done(0)], [done(0)])
+    sandbox = sandbox_with(
+        client,
+        mounts=(BindMount(source="/srv/pas", target="/data"),),
+        read_only=("/plans",),
+        closed=lambda: ["/plans/a"],
+    )
+
+    async def scenario():
+        await sandbox.run("alice", "bash", "true", 30, ["/data/test", "/plans/a"])
+        assert await sandbox.read("alice", "/data/train", 0, 4, ["/data/test"]) == b"rows"
+        await sandbox.run("alice", "bash", "true", 30)
+
+    asyncio.run(scenario())
+    assert [rules(run)["closed"] for run in client.runs] == [
+        ["/data/test", "/plans/a"], ["/data/test", "/plans/a"], ["/plans/a"],
+    ]
+    assert "/data" in rules(client.runs[0])["read"] and "/srv/pas" not in rules(client.runs[0])["read"]
 
 
 # ---- the launcher and the kill, for real -------------------------------------------------------------------
-class ThisMachine(FakeClient):
-    """Runs each command here instead of in a sandbox, as OpenShell does it: in a process group of its own,
-    and without stopping it when nobody waits for it any more."""
-
-    def __init__(self):
-        super().__init__()
-        self.processes = []
-
-    def exec_stream(self, name, argv, *, workspace, stdin, timeout_seconds, no_login_shell, workdir, env):
-        process = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=workdir,
-            env={**os.environ, **env}, start_new_session=True,
-        )
-        self.processes.append(process)
-
-        def items():
-            try:
-                stdout, stderr = process.communicate(stdin, timeout_seconds)
-            except subprocess.TimeoutExpired:
-                yield done(openshell.TIMEOUT_EXIT_CODE)
-                return
-            yield from (chunk("stdout", stdout), chunk("stderr", stderr), done(process.returncode))
-
-        return items()
-
-    def exec(self, name, argv, *, workspace, timeout_seconds, no_login_shell):
-        subprocess.run(argv, timeout=timeout_seconds, check=True)
-        return super().exec(name, argv)
-
-
 @pytest.fixture
 def here(tmp_path, monkeypatch):
     """A client that runs scripts on this machine, in a working folder that takes the place of /sandbox."""
-    if not confine.supported():
-        pytest.skip("no Landlock: a script cannot be narrowed")
-    (tmp_path / "sandbox").mkdir()
-    monkeypatch.setattr(openshell, "WORKDIR", str(tmp_path / "sandbox"))
-    # A sandbox has only what is mounted into it; this machine's /tmp holds the test's own folders.
-    monkeypatch.setattr(openshell, "READ_WRITE", ("/dev/null", "/dev/shm"))
-    monkeypatch.setattr(openshell, "SYSTEM_READ_ONLY", (*openshell.SYSTEM_READ_ONLY, "/lib64"))
+    sandboxes_here(tmp_path / "sandbox", monkeypatch)
     client = ThisMachine()
     yield client
-    for process in client.processes:
-        process.kill()
-        process.communicate()
+    client.end()
 
 
 def test_a_script_reads_the_mounted_folders_but_not_what_is_closed_in_them(here, tmp_path):
@@ -574,6 +522,13 @@ def test_a_script_reads_the_mounted_folders_but_not_what_is_closed_in_them(here,
     assert "Permission denied" in refused["stderr"]
     closed.clear()
     assert run("bash", f"cat {data}/test/rows.json")["stdout"] == "the rows of test"
+
+
+def test_a_script_has_its_working_folder_as_its_home(here, monkeypatch):
+    """The image's own home belongs to somebody else, and many programs keep a cache in it."""
+    monkeypatch.setenv("HOME", "/root")
+    shown = asyncio.run(sandbox_with(here).run("alice", "bash", "mkdir ~/.cache && cd && pwd", 30))
+    assert (shown["exit_code"], shown["stdout"]) == (0, openshell.WORKDIR + "\n")
 
 
 def test_a_file_comes_out_of_a_sandbox_in_parts_as_a_script_could_read_it(here, tmp_path):
@@ -603,15 +558,64 @@ def test_a_file_that_cannot_be_asked_for_says_so():
 
 @pytest.mark.parametrize("interpreter, script", [
     ("bash", "sleep 300 & echo $! > child; wait"),
+    ("bash", "setsid sleep 300 & echo $! > child; wait"),
     ("python", "import subprocess\np = subprocess.Popen(['sleep', '300'])\n"
                "print(p.pid, file=open('child', 'w'), flush=True)\np.wait()"),
 ])
 def test_a_script_past_its_timeout_dies_with_all_that_it_has_started(here, interpreter, script):
     result = asyncio.run(sandbox_with(here).run("alice", interpreter, script, 2))
     assert (result["exit_code"], result["stopped"]) == (124, "timeout")
-    assert here.processes[0].wait(5) == -9
+    assert here.processes[0].wait(5) == 137  # its launcher has ended it, and then itself
     child = int((Path(openshell.WORKDIR) / "child").read_text())
     eventually(lambda: ended(child))
+
+
+def test_a_script_whose_launcher_does_not_answer_is_killed_with_it(here):
+    """The script has stopped its launcher, so that cannot do its work."""
+    script = "echo $$ > pid; kill -STOP $PPID; sleep 300"
+    result = asyncio.run(sandbox_with(here).run("alice", "bash", script, 1))
+    assert (result["exit_code"], result["stopped"]) == (124, "timeout")
+    assert here.processes[0].wait(5) == -9
+    eventually(lambda: ended(int((Path(openshell.WORKDIR) / "pid").read_text())))
+
+
+def test_a_launcher_gets_the_time_that_it_needs_to_end_a_script(here, monkeypatch):
+    asked = "    def stop(*_: object) -> None:\n"
+    source = openshell._launcher()
+    assert asked in source
+    slow = source.replace(asked, f"{asked}        import time; time.sleep(0.5)\n")
+    monkeypatch.setattr(openshell, "_launcher", lambda: slow)
+
+    def kill(name, argv, **options):  # it looks at the launcher alone, so that looking takes no time
+        everything = "/proc/[0-9]*"
+        assert argv[2] == openshell.KILL_RUN and everything in argv[2]
+        argv[2] = argv[2].replace(everything, f"/proc/{here.processes[0].pid}")
+        return ThisMachine.exec(here, name, argv, **options)
+
+    monkeypatch.setattr(here, "exec", kill)
+    script = "setsid sleep 300 & echo $! > child; wait"
+    assert asyncio.run(sandbox_with(here).run("alice", "bash", script, 1))["stopped"] == "timeout"
+    assert here.processes[0].wait(5) == 137
+    eventually(lambda: ended(int((Path(openshell.WORKDIR) / "child").read_text())))
+
+
+def test_only_the_launcher_of_a_script_is_taken_for_it():
+    """What OpenShell itself starts a command with may end with the same words. It is no launcher, since it
+    does not lead its process group, and that group may hold more than this script."""
+    words = "bash -s -- 0123456789ab"
+    outside = subprocess.Popen(
+        ["bash", "-c", f"python3 -c 'import time; time.sleep(300)' -- {words} & echo $!; wait"],
+        stdout=subprocess.PIPE, text=True, start_new_session=True,
+    )
+    try:
+        inner = int(outside.stdout.readline())
+        named = Path(f"/proc/{inner}/cmdline")
+        eventually(lambda: named.read_bytes().replace(b"\0", b" ").endswith(f" -- {words} ".encode()))
+        subprocess.run(["bash", "-c", openshell.KILL_RUN, "kill_run", words], check=True, timeout=20)
+        assert outside.poll() is None and not ended(inner)
+    finally:
+        ThisMachine.stop(outside)
+        outside.communicate()
 
 
 def test_a_script_that_is_cancelled_while_its_launcher_starts_is_killed_too(here, monkeypatch):
@@ -628,14 +632,7 @@ def test_a_script_that_is_cancelled_while_its_launcher_starts_is_killed_too(here
             await task
 
     asyncio.run(scenario())
-    assert here.processes[0].wait(5) == -9
-
-
-def ended(pid):
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
-    except OSError:
-        return True
+    assert here.processes[0].wait(5) == -15
 
 
 # ---- what OpenShell is told about a sandbox ----------------------------------------------------------------
@@ -653,6 +650,49 @@ def test_a_writable_folder_is_mounted_read_write_and_the_policy_lets_the_sandbox
         {"type": "bind", "source": "/data/plans", "target": "/data/plans", "read_only": True},
         {"type": "bind", "source": "/data/datasets", "target": "/data/datasets", "read_only": False},
     ]
+
+
+def test_a_sandbox_gets_the_gpus_that_are_named_and_no_other():
+    from google.protobuf.json_format import MessageToDict
+
+    sandbox = OpenShellSandbox(OpenShellSandboxSettings(gpus=("1", "3")))
+    spec = sandbox._spec()
+
+    assert spec.resource_requirements.gpu.count == 2
+    assert MessageToDict(spec.template.driver_config) == {
+        "docker": {"cdi_devices": ["nvidia.com/gpu=1", "nvidia.com/gpu=3"]}
+    }
+    # CUDA needs more of the sandbox's own devices and processes than other programs do
+    launched = json.loads(sandbox._narrowing([])[-2])
+    assert {"/dev", "/proc"} <= set(launched["write"])
+    # an image that asks for all GPUs gets none this way
+    for made in (spec, OpenShellSandbox(OpenShellSandboxSettings())._spec()):
+        assert dict(made.environment) == {"NVIDIA_VISIBLE_DEVICES": "void"}
+
+
+def test_without_a_gpu_a_sandbox_asks_for_none():
+    sandbox = OpenShellSandbox(OpenShellSandboxSettings())
+    spec = sandbox._spec()
+    assert not spec.HasField("resource_requirements") and not spec.template.HasField("driver_config")
+    assert not {"/dev", "/proc"} & set(json.loads(sandbox._narrowing([])[-2])["write"])
+
+
+def test_what_has_a_path_of_its_own_in_the_sandbox_is_mounted_there_only_to_read():
+    from google.protobuf.json_format import MessageToDict
+
+    spec = OpenShellSandbox(
+        OpenShellSandboxSettings(
+            mounts=(BindMount(source="/srv/jobs/a", target="/khai/jobs/a", read_only=False),), user=(4321, 7)
+        )
+    )._spec()
+
+    assert MessageToDict(spec.template.driver_config)["docker"]["mounts"] == [
+        {"type": "bind", "source": "/srv/jobs/a", "target": "/khai/jobs/a", "read_only": True}
+    ]
+    policy = spec.policy
+    assert "/khai/jobs/a" in policy.filesystem.read_only
+    assert "/khai/jobs/a" not in policy.filesystem.read_write
+    assert (policy.process.run_as_user, policy.process.run_as_group) == ("4321", "7")
 
 
 @pytest.mark.parametrize("user, group, told", [(4321, 987, ("4321", "987")), (0, 0, ("", ""))])

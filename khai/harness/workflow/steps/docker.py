@@ -20,51 +20,31 @@ card each have one.
 import json
 import logging
 import shutil
-import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Protocol
 
-from khai.core.contracts.jobs import ContainerSpec, JobState, ResourceRequirements
+from khai.core.contracts.jobs import ContainerSpec, JobState
 from khai.core.contracts.worker_channels import WorkerRegistration
-from khai.core.contracts.workers import READINESS_GPU, READINESS_GPU_FREE, READINESS_IMAGE
 from khai.core.cv.validation import atomic_json
 from khai.core.errors import KhaiError
-from khai.core.workflow.cards import NO_NETWORK
 from khai.core.workflow.names import Cause, StepState
 from khai.harness.logs import log_event
 from khai.harness.masking import loggable, masked_tail
-from khai.harness.workflow.containers import (
-    CALL_SECONDS,
-    MOVE_SECONDS,
-    NO_ANSWER,
-    Computes,
-    Container,
-    NotConfirmed,
-    Seen,
-    busy,
-    step_error,
-    try_name,
-)
+from khai.harness.workflow.containers import NO_ANSWER, Container, NotConfirmed, Seen, try_name
 from khai.harness.workflow.files import (
     INPUTS,
-    OTHER_FOLDER,
     OUTPUTS,
-    UNWRITABLE,
-    FileRecord,
-    MoveFiles,
     NotMoved,
     ObjectStorage,
     SharedFolders,
-    SiteFolder,
     StepFiles,
-    unshared_reasons,
-    written_token,
 )
+from khai.harness.workflow.site_containers import SiteContainers
 from khai.harness.workflow.steps import (
     LOG_FILE,
     PROGRESS_FILE,
@@ -78,9 +58,6 @@ from khai.harness.workflow.values import check_outputs
 
 _LOGGER = logging.getLogger(__name__)
 
-# The rights a container keeps: what ``root`` in it needs to own the files that it makes, and to change user.
-KEPT_CAPABILITIES = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID")
-MAX_PROCESSES = 16384
 # Files in the try's folder of the plan, which no container sees:
 RECORD_VERSION = 1  # the schema of the first two
 CONTAINER_FILE = "container.json"  # the container's name, and how its files reach the worker
@@ -90,31 +67,6 @@ UNCONFIRMED_SECONDS = 30.0  # how long a connected worker may leave open whether
 FETCH_PAUSES = (10.0, 60.0, 300.0)  # seconds between tries to bring the outputs back
 KILLED = 137  # the exit code of a program that was killed
 OUT_OF_TIME = "budget_exhausted"  # why the worker stopped the container: its program ran too long
-
-_UNITS = {"b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
-
-
-@dataclass(frozen=True)
-class ContainerSite:
-    """What all container steps of a site have in common.
-
-    ``jobs``: the tries' own folders here, which a container sees below ``inside``. ``folders``: the site's
-    folders that steps may read. ``storage_url``: the object URL prefix through which a worker without these
-    folders gets its files (None: such a worker cannot run steps). ``user``: the account that programs run
-    as (None: the image's). ``shm``: the shared memory that each of them gets; one whose card asks for more
-    gets that. ``min_free_bytes``: a worker with less free disk space starts no step. ``news_seconds``: how
-    often the log of a running program is saved, and how far it is. ``ending_seconds``: how long a program may
-    take to end by itself when it is asked to, before its container is stopped."""
-
-    jobs: Path
-    folders: tuple[SiteFolder, ...] = ()
-    inside: PurePosixPath = PurePosixPath("/khai/jobs")
-    storage_url: str | None = None
-    user: str | None = None
-    shm: str | None = None
-    min_free_bytes: float = 0.0
-    news_seconds: float = 15.0
-    ending_seconds: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -155,14 +107,11 @@ class Task(Protocol):
 
 
 class DockerSteps:
-    """Runs container steps on the gateway's workers. ``tasks``: what runs, by the field of the card's task
+    """Runs programs in the ``containers`` of a site. ``tasks``: what runs, by the field of the card's task
     that says it (``command``, ``job``)."""
 
-    def __init__(self, computes: Computes, site: ContainerSite, tasks: Mapping[str, Task]) -> None:
-        self.computes, self.site, self.tasks = computes, site, tasks
-        self.record = FileRecord(site.jobs.parent / "files.sqlite")
-        self._ways: dict[tuple[str, str], str] = {}  # (worker, its start) -> how files reach it
-        self._checking = threading.Lock()  # one check of the folders at a time: they hold one token each
+    def __init__(self, containers: SiteContainers, tasks: Mapping[str, Task]) -> None:
+        self.containers, self.site, self.tasks = containers, containers.site, tasks
         self._unconfirmed: dict[StepKey, float] = {}  # since when it is open whether a program was started
         self._news: dict[StepKey, float] = {}  # when a running program told how it goes
         self._lost: set[StepKey] = set()  # tries whose worker was given up
@@ -170,17 +119,17 @@ class DockerSteps:
     # ---- what the engine calls ---------------------------------------------------------------------------
     def start(self, call: StepCall) -> None:
         """Open the container, give the worker the files and start the program."""
-        container = self._container(call)
+        container = self.containers.of(call)
         try:
             with self._told(call):
                 self._start(call, container)
         except StepDeferred:
-            self._let_go(call, container)  # the next start may be elsewhere
+            self.containers.let_go(call, container)  # the next start may be elsewhere
             raise
 
     def poll(self, call: StepCall) -> StepStatus:
         """Where the program is. When it failed, the status says why."""
-        container = self._container(call)
+        container = self.containers.of(call)
         with self._told(call):
             try:
                 seen = container.look()
@@ -203,9 +152,9 @@ class DockerSteps:
     def cancel(self, call: StepCall) -> StepStatus:
         """Stop the container, after its program has had a short time to end by itself. One that has ended
         well before the stop has succeeded."""
-        container = self._container(call)
+        container = self.containers.of(call)
         self._news.pop(call.key, None)
-        if call.key in self._lost and not self._connected(container.worker_id):
+        if call.key in self._lost and not self.containers.connected(container.worker_id):
             raise StepFailed(
                 Cause.WORKER_LOST,
                 f"The worker {container.worker_id} is not connected; it stops the container by itself",
@@ -228,7 +177,7 @@ class DockerSteps:
 
     def outputs(self, call: StepCall) -> Mapping[str, Any]:
         """Bring back what the program made and close the container."""
-        container = self._container(call)
+        container = self.containers.of(call)
         folder, saved = self.site.jobs / container.name, call.folder / COLLECTED_FILE
         if not saved.is_file():
             with self._told(call):
@@ -237,35 +186,21 @@ class DockerSteps:
             outputs = check_outputs(self._task(call).outputs(call, folder / OUTPUTS), call.step.outputs)
             # saved before anything is deleted, so a gateway that stops here loses nothing
             atomic_json(saved, {"schema_version": RECORD_VERSION, "outputs": outputs})
-        self._let_go(call, container)
+        self.containers.let_go(call, container)
         for name in (INPUTS, OUTPUTS):
             shutil.rmtree(folder / name, ignore_errors=True)
         return _record(saved)["outputs"]
 
-    def close_plan(self, plan_id: str) -> None:
-        """Close what is still open of a plan that has ended. Each step closes its own container, but its
-        worker may not have answered then."""
-        for worker in self.computes.workers():
-            compute = self.computes.for_worker(worker.worker_id)
-            try:
-                compute.call(lambda controller: controller.close_plan(plan_id), CALL_SECONDS)
-            except KhaiError as error:
-                _LOGGER.warning(
-                    "Containers of the plan %s may still be open on the worker %s: %s",
-                    plan_id,
-                    worker.worker_id,
-                    error.code,
-                )
-
     # ---- starting ----------------------------------------------------------------------------------------
     def _start(self, call: StepCall, container: Container) -> None:
-        worker, files = self._worker(call), self._files(call)
+        worker, files = self.containers.worker(call), self._files(call)
         program = self._program(call, files, worker)
         opened = container.is_open()
-        way = (self._recorded_way(call, container) if opened else None) or self._way(worker, container)
+        way = self._recorded_way(call, container) if opened else None
+        way = way or self.containers.way(worker, container)
         profile = self._profile(call, files, way, program)
         if not opened:
-            self._check_ready(container, profile)
+            self.containers.check_ready(container, profile)
         way.prepare(files)
         record = {"schema_version": RECORD_VERSION, "container": container.name, "way": way.KIND}
         atomic_json(call.folder / CONTAINER_FILE, record)
@@ -296,119 +231,23 @@ class DockerSteps:
         return self._task(call).program(replace(call, inputs=inputs), files, worker)
 
     def _profile(self, call: StepCall, files: StepFiles, way: Any, program: Program) -> ContainerSpec:
-        """The container of a try: only what the card asks for, and few rights."""
-        wanted, gpus = call.step.requirements, call.placement.gpus
-        options: dict[str, Any] = {
-            "init": True,
-            "cap_drop": ["ALL"],
-            "cap_add": list(KEPT_CAPABILITIES),
-            "security_opt": ["no-new-privileges:true"],
-            "pids_limit": MAX_PROCESSES,
-        }
-        if shm := [size for size in (wanted.get("shm"), self.site.shm) if size]:
-            options["shm_size"] = max(shm, key=_bytes)
-        if self.site.user:
-            options["user"] = self.site.user
-        if wanted.get("network", NO_NETWORK) == NO_NETWORK:
-            options["network_mode"] = "none"
-        devices = {"NVIDIA_VISIBLE_DEVICES": "void"}  # no GPU, also where Docker gives them to all containers
-        if gpus:
-            devices = {"CUDA_VISIBLE_DEVICES": ",".join(str(number) for number in range(len(gpus)))}
-        cpus, memory = wanted.get("cpus"), wanted.get("memory")
-        return ContainerSpec(
-            image=call.step.task["image"],
+        """The container of a try with its program."""
+        profile = self.containers.profile(call, way.mounts(files), self.site.user)
+        return replace(
+            profile,
             argv=way.command(files, program.argv),
-            environment={**program.environment, **devices},
+            environment={**program.environment, **profile.environment},
             credentials=program.secrets,
-            resources=ResourceRequirements(
-                cpu_millis=round(cpus * 1000) if cpus else None,
-                memory_bytes=_bytes(memory) if memory else None,
-                gpu_devices=tuple(str(index) for index in gpus),
-            ),
-            docker_options=options,
             progress_file=program.progress,
             cancel_file=program.cancel,
-            **way.mounts(files),
         )
-
-    def _check_ready(self, container: Container, profile: ContainerSpec) -> None:
-        """Ask the worker, before anything is opened there, whether it can run the container."""
-        worker_id = container.worker_id
-        errors, free = container.readiness(profile)
-        for check, cause in (
-            (READINESS_IMAGE, Cause.IMAGE_PULL_FAILED),
-            (READINESS_GPU, Cause.WORKER_NOT_READY),
-        ):
-            if check in errors:
-                raise StepFailed(
-                    cause, f"Worker {worker_id}: {errors[check]}", {"worker_id": worker_id, "check": check}
-                )
-        if free < self.site.min_free_bytes:
-            raise StepFailed(
-                Cause.WORKER_NOT_READY,
-                f"The disk of the worker {worker_id} has {free / 1e9:.1f} GB free, and a step needs"
-                f" {self.site.min_free_bytes / 1e9:g} GB. Free some space there",
-                {"worker_id": worker_id, "check": "disk", "free_bytes": free},
-            )
-        if READINESS_GPU_FREE in errors:
-            code = errors[READINESS_GPU_FREE].partition(":")[0]
-            raise busy(code, worker_id) or busy("gpu_in_use", worker_id)
-
-    # ---- how files reach a worker ------------------------------------------------------------------------
-    def _way(self, worker: WorkerRegistration, container: Container) -> SharedFolders | ObjectStorage:
-        """How files reach this worker: it has the site's folders, or object storage carries them. Checked
-        once each time a worker starts."""
-        kept = (worker.worker_id, worker.instance_id)
-        with self._checking:
-            if kept not in self._ways:
-                unshared = self._unshared(container)
-                if unshared and self.site.storage_url is None:
-                    raise StepFailed(
-                        Cause.WORKER_NOT_READY,
-                        f"The worker {worker.worker_id} does not have the gateway's folders"
-                        f" ({unshared_reasons(unshared)}), and no object storage is set for this site",
-                        {"worker_id": worker.worker_id, "unshared": unshared},
-                    )
-                self._ways[kept] = ObjectStorage.KIND if unshared else SharedFolders.KIND
-                log_event(
-                    _LOGGER,
-                    "workflow.files_way",
-                    worker_id=worker.worker_id,
-                    way=self._ways[kept],
-                    unshared=unshared,
-                )
-        return self._way_of_kind(self._ways[kept], container)
 
     def _recorded_way(self, call: StepCall, container: Container) -> SharedFolders | ObjectStorage | None:
         """How files reach the container that the try has already."""
         path = call.folder / CONTAINER_FILE
         record = _record(path) if path.is_file() else {}
         known = record.get("container") == container.name  # a step that waited may be on another worker now
-        return self._way_of_kind(record["way"], container) if known else None
-
-    def _way_of_kind(self, kind: str, container: Container) -> SharedFolders | ObjectStorage:
-        if kind == SharedFolders.KIND:
-            return SharedFolders(self.site.jobs)
-        compute = container.compute
-        return ObjectStorage(
-            self.site.jobs,
-            self.site.storage_url,
-            container.worker_id,
-            self.record,
-            _mover(compute, compute.uploads),
-            _mover(compute, compute.downloads),
-        )
-
-    def _unshared(self, container: Container) -> dict[str, str]:
-        """The site's folders that the worker does not see as the gateway does, each with the reason. The
-        gateway writes a new random token into each folder, and the worker reads it back."""
-        self.site.jobs.mkdir(parents=True, exist_ok=True)
-        folders = [self.site.jobs, *(folder.source for folder in self.site.folders)]
-        tokens = {str(folder): written_token(folder) for folder in folders}
-        unwritable = {folder: UNWRITABLE for folder, token in tokens.items() if token is None}
-        read, errors = container.folder_tokens([folder for folder in tokens if folder not in unwritable])
-        others = {folder: OTHER_FOLDER for folder, token in read.items() if token != tokens[folder]}
-        return {**unwritable, **errors, **others}
+        return self.containers.way_of_kind(record["way"], container) if known else None
 
     # ---- watching and ending -----------------------------------------------------------------------------
     def _not_confirmed(self, call: StepCall) -> StepStatus:
@@ -419,7 +258,6 @@ class DockerSteps:
             return StepStatus(
                 StepState.RUNNING, waiting_for=f"the worker {worker_id} to confirm that it got the program"
             )
-        self._lost.add(call.key)
         raise StepFailed(
             Cause.WORKER_LOST,
             f"The worker {worker_id} never confirmed that it got the program",
@@ -541,54 +379,23 @@ class DockerSteps:
         newer.replace(path)
         return text
 
-    def _let_go(self, call: StepCall, container: Container) -> None:
-        """Close the container. When the worker does not answer, ``close_plan`` does it later."""
-        if not self._connected(container.worker_id):
-            return
-        try:
-            container.close()
-        except (KhaiError, StepFailed) as error:
-            _LOGGER.warning("The container of the step %s may still be open: %s", call.key, error)
-
     # ---- small helpers -----------------------------------------------------------------------------------
-    def _container(self, call: StepCall) -> Container:
-        return Container(self.computes.for_worker(call.placement.worker_id), call)
-
     def _task(self, call: StepCall) -> Task:
         return self.tasks["job" if "job" in call.step.task else "command"]
 
     def _files(self, call: StepCall) -> StepFiles:
         return StepFiles(try_name(call), self.site.inside, self.site.folders)
 
-    def _connected(self, worker_id: str) -> bool:
-        return any(worker.worker_id == worker_id for worker in self.computes.workers())
-
-    def _worker(self, call: StepCall) -> WorkerRegistration:
-        worker_id = call.placement.worker_id
-        for worker in self.computes.workers():
-            if worker.worker_id == worker_id:
-                return worker
-        self._lost.add(call.key)
-        raise StepFailed(
-            Cause.WORKER_LOST, f"The worker {worker_id} is not connected", {"worker_id": worker_id}
-        )
-
     @contextmanager
     def _told(self, call: StepCall) -> Iterator[None]:
-        """An error of the compute, as the engine knows it."""
+        """An error of the compute, as the engine knows it. Remembers a worker that is given up."""
         try:
-            yield
-        except KhaiError as error:
-            told = step_error(error, call.placement.worker_id)
-            if isinstance(told, StepFailed) and told.cause is Cause.WORKER_LOST:
+            with self.containers.told(call):
+                yield
+        except StepFailed as error:
+            if error.cause is Cause.WORKER_LOST:
                 self._lost.add(call.key)
-            raise told from error
-
-
-def _bytes(size: str) -> int:
-    """A size as cards and site files write it (``16g``, ``512M``, ``4096``) in bytes."""
-    number, unit = (size[:-1], size[-1].lower()) if size[-1].isalpha() else (size, "b")
-    return int(number) * _UNITS[unit]
+            raise
 
 
 def _status(call: StepCall, seen: Seen, state: StepState, error: StepFailed | None = None) -> StepStatus:
@@ -623,17 +430,4 @@ def _record(path: Path) -> dict[str, Any]:
     return record
 
 
-def _mover(compute: Any, move: Any) -> MoveFiles:
-    """Moves files between here and the object storage with the gateway's own login."""
-
-    def run(files: Mapping[str, Path]) -> None:
-        if not files:
-            return
-        if move is None:
-            raise StepFailed(Cause.WORKER_NOT_READY, "The gateway has no login for the object storage")
-        compute.call(lambda _controller: move(files), MOVE_SECONDS)
-
-    return run
-
-
-__all__ = ["ContainerSite", "DockerSteps", "Program", "Task"]
+__all__ = ["DockerSteps", "Program", "Task"]

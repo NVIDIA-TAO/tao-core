@@ -9,6 +9,8 @@ channel to the workers and the worker service. Only two things are replaced:
   put into the program's command and environment by the container's mounts, and a program that reads a path
   from a file asks ``PATHS`` for the real one.
 - ``Bucket`` keeps the objects of the object storage in memory.
+
+For the scripts of agents a machine can have an OpenShell of the tests as well (``openshell_support``).
 """
 
 import asyncio
@@ -34,16 +36,22 @@ from workflow_support import FAST, RTX, Site, step, until
 
 from khai.core.contracts.jobs import ContainerSpec
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration, machine_identity
+from khai.core.contracts.worker_channels import (
+    NO_SANDBOXES,
+    GpuInfo,
+    WorkerRegistration,
+    machine_identity,
+)
 from khai.core.errors import CapabilityError, ProviderError
 from khai.core.workflow.names import StepType
 from khai.harness.workflow.engine import WorkflowEngine
 from khai.harness.workflow.files import SiteFolder
 from khai.harness.workflow.objects import ObjectStore
 from khai.harness.workflow.services import Services
+from khai.harness.workflow.site_containers import ContainerSite, SiteContainers
 from khai.harness.workflow.skills import SkillFolders
 from khai.harness.workflow.steps.command import CommandTask
-from khai.harness.workflow.steps.docker import ContainerSite, DockerSteps
+from khai.harness.workflow.steps.docker import DockerSteps
 from khai.harness.workflow.steps.exchange import Exchange
 from khai.harness.workflow.store import WorkflowStore
 from khai.integrations.compute.backends.registered import JOBS_JOURNAL, ComputeTimings, WorkerComputes
@@ -53,6 +61,7 @@ from khai.integrations.compute.object_url_messages import ObjectAccess, ObjectUr
 from khai.integrations.compute.workers.entrypoint import ExecutionWorker
 from khai.integrations.compute.workers.policy import LaunchPolicy
 from khai.integrations.compute.workers.runtime import ContainerObservation, ExecObservation
+from khai.integrations.compute.workers.sandboxes import WorkerSandboxes
 from khai.integrations.compute.workers.service import WorkerService
 from khai.integrations.compute.workers.settings import KHAI_IMAGES
 from khai.integrations.compute.workers.transfers import WorkerTransfers
@@ -390,9 +399,9 @@ class GatewayLoop:
 
 class Machine:
     """A worker machine with one GPU of each name. ``shared``: it has the gateway's folders. ``here``: it is
-    the gateway's own machine. ``runtime``: its container engine. ``stop`` ends its worker service and leaves
-    its programs running, as a real one (``killed``: in the middle of what it does); ``start`` starts it
-    again."""
+    the gateway's own machine. ``runtime``: its container engine. ``openshell``: the client of its OpenShell;
+    None: it was set up without sandboxes. ``stop`` ends its worker service and leaves its programs running,
+    as a real one (``killed``: in the middle of what it does); ``start`` starts it again."""
 
     def __init__(
         self,
@@ -401,9 +410,10 @@ class Machine:
         shared: bool = True,
         here: bool = True,
         runtime: type[LocalDocker] = LocalDocker,
+        openshell: Any = None,
     ) -> None:
         self.worker_id, self.gpus, self.shared, self.here = worker_id, gpus, shared, here
-        self.runtime = runtime
+        self.runtime, self.openshell = runtime, openshell
         self.allowed_images = ALLOWED_IMAGES  # a change counts from the next start on
         self.scope = AccessScope(user_id="user", workspace_id="workspace")
         self.worker: ExecutionWorker | None = None
@@ -423,9 +433,20 @@ class Machine:
         self.bench.loop.run(self._stop(killed))
         until(lambda: self.worker_id not in self.bench.connected(), "the gateway sees that the worker left")
 
+    def disconnect(self) -> None:
+        """Break its connection to the gateway. It makes a new one by itself."""
+
+        async def abort() -> None:
+            self.bench.listener._connections[self.worker_id].abort()
+
+        self.bench.loop.run(abort())
+
     async def _start(self) -> None:
         roots = (self.folder, *(self.bench.shared_folders if self.shared else ()))
         self.transfers = WorkerTransfers(self.folder / "data", http_factory=self.bench.bucket)
+        sandboxes = None
+        if self.openshell is not None:
+            sandboxes = WorkerSandboxes(self.folder / "state", lambda: self.openshell)
         self.worker = await asyncio.to_thread(
             ExecutionWorker,
             scope=self.scope,
@@ -440,6 +461,7 @@ class Machine:
             ),
             max_active_projects=8,
             transfers=self.transfers,
+            sandboxes=sandboxes,
         )
         await self.worker.start()
         self.service = WorkerService(self.worker, safeguard_interval_seconds=0.05)
@@ -454,6 +476,7 @@ class Machine:
                 target_id=f"{self.worker_id}-host",
                 gpus=gpus,
                 machine_id=machine_identity() if self.here else "f" * 64,
+                sandbox_error=None if sandboxes else NO_SANDBOXES,
             ),
             "127.0.0.1",
             self.bench.port,
@@ -560,9 +583,8 @@ class Bench(Site):
             ),
             "storage_url": STORAGE_URL if self.storage else None,
         }
-        self.steps = DockerSteps(
-            self.computes, ContainerSite(**{**settings, **self.site_options}), self.tasks()
-        )
+        self.containers = SiteContainers(self.computes, ContainerSite(**{**settings, **self.site_options}))
+        self.steps = DockerSteps(self.containers, self.tasks())
         return WorkflowEngine(
             self.store,
             self.runners(),
@@ -588,10 +610,13 @@ class Bench(Site):
         return {StepType.DOCKER: self.steps}
 
     def restart(self) -> None:
-        """Stop the gateway and start it again: its engine, its computes and its listener. The workers connect
-        again by themselves."""
+        """Stop the gateway and start it again: its engine, its computes and its listener. What it was doing
+        ends with it, as with a process. The workers connect again by themselves."""
         self._stop_gateway()
         self.loop.run(self.listener.close())
+        for thread in threading.enumerate():
+            if thread.name.startswith("khai-step"):
+                thread.join(PROBLEM_SECONDS)
         self._listen()
         until(lambda: len(self.connected()) == len(self.machines), "the workers connect again")
         self.engine = self._engine()

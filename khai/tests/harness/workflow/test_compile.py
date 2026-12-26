@@ -258,7 +258,53 @@ def test_the_user_is_told_which_steps_would_wait_for_a_gpu():
         "The worker w2 with 2 GPUs is not connected now, so baseline would wait for it"
     )
     assert compiled(document, offer=replace(OFFER, workers=())).notes == (
-        "No worker is connected now, so the steps in containers would wait for one",
+        "No worker is connected now, so the steps that run on one would wait for it",
+    )
+
+
+def trying(*workers, **changes):
+    """A file whose agent tries the model with programs on a GPU, compiled for a site with these workers."""
+    document = without_loop(workflow())
+    document["steps"].append({"id": "try", "uses": "toy-try", "inputs": {"model": "${plan.start_model}"}})
+    offer = replace(OFFER, sandboxes=frozenset({"gateway", "gpu"}), workers=workers)
+    return compiled(document, offer=offer, **changes)
+
+
+def test_the_scripts_of_an_agent_run_on_the_worker_and_the_gpus_of_the_plan():
+    result = trying(worker("w1", RTX, RTX), worker="w1", gpu_type=RTX, gpu_devices=(1,))
+    step = steps_of(result)["try"]
+    assert step.task["image"] == "site/gpu-tools@sha256:2"  # as its container is started
+    assert step.requirements == {
+        "gpu": 1,
+        "sandbox": "gpu",
+        "network": "none",
+        "secrets": [],
+        "gpu_type": RTX,
+        "worker": "w1",
+        "gpu_devices": [1],
+    }
+
+
+def test_the_user_is_told_which_agents_would_wait_for_a_worker_with_sandboxes():
+    """A worker without them counts for the other steps."""
+    without = worker("w1", RTX, RTX)
+    able = replace(worker("w2", RTX), sandbox_error=None)
+    old = replace(worker("w3", RTX), sandbox_error="its Linux is too old for OpenShell")
+    says = (
+        "No connected worker with 1 GPU can run the scripts of agents (w1: it was set up without sandboxes"
+        " for the scripts of agents{more}), so try would wait for one. Leave the step out if the file works"
+        " without it"
+    )
+    assert trying(without).notes == (says.format(more=""),)
+    assert trying(without, old).notes == (says.format(more="; w3: its Linux is too old for OpenShell"),)
+    assert trying(without, old, able).notes == ()
+    assert trying(without, able, worker="w1").notes == (says.format(more=""),)  # the plan names this one
+    assert trying(able).notes == (
+        "No worker with 2 GPUs is connected now, so baseline would wait for it",  # only the other step
+    )
+    assert trying(worker("w4")).notes == (
+        "No worker with 2 GPUs is connected now, so baseline would wait for it",
+        "No worker with 1 GPU is connected now, so try would wait for it",
     )
 
 
@@ -302,5 +348,6 @@ def test_the_engine_runs_a_compiled_file(tmp_path):
 
 def test_every_card_of_the_made_up_field_is_used_here():
     steps = [step for step in steps_of(compiled(workflow())).values() if not isinstance(step, LockedLoop)]
-    assert {step.uses.split("/")[0] for step in steps} | {"toy-draw", "toy-ship"} == set(CARDS)
+    others = {"toy-draw", "toy-ship", "toy-try"}
+    assert {step.uses.split("/")[0] for step in steps} | others == set(CARDS)
     assert PLAN.skills == frozenset(CARDS)

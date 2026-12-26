@@ -136,7 +136,8 @@ A step type is one class with four calls: `start`, `poll`, `cancel` and `outputs
 
 - `code` (`steps/code.py`): a fixed rule inside KHAI, a Python function that the site registers by name.
 - `docker` (`steps/docker.py`): a program in a container on a worker. See the next section.
-- `agent` (`steps/agent.py`): a small AI agent with a sandbox for its scripts. See [agent steps](agent-steps.md).
+- `agent` (`steps/agent.py`): a small AI agent with a sandbox for its scripts, on the gateway's machine or on a
+  worker. See [agent steps](agent-steps.md).
 
 A failure has a cause, and the card says with which causes a step is tried again (`retry: {on: [...]}`):
 
@@ -159,7 +160,8 @@ on, and the step's record keeps both: these outputs and the error.
 
 ## Container steps (`steps/docker.py`)
 
-Every try has a container of its own on the worker that the engine chose. It goes like this:
+Every try has a container of its own on the worker that the engine chose. What containers of all kinds of steps have in
+common is in `site_containers.py`; the step of an agent whose scripts run on a worker has one too. It goes like this:
 
 1. **Is the worker ready?** The image, the GPUs and the free space on its disk are checked before anything starts.
    A GPU that a program outside KHAI uses is waited for; that does not use up a try.
