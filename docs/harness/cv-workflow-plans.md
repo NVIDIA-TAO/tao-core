@@ -88,6 +88,10 @@ which image a step runs in, so `default_image` and `operation_images` have no me
 (`/model`) and can change at any time. A request takes the servers of that moment. **A plan keeps the servers that it was
 approved with** (`Plan.servers`), also over a restart. A server whose key the gateway does not have is called without one.
 
+**What the agents' scripts may not read** (`closed_folders`): the test sets of all plans, and the folders of the steps
+that score one, until their plan has ended. The [code sandbox](../integrations/code-sandbox.md#in-place) asks for them
+each time it starts a script.
+
 **Refused at the start**, because the setting would have no effect or every plan would fail:
 
 - a config without `data_gear`, and a site file without `stores`;

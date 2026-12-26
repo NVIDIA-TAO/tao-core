@@ -9,12 +9,13 @@ import json
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
-from khai.core.errors import ValidationError
+from khai.core.errors import ProviderError, ValidationError
 from khai.integrations.sandbox import confine, local
 from khai.integrations.sandbox.local import LocalSandbox, LocalSandboxSettings
 
@@ -77,6 +78,125 @@ def test_a_script_reads_nothing_else_not_even_another_owners_folder(sandbox, tmp
     assert theirs["stderr"].count("Permission denied") == 3
 
 
+# ---- what stays closed inside the folders that a script may read -------------------------------------------
+def write(path, text="secret"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+@pytest.fixture
+def closing(tmp_path, data):
+    """Runs a script in a sandbox where these paths are closed, and gives the names of the files whose text it
+    has read."""
+
+    def run_with(*closed, read=(data,), before=None):
+        """``before``: what happens after the script has been narrowed, before it reads anything."""
+        settings = LocalSandboxSettings(
+            read_only=tuple(map(str, read)), closed=lambda: list(map(str, closed)), root=tmp_path / "exec"
+        )
+        folder = tmp_path / "talk"  # how the test and the script wait for each other: it may write there
+        folder.mkdir(exist_ok=True)
+        box = LocalSandbox(replace(settings, writable=(str(folder),)))
+        script = (
+            f"touch {folder}/started; while [ ! -e {folder}/go ]; do sleep 0.02; done; "
+            f"find {data} -type f -o -type l | sort | while read -r file; do "
+            'cat "$file" > /dev/null 2>&1 && echo "${file##*/}"; done'
+        )
+
+        async def scenario():
+            call = asyncio.ensure_future(box.run("alice", "bash", script, 30))
+            while not (folder / "started").exists() and not call.done():
+                await asyncio.sleep(0.02)
+            if before is not None:
+                before()
+            (folder / "go").touch()
+            result = await call
+            await box.close()
+            return result
+
+        result = asyncio.run(scenario())
+        for name in ("started", "go"):
+            (folder / name).unlink()
+        assert result["exit_code"] in (0, 1) and result["stderr"] == "", result
+        return result["stdout"].split()
+
+    return run_with
+
+
+def test_a_script_reads_everything_but_what_is_closed(data, closing):
+    """The usual layout of a user's data: the test set lies beside the sets that agents may look at."""
+    for name in ("pas/train/train.json", "pas/test/test.json", "pas/test/images/1.jpg", "pas/about.md"):
+        write(data / name)
+    everything = ["about.md", "1.jpg", "test.json", "train.json", "rows.txt"]
+    assert closing() == everything
+    assert closing(data / "pas" / "test") == ["about.md", "train.json", "rows.txt"]
+    assert closing(data / "pas" / "test" / "test.json") == ["about.md", "1.jpg", "train.json", "rows.txt"]
+    both = data / "pas" / "test", data / "pas" / "train"
+    assert closing(*both) == ["about.md", "rows.txt"]
+    assert closing(both[0], both[0] / "images") == ["about.md", "train.json", "rows.txt"]
+    assert closing(data) == closing(data.parent) == []
+
+
+def test_what_is_closed_stays_closed_whatever_it_is_called(tmp_path, data, closing):
+    """The one who closes a folder may name it by a link, and a script may take a link to it."""
+    write(data / "sets" / "test" / "test.json")
+    (data / "newest").symlink_to(data / "sets" / "test")
+    (data / "short.json").symlink_to("sets/test/test.json")
+    assert closing() == ["rows.txt", "test.json", "short.json"]
+    assert closing(data / "newest") == ["rows.txt"]
+    assert closing(data / "sets" / ".." / "newest") == ["rows.txt"]
+
+
+def test_closing_a_folder_opens_nothing_outside_what_a_script_may_read(tmp_path, data, closing):
+    """Beside a closed folder every other file is opened by itself. A link that leads out is not."""
+    write(data / "test" / "test.json")
+    write(tmp_path / "outside" / "key.txt")
+    (data / "link").symlink_to(tmp_path / "outside")
+    (data / "key").symlink_to(tmp_path / "outside" / "key.txt")
+    assert closing(data / "test") == ["rows.txt"]
+
+
+def test_what_is_closed_before_it_exists_is_closed_when_it_does(data, closing):
+    """A script may still run when the step starts that scores the test set."""
+    write(data / "plan" / "steps" / "train" / "log.txt")
+    score = data / "plan" / "steps" / "best-on-test"
+    read = closing(score, before=lambda: write(score / "result.json"))
+    assert read == ["log.txt", "rows.txt"]
+
+
+def test_closed_folders_elsewhere_change_nothing(tmp_path, data, closing):
+    """Not even one whose name begins like that of an open one, or the other way round."""
+    write(tmp_path / "other" / "test.json")
+    write(data / "test-2" / "test-2.json")
+    elsewhere = tmp_path / "other", "/no/such/folder", tmp_path / "datasets-2", data / "test"
+    assert closing(*elsewhere) == ["rows.txt", "test-2.json"]
+
+
+def test_a_script_may_list_what_is_closed(tmp_path, data):
+    """An agent sees that the folder is there. It could not look around beside it otherwise."""
+    write(data / "test" / "test.json")
+    box = LocalSandbox(
+        LocalSandboxSettings(
+            read_only=(str(data),), closed=lambda: [str(data / "test")], root=tmp_path / "exec"
+        )
+    )
+    result = run(box, f"ls {data} {data}/test; cat {data}/test/test.json")
+    asyncio.run(box.close())
+    assert result["stdout"].split() == [f"{data}:", "rows.txt", "test", f"{data}/test:", "test.json"]
+    assert result["stderr"] == f"cat: {data}/test/test.json: Permission denied\n"
+
+
+def test_no_script_runs_when_nobody_can_say_what_is_closed(tmp_path):
+    def unknown():
+        raise ProviderError("database_locked", "The plans cannot be read now")
+
+    box = LocalSandbox(LocalSandboxSettings(closed=unknown, root=tmp_path / "exec"))
+    with pytest.raises(ProviderError, match="cannot be read now"):
+        run(box, "echo ran")
+
+
+# ---- the limits of a script --------------------------------------------------------------------------------
 def test_a_script_has_no_network_and_none_of_the_gateways_environment(sandbox, monkeypatch):
     monkeypatch.setenv("KHAI_TEST_API_KEY", "not-for-scripts")
     script = (
@@ -149,15 +269,19 @@ def launch(rules, *command, cwd):
 
 
 def test_the_launcher_never_runs_a_command_it_could_not_narrow(tmp_path):
-    broken = launch({"read": [], "write": []}, "touch", "ran", cwd=tmp_path)  # no memory_bytes
-    assert broken.returncode == confine.FAILED and "was not run" in broken.stderr
+    rules = {"read": ["/usr"], "closed": [], "write": [str(tmp_path)], "memory_bytes": 1 << 32}
+    for missing in rules:
+        broken = launch(
+            {name: rule for name, rule in rules.items() if name != missing}, "touch", "ran", cwd=tmp_path
+        )
+        assert broken.returncode == confine.FAILED and "was not run" in broken.stderr, missing
     without_landlock = subprocess.run(
         [
             sys.executable, "-I", "-c",
             "import sys; sys.path.insert(0, sys.argv[1]); import confine; confine.landlock_abi = lambda: 0; "
             "confine.main(['confine.py', sys.argv[2], '--', 'touch', 'ran'])",
             str(Path(confine.__file__).parent),
-            json.dumps({"read": ["/usr"], "write": [str(tmp_path)], "memory_bytes": 1 << 32}),
+            json.dumps(rules),
         ],
         cwd=tmp_path, capture_output=True, text=True, timeout=30,
     )
@@ -167,7 +291,7 @@ def test_the_launcher_never_runs_a_command_it_could_not_narrow(tmp_path):
 
 def test_the_launcher_limits_memory_and_keeps_its_limits_across_exec(tmp_path):
     system = ["/usr", "/bin", "/lib", "/lib64", "/proc"]
-    rules = {"read": system, "write": [str(tmp_path)], "memory_bytes": 1 << 30}
+    rules = {"read": system, "closed": [], "write": [str(tmp_path)], "memory_bytes": 1 << 30}
     status = 'ulimit -v; while read -r l; do case $l in NoNewPrivs:*|Seccomp:*) echo "$l";; esac; done'
     result = launch(rules, "bash", "-c", f"{status} < /proc/self/status", cwd=tmp_path)
     assert result.returncode == 0, result.stderr

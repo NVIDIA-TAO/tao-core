@@ -85,7 +85,10 @@ class ToolHandler(Protocol):
 
 @dataclass(frozen=True, kw_only=True)
 class BoundTool:
-    """One immutable definition/implementation binding, with an optional stricter timeout."""
+    """One immutable definition/implementation binding, with an optional stricter timeout.
+
+    ``interrupted``: for a tool whose calls end with the gateway, the result of a call that was still
+    running when the gateway stopped (``ToolDispatcher.reconcile``)."""
 
     definition: ToolDefinition
     handler: ToolHandler
@@ -93,6 +96,7 @@ class BoundTool:
     effect: ToolEffect = ToolEffect.UNKNOWN
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
     implementation_version: str | None = None
+    interrupted: ToolFailure | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.definition, ToolDefinition):

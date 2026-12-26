@@ -8,7 +8,8 @@ happened to a plan, in the order of time. ``read_file`` and ``search_logs`` look
 only what is saved here: no worker and no server is asked.
 
 An agent sees the plans of its own conversation, and secrets are masked. Nobody sees anything of the test
-set's score before the plan has ended: no decision may depend on it.
+set's score before the plan has ended: no decision may depend on it. ``closed_folders`` says where it is, for
+those who read the files themselves.
 """
 
 from collections.abc import Iterator, Mapping, Sequence
@@ -17,14 +18,15 @@ from typing import Any
 
 from khai.core.cv.validation import digest
 from khai.core.errors import ConflictError, NotFoundError
-from khai.core.workflow.names import StepState
+from khai.core.workflow.files import parse_lock
+from khai.core.workflow.names import PlanStatus, StepState
 from khai.harness.masking import masked_json
 from khai.harness.readers import LogReader, read_page, read_tail
 from khai.harness.workflow.plans.parts import PlanParts
 from khai.harness.workflow.plans.records import Plan, Refusal, WrittenFile, timestamp
 from khai.harness.workflow.plans.view import PlanView, log_of
 from khai.harness.workflow.steps import progress_of
-from khai.harness.workflow.store import FINAL, RunRecord, TryRecord
+from khai.harness.workflow.store import FINAL, RunRecord, StepKey, TryRecord
 
 SHOWN_REFUSALS, SHOWN_FAILURES, SHOWN_FILES = 5, 5, 3  # of each, the newest
 SHOWN_EVENTS = 400  # of a plan's history, the newest
@@ -195,19 +197,30 @@ class PlanEvidence:
             {"path": path},
         )
 
+    def closed_folders(self) -> list[Path]:
+        """The folders with what the test set shows, of all the plans that have not ended. A step that has not
+        had its turn has no folder yet, but it is named here."""
+        going_on = self.store.plans(statuses=[status for status in PlanStatus if not status.ended])
+        return [folder for plan in going_on for folder in self._closed_folders(plan)]
+
+    def _closed_folders(self, plan: Plan) -> dict[Path, str]:
+        """The folders of the steps that score the test set, each with the name of its step."""
+        return {
+            StepKey(run.run_id, step.name, 0, 1).folder(run.folder): step.name
+            for run in self.runs.runs(plan.plan_id)
+            for step in parse_lock(self.runs.lock_document(run.run_id)).final
+        }
+
     def _refuse_test_set(self, plan: Plan, target: Path) -> None:
         """Nobody reads what the test set shows before the plan has ended."""
-        if plan.status.ended:
-            return
-        for run in self.runs.runs(plan.plan_id):
-            for one in self.runs.tries(run.run_id):
-                if one.part == FINAL and target.is_relative_to(one.key.folder(run.folder).resolve()):
-                    raise ConflictError(
-                        "test_set_closed",
-                        "What the test set shows can be read once the plan has ended: no decision may depend"
-                        " on it",
-                        {"step": one.key.step},
-                    )
+        for folder, step in {} if plan.status.ended else self._closed_folders(plan).items():
+            if target.is_relative_to(folder.resolve()):
+                raise ConflictError(
+                    "test_set_closed",
+                    "What the test set shows can be read once the plan has ended: no decision may depend"
+                    " on it",
+                    {"step": step},
+                )
 
     def search_logs(
         self,

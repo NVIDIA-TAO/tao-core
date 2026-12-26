@@ -41,6 +41,7 @@ from khai.harness.cv.jobs import JobTask
 from khai.harness.cv.methods import site_servers
 from khai.harness.cv.model.ladder import ladder_rules
 from khai.harness.cv.objects import ObjectStore
+from khai.harness.cv.plan.data import folder, held_out
 from khai.harness.cv.plan.domain import CvDomain, CvSite
 from khai.harness.cv.plan.past_plans import WorkflowPlans
 from khai.harness.cv.plan.prepare import ModelFiles
@@ -97,7 +98,8 @@ class CvPlans:
     ``driver``: how often the engine looks at what runs.
 
     ``service`` is what one can do with the plans, and ``backend`` what the plan threads see of them.
-    ``evidence`` explains what went wrong with one, and ``past_plans`` searches and compares all."""
+    ``evidence`` explains what went wrong with one, and ``past_plans`` searches and compares all.
+    ``closed_folders`` is what the scripts of the agents may not read."""
 
     def __init__(
         self,
@@ -117,6 +119,7 @@ class CvPlans:
         self._computes, self._settings, self._keys = computes, settings, keys
         self._images, self._machine_id = config.gear_execution.images, machine_identity()
         self._domains: dict[str, CvDomain] = {}  # of the plans, by the servers that they were approved with
+        self._test_sets: dict[str, list[str]] = {}  # the folders of each plan's, which never change
         self._lock = threading.Lock()
         self._skills = SkillFolders(SKILLS_ROOT)
         self._cards = self._skills.cards()
@@ -208,6 +211,17 @@ class CvPlans:
             rules=frozenset(self._rules),
             workers=tuple(self._computes.workers()),
         )
+
+    def closed_folders(self) -> list[str]:
+        """What no script of an agent may read, because no decision may depend on it: the test sets of all
+        plans, and what a plan that has not ended has scored on its own. A test set stays closed when its plan
+        has ended: the next plan may be judged by it too."""
+        for plan_id, *_ in self.store.heads():
+            if plan_id not in self._test_sets:
+                data = self.store.plan(plan_id).spec["source_task"]["data"]
+                self._test_sets[plan_id] = [folder(one) for role, one in data.items() if held_out(role, one)]
+        test_sets = {one for found in self._test_sets.values() for one in found}
+        return sorted(test_sets | {str(one) for one in self.evidence.closed_folders()})
 
     def _tasks(self, models: ModelRegistry) -> dict[str, Any]:
         """What runs in the containers, by the word on a step card."""

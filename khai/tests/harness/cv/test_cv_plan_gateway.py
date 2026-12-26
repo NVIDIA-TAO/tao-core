@@ -10,10 +10,12 @@ import pytest
 from cv_gateway_support import site_config
 from cv_plan_support import IMAGES, SERVERS
 from cv_request_support import ANALYSIS
+from plan_support import ANNA
 from worker_image import OPEN_SERVER
 from workflow_support import RTX, Workers, until, worker
 
 from khai.core.errors import ValidationError
+from khai.core.workflow.names import CommandKind
 from khai.harness.cv.jobs import JOB_FOLDER
 from khai.harness.cv.methods import VISION_MODEL
 from khai.harness.cv.plan.gateway import CvPlans
@@ -82,6 +84,27 @@ def test_plans_go_on_by_themselves_once_the_driver_runs(cv_gateway):
     finally:
         gateway.plans.driver.stop(timeout=10)
     assert [event for event, _ in gateway.told(plan_id)][-1] == "ended"
+
+
+# ---- what an agent's script may not read -------------------------------------------------------------------
+def test_test_sets_and_what_a_plan_scores_on_them_are_closed_to_scripts(cv_gateway):
+    """The data stays closed when the plan has ended: the next one may be judged by it too."""
+    gateway = cv_gateway()
+    gateway.service.propose(ANNA, gateway.key(), gateway.task())
+    assert gateway.plans.closed_folders() == []  # the user has approved nothing yet
+
+    plan_id = gateway.start()
+    test_set = str(gateway.site.data / "benchmark")
+    assert gateway.plans.closed_folders() == [test_set]
+    gateway.run(plan_id)
+    steps = gateway.parts.folder(plan_id) / "1-data" / "steps"
+    scores = {str(steps / name) for name in ("best-on-benchmark", "start-on-benchmark")}
+    assert set(gateway.plans.closed_folders()) == {test_set, *scores}
+
+    gateway.service.post_command(ANNA, gateway.key(), plan_id, CommandKind.STOP, "stop it")
+    gateway.carry_on(plan_id)
+    assert gateway.view(plan_id)["status"] == "stopped"
+    assert gateway.plans.closed_folders() == [test_set]
 
 
 # ---- refused at the start ----------------------------------------------------------------------------------

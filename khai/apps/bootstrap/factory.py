@@ -266,7 +266,7 @@ class ApplicationFactory:
 
             cv_plans = await asyncio.to_thread(_workflow_plans, config.cv, worker_listener, cv_now)
             _log_paths(config, execution)
-            sandbox = _code_sandbox(config)
+            sandbox = _code_sandbox(config, cv_plans)
             if worker_listener is not None:
                 gpu_smoke = GpuSmokeRunner(
                     worker_listener,
@@ -449,9 +449,10 @@ def _job_credentials(llm: LLMSettings) -> dict[str, str]:
     return {**sdg, **({profile.api_key_env_var: profile.base_url} if profile and profile.api_key_set else {})}
 
 
-def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
+def _code_sandbox(config: AppConfig, cv_plans: CvPlans | None = None) -> "CodeSandbox | None":
     """Where agents run their scripts, with the CV service: the site's datasets and the plans'
-    folders readable, nothing else of the host. For a gateway in an OpenShell sandbox
+    folders readable, nothing else of the host. What no decision may depend on stays closed in them
+    (``CvPlans.closed_folders``). For a gateway in an OpenShell sandbox
     (``config.exec_in_place``) on a kernel with Landlock, in place, each script narrowed first. What
     another gateway left is deleted in the background. None otherwise: agents then have no
     ``exec_bash`` or ``exec_python``. A gateway on the host (``config.exec_image``) runs none for now:
@@ -479,7 +480,8 @@ def _code_sandbox(config: AppConfig) -> "CodeSandbox | None":
         paths = {}
     writable = _derived_folder(Path(config.cv.work_dir))
     read_only = tuple(paths[name] for name in ("datasets", "plans") if name in paths)
-    sandbox = LocalSandbox(LocalSandboxSettings(read_only=read_only, writable=writable))
+    closed = cv_plans.closed_folders if cv_plans is not None else tuple
+    sandbox = LocalSandbox(LocalSandboxSettings(read_only=read_only, closed=closed, writable=writable))
     threading.Thread(target=_reap_sandboxes, args=(sandbox,), name="sandbox-reaper", daemon=True).start()
     return sandbox
 

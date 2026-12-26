@@ -166,6 +166,15 @@ class CodeSandboxTests(unittest.TestCase):
         self.assertEqual(sandbox._settings.read_only, (str((work / "data").resolve()), str(work / "state" / "work")))
         threads.Thread.assert_called_once()  # what an earlier gateway left is cleared in the background
 
+    def test_what_the_plans_keep_closed_is_closed_to_scripts_from_then_on(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
+            config, _ = self.config(Path(folder), exec_image=None, exec_in_place=True)
+            plans = SimpleNamespace(closed_folders=lambda: ["/data/test"])
+            with mock.patch("khai.integrations.sandbox.confine.supported", return_value=True):
+                sandbox, without = factory._code_sandbox(config, plans), factory._code_sandbox(config)
+        self.assertEqual(sandbox._settings.closed(), ["/data/test"])
+        self.assertEqual(list(without._settings.closed()), [])  # plans that run as segments name none
+
     def test_scripts_may_change_the_derived_folder_of_the_working_folder_and_it_is_made_when_missing(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, "threading"):
             config, work = self.config(Path(folder), exec_image=None, exec_in_place=True)

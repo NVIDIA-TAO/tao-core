@@ -10,6 +10,7 @@ script (``Scripted``).
 import asyncio
 import json
 import re
+from types import SimpleNamespace
 
 from cv_plan_support import FILES, cv_plan, inner, methods, workflow_file
 from plan_support import ANNA
@@ -23,7 +24,8 @@ from khai.harness.agents.plan_tools import plan_tool_bindings
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.skills import load_skills
 from khai.harness.tools.dispatcher import ToolDispatcher
-from khai.harness.tools.registry import ToolContext, ToolRegistry
+from khai.harness.tools.registry import ToolContext, ToolEffect, ToolRegistry
+from khai.harness.tools.sandbox import sandbox_bindings
 from khai.harness.workflow.compile import settings_problems
 from khai.harness.workflow.documents import read_yaml
 
@@ -113,6 +115,18 @@ def wake(gateway, script, plan_id, command=None):
     run = asyncio.run(agent.supervise(ANNA, plan_id, command, (), context=context))
     assert run.error is None, run.error
     return run
+
+
+def test_no_call_that_a_restart_cut_off_can_block_the_supervisor(cv_gateway):
+    """The next gateway has to know how the call ended before it wakes the supervisor again. So each tool only
+    reads, or can be called again with the same key, or says that its calls end with the gateway."""
+    scripts = sandbox_bindings(SimpleNamespace(writable=()))
+    registry = ToolRegistry((*plan_tool_bindings(cv_gateway().plans), SKILLS.binding(), *scripts))
+    supervisor = plan_supervisor_definition(MODEL, LIMITS, SKILLS, sandbox=True, workflows=True)
+    for tool in registry.select(supervisor.allowed_tools):
+        needed = tool.definition.input_schema.get("required", ())
+        settled = tool.effect is ToolEffect.READ_ONLY or "idempotency_key" in needed or tool.interrupted
+        assert settled, tool.ref.name
 
 
 def test_the_supervisor_writes_the_file_of_a_gear_and_starts_it(cv_gateway):

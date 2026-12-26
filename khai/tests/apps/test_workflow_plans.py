@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import sqlite3
+import tempfile
 from dataclasses import replace
 
 import pytest
@@ -33,6 +34,7 @@ from khai.harness.cv.loop.records import LoopStatus, Plan
 from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.plan.gateway import CvPlans
 from khai.harness.planning.manager import AUTOMATIC_PREFIX
+from khai.integrations.sandbox import confine
 
 QUESTION, YES, PAST = "Where does my model fail?", "Yes, run it.", "What did my plans reach so far?"
 HOW_GOOD, MORE = "How good is my model?", "Go on from {} and find out where the model fails."
@@ -189,6 +191,30 @@ def test_a_new_plan_goes_on_from_one_that_another_conversation_has_made(work):
         ran = re.findall(r"/(plan-[0-9a-f]{12})-1-data\.(\w+)\.", " ".join(jobs))
         # the images are read again, because the user may have changed them
         assert ran == [(first, "proxy"), (first, "baseline"), (second, "proxy"), (second, "gap")]
+
+
+@pytest.mark.skipif(not confine.supported(), reason="no Landlock: a gateway runs no scripts")
+def test_no_script_of_an_agent_reads_the_test_set_of_a_plan(work, monkeypatch):
+    """The user names two folders, and the agent may look into both. Once a plan is judged by one of them, no
+    script reads it any more, so that nobody can choose by it."""
+    monkeypatch.setattr(tempfile, "tempdir", str(work))  # where the scripts have their folders
+    look = "What is in my files?"
+
+    def looks(text):
+        if text != look:
+            return (yield from intake(text))
+        read = f"cd {work}/data; for role in proxy benchmark; do cat $role/*.jsonl > /dev/null && echo $role; done"
+        ran = yield from call("exec_bash", script=read)
+        return f"{ran['stdout'].split()} {ran['stderr'].count('Permission denied')}"
+
+    roles = ("proxy", "benchmark")
+    servers = models(cv_request(work / "data", roles=roles, kpi=None, deployment=None, **SCORE))
+    servers.scripts["intake"] = looks
+    with serve(work, servers, KHAI_DEPLOY_MODE="openshell") as gateway:
+        gateway.say(HOW_GOOD)
+        assert gateway.say(look) == "['proxy', 'benchmark'] 0"
+        gateway.say(YES)
+        assert gateway.say(look) == "['proxy'] 1"
 
 
 def test_the_user_sets_the_model_of_the_plan_supervisor_while_the_gateway_runs(work):

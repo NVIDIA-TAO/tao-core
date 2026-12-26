@@ -37,6 +37,14 @@ STOPPED = {
         "folder and print just what you need from it."
     ),
 }
+# A script ends with the gateway that started it, so an agent's run does not have to wait for it.
+CUT_OFF = ToolFailure(
+    kind=ToolFailureKind.CANCELLED,
+    message=(
+        "The gateway stopped while this script ran, and the script with it. What it printed is lost, and "
+        "the working folder is empty again."
+    ),
+)
 
 
 def _definition(name: str, language: str, writable: tuple[str, ...] = ()) -> ToolDefinition:
@@ -99,6 +107,7 @@ def sandbox_bindings(sandbox: CodeSandbox) -> tuple[BoundTool, ...]:
             handler=run,
             effect=ToolEffect.SIDE_EFFECTING,
             timeout_seconds=MAX_TIMEOUT_SECONDS + 60,  # the script's own timeout, then the kill
+            interrupted=CUT_OFF,
         )
 
     return bind(EXEC_BASH, "bash", "bash"), bind(EXEC_PYTHON, "Python 3", "python")

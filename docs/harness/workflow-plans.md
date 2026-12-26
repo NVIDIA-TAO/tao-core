@@ -154,7 +154,8 @@ and no server.
   then the user has said nothing wrong.
 - **Secrets are masked** in everything that an agent reads.
 - **The test set stays closed**: before the plan has ended, no step that scores it is shown, and its files cannot be read
-  (`test_set_closed`).
+  (`test_set_closed`). `closed_folders` names their folders, for those who read files by themselves: the scripts of the
+  agents.
 
 ## The tools of the agents (`harness/agents/plan_tools.py`)
 

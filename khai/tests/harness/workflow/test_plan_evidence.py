@@ -296,11 +296,16 @@ def test_nothing_of_the_test_set_is_shown_before_the_plan_has_ended(gateway):
             runs(program)
 
     bench = gateway(**{**scores(0.5, 0.95), "best_on_test": scores_test_set})
+    bench.approve(BEN)
     plan_id = bench.start()
+    folder = bench.parts.folder(plan_id) / "1-data" / "steps" / "best_on_test"
+    assert bench.evidence.closed_folders() == []
     bench.run(plan_id)
+    assert bench.evidence.closed_folders() == [folder]  # known before the step has its turn
     with bench.background(plan_id):
         until(lambda: len(tries) == 2, "the test set is scored once more")
-        folder, program = bench.parts.folder(plan_id) / "1-data" / "steps" / "best_on_test", tries[-1]
+        program = tries[-1]
+        assert bench.evidence.closed_folders() == [folder]
         (folder / "log.txt").write_text("the score was nearly 0.8")
         seen = json.dumps([of_plan(bench, plan_id), history(bench, plan_id)])
         assert "best_on_test" not in seen and "nearly" not in seen
@@ -309,6 +314,7 @@ def test_nothing_of_the_test_set_is_shown_before_the_plan_has_ended(gateway):
                 refused("test_set_closed", bench.evidence.read_file, ANNA, str(path))
         program.succeed(score={"model": program.inputs["model"], "value": 0.8, "values": {}}, value=0.8)
 
+    assert bench.evidence.closed_folders() == []
     [failure] = of_plan(bench, plan_id)["failures"]
     assert (failure["step"], failure["now"]) == ("best_on_test", "succeeded")
     assert "best_on_test" in json.dumps(history(bench, plan_id))

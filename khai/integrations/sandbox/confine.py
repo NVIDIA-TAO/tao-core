@@ -5,13 +5,15 @@
 
     python3 -I confine.py RULES -- COMMAND [ARGUMENT]...
 
-``RULES`` is JSON: ``read`` (the folders and files the command may read and execute), ``write``
-(those it may also change) and ``memory_bytes`` (its address-space limit). The launcher limits its
-own process, then replaces itself with the command, which keeps the limits, as its children do:
+``RULES`` is JSON: ``read`` (the folders and files the command may read and execute), ``closed`` (the
+folders and files in those that it may only list), ``write`` (those it may also change) and
+``memory_bytes`` (its address-space limit). The launcher limits its own process, then replaces itself
+with the command, which keeps the limits, as its children do:
 
 - Landlock (Linux 5.13 or later): nothing outside ``read`` and ``write`` can be opened, listed or
   executed, and only what is under ``write`` can be changed. Landlock also keeps the command from
-  reading other processes' memory or environment.
+  reading other processes' memory or environment. What is ``closed`` need not exist yet. Something
+  new beside it, made after the command has started, is closed to that command too.
 - A seccomp filter: ``socket`` fails with EACCES for every family but ``AF_UNIX``, and so do
   ``io_uring_setup`` and every call of another ABI (x86 or x32 on x86_64). Landlock's TCP rules are
   not used: in an OpenShell sandbox, OpenShell makes connections on the process's behalf, outside
@@ -30,13 +32,15 @@ import resource
 import stat
 import struct
 import sys
+from collections.abc import Iterator
 
 FAILED = 125
 # Landlock (linux/landlock.h); its calls have the same numbers on every architecture.
 CREATE_RULESET, ADD_RULE, RESTRICT_SELF = 444, 445, 446
 CREATE_RULESET_VERSION = 1
 RULE_PATH_BENEATH = 1
-READ = 1 | 4 | 8  # execute, read a file, read a folder
+LIST = 8  # read a folder: the names in it and in those below it
+READ = 1 | 4 | LIST  # execute, read a file, read a folder
 ON_FILE = 1 | 2 | 4 | 1 << 14 | 1 << 15  # the rights a rule on a file, not a folder, may hold
 PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 38, 22, 2
 # seccomp: each architecture's audit value and its numbers for socket and io_uring_setup
@@ -72,7 +76,7 @@ def landlock_abi() -> int:
         return 0
 
 
-def narrow(read: list[str], write: list[str], memory_bytes: int) -> None:
+def narrow(read: list[str], closed: list[str], write: list[str], memory_bytes: int) -> None:
     """Narrow this process, and every process it starts from now on, as the module says."""
     _, hard = resource.getrlimit(resource.RLIMIT_AS)
     limit = memory_bytes if hard == resource.RLIM_INFINITY else min(memory_bytes, hard)
@@ -80,11 +84,11 @@ def narrow(read: list[str], write: list[str], memory_bytes: int) -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if _prctl(PR_SET_NO_NEW_PRIVS, 1):
         raise OSError(ctypes.get_errno(), "no_new_privs could not be set")
-    _landlock(read, write)
+    _landlock(read, closed, write)
     _filter_calls()
 
 
-def _landlock(read: list[str], write: list[str]) -> None:
+def _landlock(read: list[str], closed: list[str], write: list[str]) -> None:
     abi = landlock_abi()
     if abi < 1:
         raise OSError("the kernel has no Landlock")
@@ -94,24 +98,53 @@ def _landlock(read: list[str], write: list[str]) -> None:
             handled |= right
     attributes = _RulesetAttr(handled)
     ruleset = _call(CREATE_RULESET, ctypes.byref(attributes), ctypes.sizeof(attributes), 0)
+    kept = sorted({os.path.realpath(path) for path in closed})
     try:
-        for paths, rights in ((read, READ), (write, handled)):
-            for path in paths:
-                _allow(ruleset, path, rights)
+        for path in read:
+            for opened, rights in _opened(os.path.realpath(path), kept):
+                _allow(ruleset, opened, rights)
+        for path in write:
+            _allow(ruleset, os.path.realpath(path), handled)
         _call(RESTRICT_SELF, ruleset, 0)
     finally:
         os.close(ruleset)
 
 
+def _opened(path: str, closed: list[str]) -> Iterator[tuple[str, int]]:
+    """The rules (path and rights) that open ``path``, but not what is in ``closed``; all of them real paths.
+    A rule holds for all that is below its path and no other rule can take from it. So a folder that
+    holds something closed only gets the right to list names, and everything in it that may be read a rule
+    of its own. A link gets none: what it leads to has its own rule, or is not for the command."""
+    below = [one for one in closed if _inside(one, path)]
+    if any(_inside(path, one) for one in closed):
+        yield path, LIST
+    elif not below:
+        yield path, READ
+    else:
+        yield path, LIST
+        try:
+            with os.scandir(path) as entries:
+                children = [entry.path for entry in entries if not entry.is_symlink()]
+        except (FileNotFoundError, NotADirectoryError, PermissionError):  # so it opens nothing
+            return
+        for child in children:
+            yield from _opened(child, below)
+
+
+def _inside(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
 def _allow(ruleset: int, path: str, rights: int) -> None:
     try:
-        fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        fd = os.open(path, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
     except FileNotFoundError:  # a folder this machine does not have
         return
     try:
         if not stat.S_ISDIR(os.fstat(fd).st_mode):
             rights &= ON_FILE
-        _call(ADD_RULE, ruleset, RULE_PATH_BENEATH, ctypes.byref(_PathBeneath(rights, fd)), 0)
+        if rights:
+            _call(ADD_RULE, ruleset, RULE_PATH_BENEATH, ctypes.byref(_PathBeneath(rights, fd)), 0)
     finally:
         os.close(fd)
 
@@ -167,7 +200,7 @@ def main(argv: list[str]) -> None:
         sys.exit(2)
     try:
         rules = json.loads(argv[1])
-        narrow(rules["read"], rules["write"], rules["memory_bytes"])
+        narrow(rules["read"], rules["closed"], rules["write"], rules["memory_bytes"])
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"The script was not run: it could not be narrowed ({error})", file=sys.stderr)
         sys.exit(FAILED)

@@ -6,8 +6,9 @@
 For a gateway in an OpenShell sandbox, which may not create sandboxes of its own: the OpenShell
 credential that could would let code in its sandbox escape it. A script is a child of the gateway,
 narrowed by ``confine.py`` before it starts: it reads the system folders and the ``read_only``
-folders, writes only its owner's working folder, has no network, cannot read other processes'
-memory or environment, and its own environment holds no credentials. Each owner's working folder
+folders (what is ``closed`` in them it can only list), writes only its owner's working folder, has no
+network, cannot read other processes' memory or environment, and its own environment holds no
+credentials. Each owner's working folder
 (``root/<the gateway's run id>/<a hash of the owner>``) is kept for its next scripts until the
 gateway restarts, and one owner's scripts cannot read another's.
 
@@ -29,7 +30,7 @@ import signal
 import sys
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -48,11 +49,13 @@ KILL_WAIT_SECONDS = 5.0  # after a kill, how long its output may take to close
 
 @dataclass(frozen=True)
 class LocalSandboxSettings:
-    """``read_only``: absolute folders scripts may read; ``root``: the folder of the owners' working
+    """``read_only``: absolute folders scripts may read; ``closed``: gives the absolute folders and files in
+    those that scripts may only list, asked for each script; ``root``: the folder of the owners' working
     folders, only the sandbox's; ``writable``: absolute folders scripts may also change; ``memory_bytes``:
     each script's address-space limit."""
 
     read_only: tuple[str, ...] = ()
+    closed: Callable[[], Sequence[str]] = tuple
     writable: tuple[str, ...] = ()
     root: Path = field(default_factory=lambda: Path(tempfile.gettempdir()) / "khai-exec")
     memory_bytes: int = 4 * 1024**3
@@ -81,6 +84,7 @@ class LocalSandbox:
         folder = await asyncio.to_thread(self._folder, owner)
         rules = {
             "read": [*SYSTEM_READ, *self._settings.read_only],
+            "closed": list(await asyncio.to_thread(self._settings.closed)),
             "write": [str(folder), "/dev/null", *self._settings.writable],
             "memory_bytes": self._settings.memory_bytes,
         }

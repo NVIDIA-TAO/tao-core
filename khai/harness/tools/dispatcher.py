@@ -226,7 +226,8 @@ class ToolDispatcher:
         refuses before any handler runs (a tool not allowed or not registered), a read-only tool, or a
         tool whose schema requires an ``idempotency_key`` (the identical call returns its first
         response when it had its effect, and has it once otherwise). A repeat whose outcome is
-        again unknown gives None, as does any other tool.
+        again unknown gives None, as does any other tool, unless its binding says how such a call
+        ended (``BoundTool.interrupted``): then that is the outcome, and nothing runs.
         """
         refs = [ref for ref in context.allowed_tools if ref.name == call.name]
         binding = None
@@ -235,6 +236,8 @@ class ToolDispatcher:
                 binding = self._registry.resolve(refs[0])
             except NotFoundError:
                 binding = None
+        if binding is not None and binding.interrupted is not None:
+            return ToolResult.failed(call.call_id, binding.interrupted)
         if binding is not None and binding.effect is not ToolEffect.READ_ONLY:
             required = binding.definition.input_schema.get("required") or ()
             if IDEMPOTENCY_ARGUMENT not in required:
