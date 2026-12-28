@@ -45,7 +45,8 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.interfaces.runtime import RuntimeStore
-from khai.core.telemetry import TelemetryRecorder, observe
+from khai.core.telemetry import TelemetryRecorder, observe, tracer_of
+from khai.core.tracing import create_child_task
 from khai.harness.agents.cv_agent import CV_TASK_NAME
 from khai.harness.agents.intake import CHAT_TASK_NAME, IntakeAgent
 from khai.harness.agents.plan_supervisor import SUPERVISE_TASK_NAME
@@ -258,7 +259,7 @@ class ChatService:
         channel = _Channel()
         token = self._turn_agent.set(self._current_agent)
         try:
-            task = asyncio.create_task(self._run(session, text, channel))
+            task = create_child_task(tracer_of(self._telemetry), self._run(session, text, channel))
         finally:
             self._turn_agent.reset(token)
         self._tasks.add(task)
@@ -642,6 +643,18 @@ class ChatService:
         return outcome
 
     async def _turn(
+        self, session: SessionState, text: str, request_id: str, queue: _Channel
+    ) -> TurnOutcome:
+        with tracer_of(self._telemetry).agent_scope(
+            "khai chat turn", input={"text": text}, session_id=session.key.session_id, turn_id=request_id
+        ) as status:
+            outcome = await self._turn_body(session, text, request_id, queue)
+            if outcome.error is not None:
+                info = getattr(outcome.error, "info", None)
+                status.fail(getattr(info, "code", None) or type(outcome.error).__name__)
+            return outcome
+
+    async def _turn_body(
         self, session: SessionState, text: str, request_id: str, queue: _Channel
     ) -> TurnOutcome:
         key = session.key

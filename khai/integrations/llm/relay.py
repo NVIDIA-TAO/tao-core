@@ -134,6 +134,7 @@ class NemoRelay:
         self._lock = threading.Lock()
         self._gateways: dict[str, tuple[subprocess.Popen, str]] = {}
         self._plugins: Path | None = None
+        self._plugin_settings: tuple[str | None, str] | None = None
         self._closed = False
 
     def route(
@@ -173,6 +174,25 @@ class NemoRelay:
             self._closed = True
             gateways, self._gateways = list(self._gateways.values()), {}
         _stop(*(process for process, _ in gateways))
+
+    def plugin_config(self, otlp_endpoint: str | None, service_name: str) -> Path | None:
+        """The plugin configuration for in-process tracing (``relay_sdk``), rewritten when the export
+        settings change; None (logged) when it cannot be written."""
+        with self._lock:
+            if self._plugins is not None and (
+                self._plugin_settings != (otlp_endpoint, service_name) or not self._plugins.exists()
+            ):
+                self._plugins = None
+            try:
+                environment = os.environ if self._environment is None else self._environment
+                path = self._plugin_file(dict(environment), otlp_endpoint, service_name)
+            except OSError as error:
+                _LOGGER.warning(
+                    "NeMo Relay plugin configuration not written (%s); KHAI runs without tracing", error
+                )
+                return None
+            self._plugin_settings = (otlp_endpoint, service_name)
+            return path
 
     def _plugin_file(self, environment: Mapping[str, str], otlp: str | None, service_name: str) -> Path:
         """Write the plugin configuration once, owner-only, and say whether spans can be exported."""

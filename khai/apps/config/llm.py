@@ -47,6 +47,9 @@ class NemoRelaySettings:
     binary: str = DEFAULT_NEMO_RELAY_BINARY
     otlp_endpoint: str | None = None
     service_name: str = DEFAULT_NEMO_RELAY_SERVICE_NAME
+    # KHAI_NEMO_RELAY_MODE: "gateway" (the proxy above) or "sdk" (khai.integrations.llm.relay_sdk:
+    # KHAI's own scopes, tool and model spans through Relay's Python API, no proxy).
+    mode: str = "gateway"
 
     def __post_init__(self) -> None:
         if type(self.binary) is not str or not self.binary.strip():
@@ -60,6 +63,8 @@ class NemoRelaySettings:
             raise ValidationError(
                 "invalid_llm_setting", "KHAI_NEMO_RELAY_SERVICE_NAME must be letters, digits, '.', '_' or '-'"
             )
+        if self.mode not in ("gateway", "sdk"):
+            raise ValidationError("invalid_llm_setting", "KHAI_NEMO_RELAY_MODE must be gateway or sdk")
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "NemoRelaySettings | None":
@@ -70,6 +75,7 @@ class NemoRelaySettings:
             binary=environment.get("KHAI_NEMO_RELAY_BIN", "").strip() or DEFAULT_NEMO_RELAY_BINARY,
             otlp_endpoint=environment.get("KHAI_NEMO_RELAY_OTLP_ENDPOINT", "").strip() or None,
             service_name=environment.get("KHAI_NEMO_RELAY_SERVICE_NAME", "").strip() or DEFAULT_NEMO_RELAY_SERVICE_NAME,
+            mode=environment.get("KHAI_NEMO_RELAY_MODE", "").strip().lower() or "gateway",
         )
 
 

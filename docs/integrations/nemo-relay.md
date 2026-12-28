@@ -9,7 +9,9 @@ The Relay gateway can record content and export it (ATOF, ATIF, OTLP) to a backe
 This is the basic integration. KHAI has no Relay client, SDK or hook: the gateway is a proxy
 on the model path, and KHAI only adds correlation headers when you turn them on. With
 `KHAI_NEMO_RELAY=true` the KHAI gateway starts that proxy itself for the harness endpoint; otherwise
-you run it and point the base URLs at it ([Setup](#setup)).
+you run it and point the base URLs at it ([Setup](#setup)). With `KHAI_NEMO_RELAY_MODE=sdk` the
+gateway traces in process instead, through Relay's Python API
+([In-process tracing](#in-process-tracing-khai_nemo_relay_modesdk)).
 
 ## Data flow
 
@@ -81,6 +83,23 @@ khai gateway serve
   endpoints only).
 - Only the harness profile goes through this Relay. The plan supervisor, the gap-analysis VLM and the
   SDG services call their endpoints directly; to record them, run Relay yourself as below.
+
+## In-process tracing (`KHAI_NEMO_RELAY_MODE=sdk`)
+
+With `KHAI_NEMO_RELAY=true` and `KHAI_NEMO_RELAY_MODE=sdk` the gateway starts no proxy. It traces
+through NeMo Relay's Python API, with the same `plugins.toml` and OTLP settings:
+
+- Each chat turn is one trace, a Relay Agent scope with the KHAI session id; each agent run inside it
+  is a nested Agent scope. A plan-supervisor run is a trace of its own. Tool calls are Tool spans and
+  model calls are LLM spans.
+- Every model call the gateway process makes is recorded with its whole request and response, the
+  DEFT endpoint (plan supervisor) included. Calls from outside the process, such as the gap-analysis
+  VLM in the gear containers, are not.
+- Tool spans hold each tool call's arguments and result, as LLM spans hold the model's request and
+  response (never the `Authorization` header).
+- It needs the `relay-sdk` extra (Python 3.11 or later): `KHAI_INSTALL_RELAY_SDK=1 scripts/install_cli.sh`.
+  The KHAI Docker image does not install it. Without it, or with KHAI telemetry off, the gateway warns
+  and starts the proxy.
 
 ## Setup
 
@@ -281,14 +300,14 @@ variable. With `enable_full_payloads = true` the spans carry the prompts and res
   and into its exporter. A remote worker reaches no loopback or bridge address of this machine:
   leave its DEFT calls direct, or give it a forward it alone can reach (a firewall rule). In an
   OpenShell deployment the gateway's address also needs an egress rule.
-- **`KHAI_NEMO_RELAY` covers the harness endpoint only**, and its Relay listens on `127.0.0.1`.
+- **In gateway mode `KHAI_NEMO_RELAY` covers the harness endpoint only**, and its Relay listens on `127.0.0.1`.
   Leave `KHAI_LLM_BASE_URL` at the real endpoint: pointed at another Relay, the calls pass through
   two.
-- **A session's root span is exported when Relay stops.** Relay opens one root span per
+- **In gateway mode a session's root span is exported when Relay stops.** Relay opens one root span per
   `x-nemo-relay-session-id`, named `gateway`, with the session id and the service name, and ends it
   only when the process stops. The turn and model-call spans inside it are exported as they end. While
   Relay runs, an OTLP backend shows the calls and their tokens, but the trace has no name, session or
   service yet, and a sessions view stays empty. Stop the gateway (or your own Relay) with Ctrl-C or
   `SIGTERM` so Relay sends the root spans; a Relay killed outright loses them.
 - KHAI does not check that the base URL is a Relay gateway, and adds no Relay hooks (Relay has
-  hooks for Claude Code, Codex and Pi only); turns and tool calls are not Relay scopes.
+  hooks for Claude Code, Codex and Pi only); outside sdk mode, turns and tool calls are not Relay scopes.

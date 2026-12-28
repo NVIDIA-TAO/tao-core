@@ -938,6 +938,9 @@ rag-pdf = [
 rag-storage = [
     { name = "boto3" },
 ]
+relay-sdk = [
+    { name = "nemo-relay", marker = "python_full_version >= '3.11'" },
+]
 s3 = [
     { name = "boto3" },
 ]
@@ -985,6 +988,7 @@ requires-dist = [
     { name = "khai", extras = ["rag-index"], marker = "extra == 'rag-endpoint'" },
     { name = "khai", extras = ["rag-index"], marker = "extra == 'rag-local'" },
     { name = "khai", extras = ["s3"], marker = "extra == 'rag-storage'" },
+    { name = "nemo-relay", marker = "python_full_version >= '3.11' and extra == 'relay-sdk'", specifier = ">=1.0,<2" },
     { name = "numpy", marker = "extra == 'op'", specifier = ">=1.26,<3" },
     { name = "numpy", marker = "extra == 'test'", specifier = ">=1.26,<3" },
     { name = "pydantic", specifier = ">=2.11,<3" },
@@ -1008,7 +1012,7 @@ requires-dist = [
     { name = "websockets", marker = "extra == 'compute'", specifier = ">=16,<17" },
     { name = "websockets", marker = "extra == 'test'", specifier = ">=16,<17" },
 ]
-provides-extras = ["compute", "openai", "s3", "tokenizer", "rag-index", "rag", "rag-local", "rag-endpoint", "rag-pdf", "rag-storage", "op", "apps", "test"]
+provides-extras = ["compute", "openai", "s3", "tokenizer", "rag-index", "rag", "rag-local", "rag-endpoint", "rag-pdf", "rag-storage", "op", "apps", "relay-sdk", "test"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "khai", extras = ["apps", "test"] }]
@@ -1193,6 +1197,21 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/67/43/e11d75a7fb635c6f63dd6e176cb3e050ec2fee35f2f2267b332a6ad351ec/narwhals-2.28.0.tar.gz", hash = "sha256:2d9860c80d6610820826e94c6e42ce4b1d92d89cdd479586e652a8d211dab345", size = 754977, upload-time = "2026-10-27T12:19:33.777Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cf/82/8ef9c7e0f50493307a49c09cfa7f00c5a778b6d1921f7b2dabe1d3a5809e/narwhals-2.28.0-py3-none-any.whl", hash = "sha256:1f69d6385ec30e2fa6e1fdeb37c562ecabd0f713f6f3e3b58a668c5c9df9567f", size = 490591, upload-time = "2026-10-27T12:19:31.649Z" },
+]
+
+[[package]]
+name = "nemo-relay"
+version = "1.0.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/82/8b/6658be057093571ba393a24b5570f50e404a39067ee092e42f6fc9e5231d/nemo_relay-1.0.1.tar.gz", hash = "sha256:96cf1c53f4f0d6789db4ac9b66a3cab61ddc5043c34aafe0eceaaa19b2849cdd", size = 2662761, upload-time = "2026-12-22T20:31:23.236Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0a/e5/1e4cc5e7b065423b84d212db533b807eed87140ef74fae2bfd1c90da964a/nemo_relay-1.0.1-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:844e1f2be420fcf2ff7b104f4f6d69e7ccacedd1761abb13c48ab74666ab2b66", size = 13817259, upload-time = "2026-12-22T20:30:38.849Z" },
+    { url = "https://files.pythonhosted.org/packages/34/5a/3c5f2ee2f67228b18716b8d7838df3b93ee8db17590021faf5c31d003d27/nemo_relay-1.0.1-cp311-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:90100c7475f0c4c1f3ba1037c1fa29d0600a4553b879830dfc7cdd79b31f24a1", size = 12189435, upload-time = "2026-12-22T20:30:42.359Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/6b/174a7b6963ccac1f1b24ee4f1092641e4870753e8c6b9613f5cf751874a4/nemo_relay-1.0.1-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:04eb3661df7ccf6e438a2d7b014fa2896bdf872262f77394cec5df1a0420ece8", size = 13004289, upload-time = "2026-12-22T20:30:44.982Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/e5/6423ac63f5fa9629082481de2c9cbe87e1b5e3cdb172acd8045953c8525e/nemo_relay-1.0.1-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:1c5194d421da9e8eedfb3bac25d12fdaeeee79ef0ac5ef6ddc134d0ef194d83f", size = 15163012, upload-time = "2026-12-22T20:30:47.899Z" },
+    { url = "https://files.pythonhosted.org/packages/21/13/c4638ea4f524934ff5c7292d8d45e2edfbacbd872637259fcec6751798e9/nemo_relay-1.0.1-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:4d1ce0eca58db925347a76113b7f961f5a38970c231e0fe3644fa107280530de", size = 15779111, upload-time = "2026-12-22T20:30:51.161Z" },
+    { url = "https://files.pythonhosted.org/packages/11/dc/92cfa3ec148b3a146ff0f1da103f6fdc963568ad14911cf26fe75bd317a3/nemo_relay-1.0.1-cp311-abi3-win_amd64.whl", hash = "sha256:db83e4871c111db3b2715ee36398b42757e9460571cf1adb247180772021274f", size = 12768229, upload-time = "2026-12-22T20:30:53.829Z" },
+    { url = "https://files.pythonhosted.org/packages/52/39/a77a29babd31f6de240a99a8dd24e90c079c3f3f998cd441a3cbd270413c/nemo_relay-1.0.1-cp311-abi3-win_arm64.whl", hash = "sha256:4e1051bbd59fd0d796102ba1a0b733de6c627af4788d76a3c54d8f699c0a1879", size = 12220043, upload-time = "2026-12-22T20:30:56.654Z" },
 ]
 
 [[package]]

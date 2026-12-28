@@ -39,11 +39,13 @@ RETIRED = {"KHAI_DEFT_ALLOW_HTTP", "KHAI_VLM_ALLOW_HTTP"}
 # Read from the gateway's environment (or its .env file) at each start, never saved to config.yaml:
 # KHAI_LLM_ALLOW_HTTP=false refuses a plain-http harness endpoint, KHAI_LLM_TRACE_HEADERS=true sends
 # each model request's correlation headers for a tracing gateway, and KHAI_NEMO_RELAY* run NeMo Relay in
-# front of the harness endpoint (khai.apps.config.llm.LLMSettings, NemoRelaySettings). Relay reads the
+# front of the harness endpoint, or in process with KHAI_NEMO_RELAY_MODE=sdk
+# (khai.apps.config.llm.LLMSettings, NemoRelaySettings). Relay reads the
 # trace backend's credential from AURA_OTLP_AUTHORIZATION; a .env file must not copy it into config.yaml.
 ENVIRONMENT_ONLY = {
     "KHAI_LLM_ALLOW_HTTP", "KHAI_LLM_TRACE_HEADERS", "KHAI_NEMO_RELAY", "KHAI_NEMO_RELAY_BIN",
-    "KHAI_NEMO_RELAY_OTLP_ENDPOINT", "KHAI_NEMO_RELAY_SERVICE_NAME", "AURA_OTLP_AUTHORIZATION",
+    "KHAI_NEMO_RELAY_OTLP_ENDPOINT", "KHAI_NEMO_RELAY_SERVICE_NAME", "KHAI_NEMO_RELAY_MODE",
+    "AURA_OTLP_AUTHORIZATION",
 }
 RESTART = {
     "host": "systemctl --user restart khai-gateway.service",

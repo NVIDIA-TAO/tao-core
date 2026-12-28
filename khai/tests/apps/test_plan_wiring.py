@@ -385,3 +385,118 @@ def test_nemo_relay_routes_the_harness_and_leaves_deft_direct(tmp_path, monkeypa
     else:
         assert (chat.base_url, chat.allow_http, chat.trace_headers) == ("https://chat.example/v1", False, False)
     assert (plan.base_url, plan.trace_headers) == ("https://deft.example/v1", False)
+
+
+@pytest.mark.parametrize("tracing", [True, False])
+def test_sdk_mode_calls_the_model_directly_only_while_tracing_in_process(tmp_path, monkeypatch, tracing):
+    """KHAI_NEMO_RELAY_MODE=sdk: with the in-process tracer running, the harness calls its endpoint
+    directly (no Relay gateway); when it is not running, the harness falls back to the gateway."""
+    built = []
+    from khai.integrations.llm import openai
+
+    real = openai.OpenAICompatibleProvider
+
+    def capture(config, *args, **kwargs):
+        built.append(config)
+        return real(config, *args, **kwargs)
+
+    monkeypatch.setattr(openai, "OpenAICompatibleProvider", capture)
+    monkeypatch.setenv("KHAI_LLM_API_KEY", "chat-key")
+    llm = LLMSettings(
+        model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512,
+        nemo_relay=NemoRelaySettings(mode="sdk"),
+    )
+    relay = _Relay("http://127.0.0.1:41234/v1")
+    settings = _AgentSettings(
+        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+        relay=relay, sdk_tracing=tracing,
+    )
+    _build_agents(settings, RetrievalPorts())
+    (chat,) = built
+    if tracing:
+        assert relay.calls == [] and chat.base_url == "https://chat.example/v1"
+    else:
+        assert len(relay.calls) == 1 and chat.base_url == "http://127.0.0.1:41234/v1"
+
+
+@pytest.mark.parametrize(("value", "mode"), [("", "gateway"), ("gateway", "gateway"), (" SDK ", "sdk")])
+def test_nemo_relay_mode_is_read_from_the_environment(value, mode):
+    settings = NemoRelaySettings.from_environment({"KHAI_NEMO_RELAY": "true", "KHAI_NEMO_RELAY_MODE": value})
+    assert settings is not None and settings.mode == mode
+
+
+def test_an_unknown_nemo_relay_mode_is_refused():
+    from khai.core.errors import ValidationError
+
+    with pytest.raises(ValidationError):
+        NemoRelaySettings.from_environment({"KHAI_NEMO_RELAY": "true", "KHAI_NEMO_RELAY_MODE": "proxy"})
+
+
+def test_nemo_relay_mode_stays_out_of_the_saved_configuration():
+    from khai.apps.config.workspace import ENVIRONMENT_ONLY
+
+    assert "KHAI_NEMO_RELAY_MODE" in ENVIRONMENT_ONLY
+
+
+class _PluginRelay:
+    def __init__(self, path):
+        self.path, self.calls = path, []
+
+    def plugin_config(self, otlp_endpoint, service_name):
+        self.calls.append((otlp_endpoint, service_name))
+        return self.path
+
+
+def test_sdk_tracing_starts_once_attaches_the_tracer_and_detaches_it_on_close(tmp_path, monkeypatch):
+    from khai.core.contracts.scope import AccessScope
+    from khai.core.telemetry import TelemetryRecorder
+    from khai.core.tracing import NO_TRACER
+    from khai.integrations.llm import relay_sdk
+
+    events = []
+
+    async def start(self, path):
+        events.append(("start", path))
+        return True
+
+    async def stop(self):
+        events.append(("stop",))
+
+    monkeypatch.setattr(relay_sdk.RelayTracer, "start", start)
+    monkeypatch.setattr(relay_sdk.RelayTracer, "stop", stop)
+    monkeypatch.setattr(factory.importlib.util, "find_spec", lambda name: object())
+    recorder = TelemetryRecorder(None, AccessScope(user_id="u", workspace_id="w"))
+    relay = _PluginRelay(tmp_path / "plugins.toml")
+    tracing = factory._SdkTracing(relay, recorder)
+    llm = LLMSettings(
+        model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512,
+        nemo_relay=NemoRelaySettings(mode="sdk", otlp_endpoint="https://traces.example/v1/traces"),
+    )
+
+    async def scenario():
+        await tracing.start(llm)
+        await tracing.start(llm)  # a later profile never starts it again
+        assert tracing.active and isinstance(recorder.tracer, relay_sdk.RelayTracer)
+        await tracing.close()
+
+    asyncio.run(scenario())
+    assert relay.calls == [("https://traces.example/v1/traces", "khai")]
+    assert events == [("start", tmp_path / "plugins.toml"), ("stop",)]
+    assert not tracing.active and recorder.tracer is NO_TRACER
+
+
+@pytest.mark.parametrize("case", ["gateway_mode", "no_recorder", "no_package"])
+def test_sdk_tracing_stays_off_without_what_it_needs(tmp_path, monkeypatch, case):
+    from khai.core.contracts.scope import AccessScope
+    from khai.core.telemetry import TelemetryRecorder
+
+    recorder = None if case == "no_recorder" else TelemetryRecorder(None, AccessScope(user_id="u", workspace_id="w"))
+    monkeypatch.setattr(factory.importlib.util, "find_spec", lambda name: None if case == "no_package" else object())
+    relay = _PluginRelay(tmp_path / "plugins.toml")
+    tracing = factory._SdkTracing(relay, recorder)
+    llm = LLMSettings(
+        model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512,
+        nemo_relay=NemoRelaySettings(mode="gateway" if case == "gateway_mode" else "sdk"),
+    )
+    asyncio.run(tracing.start(llm))
+    assert not tracing.active and relay.calls == []

@@ -29,7 +29,7 @@ from khai.core.contracts.tools import ProviderToolInput, ToolCall, ToolInputStat
 from khai.core.errors import CapabilityError, ProviderError, ValidationError
 from khai.core.llm.diagnostics import PROVIDER_CODES, safe_failure_details
 from khai.core.llm.retry import parse_retry_after
-from khai.core.telemetry import TelemetryRecorder, observe
+from khai.core.telemetry import TelemetryRecorder, observe, tracer_of
 from khai.core.validation import require_non_empty
 
 if TYPE_CHECKING:
@@ -283,8 +283,16 @@ class OpenAICompatibleProvider:
     async def _post(
         self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str | None, dict[str, str]]
     ) -> LLMTurn:
-        content = await asyncio.wait_for(
-            self._read_response(client, submission), timeout=self._config.timeout_seconds
+        async def read() -> bytearray:
+            return await asyncio.wait_for(
+                self._read_response(client, submission), timeout=self._config.timeout_seconds
+            )
+
+        payload, _credential, extra = submission
+        ids, _labels = self._telemetry.context() if self._telemetry is not None else ({}, {})
+        content = await tracer_of(self._telemetry).llm_call(
+            payload, extra, read, responses_api=self._config.use_responses,
+            session_id=ids.get("session_id") or ids.get("plan_id"),
         )
         return _decode_turn(content, self._config.model, responses=self._config.use_responses)
 

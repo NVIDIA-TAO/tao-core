@@ -15,7 +15,8 @@ from typing import Any
 
 from khai.core.contracts.tools import ToolCall, ToolDefinition, ToolFailure, ToolFailureKind, ToolResult
 from khai.core.errors import KhaiError, NotFoundError, ValidationError
-from khai.core.telemetry import TelemetryRecorder, observe
+from khai.core.telemetry import TelemetryRecorder, observe, tracer_of
+from khai.core.tracing import create_child_task
 from khai.core.validation import validate_json
 from khai.harness.agents.definitions import ToolRef
 from khai.harness.context.checkpoints import CheckpointPersistenceError
@@ -195,7 +196,12 @@ class ToolDispatcher:
             invocation_id=context.tool_context.invocation_id,
             session_id=context.tool_context.session.session_id if context.tool_context.session else None,
         ) as observation:
-            result = await self._invoke(call, context)
+            session = context.tool_context.session
+            result = await tracer_of(self._telemetry).tool_call(
+                call.name, arguments(call) if call.arguments is not None else None, call.call_id,
+                lambda: self._invoke(call, context),
+                session_id=session.session_id if session else None,
+            )
             observation.outcome = "success" if result.ok else "failure"
             if result.failure is not None:
                 observation.attributes["failure_kind"] = result.failure.kind.value
@@ -274,7 +280,9 @@ class ToolDispatcher:
         if context.tool_context.on_tool is not None:
             context.tool_context.on_tool(call.name, call_summary(arguments(call)))
         # Handlers get a detached ordinary JSON tree, not frozen wire containers.
-        operation = asyncio.create_task(binding.handler(arguments(call), context.tool_context))
+        operation = create_child_task(
+            tracer_of(self._telemetry), binding.handler(arguments(call), context.tool_context)
+        )
         try:
             done, _ = await asyncio.wait((operation,), timeout=timeout)
         except asyncio.CancelledError:

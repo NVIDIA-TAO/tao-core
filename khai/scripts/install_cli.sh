@@ -9,7 +9,8 @@
 #   scripts/install_cli.sh --pip    # with Python and pip, even when uv is installed
 #   scripts/install_cli.sh --venv-only    # install the runtime, skip the command in ~/.local/bin
 #
-# Both install the `apps` extra, the CLI's and gateway's own dependency set.
+# Both install the `apps` extra, the CLI's and gateway's own dependency set. KHAI_INSTALL_RELAY_SDK=1
+# adds the `relay-sdk` extra (NeMo Relay's Python API), which KHAI_NEMO_RELAY_MODE=sdk needs.
 # - uv installs the versions locked in uv.lock. --inexact keeps packages that are not in the lock
 #   file, such as test tools a developer installed into the same .venv.
 # - pip needs Python 3.10 or later. When there is no .venv, python3 (or the interpreter named by
@@ -28,9 +29,13 @@ VENV_DIR="$ROOT_DIR/.venv"
 # Marks a `khai` command written by this script, which may replace it when run again.
 COMMAND_MARKER="# Written by khai/scripts/install_cli.sh, which replaces it when run again."
 
+RELAY_SDK=${KHAI_INSTALL_RELAY_SDK:-0}
+
 install_with_uv() {
   info "Installing the khai CLI into $VENV_DIR with uv (the versions locked in uv.lock)..."
-  (cd "$ROOT_DIR" && uv sync --locked --inexact --extra apps)
+  local extras=(--extra apps)
+  if [ "$RELAY_SDK" = 1 ]; then extras+=(--extra relay-sdk); fi
+  (cd "$ROOT_DIR" && uv sync --locked --inexact "${extras[@]}")
 }
 
 # require_python PYTHON: fail unless PYTHON is Python 3.10 or later (pyproject.toml's requires-python).
@@ -62,7 +67,9 @@ install_with_pip() {
         "or remove $VENV_DIR and run this script again"
   fi
   info "Installing the khai CLI into $VENV_DIR with pip..."
-  (cd "$ROOT_DIR" && "$venv_python" -m pip install --disable-pip-version-check -e '.[apps]')
+  local extras=apps
+  if [ "$RELAY_SDK" = 1 ]; then extras=apps,relay-sdk; fi
+  (cd "$ROOT_DIR" && "$venv_python" -m pip install --disable-pip-version-check -e ".[$extras]")
   warn "pip does not follow uv.lock (which CI tests): it resolves pyproject.toml's version ranges," \
     "so the versions can differ from the locked ones"
 }

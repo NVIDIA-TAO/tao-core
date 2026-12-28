@@ -16,6 +16,7 @@ from uuid import uuid4
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.telemetry import CORRELATION_FIELDS, TelemetryEvent, utc_now
 from khai.core.interfaces.telemetry import TelemetrySink
+from khai.core.tracing import NO_TRACER, Tracer
 
 _LOG = logging.getLogger(__name__)
 
@@ -37,6 +38,8 @@ class TelemetryRecorder:
             f"telemetry-usage-{uuid4()}", default=None
         )
         self.failed_events = 0
+        # The tracer apps attach (khai.core.tracing); NO_TRACER runs the work untraced.
+        self.tracer: Tracer = NO_TRACER
 
     @contextmanager
     def bind(self, **ids: str | None) -> Iterator[None]:
@@ -252,3 +255,8 @@ def observe(
                 **ids,
             )
         bindings.close()
+
+
+def tracer_of(recorder: "TelemetryRecorder | None") -> Tracer:
+    """The tracer attached to ``recorder``; NO_TRACER without one."""
+    return recorder.tracer if recorder is not None else NO_TRACER

@@ -35,6 +35,8 @@ op = ["numpy>=1.26,<3"]
 # khai.apps: the gateway service, its HTTP client and the model provider. Worker enrollment and
 # per-call S3 storage stay available with RAG. GPU operations are installed in the worker image.
 apps = ["khai[compute,s3]", "fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27"]
+# KHAI_NEMO_RELAY_MODE=sdk: NeMo Relay's Python API in the gateway (without it, the Relay gateway is used).
+relay-sdk = ["nemo-relay>=1.0,<2; python_version >= '3.11'"]
 # What the suites import beyond the runtime: every package's former test/dev extras.
 test = [
     "pytest>=8,<10",

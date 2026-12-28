@@ -240,3 +240,21 @@ def test_gateways_stop_together_and_a_stuck_one_is_killed(monkeypatch):
     assert all(process.returncode == -9 for process in processes)  # killed after the wait
     for process in processes:
         process.stdout.close()
+
+
+def test_in_process_plugin_configuration_uses_the_given_environment_and_follows_its_settings(tmp_path):
+    """plugin_config (KHAI_NEMO_RELAY_MODE=sdk) checks the credential from the environment NemoRelay was
+    given, not the process's, and rewrites the file when the export settings change."""
+    checked = []
+
+    def checker(endpoint, authorization):
+        checked.append((endpoint, authorization))
+        return "accepted"
+
+    nemo = NemoRelay(tmp_path / "relay", environment={AUTHORIZATION_ENV: "Basic test"}, checker=checker)
+    first = nemo.plugin_config("https://traces.example/v1/traces", "khai")
+    assert first is not None and "traces.example" in first.read_text()
+    assert checked == [("https://traces.example/v1/traces", "Basic test")]
+    assert nemo.plugin_config("https://traces.example/v1/traces", "khai") == first and len(checked) == 1
+    local = nemo.plugin_config(None, "khai")
+    assert local is not None and "traces.example" not in local.read_text()

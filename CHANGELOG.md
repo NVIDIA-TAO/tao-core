@@ -93,6 +93,10 @@ it, run it as gear stages of GPU Jobs on a worker machine. This release covers t
   and exports the recorded calls by session, turn and time, for long sessions too. The Relay guide
   shows how to send the calls to AURA as OpenInference spans. `KHAI_NEMO_RELAY=true` (off by default)
   makes the gateway start Relay in front of the harness endpoint itself, with an optional OTLP export.
+  With `KHAI_NEMO_RELAY_MODE=sdk` the gateway traces in process through Relay's Python API instead
+  (the optional `relay-sdk` extra, Python 3.11 or later): one trace per chat turn and per
+  plan-supervisor run, with a named Agent scope per agent run, a Tool span per tool call and an LLM
+  span per model call, each with the session id.
 
 #### Compute and storage
 
