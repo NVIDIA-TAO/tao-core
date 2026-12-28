@@ -195,9 +195,10 @@ time                 agent         turn      session     tokens in->out  reply
 2026-12-22 09:26:47  -             -         i:01a29b92  10 -> 5         OK
 ```
 
-`agent`, `turn` and `session` come from the trace headers; `i:` marks Relay's own session for a call
-without them (trace headers off, the VLM, the `/model` check). `--full` shows every call, `--raw`
-prints the request and response JSON as recorded.
+`agent`, `turn` and `session` come from the trace headers, or in
+[sdk mode](#in-process-tracing-khai_nemo_relay_modesdk) from the scopes around the call; `i:` marks
+Relay's own session for a call with neither (trace headers off, the VLM, the `/model` check). `--full`
+shows every call, `--raw` prints the request and response JSON as recorded.
 
 Every request repeats the conversation so far, so a call shows only the messages that differ from
 the same agent's previous call in the session (`--all-messages` shows them all); after compaction
