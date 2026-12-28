@@ -167,23 +167,22 @@ class LLMSettingsTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "invalid_llm_setting")
 
     def test_nemo_relay_is_an_explicit_opt_in_with_its_own_settings(self):
-        """KHAI_NEMO_RELAY=true asks the gateway to run NeMo Relay in front of KHAI_LLM_BASE_URL, which
-        stays the real endpoint; the CLI, OTLP endpoint and service name have defaults or are checked."""
+        """KHAI_NEMO_RELAY=true traces the gateway in process with NeMo Relay; the OTLP endpoint and
+        service name have defaults and are checked."""
         for off in ({}, {"KHAI_NEMO_RELAY": ""}, {"KHAI_NEMO_RELAY": "false"}):
             with self.subTest(off=off):
                 self.assertIsNone(LLMSettings.from_environment({**LLM, **off}).nemo_relay)
         llm = LLMSettings.from_environment({**LLM, "KHAI_NEMO_RELAY": "true"})
         self.assertEqual(llm.base_url, LLM["KHAI_LLM_BASE_URL"])
         self.assertEqual(llm.nemo_relay, NemoRelaySettings())
-        self.assertEqual((llm.nemo_relay.binary, llm.nemo_relay.otlp_endpoint, llm.nemo_relay.service_name),
-                         ("nemo-relay", None, "khai"))
+        self.assertEqual((llm.nemo_relay.otlp_endpoint, llm.nemo_relay.service_name), (None, "khai"))
         configured = LLMSettings.from_environment({
-            **LLM, "KHAI_NEMO_RELAY": "1", "KHAI_NEMO_RELAY_BIN": "/opt/relay/nemo-relay",
+            **LLM, "KHAI_NEMO_RELAY": "1",
             "KHAI_NEMO_RELAY_OTLP_ENDPOINT": "https://traces.example/v1/traces",
             "KHAI_NEMO_RELAY_SERVICE_NAME": "tao-core-khai",
         }).nemo_relay
         self.assertEqual(configured, NemoRelaySettings(
-            binary="/opt/relay/nemo-relay", otlp_endpoint="https://traces.example/v1/traces", service_name="tao-core-khai",
+            otlp_endpoint="https://traces.example/v1/traces", service_name="tao-core-khai",
         ))
         for bad in (
             {"KHAI_NEMO_RELAY": "maybe"},

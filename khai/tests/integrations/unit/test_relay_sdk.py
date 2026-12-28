@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""In-process NeMo Relay tracing (KHAI_NEMO_RELAY_MODE=sdk): the tracer against a stand-in for the
+"""In-process NeMo Relay tracing (KHAI_NEMO_RELAY=true): the tracer against a stand-in for the
 ``nemo_relay`` package, and once against the real package when it is installed."""
 
 import asyncio

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Show or export the model calls a NeMo Relay gateway recorded in an ATOF events file.
+"""Show or export the model calls NeMo Relay recorded in an ATOF events file.
 
   relay_calls.py EVENTS                       one line per call
   relay_calls.py EVENTS --sessions            one line per session
@@ -19,9 +19,9 @@
 Each request repeats the conversation so far, so a call shows only the messages that differ from
 the same agent's previous call in the session; --all-messages shows them all. The file is read
 line by line and only the chosen calls are loaded whole, so a long session's file stays cheap.
-Any part of an id matches. Turn, agent and KHAI session come from the x-khai-* and
-x-nemo-relay-session-id headers KHAI sends with KHAI_LLM_TRACE_HEADERS=true, or from the scopes
-around the call when KHAI traces in process (KHAI_NEMO_RELAY_MODE=sdk).
+Any part of an id matches. Turn, agent and KHAI session come from the scopes KHAI records around the
+call (KHAI_NEMO_RELAY=true), or, for a Relay gateway you run yourself, from the x-khai-* and
+x-nemo-relay-session-id headers KHAI sends with KHAI_LLM_TRACE_HEADERS=true.
 """
 
 from __future__ import annotations

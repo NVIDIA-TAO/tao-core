@@ -10,7 +10,7 @@
 #   scripts/install_cli.sh --venv-only    # install the runtime, skip the command in ~/.local/bin
 #
 # Both install the `apps` extra, the CLI's and gateway's own dependency set. KHAI_INSTALL_RELAY_SDK=1
-# adds the `relay-sdk` extra (NeMo Relay's Python API), which KHAI_NEMO_RELAY_MODE=sdk needs.
+# adds the `relay-sdk` extra (NeMo Relay's Python API), which KHAI_NEMO_RELAY=true needs.
 # - uv installs the versions locked in uv.lock. --inexact keeps packages that are not in the lock
 #   file, such as test tools a developer installed into the same .venv.
 # - pip needs Python 3.10 or later. When there is no .venv, python3 (or the interpreter named by

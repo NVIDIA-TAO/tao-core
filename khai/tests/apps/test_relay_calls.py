@@ -189,7 +189,7 @@ def scope(uuid, parent, category, **metadata):
 
 
 def test_in_process_calls_take_turn_and_agent_from_the_scopes_around_them(relay_calls, tmp_path, capsys):
-    """KHAI_NEMO_RELAY_MODE=sdk: calls carry no x-khai-* headers; the nearest agent scope names the agent
+    """KHAI_NEMO_RELAY=true: calls carry no x-khai-* headers; the nearest agent scope names the agent
     and the chat turn's scope the turn. A plan-supervisor run has no turn. Headers win when sent."""
     def call(uuid, parent, minute, headers=None):
         events = call_events(uuid, "sess-1234abcd", minute, [user("Hello")], "Hi", headers)

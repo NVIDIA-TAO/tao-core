@@ -1,13 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""NeMo Relay's Python API as KHAI's tracer (``KHAI_NEMO_RELAY=true`` with ``KHAI_NEMO_RELAY_MODE=sdk``).
+"""NeMo Relay's Python API as KHAI's tracer (``KHAI_NEMO_RELAY=true``).
 
-The gateway proxy only sees model calls, so its trace holds a whole chat session and has no tool
-spans or agent names. This tracer gives one root scope per chat turn (or per plan-supervisor run), a
-named Agent scope per agent run, a Tool span per tool call and an LLM span per model call. Every event
-carries ``session_id`` metadata, which Relay exports as ``session.id``. The export uses the plugin
-configuration the gateway mode writes (``plugins.toml``).
+It gives one root scope per chat turn (or per plan-supervisor run), a named Agent scope per agent run,
+a Tool span per tool call and an LLM span per model call. Every event carries ``session_id`` metadata,
+which Relay exports as ``session.id``. ``khai.integrations.llm.relay`` writes the plugin configuration
+(``plugins.toml``) that says where the events and spans go.
 
 Tracing never changes KHAI's outcome: a failure inside Relay is logged and the work runs or returns
 as it would untraced. The runtime is process-wide: the app starts it once and stops it at shutdown,
