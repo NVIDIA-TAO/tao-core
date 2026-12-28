@@ -9,6 +9,7 @@ an OTLP endpoint, exports OpenInference spans. The Authorization value for that 
 environment (``AURA_OTLP_AUTHORIZATION``), never in a file KHAI writes.
 """
 
+import http.client
 import json
 import logging
 import os
@@ -80,8 +81,8 @@ def credential_shape_problem(authorization: str) -> str | None:
 
 def check_credential(endpoint: str, authorization: str, timeout: float = CHECK_TIMEOUT_SECONDS) -> str:
     """Post an empty span batch: ``"rejected"`` on 401 or 403, ``"accepted"`` on any other answer,
-    ``"unreachable"`` when none came. Relay drops every span without an error when the endpoint
-    refuses its credential, so this is the only place that can say so."""
+    ``"unreachable"`` when none came, or one that is not HTTP. Relay drops every span without an error
+    when the endpoint refuses its credential, so this is the only place that can say so."""
     request = urllib.request.Request(
         endpoint,
         data=b'{"resourceSpans":[]}',
@@ -97,7 +98,7 @@ def check_credential(endpoint: str, authorization: str, timeout: float = CHECK_T
             return "accepted"
     except urllib.error.HTTPError as error:
         return "rejected" if error.code in (401, 403) else "accepted"
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return "unreachable"
 
 

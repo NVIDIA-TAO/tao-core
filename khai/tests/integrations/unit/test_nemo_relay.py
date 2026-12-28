@@ -133,3 +133,22 @@ def test_credential_check_tells_a_refused_key_from_other_answers():
         probe.bind(("127.0.0.1", 0))
         closed = probe.getsockname()[1]
     assert check_credential(f"http://127.0.0.1:{closed}/v1/traces", "Basic good", timeout=2) == "unreachable"
+
+
+def test_an_endpoint_that_does_not_speak_http_is_only_warned_about(tmp_path, caplog):
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def answer():
+            connection, _ = server.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(b"-ERR unknown command\r\n")
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        endpoint = f"http://127.0.0.1:{server.getsockname()[1]}/v1/traces"
+        path = write_plugin_configuration(
+            tmp_path, endpoint, "khai", environment={"AURA_OTLP_AUTHORIZATION": "Basic good"}
+        )
+        thread.join(5)
+    assert path is not None and path.exists()
+    assert f"{endpoint} did not answer" in caplog.text

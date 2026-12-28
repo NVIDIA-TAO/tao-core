@@ -422,3 +422,22 @@ def test_tracing_stays_off_without_what_it_needs(tmp_path, monkeypatch, caplog, 
     asyncio.run(tracing.start(llm))
     assert not tracing.active and not (tmp_path / "nemo-relay").exists()
     assert ("KHAI runs without tracing" in caplog.text) == (case != "off")
+
+
+def test_an_unexpected_error_while_tracing_starts_never_stops_khai(tmp_path, monkeypatch, caplog):
+    from khai.core.contracts.scope import AccessScope
+    from khai.core.telemetry import TelemetryRecorder
+    from khai.core.tracing import NO_TRACER
+    from khai.integrations.llm import relay
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("Basic secret-value")
+
+    monkeypatch.setattr(relay, "write_plugin_configuration", broken)
+    monkeypatch.setattr(factory.importlib.util, "find_spec", lambda name: object())
+    recorder = TelemetryRecorder(None, AccessScope(user_id="u", workspace_id="w"))
+    tracing = factory._RelayTracing(tmp_path / "nemo-relay", recorder)
+    asyncio.run(tracing.start(_traced_llm()))
+    assert not tracing.active and recorder.tracer is NO_TRACER
+    assert "RuntimeError" in caplog.text and "KHAI runs without tracing" in caplog.text
+    assert "secret-value" not in caplog.text

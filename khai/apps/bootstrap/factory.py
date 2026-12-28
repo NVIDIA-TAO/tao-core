@@ -622,7 +622,12 @@ class _RelayTracing:
             if self._tried or self._closed:
                 return
             self._tried = True  # even if cancelled: Relay may be up already; a retry would start it twice
-            await self._attempt(options)
+            try:
+                await self._attempt(options)
+            except Exception as error:  # noqa: BLE001 - tracing must never stop KHAI
+                # The type only: an error's text can quote the credential.
+                _LOGGER.warning("NeMo Relay tracing did not start (%s); KHAI runs without tracing",
+                                type(error).__name__)
 
     async def _attempt(self, options: NemoRelaySettings) -> None:
         if self._recorder is None or importlib.util.find_spec("nemo_relay") is None:
