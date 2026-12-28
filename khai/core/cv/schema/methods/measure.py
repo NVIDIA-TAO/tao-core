@@ -20,6 +20,8 @@ class TrtLatency(Document):
     events) at ``batch``; ``use_samples`` feeds samples of the request's dataset instead of inputs of the
     engine's shapes and types. ``combine`` says which timed graphs the reported numbers are: ``sum``, all of
     them added (one batch through every graph), or one graph's name (e.g. ``vision``), that graph's only.
+    ``cuda_graph`` launches each engine as one captured CUDA graph, without the gaps of launching its kernels one
+    by one (as ``trtexec --useCudaGraph``); an engine CUDA cannot capture is launched normally.
     """
 
     warmup_runs: Positive  # untimed runs first
@@ -27,6 +29,7 @@ class TrtLatency(Document):
     batch: Positive
     use_samples: bool
     combine: Identifier = "sum"  # "sum" or the name of one timed graph
+    cuda_graph: bool = True  # launch the engine as a captured CUDA graph
 
 
 class TrtAccuracy(Document):

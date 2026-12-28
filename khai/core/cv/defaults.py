@@ -671,6 +671,7 @@ def default_values() -> dict[str, Any]:
                 "local_gpu": {"warmup_runs": 10, "timed_runs": 100},
                 "trt_latency": {
                     "warmup_runs": 10, "timed_runs": 100, "batch": 1, "use_samples": False, "combine": "sum",
+                    "cuda_graph": True,
                 },
                 "trt_accuracy": {"batch": 32},
             },

@@ -321,6 +321,11 @@ def test_tensorrt_params_build_a_batch_profile_and_refuse_an_unordered_range():
     params_model(Module.MEASURE, "trt_latency").check(
         {"warmup_runs": 10, "timed_runs": 100, "batch": 8, "use_samples": True, "combine": "vision"}
     )
+    assert load()["methods"]["measure"]["trt_latency"]["cuda_graph"] is True
+    with pytest.raises(ValueError):
+        params_model(Module.MEASURE, "trt_latency").check(
+            {"warmup_runs": 10, "timed_runs": 100, "batch": 8, "use_samples": False, "cuda_graph": "sometimes"}
+        )
     with pytest.raises(ValueError):
         params_model(Module.MEASURE, "trt_latency").check(
             {"warmup_runs": 10, "timed_runs": 100, "batch": 8, "use_samples": False, "combine": "Vision Graph"}

@@ -332,7 +332,8 @@ class Measurement(OpenDocument):
     """What a deployment check measured: the ``system`` metrics the KPI's guards read. ``latency_ms`` is the
     typical time of one run at the target's batch (``trt_latency``: the median; ``local_gpu``: the mean);
     ``memory_mb`` the device memory the model holds while it runs (engine, activations and I/O buffers);
-    ``engine_mb`` the size of the engine files.
+    ``engine_mb`` the size of the engine files; ``cuda_graph`` whether the engine was launched as a captured CUDA
+    graph (``trt_latency``), which only compares with a measurement launched the same way.
     """
 
     latency_ms: NonNegativeFloat
@@ -340,6 +341,7 @@ class Measurement(OpenDocument):
     throughput_per_s: Optional[NonNegativeFloat] = None
     memory_mb: Optional[NonNegativeFloat] = None
     engine_mb: Optional[NonNegativeFloat] = None
+    cuda_graph: Optional[bool] = None
 
 
 class MeasureTarget(OpenDocument):
