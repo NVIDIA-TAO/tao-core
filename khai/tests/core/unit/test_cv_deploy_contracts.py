@@ -19,13 +19,17 @@ from khai.core.cv.schema.components import (
     EngineEvaluateRequest,
     EngineEvaluation,
     EngineMeasureRequest,
+    EngineOutputs,
+    EngineRunRequest,
 )
 from khai.core.cv.schema.deploy import (
     ENGINE_SCHEMA,
     EngineMetadata,
+    EngineOutputsManifest,
     HardwareProfile,
     engine_precision,
     parse_engine_metadata,
+    parse_engine_outputs,
 )
 from khai.core.cv.schema.export import Quantization
 from khai.core.cv.schema.methods import params_model
@@ -421,3 +425,117 @@ def test_tensorrt_params_take_the_aux_streams_or_leave_them_to_tensorrt():
     assert model.parse({**params, "max_aux_streams": 0}).max_aux_streams == 0
     with pytest.raises(ValueError, match="max_aux_streams"):
         model.check({**params, "max_aux_streams": -1})
+
+
+FFS_COMPILED = {
+    **COMPILED,
+    "engines": [{**COMPILED["engines"][0], "graph": "ffs"}],
+    "plugins": [PLUGIN_LIBRARY],
+}
+
+
+def _sample(sample_id, digest="5"):
+    return {
+        "id": sample_id,
+        "inputs": {
+            "left_image": _ref("model-input-tensor", digest),
+            "right_image": _ref("model-input-tensor", "6"),
+        },
+    }
+
+
+def _output(digest="7"):
+    return {
+        "name": "disparity",
+        "dtype": "float32",
+        "shape": [1, 1, 480, 640],
+        "file": _ref("model-output-tensor", digest),
+    }
+
+
+MANIFEST = {
+    "schema": "khai.engine-outputs.v1",
+    "model": "ffs",
+    "graph": "ffs",
+    "engine": "e" * 64,
+    "hardware": HARDWARE,
+    "samples": [
+        {"id": "artroom1", "outputs": [_output("7")]},
+        {"id": "chess3", "outputs": [_output("8")]},
+    ],
+    "producer": {"package": "khai-deploy", "version": "0"},
+}
+OUTPUTS = {
+    "schema_version": 1,
+    "graph": "ffs",
+    "outputs": _ref("model-engine-outputs", "9"),
+    "samples": 2,
+    "checkpoint": CHECKPOINT,
+    "hardware": HARDWARE,
+    "provenance": {},
+}
+
+
+def test_an_engine_run_feeds_input_tensors_per_sample_and_names_its_outputs_manifest():
+    request = {
+        "schema_version": 1,
+        "model": "ffs",
+        "compiled": FFS_COMPILED,
+        "samples": [_sample("artroom1"), _sample("chess3", "4")],
+    }
+    parsed = EngineRunRequest.parse(request)
+    assert parsed.graph is None and parsed.samples[1].inputs["left_image"].sha256 == "4" * 64
+    request_schema, result_schema = kind_schemas("engine-runner")
+    validate_json(request, request_schema)
+    validate_json({**request, "graph": "ffs"}, request_schema)
+    EngineOutputs.check(OUTPUTS)
+    validate_json(OUTPUTS, result_schema)
+    manifest = parse_engine_outputs(MANIFEST)
+    assert [sample.id for sample in manifest.samples] == ["artroom1", "chess3"]
+    assert manifest.samples[0].outputs[0].shape == [1, 1, 480, 640]
+    assert SCHEMAS["engine-outputs.v1"] is EngineOutputsManifest
+    validate_json(MANIFEST, EngineOutputsManifest.model_json_schema(by_alias=True))
+
+
+def test_an_engine_run_names_one_engine_and_each_sample_once():
+    engines = [{**COMPILED["engines"][0], "graph": graph} for graph in ("vision", "text")]
+    two = {**COMPILED, "engines": engines}
+    request = {"schema_version": 1, "model": "siglip", "compiled": two, "samples": [_sample("a")]}
+    with pytest.raises(ValueError, match="name the graph to run: the compile has engines for vision, text"):
+        EngineRunRequest.check(request)
+    EngineRunRequest.check({**request, "graph": "text"})
+    with pytest.raises(ValueError, match="no engine for graph audio"):
+        EngineRunRequest.check({**request, "graph": "audio"})
+    with pytest.raises(ValueError, match="a sample id is given once"):
+        EngineRunRequest.check({**request, "graph": "text", "samples": [_sample("a"), _sample("a", "4")]})
+    with pytest.raises(ValueError, match="samples"):
+        EngineRunRequest.check({**request, "graph": "text", "samples": []})
+    with pytest.raises(ValueError, match="input left_image is a model-input-tensor object"):
+        wrong = _with(_sample("a"), ("inputs", "left_image"), _ref("model-onnx"))
+        EngineRunRequest.check({**request, "graph": "text", "samples": [wrong]})
+    with pytest.raises(ValueError, match="model-engine-outputs object"):
+        EngineOutputs.check({**OUTPUTS, "outputs": _ref("json.v1")})
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        (lambda doc: {**doc, "schema": "khai.engine-outputs.v2"}, "Unsupported engine outputs schema"),
+        (lambda doc: _with(doc, ("samples", 1, "id"), "artroom1"), "a sample is listed once"),
+        (lambda doc: _with(doc, ("samples", 1, "outputs", 0, "name"), "flow"), "every sample has the"),
+        (lambda doc: _with(doc, ("samples", 0, "outputs"), [_output(), _output("8")]), "listed once"),
+        (lambda doc: _with(doc, ("samples", 0, "outputs", 0, "file"), _ref("model-onnx")), "output-tensor"),
+        (lambda doc: _with(doc, ("samples",), []), "samples"),
+    ],
+)
+def test_an_engine_outputs_manifest_rejects_inconsistent_documents(change, match):
+    with pytest.raises(ValueError, match=match):
+        parse_engine_outputs(change(MANIFEST))
+
+
+def test_an_engine_run_warms_up_the_configured_number_of_runs():
+    assert method_choice(load(), Module.RUN_ENGINE, {}) == {"name": "tensorrt", "params": {"warmup_runs": 3}}
+    model = params_model(Module.RUN_ENGINE, "tensorrt")
+    assert model.parse({"warmup_runs": 0}).warmup_runs == 0
+    with pytest.raises(ValueError, match="warmup_runs"):
+        model.check({"warmup_runs": -1})

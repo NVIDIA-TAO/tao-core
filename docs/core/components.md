@@ -108,12 +108,16 @@ Additional implemented modules:
   driver, CUDA, TensorRT, x86_64 / aarch64, discrete / Jetson), `engine.json` (`khai.engine.v1`: the export
   an engine was built from by digest, the strongly typed build and its auxiliary streams, the TensorRT
   plugin libraries it needs with the plugins each registers, typed I/O with each dynamic input's
-  optimization profile, layers by precision and plugin layers by type, timing cache) and the
-  `Measurement` / `MeasureTarget` a deployment check reports.
+  optimization profile, layers by precision and plugin layers by type, timing cache), the
+  `Measurement` / `MeasureTarget` a deployment check reports and the manifest of an engine run
+  (`khai.engine-outputs.v1`: the engine by digest, the GPU, and each sample's output tensors with their
+  type, shape and `model-output-tensor` file).
 - `cv/schema/components.py` quantizer / exporter / fitter / compiler: typed `QuantizeRequest`/`Quantized`,
   `ExportRequest`/`Exported`, `Fitted` with its `FitRung` history and `CompileRequest`/`Compiled` (one
   engine per exported graph; the plugin libraries, `trt-plugin-library` objects, that the build loads and
-  that whoever loads the engines loads first); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
+  that whoever loads the engines loads first); `EngineRunRequest`/`EngineOutputs` (the engine runner,
+  operation and module `run_engine`: one compiled engine run on samples of `model-input-tensor` objects,
+  fed as they are, its raw outputs kept and named in a `model-engine-outputs` manifest); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
   deployment checker's and student evaluator's requests on engines, bound to their kinds once the deploy
   stack's `measure.trt_latency` / `trt_accuracy` are built (the kinds take `GearRequest` until then, which
   the model stack's `measure.local_gpu` also reads). The default measure method is `trt_latency`: a
@@ -121,7 +125,8 @@ Additional implemented modules:
   `checkpoint`. `cv/schema/methods/quantize.py` holds the PTQ params (calibration algorithm, exclusions,
   mixed-precision layers); `methods/compile.py` the TensorRT build (workspace, optimization level, batch
   range, hardware compatibility, timing cache, strict precision); `methods/measure.py` `local_gpu`,
-  `trt_latency` (`combine`: the timed graphs' numbers added, `sum`, or one graph's) and `trt_accuracy`.
+  `trt_latency` (`combine`: the timed graphs' numbers added, `sum`, or one graph's) and `trt_accuracy`;
+  `methods/run_engine.py` the TensorRT run (warm-up runs).
 - `cv/workflows/`: workflow YAML, `data/steps.yaml`, step types and workflow validation;
   no orchestration or model-selection metadata. `model_gear/quantize.yaml` is the Model Gear up to ONNX without a
   deployment target: baseline, accuracy-only fit ladder (`actions`, `max_drop`, `gate_metrics`,

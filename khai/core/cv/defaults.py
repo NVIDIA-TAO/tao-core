@@ -674,5 +674,9 @@ def default_values() -> dict[str, Any]:
                 },
                 "trt_accuracy": {"batch": 32},
             },
+            "run_engine": {
+                "default": "tensorrt",
+                "tensorrt": {"warmup_runs": 3},
+            },
         },
     }

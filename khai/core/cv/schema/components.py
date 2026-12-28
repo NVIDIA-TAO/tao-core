@@ -631,6 +631,73 @@ class Compiled(Versioned):
         return self
 
 
+class TensorSample(Document):
+    """One sample of an engine run: its id and, for each engine input by name, the tensor fed as it is
+    (``ArtifactSchema.INPUT_TENSOR``: an ``.npy`` of the engine's element type and shape, already
+    preprocessed).
+    """
+
+    id: Identifier
+    inputs: dict[Text, Ref] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _input_tensors(self) -> "TensorSample":
+        """Every input is an input tensor object."""
+        for name, tensor in self.inputs.items():
+            if tensor.schema_ != ArtifactSchema.INPUT_TENSOR.value:
+                wanted = ArtifactSchema.INPUT_TENSOR.value
+                raise ValueError(f"sample {self.id}: input {name} is a {wanted} object")
+        return self
+
+
+class EngineRunRequest(Versioned):
+    """The ``engine-runner`` request: run the engine of ``graph`` from ``compiled`` (its only engine when
+    ``graph`` is not given) on each of ``samples`` and keep every output as it comes out, with the engine's
+    plugin libraries loaded first.
+    """
+
+    model: Text
+    compiled: Compiled
+    graph: Optional[Identifier] = None  # needed when compiled has more than one engine
+    samples: list[TensorSample] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _one_engine(self) -> "EngineRunRequest":
+        """The graph names one of the compiled engines (needed when there are several); sample ids are
+        unique.
+        """
+        graphs = [entry.graph for entry in self.compiled.engines]
+        if self.graph is None and len(graphs) > 1:
+            raise ValueError(f"name the graph to run: the compile has engines for {', '.join(graphs)}")
+        if self.graph is not None and self.graph not in graphs:
+            raise ValueError(f"the compile has no engine for graph {self.graph}")
+        ids = [sample.id for sample in self.samples]
+        if len(ids) != len(set(ids)):
+            raise ValueError("a sample id is given once")
+        return self
+
+
+class EngineOutputs(Versioned):
+    """The ``engine-runner`` result: the graph whose engine ran, the manifest of every sample's outputs
+    (``ArtifactSchema.ENGINE_OUTPUTS``, ``schema.deploy.EngineOutputsManifest``), the number of samples, the
+    checkpoint the engine came from and the GPU it ran on.
+    """
+
+    graph: Identifier
+    outputs: Ref
+    samples: Annotated[int, Field(ge=1)]
+    checkpoint: Ref
+    hardware: HardwareProfile
+    provenance: Object
+
+    @model_validator(mode="after")
+    def _a_manifest(self) -> "EngineOutputs":
+        """The outputs are an engine-outputs manifest."""
+        if self.outputs.schema_ != ArtifactSchema.ENGINE_OUTPUTS.value:
+            raise ValueError(f"the outputs are a {ArtifactSchema.ENGINE_OUTPUTS.value} object")
+        return self
+
+
 def _plugin_libraries(libraries: list[Ref]) -> None:
     """``ValueError`` unless every library is a ``TRT_PLUGIN_LIBRARY`` object, each given once."""
     for library in libraries:
@@ -806,6 +873,7 @@ KINDS = {
     ComponentKind.QUANTIZER: (QuantizeRequest, Quantized),
     ComponentKind.EXPORTER: (ExportRequest, Exported),
     ComponentKind.COMPILER: (CompileRequest, Compiled),
+    ComponentKind.ENGINE_RUNNER: (EngineRunRequest, EngineOutputs),
     ComponentKind.FITTER: (GearRequest, Fitted),
     ComponentKind.LABELER: (GearRequest, Enriched),
     ComponentKind.VERIFIER: (GearRequest, Enriched),

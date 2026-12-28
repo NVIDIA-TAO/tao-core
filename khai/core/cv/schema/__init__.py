@@ -24,7 +24,7 @@ from khai.core.cv.schema.decisions import (
     SearchSpaceDecision,
     StudentsDecision,
 )
-from khai.core.cv.schema.deploy import EngineMetadata, parse_engine_metadata
+from khai.core.cv.schema.deploy import EngineMetadata, EngineOutputsManifest, parse_engine_metadata
 from khai.core.cv.schema.events import EVENT_PAYLOADS, RunEvent
 from khai.core.cv.schema.export import ExportMetadata, parse_export_metadata
 from khai.core.cv.schema.graph import Condition, GraphStep, Link, StepGraph, StopRule
@@ -93,6 +93,7 @@ SCHEMAS = {
     "memory-hit.v1": MemoryHit,
     "export-metadata.v1": ExportMetadata,
     "engine-metadata.v1": EngineMetadata,
+    "engine-outputs.v1": EngineOutputsManifest,
 }
 
 

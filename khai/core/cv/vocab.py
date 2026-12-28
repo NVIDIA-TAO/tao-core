@@ -93,6 +93,9 @@ class ArtifactSchema(Name):
     ENGINE_METADATA = "model-engine-metadata"  # compile: engine.json (``schema.deploy``)
     TIMING_CACHE = "trt-timing-cache"  # compile: a TensorRT timing cache a later build reuses
     TRT_PLUGIN_LIBRARY = "trt-plugin-library"  # compile: a TensorRT plugin library (.so) an engine needs
+    INPUT_TENSOR = "model-input-tensor"  # run_engine: one engine input of one sample (.npy), fed as it is
+    OUTPUT_TENSOR = "model-output-tensor"  # run_engine: one engine output of one sample (.npy), as it is
+    ENGINE_OUTPUTS = "model-engine-outputs"  # run_engine: every sample's output tensors (``schema.deploy``)
 
 
 # ---- workflows ---------------------------------------------------------------------------------------------
@@ -186,6 +189,7 @@ class Module(Name):
     QUANTIZE = "quantize"  # PTQ, mixed precision, QKD
     COMPILE = "compile"  # deployment engine (TensorRT, ONNX Runtime)
     MEASURE = "measure"  # latency and memory on the deployment target
+    RUN_ENGINE = "run_engine"  # run deployment engines on given input tensors and keep their raw outputs
 
 
 class Gear(Name):
@@ -210,6 +214,7 @@ MODULE_GEAR = {
     Module.QUANTIZE: Gear.MODEL_GEAR,
     Module.COMPILE: Gear.MODEL_GEAR,
     Module.MEASURE: Gear.MODEL_GEAR,
+    Module.RUN_ENGINE: Gear.MODEL_GEAR,
 }
 
 
@@ -241,7 +246,7 @@ class Method(Name):
     PTQ_INT8 = "ptq_int8"  # quantize
     MIXED_PRECISION = "mixed_precision"  # quantize
     QKD = "qkd"  # quantize: quantization-aware distillation
-    TENSORRT = "tensorrt"  # compile
+    TENSORRT = "tensorrt"  # compile, run_engine
     LOCAL_GPU = "local_gpu"  # measure
     TRT_LATENCY = "trt_latency"  # measure: latency and memory of a TensorRT engine on the target
     TRT_ACCURACY = "trt_accuracy"  # measure: a TensorRT engine's task metrics on a dataset role
@@ -419,6 +424,7 @@ class Operation(Name):
     DISTILL = "distill"
     QUANTIZE = "quantize"
     COMPILE = "compile"
+    RUN_ENGINE = "run_engine"  # deployment engines on given input tensors (not the model's own infer)
     AUGMENT = "augment"
     VERIFY = "verify"
     PROBE = "probe"  # dataset services: read data on a worker, return a small report
@@ -443,6 +449,7 @@ OPERATION_MODULE = {
     Operation.QUANTIZE: Module.QUANTIZE,
     Operation.COMPILE: Module.COMPILE,
     Operation.MEASURE: Module.MEASURE,
+    Operation.RUN_ENGINE: Module.RUN_ENGINE,
     Operation.AUGMENT: Module.AUGMENT,
     Operation.VERIFY: Module.VERIFY,
 }
@@ -476,6 +483,7 @@ class ComponentKind(Name):
     PARETO_SELECTOR = "pareto-selector"
     QUANTIZER = "quantizer"
     COMPILER = "compiler"
+    ENGINE_RUNNER = "engine-runner"
     KPI_CHECKER = "kpi-checker"
     LABELER = "labeler"
     VERIFIER = "verifier"
@@ -501,6 +509,7 @@ class ComponentId(Name):
     PARETO_SELECTOR = "student.pareto"
     QUANTIZER = "student.quantize"
     COMPILER = "student.compile"
+    ENGINE_RUNNER = "student.run-engine"
     TRIAL_PROPOSER = "hpo.propose"
     GENERATOR = "generate.synthetic"  # synthetic training rows for the failure groups routed to generation
 

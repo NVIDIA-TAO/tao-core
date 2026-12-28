@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The deploy contracts: the hardware a deploy worker builds and measures on (``HardwareProfile``), the engine
-metadata it writes beside each TensorRT engine (``engine.json``, ``khai.engine.v1``) and the measurements a
-deployment check reports (``Measurement``, ``MeasureTarget``).
+metadata it writes beside each TensorRT engine (``engine.json``, ``khai.engine.v1``), the measurements a
+deployment check reports (``Measurement``, ``MeasureTarget``) and the outputs an engine run keeps
+(``khai.engine-outputs.v1``).
 
 A TensorRT engine runs only where it was built: the same GPU architecture (compute capability) and TensorRT
 version, unless it was built hardware compatible. ``engine.json`` records both, the export it was built from
@@ -10,6 +11,10 @@ version, unless it was built hardware compatible. ``engine.json`` records both, 
 (always strongly typed: the precision is the graph's, decided when it was exported), the TensorRT plugin
 libraries it needs loaded and the plugins each registers, and its typed inputs and outputs with the
 optimization profile of each dynamic input. ``parse_engine_metadata`` rejects any other schema.
+
+An engine run (``run_engine``) feeds each sample's input tensors as they are and keeps every output tensor
+as it came out (the engine's element type and shape, one ``.npy`` each); its manifest names them by sample
+and output, with the engine and the GPU they came from. ``parse_engine_outputs`` rejects any other schema.
 """
 
 from typing import Annotated, Any, Literal, Optional, Union
@@ -23,13 +28,15 @@ from khai.core.cv.schema.common import (
     NonNegativeFloat,
     OpenDocument,
     Positive,
+    Ref,
     Sha256,
     Text,
 )
 from khai.core.cv.schema.export import FileEntry, Producer, Quantization, TensorType
-from khai.core.cv.vocab import Name, Precision
+from khai.core.cv.vocab import ArtifactSchema, Name, Precision
 
 ENGINE_SCHEMA = "khai.engine.v1"
+ENGINE_OUTPUTS_SCHEMA = "khai.engine-outputs.v1"
 
 ComputeCapability = Annotated[str, Field(pattern=r"^[0-9]+\.[0-9]+$")]  # "<major>.<minor>", e.g. "8.0"
 
@@ -253,6 +260,74 @@ def engine_precision(quantization: Optional[Quantization]) -> Precision:
     return Precision(quantization.precision) if quantization else Precision.FP32
 
 
+class OutputTensor(Document):
+    """One output tensor of one sample, as the engine gave it: its name, element type and shape, and the
+    ``.npy`` file holding it (``ArtifactSchema.OUTPUT_TENSOR``).
+    """
+
+    name: Text
+    dtype: TensorType
+    shape: list[Count]  # [] for a scalar
+    file: Ref
+
+    @model_validator(mode="after")
+    def _a_tensor_file(self) -> "OutputTensor":
+        """The file is an output tensor object."""
+        if self.file.schema_ != ArtifactSchema.OUTPUT_TENSOR.value:
+            raise ValueError(f"{self.name}: an output is a {ArtifactSchema.OUTPUT_TENSOR.value} object")
+        return self
+
+
+class SampleOutputs(Document):
+    """Every output tensor of one sample (``id``: the request's sample id)."""
+
+    id: Identifier
+    outputs: list[OutputTensor] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique(self) -> "SampleOutputs":
+        """Output names are unique."""
+        names = [tensor.name for tensor in self.outputs]
+        if len(names) != len(set(names)):
+            raise ValueError(f"sample {self.id}: an output is listed once")
+        return self
+
+
+class EngineOutputsManifest(Document):
+    """The outputs of an engine run (``khai.engine-outputs.v1``): the model, the graph and its engine (by
+    digest), the GPU it ran on, every sample's outputs in the request's order and what wrote it.
+    """
+
+    schema_: Literal[ENGINE_OUTPUTS_SCHEMA] = Field(alias="schema")
+    model: Text
+    graph: Identifier
+    engine: Sha256
+    hardware: HardwareProfile
+    samples: list[SampleOutputs] = Field(min_length=1)
+    producer: Producer
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "EngineOutputsManifest":
+        """Sample ids are unique and every sample has the same outputs."""
+        ids = [sample.id for sample in self.samples]
+        if len(ids) != len(set(ids)):
+            raise ValueError("a sample is listed once")
+        names = {tuple(tensor.name for tensor in sample.outputs) for sample in self.samples}
+        if len(names) != 1:
+            raise ValueError("every sample has the engine's outputs")
+        return self
+
+
+def parse_engine_outputs(value: Any) -> EngineOutputsManifest:
+    """The typed engine-outputs manifest; ``ValueError`` for another schema (e.g. a newer one) or an invalid
+    document.
+    """
+    schema = value.get("schema") if isinstance(value, dict) else None
+    if schema != ENGINE_OUTPUTS_SCHEMA:
+        raise ValueError(f"Unsupported engine outputs schema {schema!r}; supported: {ENGINE_OUTPUTS_SCHEMA}")
+    return EngineOutputsManifest.parse(value, "engine outputs")
+
+
 class Measurement(OpenDocument):
     """What a deployment check measured: the ``system`` metrics the KPI's guards read. ``latency_ms`` is the
     typical time of one run at the target's batch (``trt_latency``: the median; ``local_gpu``: the mean);
@@ -282,11 +357,13 @@ class MeasureTarget(OpenDocument):
 
 
 __all__ = [
+    "ENGINE_OUTPUTS_SCHEMA",
     "ENGINE_SCHEMA",
     "Arch",
     "BuildSettings",
     "ComputeCapability",
     "EngineMetadata",
+    "EngineOutputsManifest",
     "EngineSource",
     "EngineTensor",
     "GpuPlatform",
@@ -295,8 +372,11 @@ __all__ = [
     "LayerCounts",
     "MeasureTarget",
     "Measurement",
+    "OutputTensor",
+    "SampleOutputs",
     "ShapeProfile",
     "TimingCacheUse",
     "engine_precision",
     "parse_engine_metadata",
+    "parse_engine_outputs",
 ]

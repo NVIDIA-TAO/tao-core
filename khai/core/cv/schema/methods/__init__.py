@@ -23,6 +23,7 @@ from khai.core.cv.schema.methods import (
     mining,
     nas,
     quantize,
+    run_engine,
     synthetic,
     verify,
 )
@@ -39,6 +40,7 @@ PARAMS: dict[Module, dict[str, type[Document]]] = {
     Module.QUANTIZE: quantize.PARAMS,
     Module.COMPILE: compile_.PARAMS,
     Module.MEASURE: measure.PARAMS,
+    Module.RUN_ENGINE: run_engine.PARAMS,
     Module.AUGMENT: augment.PARAMS,
     Module.VERIFY: verify.PARAMS,
 }
