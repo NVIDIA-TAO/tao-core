@@ -678,5 +678,9 @@ def default_values() -> dict[str, Any]:
                 "default": "tensorrt",
                 "tensorrt": {"warmup_runs": 3},
             },
+            "build_plugin": {
+                "default": "nvcc",
+                "nvcc": {"cxx_standard": "c++17", "optimization_level": 3, "timeout_s": 600},
+            },
         },
     }

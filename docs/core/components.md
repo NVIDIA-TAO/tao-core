@@ -117,7 +117,9 @@ Additional implemented modules:
   engine per exported graph; the plugin libraries, `trt-plugin-library` objects, that the build loads and
   that whoever loads the engines loads first); `EngineRunRequest`/`EngineOutputs` (the engine runner,
   operation and module `run_engine`: one compiled engine run on samples of `model-input-tensor` objects,
-  fed as they are, its raw outputs kept and named in a `model-engine-outputs` manifest); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
+  fed as they are, its raw outputs kept and named in a `model-engine-outputs` manifest); `PluginBuildRequest`/`PluginBuild` (the
+  plugin builder, operation and module `build_plugin`: a tree of `trt-plugin-source` files, with the macros to set,
+  built into one `trt-plugin-library`; the plugins it registers and the compiler's log); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
   deployment checker's and student evaluator's requests on engines, bound to their kinds once the deploy
   stack's `measure.trt_latency` / `trt_accuracy` are built (the kinds take `GearRequest` until then, which
   the model stack's `measure.local_gpu` also reads). The default measure method is `trt_latency`: a
@@ -126,7 +128,8 @@ Additional implemented modules:
   mixed-precision layers); `methods/compile.py` the TensorRT build (workspace, optimization level, batch
   range, hardware compatibility, timing cache, strict precision); `methods/measure.py` `local_gpu`,
   `trt_latency` (`combine`: the timed graphs' numbers added, `sum`, or one graph's) and `trt_accuracy`;
-  `methods/run_engine.py` the TensorRT run (warm-up runs).
+  `methods/run_engine.py` the TensorRT run (warm-up runs); `methods/build_plugin.py` the nvcc build (C++ standard,
+  host optimization level, time limit).
 - `cv/workflows/`: workflow YAML, `data/steps.yaml`, step types and workflow validation;
   no orchestration or model-selection metadata. `model_gear/quantize.yaml` is the Model Gear up to ONNX without a
   deployment target: baseline, accuracy-only fit ladder (`actions`, `max_drop`, `gate_metrics`,

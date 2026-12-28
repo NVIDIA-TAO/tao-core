@@ -92,7 +92,8 @@ class ArtifactSchema(Name):
     TRT_ENGINE = "model-trt-engine"  # compile: a serialized TensorRT engine
     ENGINE_METADATA = "model-engine-metadata"  # compile: engine.json (``schema.deploy``)
     TIMING_CACHE = "trt-timing-cache"  # compile: a TensorRT timing cache a later build reuses
-    TRT_PLUGIN_LIBRARY = "trt-plugin-library"  # compile: a TensorRT plugin library (.so) an engine needs
+    TRT_PLUGIN_SOURCE = "trt-plugin-source"  # build_plugin: one source file (.cu, .cpp, a header) of a library
+    TRT_PLUGIN_LIBRARY = "trt-plugin-library"  # build_plugin, compile: a TensorRT plugin library (.so)
     INPUT_TENSOR = "model-input-tensor"  # run_engine: one engine input of one sample (.npy), fed as it is
     OUTPUT_TENSOR = "model-output-tensor"  # run_engine: one engine output of one sample (.npy), as it is
     ENGINE_OUTPUTS = "model-engine-outputs"  # run_engine: every sample's output tensors (``schema.deploy``)
@@ -190,6 +191,7 @@ class Module(Name):
     COMPILE = "compile"  # deployment engine (TensorRT, ONNX Runtime)
     MEASURE = "measure"  # latency and memory on the deployment target
     RUN_ENGINE = "run_engine"  # run deployment engines on given input tensors and keep their raw outputs
+    BUILD_PLUGIN = "build_plugin"  # build custom layers' source files into a plugin library for compile
 
 
 class Gear(Name):
@@ -215,6 +217,7 @@ MODULE_GEAR = {
     Module.COMPILE: Gear.MODEL_GEAR,
     Module.MEASURE: Gear.MODEL_GEAR,
     Module.RUN_ENGINE: Gear.MODEL_GEAR,
+    Module.BUILD_PLUGIN: Gear.MODEL_GEAR,
 }
 
 
@@ -247,6 +250,7 @@ class Method(Name):
     MIXED_PRECISION = "mixed_precision"  # quantize
     QKD = "qkd"  # quantize: quantization-aware distillation
     TENSORRT = "tensorrt"  # compile, run_engine
+    NVCC = "nvcc"  # build_plugin: a TensorRT plugin library from CUDA C++ sources
     LOCAL_GPU = "local_gpu"  # measure
     TRT_LATENCY = "trt_latency"  # measure: latency and memory of a TensorRT engine on the target
     TRT_ACCURACY = "trt_accuracy"  # measure: a TensorRT engine's task metrics on a dataset role
@@ -425,6 +429,7 @@ class Operation(Name):
     QUANTIZE = "quantize"
     COMPILE = "compile"
     RUN_ENGINE = "run_engine"  # deployment engines on given input tensors (not the model's own infer)
+    BUILD_PLUGIN = "build_plugin"  # a TensorRT plugin library from source files
     AUGMENT = "augment"
     VERIFY = "verify"
     PROBE = "probe"  # dataset services: read data on a worker, return a small report
@@ -450,6 +455,7 @@ OPERATION_MODULE = {
     Operation.COMPILE: Module.COMPILE,
     Operation.MEASURE: Module.MEASURE,
     Operation.RUN_ENGINE: Module.RUN_ENGINE,
+    Operation.BUILD_PLUGIN: Module.BUILD_PLUGIN,
     Operation.AUGMENT: Module.AUGMENT,
     Operation.VERIFY: Module.VERIFY,
 }
@@ -484,6 +490,7 @@ class ComponentKind(Name):
     QUANTIZER = "quantizer"
     COMPILER = "compiler"
     ENGINE_RUNNER = "engine-runner"
+    PLUGIN_BUILDER = "plugin-builder"
     KPI_CHECKER = "kpi-checker"
     LABELER = "labeler"
     VERIFIER = "verifier"
@@ -510,6 +517,7 @@ class ComponentId(Name):
     QUANTIZER = "student.quantize"
     COMPILER = "student.compile"
     ENGINE_RUNNER = "student.run-engine"
+    PLUGIN_BUILDER = "student.build-plugin"
     TRIAL_PROPOSER = "hpo.propose"
     GENERATOR = "generate.synthetic"  # synthetic training rows for the failure groups routed to generation
 

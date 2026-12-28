@@ -14,7 +14,8 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Annotated, Any, Literal, Optional, Protocol
+from pathlib import PurePosixPath
+from typing import Annotated, Any, Literal, Optional, Protocol, Union
 
 from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
@@ -32,7 +33,7 @@ from khai.core.cv.schema.common import (
     Text,
     Versioned,
 )
-from khai.core.cv.schema.deploy import HardwareProfile, Measurement, MeasureTarget
+from khai.core.cv.schema.deploy import HardwareProfile, Measurement, MeasureTarget, PluginName
 from khai.core.cv.schema.export import CALIBRATED_PRECISIONS, Calibration
 from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.workflow import HyperparameterSpace, SelectionPolicy
@@ -698,6 +699,77 @@ class EngineOutputs(Versioned):
         return self
 
 
+# A source file's path in the source tree: plain names, so the compiler's command line needs no quoting and no
+# path leaves the tree. A macro's value is one plain token for the same reason.
+SourcePath = Annotated[
+    str, Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*(/[A-Za-z0-9_][A-Za-z0-9_.+-]*)*$", max_length=255)
+]
+MacroName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
+MacroValue = Union[int, Annotated[str, Field(pattern=r"^[A-Za-z0-9_.+-]*$")]]
+COMPILED_SUFFIXES = (".cu", ".cpp", ".cc", ".cxx")  # each is compiled; any other source file is there to include
+
+
+class PluginSource(Document):
+    """One source file of a plugin library: its path in the source tree and its content
+    (``ArtifactSchema.TRT_PLUGIN_SOURCE``).
+    """
+
+    path: SourcePath
+    file: Ref
+
+    @model_validator(mode="after")
+    def _a_source(self) -> "PluginSource":
+        """The file is a plugin source object."""
+        if self.file.schema_ != ArtifactSchema.TRT_PLUGIN_SOURCE.value:
+            wanted = ArtifactSchema.TRT_PLUGIN_SOURCE.value
+            raise ValueError(f"source {self.path} is a {wanted} object, not {self.file.schema_}")
+        return self
+
+
+class PluginBuildRequest(Versioned):
+    """The ``plugin-builder`` request: build ``sources`` into one TensorRT plugin library. Every ``.cu``,
+    ``.cpp``, ``.cc`` and ``.cxx`` file is compiled; the others (headers) are there to include, by their path
+    from the root of the tree or from the including file. ``defines``: the macros to set, for a variant of the
+    code.
+    """
+
+    sources: list[PluginSource] = Field(min_length=1)
+    defines: dict[MacroName, MacroValue] = {}
+
+    @model_validator(mode="after")
+    def _a_source_tree(self) -> "PluginBuildRequest":
+        """The paths are the files of one tree, with a file to compile among them."""
+        paths = [source.path for source in self.sources]
+        if len(paths) != len(set(paths)):
+            raise ValueError("a source path is given once")
+        folders = {str(parent) for path in paths for parent in PurePosixPath(path).parents}
+        both = sorted(folders & set(paths))
+        if both:
+            raise ValueError(f"{both[0]} is both a source file and a folder of one")
+        if not any(path.endswith(COMPILED_SUFFIXES) for path in paths):
+            raise ValueError(f"no source file to compile ({', '.join(COMPILED_SUFFIXES)})")
+        return self
+
+
+class PluginBuild(Versioned):
+    """The ``plugin-builder`` result: the library (``ArtifactSchema.TRT_PLUGIN_LIBRARY``, what
+    ``CompileRequest.plugins`` takes), the plugins it registers with TensorRT, the compiler's log (warnings and
+    each kernel's registers and spills) and the GPU it was built for and checked on.
+    """
+
+    library: Ref
+    plugins: list[PluginName] = Field(min_length=1)
+    log: Ref
+    hardware: HardwareProfile
+    provenance: Object
+
+    @model_validator(mode="after")
+    def _a_library(self) -> "PluginBuild":
+        """The library is a plugin library object."""
+        _plugin_libraries([self.library])
+        return self
+
+
 def _plugin_libraries(libraries: list[Ref]) -> None:
     """``ValueError`` unless every library is a ``TRT_PLUGIN_LIBRARY`` object, each given once."""
     for library in libraries:
@@ -874,6 +946,7 @@ KINDS = {
     ComponentKind.EXPORTER: (ExportRequest, Exported),
     ComponentKind.COMPILER: (CompileRequest, Compiled),
     ComponentKind.ENGINE_RUNNER: (EngineRunRequest, EngineOutputs),
+    ComponentKind.PLUGIN_BUILDER: (PluginBuildRequest, PluginBuild),
     ComponentKind.FITTER: (GearRequest, Fitted),
     ComponentKind.LABELER: (GearRequest, Enriched),
     ComponentKind.VERIFIER: (GearRequest, Enriched),

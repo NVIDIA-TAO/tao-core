@@ -21,6 +21,8 @@ from khai.core.cv.schema.components import (
     EngineMeasureRequest,
     EngineOutputs,
     EngineRunRequest,
+    PluginBuild,
+    PluginBuildRequest,
 )
 from khai.core.cv.schema.deploy import (
     ENGINE_SCHEMA,
@@ -539,3 +541,82 @@ def test_an_engine_run_warms_up_the_configured_number_of_runs():
     assert model.parse({"warmup_runs": 0}).warmup_runs == 0
     with pytest.raises(ValueError, match="warmup_runs"):
         model.check({"warmup_runs": -1})
+
+
+def _source(path, digest="a", schema="trt-plugin-source"):
+    return {"path": path, "file": _ref(schema, digest)}
+
+
+BUILD = {
+    "schema_version": 1,
+    "sources": [_source("src/gwc.cu"), _source("src/upsample.cu", "b"), _source("include/ffs/layout.cuh", "c")],
+    "defines": {"FFS_UP_EXPLICIT": 1, "FFS_LINEAR_NDHWC": "", "FFS_SCALE": "0.5f"},
+}
+BUILT = {
+    "schema_version": 1,
+    "library": PLUGIN_LIBRARY,
+    "plugins": [{"name": "FFSNormalizedGWC", "version": "1"}],
+    "log": _ref("model-operation.log", "d"),
+    "hardware": HARDWARE,
+    "provenance": {},
+}
+
+
+def test_a_plugin_build_takes_a_source_tree_and_gives_a_library_compile_takes():
+    parsed = PluginBuildRequest.parse(BUILD)
+    assert [source.path for source in parsed.sources] == ["src/gwc.cu", "src/upsample.cu", "include/ffs/layout.cuh"]
+    assert parsed.defines == BUILD["defines"]
+    assert PluginBuildRequest.parse({**BUILD, "sources": [_source("a.cu")]}).sources[0].path == "a.cu"
+    request_schema, result_schema = kind_schemas("plugin-builder")
+    validate_json(BUILD, request_schema)
+    built = PluginBuild.parse(BUILT)
+    validate_json(BUILT, result_schema)
+    CompileRequest.check(
+        {
+            "schema_version": 1,
+            "model": "ffs",
+            "exported": EXPORTED,
+            "deployment": DEPLOYMENT,
+            "plugins": [built.library.to_json()],
+        }
+    )
+    with pytest.raises(ValueError, match="trt-plugin-library object, not model-onnx"):
+        PluginBuild.check({**BUILT, "library": _ref("model-onnx", "2")})
+    with pytest.raises(ValueError, match="plugins"):
+        PluginBuild.check({**BUILT, "plugins": []})
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"sources": []}, "sources"),
+        ({"sources": [_source("layout.cuh")]}, "no source file to compile"),
+        ({"sources": [_source("a.cu"), _source("a.cu", "b")]}, "given once"),
+        ({"sources": [_source("a.cu"), _source("a.cu/b.cuh", "b")]}, "both a source file and a folder"),
+        ({"sources": [_source("a.cu", schema="json.v1")]}, "source a.cu is a trt-plugin-source object"),
+        *(
+            ({"sources": [_source(path)]}, "path")
+            for path in ("/a.cu", "../a.cu", "src/../a.cu", "./a.cu", "-o.cu", "a b.cu", "$(x).cu", "a;b.cu", "a,b.cu", "")
+        ),
+        ({"defines": {"A B": 1}}, "defines"),
+        ({"defines": {"A": "1 -fplugin=x"}}, "defines"),
+        ({"defines": {"A": "$(x)"}}, "defines"),
+        ({"flags": ["-O0"]}, "flags"),
+    ],
+)
+def test_a_plugin_build_request_that_is_not_a_source_tree_is_refused(change, match):
+    with pytest.raises(ValueError, match=match):
+        PluginBuildRequest.check({**BUILD, **change})
+
+
+def test_a_plugin_is_built_with_the_configured_nvcc_params():
+    assert method_choice(load(), Module.BUILD_PLUGIN, {}) == {
+        "name": "nvcc",
+        "params": {"cxx_standard": "c++17", "optimization_level": 3, "timeout_s": 600},
+    }
+    model = params_model(Module.BUILD_PLUGIN, "nvcc")
+    params = {"cxx_standard": "c++20", "optimization_level": 0, "timeout_s": 1}
+    assert model.parse(params).cxx_standard == "c++20"
+    for wrong in ({"cxx_standard": "c++11"}, {"optimization_level": 4}, {"timeout_s": 0}, {"flags": "-g"}):
+        with pytest.raises(ValueError, match=next(iter(wrong))):
+            model.check({**params, **wrong})

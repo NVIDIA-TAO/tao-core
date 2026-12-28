@@ -17,6 +17,7 @@ from khai.core.cv.schema.common import Document, Object, Text
 from khai.core.cv.schema.methods import (
     augment,
     auto_labeling,
+    build_plugin,
     distill,
     gap_analysis,
     measure,
@@ -41,6 +42,7 @@ PARAMS: dict[Module, dict[str, type[Document]]] = {
     Module.COMPILE: compile_.PARAMS,
     Module.MEASURE: measure.PARAMS,
     Module.RUN_ENGINE: run_engine.PARAMS,
+    Module.BUILD_PLUGIN: build_plugin.PARAMS,
     Module.AUGMENT: augment.PARAMS,
     Module.VERIFY: verify.PARAMS,
 }
