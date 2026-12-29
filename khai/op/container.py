@@ -92,7 +92,7 @@ from khai.op.resolved import Resolved
 COMPONENT_OPTION = "component"                 # PackJob.options: the runner component a Job runs
 DATA_FIELDS = ("dataset", "training", "validation", "pool")   # PackJob fields holding {manifest, images} paths
 COMPONENT_OPERATIONS = (Operation.ANALYZE, Operation.MINE, Operation.PROFILE, Operation.MEASURE, Operation.DISTILL,
-                        Operation.QUANTIZE, Operation.COMPILE, Operation.RUN_ENGINE,
+                        Operation.QUANTIZE, Operation.EDIT_GRAPH, Operation.COMPILE, Operation.RUN_ENGINE,
                         Operation.BUILD_PLUGIN, Operation.PROFILE_ENGINE,
                         Operation.PROFILE_KERNELS, Operation.GENERATE)  # the operations runner components run as
 KINDS = {ArtifactSchema.CHECKPOINT: "checkpoint", ArtifactSchema.TRAINING_STATE: "checkpoint", ArtifactSchema.ONNX_MODEL: "model",

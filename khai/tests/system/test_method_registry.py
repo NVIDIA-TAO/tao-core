@@ -18,7 +18,7 @@ from khai.op import registry
 BUILT = {(Module.MINING, Method.KNN_EMBEDDING), (Module.MINING, Method.HYBRID_MINING),
          (Module.MEASURE, Method.LOCAL_GPU), (Module.QUANTIZE, Method.PTQ),
          (Module.COMPILE, Method.TENSORRT), (Module.MEASURE, Method.TRT_LATENCY), (Module.RUN_ENGINE, Method.TENSORRT),
-         (Module.BUILD_PLUGIN, Method.NVCC), (Module.PROFILE_ENGINE, Method.NSYS),
+         (Module.BUILD_PLUGIN, Method.NVCC), (Module.EDIT_GRAPH, Method.PYTHON), (Module.PROFILE_ENGINE, Method.NSYS),
          (Module.PROFILE_KERNELS, Method.NCU),
          (Module.GAP_ANALYSIS, Method.DETERMINISTIC_V2), (Module.MINING, Method.DETERMINISTIC_V2),
          (Module.AUGMENT, Method.GUIDED_AUGMENT), (Module.GAP_ANALYSIS, Method.ASTRA_ATTRIBUTE),

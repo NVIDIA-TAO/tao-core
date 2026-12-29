@@ -765,6 +765,83 @@ class PluginSource(Document):
         return self
 
 
+class GraphEditRequest(Versioned):
+    """The ``graph-editor`` request: run ``script`` on ONNX graphs of an export (every graph, or those ``graphs``
+    names; the others stay as they are). The script has a ``rewrite(model, **arguments)`` function that takes the
+    loaded ONNX model and returns the changed one, or changes it in place.
+
+    A graph keeps its inputs and outputs (names, element types and shapes) unless ``new_interface`` says it may not,
+    e.g. for a script that puts a resize in front. With ``samples`` (input tensors, as for a calibration) every graph
+    is run before and after the change and the outputs are compared; ONNX Runtime does that, so a graph with plugin
+    nodes takes none. The worker needs no pack; it reads ``config.device`` only (where the comparison runs).
+    """
+
+    model: Text
+    exported: Exported
+    graphs: list[Identifier] = []
+    script: Ref
+    arguments: Object = {}
+    new_interface: bool = False
+    samples: list[TensorSample] = []
+    config: Object = {}
+
+    @model_validator(mode="after")
+    def _an_edit(self) -> "GraphEditRequest":
+        """The script is a script object, sample ids are unique and samples fit the graph before and after."""
+        if self.script.schema_ != ArtifactSchema.GRAPH_SCRIPT.value:
+            raise ValueError(f"script is a {ArtifactSchema.GRAPH_SCRIPT.value} object, not {self.script.schema_}")
+        ids = [sample.id for sample in self.samples]
+        if len(ids) != len(set(ids)):
+            raise ValueError("a sample id is given once")
+        if self.samples and self.new_interface:
+            raise ValueError("samples compare a graph that keeps its inputs and outputs: not with new_interface")
+        return self
+
+
+class PluginNode(Document):
+    """An ONNX node that needs a TensorRT plugin: its name and the operator, which is the plugin's name."""
+
+    node: Text
+    op_type: Text
+    domain: str
+
+
+class OutputDifference(Document):
+    """How far an output of the changed graph is from the original's, over every sample: the largest and the mean
+    absolute difference, and the original's largest absolute value to compare them with.
+    """
+
+    output: Text
+    max_abs: float = Field(ge=0)
+    mean_abs: float = Field(ge=0)
+    reference_max_abs: float = Field(ge=0)
+
+
+class EditedGraph(Document):
+    """What a script did to one graph: the number of nodes before and after, by operator where it differs (after
+    minus before), the plugin nodes an engine build needs libraries for and, with samples, the ``differences``.
+    """
+
+    graph: Identifier
+    nodes_before: int = Field(ge=0)
+    nodes_after: int = Field(ge=0)
+    operators: dict[Text, int] = {}
+    plugin_nodes: list[PluginNode] = []
+    differences: list[OutputDifference] = []
+
+
+class GraphEdited(Versioned):
+    """The ``graph-editor`` result: the export with the changed graphs and a new ``export.json`` (its ``edits`` name
+    the script and the export before), what changed in each graph and what the script printed (``log``).
+    """
+
+    exported: Exported
+    graphs: list[EditedGraph] = Field(min_length=1)
+    samples: int = Field(ge=0)  # the samples compared; 0: the numbers were not checked
+    log: Ref
+    provenance: Object
+
+
 class PluginBuildRequest(Versioned):
     """The ``plugin-builder`` request: build ``sources`` into one TensorRT plugin library. Every ``.cu``,
     ``.cpp``, ``.cc`` and ``.cxx`` file is compiled; the others (headers) are there to include, by their path
@@ -1112,6 +1189,7 @@ KINDS = {
     ComponentKind.PARETO_SELECTOR: (GearRequest, ParetoChoice),
     ComponentKind.QUANTIZER: (QuantizeRequest, Quantized),
     ComponentKind.EXPORTER: (ExportRequest, Exported),
+    ComponentKind.GRAPH_EDITOR: (GraphEditRequest, GraphEdited),
     ComponentKind.COMPILER: (CompileRequest, Compiled),
     ComponentKind.ENGINE_RUNNER: (EngineRunRequest, EngineOutputs),
     ComponentKind.PLUGIN_BUILDER: (PluginBuildRequest, PluginBuild),

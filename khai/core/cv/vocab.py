@@ -92,6 +92,7 @@ class ArtifactSchema(Name):
     TRT_ENGINE = "model-trt-engine"  # compile: a serialized TensorRT engine
     ENGINE_METADATA = "model-engine-metadata"  # compile: engine.json (``schema.deploy``)
     TIMING_CACHE = "trt-timing-cache"  # compile: a TensorRT timing cache a later build reuses
+    GRAPH_SCRIPT = "graph-edit-script"  # edit_graph: a Python file with a rewrite(model) function
     TRT_PLUGIN_SOURCE = "trt-plugin-source"  # build_plugin: one source file (.cu, .cpp, a header) of a library
     TRT_PLUGIN_LIBRARY = "trt-plugin-library"  # build_plugin, compile: a TensorRT plugin library (.so)
     INPUT_TENSOR = "model-input-tensor"  # run_engine: one engine input of one sample (.npy), fed as it is
@@ -190,6 +191,7 @@ class Module(Name):
     NAS = "nas"  # build a candidate student network
     DISTILL = "distill"  # teacher → student knowledge distillation
     QUANTIZE = "quantize"  # PTQ, mixed precision, QKD
+    EDIT_GRAPH = "edit_graph"  # change the ONNX graphs of an export with a script, e.g. to put plugin nodes in
     COMPILE = "compile"  # deployment engine (TensorRT, ONNX Runtime)
     MEASURE = "measure"  # latency and memory on the deployment target
     RUN_ENGINE = "run_engine"  # run deployment engines on given input tensors and keep their raw outputs
@@ -218,6 +220,7 @@ MODULE_GEAR = {
     Module.NAS: Gear.MODEL_GEAR,
     Module.DISTILL: Gear.MODEL_GEAR,
     Module.QUANTIZE: Gear.MODEL_GEAR,
+    Module.EDIT_GRAPH: Gear.MODEL_GEAR,
     Module.COMPILE: Gear.MODEL_GEAR,
     Module.MEASURE: Gear.MODEL_GEAR,
     Module.RUN_ENGINE: Gear.MODEL_GEAR,
@@ -253,6 +256,7 @@ class Method(Name):
     LOGIT_KD = "logit_kd"  # distill
     PTQ = "ptq"  # quantize: a precision per layer (FP32, FP16, INT8 or FP8), without training
     QKD = "qkd"  # quantize: quantization-aware distillation
+    PYTHON = "python"  # edit_graph: a Python script that changes the ONNX model
     TENSORRT = "tensorrt"  # compile, run_engine
     NVCC = "nvcc"  # build_plugin: a TensorRT plugin library from CUDA C++ sources
     NSYS = "nsys"  # profile_engine: a TensorRT engine's kernels traced with Nsight Systems
@@ -433,6 +437,7 @@ class Operation(Name):
     NAS = "nas"
     DISTILL = "distill"
     QUANTIZE = "quantize"
+    EDIT_GRAPH = "edit_graph"  # the ONNX graphs of an export, changed by a script
     COMPILE = "compile"
     RUN_ENGINE = "run_engine"  # deployment engines on given input tensors (not the model's own infer)
     BUILD_PLUGIN = "build_plugin"  # a TensorRT plugin library from source files
@@ -460,6 +465,7 @@ OPERATION_MODULE = {
     Operation.NAS: Module.NAS,
     Operation.DISTILL: Module.DISTILL,
     Operation.QUANTIZE: Module.QUANTIZE,
+    Operation.EDIT_GRAPH: Module.EDIT_GRAPH,
     Operation.COMPILE: Module.COMPILE,
     Operation.MEASURE: Module.MEASURE,
     Operation.RUN_ENGINE: Module.RUN_ENGINE,
@@ -498,6 +504,7 @@ class ComponentKind(Name):
     STUDENT_EVALUATOR = "student-evaluator"
     PARETO_SELECTOR = "pareto-selector"
     QUANTIZER = "quantizer"
+    GRAPH_EDITOR = "graph-editor"
     COMPILER = "compiler"
     ENGINE_RUNNER = "engine-runner"
     PLUGIN_BUILDER = "plugin-builder"
@@ -527,6 +534,7 @@ class ComponentId(Name):
     STUDENT_EVALUATOR = "student.evaluate"
     PARETO_SELECTOR = "student.pareto"
     QUANTIZER = "student.quantize"
+    GRAPH_EDITOR = "student.edit-graph"
     COMPILER = "student.compile"
     ENGINE_RUNNER = "student.run-engine"
     PLUGIN_BUILDER = "student.build-plugin"

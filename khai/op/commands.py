@@ -15,7 +15,7 @@ import os
 import shutil
 import sys
 import tempfile
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -83,17 +83,24 @@ def chosen_method(module: Module, args: argparse.Namespace) -> Any:
         choice = Resolved.of(read_json(args.values, "--values")).method(module)
         defaults = {"methods": {module.value: {"default": choice.name, choice.name: dict(choice.params)}}}
     params = read_json(args.params, "--params") if args.params else {}
-    for text in args.param:
-        name, equals, value = text.partition("=")
-        if not equals:
-            raise ValidationError(ErrorCode.INVALID_ARGUMENTS.value, f"--param {text}: expected NAME=VALUE")
-        params[name] = _value(value)
+    params.update(named_values(args.param, "--param"))
     choice = method_choice(defaults, module, {"method": {"name": getattr(args, "method", None), "params": params}})
     return registry.get(module, choice["name"])(choice["params"])
 
 
+def named_values(texts: Iterable[str], option: str) -> dict[str, Any]:
+    """The values of a repeated ``option NAME=VALUE``; ``invalid_arguments`` for one without ``=``."""
+    values = {}
+    for text in texts:
+        name, equals, value = text.partition("=")
+        if not equals:
+            raise ValidationError(ErrorCode.INVALID_ARGUMENTS.value, f"{option} {text}: expected NAME=VALUE")
+        values[name] = _value(value)
+    return values
+
+
 def _value(text: str) -> Any:
-    """A param's value: JSON (``5``, ``true``, ``{"min": 1}``), else the text itself (``c++20``)."""
+    """A value: JSON (``5``, ``true``, ``{"min": 1}``), else the text itself (``c++20``)."""
     try:
         return json.loads(text)
     except ValueError:

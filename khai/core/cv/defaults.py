@@ -647,6 +647,7 @@ def default_values() -> dict[str, Any]:
                 },
                 "qkd": {},
             },
+            "edit_graph": {"default": "python", "python": {"timeout_s": 600}},
             "compile": {
                 "default": "tensorrt",
                 "tensorrt": {

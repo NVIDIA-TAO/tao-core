@@ -329,6 +329,15 @@ class Quantization(Document):
         return self
 
 
+class GraphEdit(Document):
+    """One change a script made to ``graphs`` of the export after it was written (operation ``edit_graph``)."""
+
+    export: Sha256  # the ``export.json`` the graphs were changed from
+    graphs: list[Identifier] = Field(min_length=1)
+    script: Sha256  # the script (``ArtifactSchema.GRAPH_SCRIPT``)
+    arguments: dict[str, Any] = {}  # what the script was given
+
+
 class Producer(Document):
     """What wrote the export: the package and its version, and the versions of the libraries that shaped the
     graphs (e.g. ``torch``, ``onnx``, ``modelopt``).
@@ -360,19 +369,23 @@ class ExportMetadata(Document):
     graphs: list[Graph] = Field(min_length=1)
     sidecars: list[FileEntry] = []
     quantization: Optional[Quantization] = None
+    edits: list[GraphEdit] = []  # oldest first
     validation: Validation
 
     @model_validator(mode="after")
     def _consistent(self) -> "ExportMetadata":
         """Graph names and file paths are unique; batch size 0 is invalid; a quantized precision has the opset
         its Q/DQ nodes need; an export of a quantized checkpoint names it as its source; a text tokenizer is a
-        sidecar.
+        sidecar; an edit names graphs of this export.
         """
         if self.batch_size == 0:
             raise ValueError("batch_size is -1 (dynamic) or a positive size")
         names = [graph.name for graph in self.graphs]
         if len(names) != len(set(names)):
             raise ValueError("graph names must be unique")
+        unknown = {name for edit in self.edits for name in edit.graphs} - set(names)
+        if unknown:
+            raise ValueError(f"edits name unknown graphs {sorted(unknown)}")
         paths = [entry.path for graph in self.graphs for entry in (graph.file, *graph.external_data)]
         paths += [entry.path for entry in self.sidecars]
         if len(paths) != len(set(paths)):
@@ -420,6 +433,7 @@ __all__ = [
     "ExportMetadata",
     "FileEntry",
     "Graph",
+    "GraphEdit",
     "ImageInput",
     "ImageLayout",
     "ImagePreprocess",

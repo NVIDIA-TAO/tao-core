@@ -9,7 +9,15 @@ from copy import deepcopy
 import pytest
 
 from khai.core.cv.schema import SCHEMAS, PackJob, PackResult, kind_schemas
-from khai.core.cv.schema.components import Exported, ExportRequest, Fitted, Quantized, QuantizeRequest
+from khai.core.cv.schema.components import (
+    Exported,
+    ExportRequest,
+    Fitted,
+    GraphEdited,
+    GraphEditRequest,
+    Quantized,
+    QuantizeRequest,
+)
 from khai.core.cv.schema.export import (
     EXPORT_SCHEMA,
     ExportMetadata,
@@ -402,3 +410,58 @@ def test_a_quantize_job_carries_calibration_data_and_its_result_the_quantization
             "quantization": "quantization.json",
         }
     )
+
+
+SCRIPT = {"uri": "cache://s", "sha256": "e" * 64, "schema": "graph-edit-script"}
+
+
+def _edit_request(**changes):
+    exported = {
+        "schema_version": 1,
+        "metadata": {"uri": "cache://m", "sha256": "f" * 64, "schema": "model-export-metadata"},
+        "files": [{"uri": "cache://o", "sha256": "d" * 64, "schema": "model-onnx"}],
+        "provenance": {},
+    }
+    return {"schema_version": 1, "model": "ffs", "exported": exported, "script": SCRIPT, **changes}
+
+
+def test_a_graph_edit_takes_an_export_and_a_script_and_gives_an_export():
+    request = GraphEditRequest.parse(_edit_request(arguments={"max_disp": 48}))
+    assert request.graphs == [] and not request.new_interface and request.arguments == {"max_disp": 48}
+    request_schema, result_schema = kind_schemas("graph-editor")
+    validate_json(_edit_request(samples=[_sample("s0")]), request_schema)
+    node = {"node": "/gwc", "op_type": "FFSNormalizedGWC", "domain": "trt.plugins"}
+    graph = {"graph": "model", "nodes_before": 9, "nodes_after": 4, "operators": {"Pad": -5}, "plugin_nodes": [node]}
+    result = {
+        "schema_version": 1,
+        "exported": _edit_request()["exported"],
+        "graphs": [graph],
+        "samples": 0,
+        "log": {"uri": "cache://l", "sha256": "1" * 64, "schema": "model-operation.log"},
+        "provenance": {},
+    }
+    validate_json(result, result_schema)
+    assert GraphEdited.parse(result).graphs[0].differences == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"script": {**SCRIPT, "schema": "json.v1"}}, "script is a graph-edit-script object"),
+        ({"samples": ["s0", "s0"]}, "given once"),
+        ({"samples": ["s0"], "new_interface": True}, "not with new_interface"),
+    ],
+)
+def test_a_graph_edit_that_cannot_run_is_refused(changes, match):
+    if "samples" in changes:
+        changes = {**changes, "samples": [_sample(name) for name in changes["samples"]]}
+    with pytest.raises(ValueError, match=match):
+        GraphEditRequest.check(_edit_request(**changes))
+
+
+def test_export_json_lists_the_scripts_that_changed_its_graphs():
+    edit = {"export": "f" * 64, "graphs": ["vision"], "script": "e" * 64, "arguments": {"max_disp": 48}}
+    assert parse_export_metadata(EXPORT).edits == []
+    assert parse_export_metadata({**EXPORT, "edits": [edit]}).edits[0].arguments == {"max_disp": 48}
+    with pytest.raises(ValueError, match="unknown graphs"):
+        parse_export_metadata({**EXPORT, "edits": [{**edit, "graphs": ["depth"]}]})

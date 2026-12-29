@@ -118,7 +118,10 @@ Additional implemented modules:
   the same kind),
   `ExportRequest`/`Exported`, `Fitted` with its `FitRung` history and `CompileRequest`/`Compiled` (one
   engine per exported graph; the plugin libraries, `trt-plugin-library` objects, that the build loads and
-  that whoever loads the engines loads first); `EngineRunRequest`/`EngineOutputs` (the engine runner,
+  that whoever loads the engines loads first); `GraphEditRequest`/`GraphEdited` (the graph editor, operation and
+  module `edit_graph`: a `graph-edit-script`, Python with a `rewrite(model)` function, run on the ONNX graphs of an
+  export; the plugin nodes in the changed graphs, and how far the outputs moved on samples; `export.json` lists the
+  script under `edits`); `EngineRunRequest`/`EngineOutputs` (the engine runner,
   operation and module `run_engine`: one compiled engine run on samples of `model-input-tensor` objects,
   fed as they are, its raw outputs kept and named in a `model-engine-outputs` manifest); `PluginBuildRequest`/`PluginBuild` (the
   plugin builder, operation and module `build_plugin`: a tree of `trt-plugin-source` files, with the macros to set,
@@ -132,7 +135,7 @@ Additional implemented modules:
   the model stack's `measure.local_gpu` also reads). The default measure method is `trt_latency`: a
   deployment is measured on its engine; `local_gpu` runs only when chosen. `DeploymentCheck` types its `measured`, `target`, `method` and
   `checkpoint`. `cv/schema/methods/quantize.py` holds the `ptq` params (a precision, `layers` that get another one by name, the calibration), which
-  the fit ladder's rungs are values of; `methods/compile.py` the TensorRT build (workspace, optimization level, batch
+  the fit ladder's rungs are values of; `methods/edit_graph.py` the script's time limit; `methods/compile.py` the TensorRT build (workspace, optimization level, batch
   range, hardware compatibility, timing cache, strict precision); `methods/measure.py` `local_gpu`,
   `trt_latency` (`combine`: the timed graphs' numbers added, `sum`, or one graph's) and `trt_accuracy`;
   `methods/run_engine.py` the TensorRT run (warm-up runs); `methods/build_plugin.py` the nvcc build (C++ standard,
