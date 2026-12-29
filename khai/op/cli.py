@@ -16,6 +16,9 @@ Usage:
     khai-op export (--pack DIR | --model ID) --checkpoint ... --output ... [--config config.json]
                                           The pack script commands the active stacks offer: run a pack's
                                           abilities directly, for any pack location.
+    khai-op evaluate --outputs RUN --task ID --data ... --images ... --output ... [--reference PATH]
+            [--gate METRIC=MAX_WORSE]     Score the outputs of an engine run (khai-op run_engine) with the task's
+                                          shared scorer, and judge them against a reference (any image).
     khai-op selfcheck (--pack DIR | --model ID) [--config config.json] [--output result.json]
                                           Check modules, device and pack import; print (or write) JSON.
     khai-op probe --requirements '{"modules": [...], "device": "cuda"}'
@@ -33,9 +36,9 @@ from khai.core.cv.container import Exit
 from khai.core.cv.defaults import load as load_defaults
 from khai.core.cv.loading import optional_module
 from khai.core.cv.schema.packs import WORKER_ENTRYPOINT, WORKER_OPTIONS, WORKER_PACKAGE, WorkerVerb
-from khai.core.cv.vocab import Device, ErrorCode
+from khai.core.cv.vocab import Device, ErrorCode, Operation
 from khai.core.errors import ValidationError
-from khai.op import container, plugins
+from khai.op import container, evaluate_outputs, plugins
 from khai.op.environment import module_versions, nvidia_gpus, probe
 from khai.op.loader import discover, layout_issues, load_entry, load_manifest, pack_config
 
@@ -216,6 +219,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return Exit.USAGE
     if argv:
         commands = _commands()
+        if argv[0] == Operation.EVALUATE and (evaluate_outputs.requested(argv[1:]) or argv[0] not in commands):
+            evaluate_outputs.evaluate_outputs(argv[1:])     # no pack: without a model stack, the only evaluate
+            return Exit.SUCCEEDED
         if argv[0] in commands:
             commands[argv[0]](argv[1:])
             return Exit.SUCCEEDED

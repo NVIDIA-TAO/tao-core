@@ -92,7 +92,7 @@ class DepthTests(unittest.TestCase):
         metrics = stereo.metrics([stereo.score(row, {"disparity": self.predicted})])
         error = np.abs(self.predicted - self.target)
         expected = {"epe": error.mean(), "d1": np.mean((error > 3) & (error > .05 * self.target)),
-                    "bad_1px": np.mean(error > 1), "bad_3px": np.mean(error > 3)}
+                    "bad_1px": np.mean(error > 1), "bad_2px": np.mean(error > 2), "bad_3px": np.mean(error > 3)}
         for key, value in expected.items():
             self.assertAlmostEqual(metrics[key], value)
 

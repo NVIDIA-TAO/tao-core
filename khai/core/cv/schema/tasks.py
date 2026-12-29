@@ -10,10 +10,10 @@ Consumers load and validate these documents. The scoring and gap-analysis code i
 
 from typing import Optional
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from khai.core.cv.kpi import Direction
-from khai.core.cv.schema.common import Document, Object, Text
+from khai.core.cv.schema.common import Document, NonNegativeFloat, Object, Text
 from khai.core.cv.vocab import COMPONENT_VERSION, TaskCategory
 
 _NO_OPTIONS = {"type": "object", "properties": {}, "additionalProperties": False}
@@ -49,6 +49,15 @@ class GapAnalysis(Document):
     version: Text = COMPONENT_VERSION  # the analyzer's version, recorded in every gap report
 
 
+class Gate(Document):
+    """The default gate of a deployed model against its reference (``khai-op evaluate --outputs``): the metric and
+    how much worse than the reference's it may be, in the metric's own unit. A run may name others.
+    """
+
+    metric: Text
+    max_worse: NonNegativeFloat
+
+
 class ReferenceModel(Document):
     """A model known to implement the task, and where that implementation is."""
 
@@ -69,11 +78,19 @@ class TaskProfile(Document):
     metrics: list[Metric] = Field(min_length=1)  # the first is the primary KPI
     protocol: Text  # versioned scoring protocol recorded with every result
     protocol_params: Object = Field(default_factory=dict)  # the protocol's fixed constants (not options)
+    gate: Optional[Gate] = None  # the default gate of a deployed model; None: a run names its own
     # Scoring options a plan may set
     options_schema: Object = Field(default_factory=lambda: dict(_NO_OPTIONS))
     gap_analysis: GapAnalysis
     reference_models: list[ReferenceModel] = Field(default_factory=list)
     version: Text = COMPONENT_VERSION
+
+    @model_validator(mode="after")
+    def _gate_on_a_metric(self) -> "TaskProfile":
+        """The default gate is on one of the task's metrics."""
+        if self.gate is not None and self.gate.metric not in {metric.id for metric in self.metrics}:
+            raise ValueError(f"the gate's metric {self.gate.metric!r} is not a metric of {self.id}")
+        return self
 
     @property
     def primary_metric(self) -> Metric:
@@ -81,4 +98,4 @@ class TaskProfile(Document):
         return self.metrics[0]
 
 
-__all__ = ["AnnotationContract", "GapAnalysis", "Metric", "ReferenceModel", "TaskProfile"]
+__all__ = ["AnnotationContract", "GapAnalysis", "Gate", "Metric", "ReferenceModel", "TaskProfile"]

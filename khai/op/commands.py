@@ -224,7 +224,7 @@ def written(reference: Mapping[str, str], output: Path, name: str, artifacts: Jo
     return {"path": name, "schema": reference["schema"]}
 
 
-def write_document(value: Mapping[str, Any], path: Path) -> None:
+def write_document(value: Any, path: Path) -> None:
     """``value`` written to ``path`` as JSON."""
     with _replacing(path) as pending:
         pending.write_text(json.dumps(value, indent=2) + "\n")

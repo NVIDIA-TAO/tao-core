@@ -123,7 +123,8 @@ Additional implemented modules:
   export; the plugin nodes in the changed graphs, and how far the outputs moved on samples; `export.json` lists the
   script under `edits`); `EngineRunRequest`/`EngineOutputs` (the engine runner,
   operation and module `run_engine`: one compiled engine run on samples of `model-input-tensor` objects,
-  fed as they are, its raw outputs kept and named in a `model-engine-outputs` manifest); `PluginBuildRequest`/`PluginBuild` (the
+  fed as they are, its raw outputs kept and named in a `model-engine-outputs` manifest; `khai-op evaluate --outputs`
+  scores them, see below); `PluginBuildRequest`/`PluginBuild` (the
   plugin builder, operation and module `build_plugin`: a tree of `trt-plugin-source` files, with the macros to set,
   built into one `trt-plugin-library`; the plugins it registers and the compiler's log); `EngineProfileRequest`/`EngineProfile` (the engine
   profiler, operation and module `profile_engine`, as `profile` is a dataset's: where one engine's GPU time goes, per layer
@@ -142,6 +143,11 @@ Additional implemented modules:
   host optimization level, time limit); `methods/profile_engine.py` the Nsight Systems trace (runs, batch, how many layers
   the result lists, time limit); `methods/profile_kernels.py` the Nsight Compute counters (sections, batch, the throughput
   that counts as busy or idle, time limit).
+- `khai-op evaluate --outputs` (`khai/op/evaluate_outputs.py`, in every operation image) scores what `run_engine` kept
+  with the task's shared scorer, so an engine and its checkpoint compare number for number. `--reference` (another
+  engine run, or any evaluation's folder) and `--gate METRIC=MAX_WORSE`, repeatable, judge it: any metric of the task,
+  by default the task profile's `gate` (stereo depth: `bad_2px`, 0.002 worse). It is a command only; the Job for engines
+  is `measure.trt_accuracy`, which is not built.
 - `cv/workflows/`: workflow YAML, `data/steps.yaml`, step types and workflow validation;
   no orchestration or model-selection metadata. `model_gear/quantize.yaml` is the Model Gear up to ONNX without a
   deployment target: baseline, accuracy-only fit ladder (`actions`, `max_drop`, `gate_metrics`,

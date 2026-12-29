@@ -37,6 +37,12 @@ metrics:
   unit: fraction
   aggregation: valid pixels over the dataset
   bounds: [0, 1]
+- id: bad_2px
+  description: Pixels with error > 2 px.
+  direction: minimize
+  unit: fraction
+  aggregation: valid pixels over the dataset
+  bounds: [0, 1]
 - id: bad_3px
   description: Pixels with error > 3 px.
   direction: minimize
@@ -47,7 +53,8 @@ protocol: khai-stereo-epe-d1.v1
 protocol_params:
   d1_error_pixels: 3
   d1_relative_error: 0.05
-  bad_pixel_errors: {bad_1px: 1, bad_3px: 3}
+  bad_pixel_errors: {bad_1px: 1, bad_2px: 2, bad_3px: 3}
+gate: {metric: bad_2px, max_worse: 0.002}
 options_schema:
   type: object
   additionalProperties: false
