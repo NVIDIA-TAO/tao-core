@@ -651,6 +651,7 @@ def default_values() -> dict[str, Any]:
             "compile": {
                 "default": "tensorrt",
                 "tensorrt": {
+                    "build_mode": "fp16",
                     "workspace_mb": 8192,
                     "optimization_level": 3,
                     "batch": {"min": 1, "opt": 8, "max": 32},

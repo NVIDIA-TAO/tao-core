@@ -106,7 +106,7 @@ Additional implemented modules:
   operation (tao-pytorch) and whatever runs the ONNX graphs later.
 - `cv/schema/deploy.py`: the deploy worker's contracts: `HardwareProfile` (GPU, compute capability,
   driver, CUDA, TensorRT, x86_64 / aarch64, discrete / Jetson), `engine.json` (`khai.engine.v1`: the export
-  an engine was built from by digest, the strongly typed build and its auxiliary streams, the TensorRT
+  an engine was built from by digest, how it was built (strongly typed or not, auxiliary streams), the TensorRT
   plugin libraries it needs with the plugins each registers, typed I/O with each dynamic input's
   optimization profile, layers by precision and plugin layers by type, timing cache), the
   `Measurement` / `MeasureTarget` a deployment check reports and the manifest of an engine run

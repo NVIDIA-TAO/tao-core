@@ -29,6 +29,7 @@ from khai.core.cv.schema.components import (
     PluginBuildRequest,
 )
 from khai.core.cv.schema.deploy import (
+    BuildMode,
     ENGINE_SCHEMA,
     EngineMetadata,
     EngineOutputsManifest,
@@ -154,7 +155,7 @@ def test_an_int8_engine_json_is_valid_in_the_model_and_its_published_schema():
             "inputs and outputs",
         ),
         (("layers", "total"), 400, "add up to the total"),
-        (("build", "strongly_typed"), False, "strongly_typed"),
+        (("build", "strongly_typed"), "sometimes", "strongly_typed"),
         (("build", "optimization_level"), 6, "optimization_level"),
         (("hardware", "compute_capability"), "sm80", "compute_capability"),
         (("hardware", "platform"), "jetson", "aarch64"),
@@ -198,8 +199,9 @@ def test_an_engine_runs_at_the_exports_precision_or_fp32():
             "checkpoint": SHA,
         }
     )
-    assert engine_precision(fp16) == Precision.FP16
-    assert engine_precision(None) == Precision.FP32
+    assert engine_precision(fp16, BuildMode.STRONGLY_TYPED) == Precision.FP16
+    assert engine_precision(None, BuildMode.STRONGLY_TYPED) == Precision.FP32
+    assert engine_precision(None, BuildMode.FP16) == Precision.FP16
 
 
 def test_the_compiler_builds_from_an_export_and_returns_one_engine_per_graph():
@@ -314,6 +316,7 @@ def test_an_engine_evaluation_feeds_the_engines_as_the_export_says_and_reports_t
 def test_tensorrt_params_build_a_batch_profile_and_refuse_an_unordered_range():
     model = params_model(Module.COMPILE, "tensorrt")
     params = {
+        "build_mode": "fp16",
         "workspace_mb": 8192,
         "optimization_level": 3,
         "batch": {"min": 1, "opt": 8, "max": 32},
@@ -432,6 +435,16 @@ def test_the_compiler_loads_the_plugin_libraries_it_is_given_and_its_result_name
             model.check({**document, "plugins": [PLUGIN_LIBRARY, PLUGIN_LIBRARY]})
         with pytest.raises(ValueError, match="trt-plugin-library object, not model-onnx"):
             model.check({**document, "plugins": [_ref("model-onnx", "2")]})
+
+
+def test_tensorrt_params_build_in_fp16_unless_told_otherwise():
+    model = params_model(Module.COMPILE, "tensorrt")
+    params = load()["methods"]["compile"]["tensorrt"]
+    assert model.parse(params).build_mode == "fp16"
+    assert model.parse({**params, "build_mode": "strongly_typed"}).build_mode == "strongly_typed"
+    with pytest.raises(ValueError, match="build_mode"):
+        model.check({**params, "build_mode": "int8"})
+    assert parse_engine_metadata(_with(ENGINE, ("build", "strongly_typed"), False)).build.strongly_typed is False
 
 
 def test_tensorrt_params_take_the_aux_streams_or_leave_them_to_tensorrt():

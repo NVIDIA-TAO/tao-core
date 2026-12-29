@@ -8,8 +8,8 @@ deployment check reports (``Measurement``, ``MeasureTarget``), the outputs an en
 A TensorRT engine runs only where it was built: the same GPU architecture (compute capability) and TensorRT
 version, unless it was built hardware compatible. ``engine.json`` records both, the export it was built from
 (by digest: ``export.json``, the graph's ONNX file and the checkpoint behind the export), how it was built
-(always strongly typed: the precision is the graph's, decided when it was exported), the TensorRT plugin
-libraries it needs loaded and the plugins each registers, and its typed inputs and outputs with the
+(strongly typed: the graph's types decide every layer's precision; else TensorRT chose between FP16 and them), the
+TensorRT plugin libraries it needs loaded and the plugins each registers, and its typed inputs and outputs with the
 optimization profile of each dynamic input. ``parse_engine_metadata`` rejects any other schema.
 
 An engine run (``run_engine``) feeds each sample's input tensors as they are and keeps every output tensor
@@ -69,6 +69,13 @@ class HardwareCompatibility(Name):
 
     NONE = "none"  # only the architecture it was built on
     AMPERE_PLUS = "ampere_plus"  # every GPU from Ampere on (discrete only; slower)
+
+
+class BuildMode(Name):
+    """Who decides the precision each layer of an engine runs at."""
+
+    FP16 = "fp16"  # TensorRT: FP16 or FP32, whichever is faster (INT8 / FP8 where the graph has Q/DQ nodes)
+    STRONGLY_TYPED = "strongly_typed"  # the graph: its types and its Q/DQ nodes
 
 
 class HardwareProfile(Document):
@@ -152,12 +159,12 @@ class EngineSource(Document):
 
 
 class BuildSettings(Document):
-    """How the engine was built: strongly typed (the graph's types decide every layer's precision), the
-    builder optimization level, the hardware compatibility, the builder workspace and, when the build set
+    """How the engine was built: whether strongly typed (the graph's types decide every layer's precision; else
+    TensorRT could run any layer in FP16: ``BuildMode.FP16``), the builder optimization level, the hardware compatibility, the builder workspace and, when the build set
     it, the auxiliary streams the engine may use (0: every layer on the main stream).
     """
 
-    strongly_typed: Literal[True]
+    strongly_typed: bool
     optimization_level: int = Field(ge=0, le=5)
     hardware_compatibility: HardwareCompatibility
     workspace_mb: Positive
@@ -216,7 +223,7 @@ class EngineMetadata(Document):
     model: Text
     engine: FileEntry
     source: EngineSource
-    precision: Precision  # the export's quantized precision, fp32 for an unquantized export
+    precision: Precision  # ``engine_precision`` of the export and the build mode
     hardware: HardwareProfile
     build: BuildSettings
     io: list[EngineTensor] = Field(min_length=2)
@@ -260,11 +267,13 @@ def parse_engine_metadata(value: Any) -> EngineMetadata:
     return EngineMetadata.parse(value, "engine metadata")
 
 
-def engine_precision(quantization: Optional[Quantization]) -> Precision:
-    """The precision an engine built from an export runs at: the export's quantized precision, fp32 for an
-    unquantized export (a strongly typed build keeps the graph's types).
+def engine_precision(quantization: Optional[Quantization], mode: BuildMode) -> Precision:
+    """The precision an engine built from an export runs at: the export's quantized precision; for an unquantized
+    export fp32 when it is built strongly typed, else fp16.
     """
-    return Precision(quantization.precision) if quantization else Precision.FP32
+    if quantization:
+        return Precision(quantization.precision)
+    return Precision.FP32 if mode == BuildMode.STRONGLY_TYPED else Precision.FP16
 
 
 class OutputTensor(Document):
@@ -481,6 +490,7 @@ __all__ = [
     "ENGINE_SCHEMA",
     "UNASSIGNED",
     "Arch",
+    "BuildMode",
     "BuildSettings",
     "ComputeCapability",
     "EngineMetadata",

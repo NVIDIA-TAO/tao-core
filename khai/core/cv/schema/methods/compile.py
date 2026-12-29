@@ -10,7 +10,7 @@ from typing import Optional
 from pydantic import Field, model_validator
 
 from khai.core.cv.schema.common import Document, Positive
-from khai.core.cv.schema.deploy import HardwareCompatibility, ShapeProfile
+from khai.core.cv.schema.deploy import BuildMode, HardwareCompatibility, ShapeProfile
 from khai.core.cv.vocab import Method
 
 
@@ -34,19 +34,21 @@ class BatchRange(Document):
 
 
 class TensorRT(Document):
-    """TensorRT engine build, always strongly typed (the graph's types decide each layer's precision): the
+    """TensorRT engine build: who decides each layer's precision (``fp16``: TensorRT, which may run any layer in FP16;
+    ``strongly_typed``: the graph's types, e.g. to keep layers in FP32; TensorRT 11 only has the second), the
     builder workspace and optimization level, the batch range of the dynamic batch axis (the only dynamic
     axis an engine takes), where else the engine may run, whether a timing cache is kept, whether a
-    deployment precision other than the export's fails the build, and how many auxiliary streams the
+    deployment precision other than the engine's fails the build, and how many auxiliary streams the
     engine may run layers on (0: every layer on the main stream; unset: TensorRT decides).
     """
 
+    build_mode: BuildMode
     workspace_mb: Positive  # builder workspace
     optimization_level: int = Field(ge=0, le=5)  # TensorRT's builder optimization level
     batch: BatchRange
     hardware_compatibility: HardwareCompatibility
     timing_cache: bool  # keep the build's timing cache (and reuse the request's)
-    strict_precision: bool  # true: Deployment.precision unlike the export's precision fails the build
+    strict_precision: bool  # true: Deployment.precision unlike the engine's precision fails the build
     max_aux_streams: Optional[int] = Field(default=None, ge=0)  # auxiliary streams; None: TensorRT's choice
 
 
