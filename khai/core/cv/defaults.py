@@ -683,5 +683,9 @@ def default_values() -> dict[str, Any]:
                 "default": "nvcc",
                 "nvcc": {"cxx_standard": "c++17", "optimization_level": 3, "timeout_s": 600},
             },
+            "profile_engine": {
+                "default": "nsys",
+                "nsys": {"warmup_runs": 20, "profiled_runs": 50, "batch": 1, "top_layers": 20, "timeout_s": 600},
+            },
         },
     }

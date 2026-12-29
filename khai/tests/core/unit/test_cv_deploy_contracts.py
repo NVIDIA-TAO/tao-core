@@ -20,6 +20,8 @@ from khai.core.cv.schema.components import (
     EngineEvaluation,
     EngineMeasureRequest,
     EngineOutputs,
+    EngineProfile,
+    EngineProfileRequest,
     EngineRunRequest,
     PluginBuild,
     PluginBuildRequest,
@@ -28,10 +30,12 @@ from khai.core.cv.schema.deploy import (
     ENGINE_SCHEMA,
     EngineMetadata,
     EngineOutputsManifest,
+    EngineProfileDocument,
     HardwareProfile,
     engine_precision,
     parse_engine_metadata,
     parse_engine_outputs,
+    parse_engine_profile,
 )
 from khai.core.cv.schema.export import Quantization
 from khai.core.cv.schema.methods import params_model
@@ -626,5 +630,85 @@ def test_a_plugin_is_built_with_the_configured_nvcc_params():
     params = {"cxx_standard": "c++20", "optimization_level": 0, "timeout_s": 1}
     assert model.parse(params).cxx_standard == "c++20"
     for wrong in ({"cxx_standard": "c++11"}, {"optimization_level": 4}, {"timeout_s": 0}, {"flags": "-g"}):
+        with pytest.raises(ValueError, match=next(iter(wrong))):
+            model.check({**params, **wrong})
+
+
+PROFILE_REQUEST = {
+    "schema_version": 1,
+    "model": "ffs",
+    "compiled": FFS_COMPILED,
+    "stages": [
+        {"stage": "1_feature", "nodes": ["/feature/*"]},
+        {"stage": "gru", "nodes": ["/update/*", "/GridSample_13"]},
+    ],
+}
+TOTALS = {"batch": 1, "runs": 50, "gpu_ms": 34.2, "span_ms": 34.6, "launches": 578.0, "unattributed_ms": 0.0}
+LAYER = {"name": "/feature/Conv_myl0_1", "stage": "1_feature", "type": "correlation", "tactic": "sm80_conv",
+         "ms": 1.2, "share": 0.04, "launches": 1.0}
+STAGES = [{"stage": "1_feature", "ms": 34.0, "share": 0.99, "layers": 1, "launches": 577.0},
+          {"stage": "unassigned", "ms": 0.2, "share": 0.01, "layers": 1, "launches": 1.0}]
+PROFILE_DOCUMENT = {
+    "schema": "khai.engine-profile.v1", "model": "ffs", "graph": "ffs", "engine": "e" * 64, "hardware": HARDWARE,
+    "gpu_state": {"clock_mhz": 1575}, "totals": TOTALS, "stages": STAGES,
+    "layers": [{**LAYER, "nodes": ["/feature/Conv"], "kernels": [{"name": "sm80_conv", "ms": 1.2, "launches": 1.0}]},
+               {"name": "__myl_Move", "stage": "unassigned", "ms": 0.0, "share": 0.0, "launches": 0.0}],
+    "producer": {"package": "khai-deploy", "version": "0"},
+}
+PROFILED = {
+    "schema_version": 1, "graph": "ffs", "totals": TOTALS, "stages": STAGES, "slowest_layers": [LAYER],
+    "profile": _ref("model-engine-profile", "9"), "trace": _ref("profiler-trace", "8"), "checkpoint": CHECKPOINT,
+    "hardware": HARDWARE, "gpu_state": {"clock_mhz": 1575}, "provenance": {},
+}
+
+
+def test_an_engine_profile_takes_one_engine_and_the_stages_of_its_nodes():
+    assert EngineProfileRequest.parse(PROFILE_REQUEST).stages[0].stage == "1_feature"
+    request_schema, result_schema = kind_schemas("engine-profiler")
+    validate_json(PROFILE_REQUEST, request_schema)
+    EngineProfileRequest.check({key: value for key, value in PROFILE_REQUEST.items() if key != "stages"})
+    EngineProfile.check(PROFILED)
+    validate_json(PROFILED, result_schema)
+    assert parse_engine_profile(PROFILE_DOCUMENT).layers[0].nodes == ["/feature/Conv"]
+    assert SCHEMAS["engine-profile.v1"] is EngineProfileDocument
+    with pytest.raises(ValueError, match="model-engine-profile object"):
+        EngineProfile.check({**PROFILED, "profile": _ref("json.v1")})
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"graph": "audio"}, "no engine for graph audio"),
+        ({"stages": [{"stage": "a", "nodes": ["/x"]}, {"stage": "a", "nodes": ["/y"]}]}, "a stage is given once"),
+        ({"stages": [{"stage": "a", "nodes": ["/x"]}, {"stage": "b", "nodes": ["/x"]}]}, "in the stages a and b"),
+        ({"stages": [{"stage": "unassigned", "nodes": ["/x"]}]}, "use another name"),
+        ({"stages": [{"stage": "a", "nodes": []}]}, "nodes"),
+    ],
+)
+def test_a_profile_request_with_ambiguous_stages_or_no_such_engine_is_refused(change, match):
+    with pytest.raises(ValueError, match=match):
+        EngineProfileRequest.check({**PROFILE_REQUEST, **change})
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        (lambda doc: {**doc, "schema": "khai.engine-profile.v2"}, "Unsupported engine profile schema"),
+        (lambda doc: _with(doc, ("layers", 1, "name"), LAYER["name"]), "listed once"),
+        (lambda doc: _with(doc, ("layers", 0, "stage"), "gru"), "stages that are not listed: gru"),
+        (lambda doc: _with(doc, ("layers",), []), "layers"),
+    ],
+)
+def test_an_inconsistent_engine_profile_is_rejected(change, match):
+    with pytest.raises(ValueError, match=match):
+        parse_engine_profile(change(PROFILE_DOCUMENT))
+
+
+def test_an_engine_is_profiled_with_the_configured_nsys_params():
+    params = {"warmup_runs": 20, "profiled_runs": 50, "batch": 1, "top_layers": 20, "timeout_s": 600}
+    assert method_choice(load(), Module.PROFILE_ENGINE, {}) == {"name": "nsys", "params": params}
+    model = params_model(Module.PROFILE_ENGINE, "nsys")
+    assert model.parse({**params, "warmup_runs": 0}).warmup_runs == 0
+    for wrong in ({"profiled_runs": 0}, {"batch": 0}, {"timeout_s": 0}, {"cuda_graph": True}):
         with pytest.raises(ValueError, match=next(iter(wrong))):
             model.check({**params, **wrong})

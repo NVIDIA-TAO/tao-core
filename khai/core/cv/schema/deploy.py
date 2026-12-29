@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The deploy contracts: the hardware a deploy worker builds and measures on (``HardwareProfile``), the engine
 metadata it writes beside each TensorRT engine (``engine.json``, ``khai.engine.v1``), the measurements a
-deployment check reports (``Measurement``, ``MeasureTarget``) and the outputs an engine run keeps
-(``khai.engine-outputs.v1``).
+deployment check reports (``Measurement``, ``MeasureTarget``), the outputs an engine run keeps
+(``khai.engine-outputs.v1``) and where an engine's GPU time goes (``khai.engine-profile.v1``).
 
 A TensorRT engine runs only where it was built: the same GPU architecture (compute capability) and TensorRT
 version, unless it was built hardware compatible. ``engine.json`` records both, the export it was built from
@@ -15,6 +15,10 @@ optimization profile of each dynamic input. ``parse_engine_metadata`` rejects an
 An engine run (``run_engine``) feeds each sample's input tensors as they are and keeps every output tensor
 as it came out (the engine's element type and shape, one ``.npy`` each); its manifest names them by sample
 and output, with the engine and the GPU they came from. ``parse_engine_outputs`` rejects any other schema.
+
+An engine profile (``profile_engine``) has the GPU time of one run, averaged over the profiled runs, for each of the
+engine's layers and for each stage of the model, a name for a group of ONNX nodes. It is taken under a profiler, so it
+says how the time divides, not how long a run takes. ``parse_engine_profile`` rejects any other schema.
 """
 
 from typing import Annotated, Any, Literal, Optional, Union
@@ -24,6 +28,7 @@ from pydantic import Field, model_validator
 from khai.core.cv.schema.common import (
     Count,
     Document,
+    Fraction,
     Identifier,
     NonNegativeFloat,
     OpenDocument,
@@ -37,6 +42,8 @@ from khai.core.cv.vocab import ArtifactSchema, Name, Precision
 
 ENGINE_SCHEMA = "khai.engine.v1"
 ENGINE_OUTPUTS_SCHEMA = "khai.engine-outputs.v1"
+ENGINE_PROFILE_SCHEMA = "khai.engine-profile.v1"
+UNASSIGNED = "unassigned"  # the stage of GPU time no stage of the request takes
 
 ComputeCapability = Annotated[str, Field(pattern=r"^[0-9]+\.[0-9]+$")]  # "<major>.<minor>", e.g. "8.0"
 
@@ -375,28 +382,130 @@ class MeasureTarget(OpenDocument):
     gpu_state: Optional[GpuState] = None
 
 
+class StageTime(Document):
+    """One stage's GPU time in a run: its milliseconds, its share of the run's GPU time, its layers and how many pieces
+    of GPU work (kernels, copies) they launch.
+    """
+
+    stage: Text  # a stage of the request, or ``UNASSIGNED``
+    ms: NonNegativeFloat
+    share: Fraction
+    layers: Count
+    launches: NonNegativeFloat
+
+
+class LayerTime(Document):
+    """One engine layer's GPU time in a run. TensorRT fuses ONNX nodes into a layer; ``tactic`` is the implementation it
+    chose, ``plugin`` the plugin type of a plugin layer.
+    """
+
+    name: Text  # TensorRT's name of the layer
+    stage: Optional[Text] = None  # None when the request names no stages
+    type: Optional[Text] = None  # TensorRT's layer type, e.g. "correlation" (a convolution)
+    tactic: Optional[Text] = None
+    plugin: Optional[Text] = None
+    ms: NonNegativeFloat
+    share: Fraction
+    launches: NonNegativeFloat  # pieces of GPU work a run launches for it; 0 for a layer that has none
+
+
+class KernelTime(Document):
+    """One kernel (or ``memcpy`` / ``memset``) of a layer: its time in a run, over all its launches."""
+
+    name: Text
+    ms: NonNegativeFloat
+    launches: NonNegativeFloat
+
+
+class ProfiledLayer(LayerTime):
+    """A layer's time with the ONNX nodes fused into it (none for a layer TensorRT added) and its kernels."""
+
+    nodes: list[Text] = []
+    kernels: list[KernelTime] = []
+
+
+class ProfileTotals(OpenDocument):
+    """An engine run's GPU time as a whole, averaged over the profiled runs. ``gpu_ms`` adds every kernel's and copy's
+    time; ``span_ms`` is from the first one's start to the last one's end, so it is longer by the gaps between them, and
+    shorter by what ran side by side on several streams.
+    """
+
+    batch: Positive
+    runs: Positive  # the profiled runs averaged
+    gpu_ms: NonNegativeFloat
+    span_ms: NonNegativeFloat
+    launches: NonNegativeFloat
+    unattributed_ms: NonNegativeFloat  # the part of gpu_ms outside every layer
+
+
+class EngineProfileDocument(Document):
+    """Where an engine's GPU time goes (``khai.engine-profile.v1``): the model, the graph and its engine (by
+    digest), the GPU and its state during the profiled runs, the totals, each stage, and every layer in the
+    engine's order.
+    """
+
+    schema_: Literal[ENGINE_PROFILE_SCHEMA] = Field(alias="schema")
+    model: Text
+    graph: Identifier
+    engine: Sha256
+    hardware: HardwareProfile
+    gpu_state: GpuState
+    totals: ProfileTotals
+    stages: list[StageTime] = []  # in the request's order, then ``UNASSIGNED``; none when the request names none
+    layers: list[ProfiledLayer] = Field(min_length=1)
+    producer: Producer
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "EngineProfileDocument":
+        """A layer and a stage are listed once, and a layer's stage is one of the stages."""
+        names, stages = [layer.name for layer in self.layers], [entry.stage for entry in self.stages]
+        if len(names) != len(set(names)) or len(stages) != len(set(stages)):
+            raise ValueError("a layer and a stage are listed once")
+        unknown = {layer.stage for layer in self.layers} - set(stages) - {None}
+        if unknown:
+            raise ValueError(f"layers of stages that are not listed: {', '.join(sorted(unknown))}")
+        return self
+
+
+def parse_engine_profile(value: Any) -> EngineProfileDocument:
+    """The typed engine profile; ``ValueError`` for another schema (e.g. a newer one) or an invalid document."""
+    schema = value.get("schema") if isinstance(value, dict) else None
+    if schema != ENGINE_PROFILE_SCHEMA:
+        raise ValueError(f"Unsupported engine profile schema {schema!r}; supported: {ENGINE_PROFILE_SCHEMA}")
+    return EngineProfileDocument.parse(value, "engine profile")
+
+
 __all__ = [
     "ENGINE_OUTPUTS_SCHEMA",
+    "ENGINE_PROFILE_SCHEMA",
     "ENGINE_SCHEMA",
+    "UNASSIGNED",
     "Arch",
     "BuildSettings",
     "ComputeCapability",
     "EngineMetadata",
     "EngineOutputsManifest",
+    "EngineProfileDocument",
     "EngineSource",
     "EngineTensor",
     "GpuPlatform",
     "GpuState",
     "HardwareCompatibility",
     "HardwareProfile",
+    "KernelTime",
     "LayerCounts",
+    "LayerTime",
     "MeasureTarget",
     "Measurement",
     "OutputTensor",
+    "ProfileTotals",
+    "ProfiledLayer",
     "SampleOutputs",
     "ShapeProfile",
+    "StageTime",
     "TimingCacheUse",
     "engine_precision",
     "parse_engine_metadata",
     "parse_engine_outputs",
+    "parse_engine_profile",
 ]

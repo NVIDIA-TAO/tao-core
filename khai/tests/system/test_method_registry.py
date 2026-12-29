@@ -19,7 +19,7 @@ BUILT = {(Module.MINING, Method.KNN_EMBEDDING), (Module.MINING, Method.HYBRID_MI
          (Module.MEASURE, Method.LOCAL_GPU), (Module.QUANTIZE, Method.PTQ_FP16),
          (Module.QUANTIZE, Method.PTQ_INT8), (Module.QUANTIZE, Method.MIXED_PRECISION),
          (Module.COMPILE, Method.TENSORRT), (Module.MEASURE, Method.TRT_LATENCY), (Module.RUN_ENGINE, Method.TENSORRT),
-         (Module.BUILD_PLUGIN, Method.NVCC),
+         (Module.BUILD_PLUGIN, Method.NVCC), (Module.PROFILE_ENGINE, Method.NSYS),
          (Module.GAP_ANALYSIS, Method.DETERMINISTIC_V2), (Module.MINING, Method.DETERMINISTIC_V2),
          (Module.AUGMENT, Method.GUIDED_AUGMENT), (Module.GAP_ANALYSIS, Method.ASTRA_ATTRIBUTE),
          (Module.GAP_ANALYSIS, Method.TASK_METRICS)}

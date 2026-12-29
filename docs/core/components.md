@@ -111,7 +111,8 @@ Additional implemented modules:
   optimization profile, layers by precision and plugin layers by type, timing cache), the
   `Measurement` / `MeasureTarget` a deployment check reports and the manifest of an engine run
   (`khai.engine-outputs.v1`: the engine by digest, the GPU, and each sample's output tensors with their
-  type, shape and `model-output-tensor` file).
+  type, shape and `model-output-tensor` file) and an engine's profile (`khai.engine-profile.v1`: the GPU time of a run
+  for each layer, with its ONNX nodes and kernels, and for each stage).
 - `cv/schema/components.py` quantizer / exporter / fitter / compiler: typed `QuantizeRequest`/`Quantized`,
   `ExportRequest`/`Exported`, `Fitted` with its `FitRung` history and `CompileRequest`/`Compiled` (one
   engine per exported graph; the plugin libraries, `trt-plugin-library` objects, that the build loads and
@@ -119,7 +120,9 @@ Additional implemented modules:
   operation and module `run_engine`: one compiled engine run on samples of `model-input-tensor` objects,
   fed as they are, its raw outputs kept and named in a `model-engine-outputs` manifest); `PluginBuildRequest`/`PluginBuild` (the
   plugin builder, operation and module `build_plugin`: a tree of `trt-plugin-source` files, with the macros to set,
-  built into one `trt-plugin-library`; the plugins it registers and the compiler's log); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
+  built into one `trt-plugin-library`; the plugins it registers and the compiler's log); `EngineProfileRequest`/`EngineProfile` (the engine
+  profiler, operation and module `profile_engine`, as `profile` is a dataset's: where one engine's GPU time goes, per layer
+  and per stage of the model, a name for a group of ONNX nodes); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
   deployment checker's and student evaluator's requests on engines, bound to their kinds once the deploy
   stack's `measure.trt_latency` / `trt_accuracy` are built (the kinds take `GearRequest` until then, which
   the model stack's `measure.local_gpu` also reads). The default measure method is `trt_latency`: a
@@ -129,7 +132,8 @@ Additional implemented modules:
   range, hardware compatibility, timing cache, strict precision); `methods/measure.py` `local_gpu`,
   `trt_latency` (`combine`: the timed graphs' numbers added, `sum`, or one graph's) and `trt_accuracy`;
   `methods/run_engine.py` the TensorRT run (warm-up runs); `methods/build_plugin.py` the nvcc build (C++ standard,
-  host optimization level, time limit).
+  host optimization level, time limit); `methods/profile_engine.py` the Nsight Systems trace (runs, batch, how many layers
+  the result lists, time limit).
 - `cv/workflows/`: workflow YAML, `data/steps.yaml`, step types and workflow validation;
   no orchestration or model-selection metadata. `model_gear/quantize.yaml` is the Model Gear up to ONNX without a
   deployment target: baseline, accuracy-only fit ladder (`actions`, `max_drop`, `gate_metrics`,

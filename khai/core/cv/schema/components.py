@@ -33,7 +33,17 @@ from khai.core.cv.schema.common import (
     Text,
     Versioned,
 )
-from khai.core.cv.schema.deploy import HardwareProfile, Measurement, MeasureTarget, PluginName
+from khai.core.cv.schema.deploy import (
+    UNASSIGNED,
+    GpuState,
+    HardwareProfile,
+    LayerTime,
+    Measurement,
+    MeasureTarget,
+    PluginName,
+    ProfileTotals,
+    StageTime,
+)
 from khai.core.cv.schema.export import CALIBRATED_PRECISIONS, Calibration
 from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.workflow import HyperparameterSpace, SelectionPolicy
@@ -667,11 +677,7 @@ class EngineRunRequest(Versioned):
         """The graph names one of the compiled engines (needed when there are several); sample ids are
         unique.
         """
-        graphs = [entry.graph for entry in self.compiled.engines]
-        if self.graph is None and len(graphs) > 1:
-            raise ValueError(f"name the graph to run: the compile has engines for {', '.join(graphs)}")
-        if self.graph is not None and self.graph not in graphs:
-            raise ValueError(f"the compile has no engine for graph {self.graph}")
+        _one_graph(self.compiled, self.graph, "run")
         ids = [sample.id for sample in self.samples]
         if len(ids) != len(set(ids)):
             raise ValueError("a sample id is given once")
@@ -768,6 +774,81 @@ class PluginBuild(Versioned):
         """The library is a plugin library object."""
         _plugin_libraries([self.library])
         return self
+
+
+class StageNodes(Document):
+    """A stage of the model for a profile: its name and its ONNX nodes, each a node's name, or a pattern where ``*``
+    stands for any characters (``/feature/*``).
+    """
+
+    stage: Text
+    nodes: list[Text] = Field(min_length=1)
+
+
+class EngineProfileRequest(Versioned):
+    """The ``engine-profiler`` request: profile the engine of ``graph`` from ``compiled`` (its only engine when
+    ``graph`` is not given), layer by layer, and add the layers up by ``stages``. A node belongs to the stage that
+    names it, else to the first stage with a pattern it fits; a layer, to the stage of most of the nodes fused into
+    it.
+    """
+
+    model: Text
+    compiled: Compiled
+    graph: Optional[Identifier] = None  # needed when compiled has more than one engine
+    stages: list[StageNodes] = []  # none: the time per layer only
+
+    @model_validator(mode="after")
+    def _one_engine_and_distinct_stages(self) -> "EngineProfileRequest":
+        """The graph names one of the compiled engines (needed when there are several); a stage is given once, under
+        another name than ``UNASSIGNED``, and no node or pattern is in two stages.
+        """
+        _one_graph(self.compiled, self.graph, "profile")
+        names = [entry.stage for entry in self.stages]
+        if len(names) != len(set(names)):
+            raise ValueError("a stage is given once")
+        if UNASSIGNED in names:
+            raise ValueError(f"{UNASSIGNED} is the stage of the layers no stage takes: use another name")
+        owner: dict[str, str] = {}
+        for entry in self.stages:
+            for node in entry.nodes:
+                if owner.setdefault(node, entry.stage) != entry.stage:
+                    raise ValueError(f"node {node} is in the stages {owner[node]} and {entry.stage}")
+        return self
+
+
+class EngineProfile(Versioned):
+    """The ``engine-profiler`` result: the graph whose engine was profiled, the totals of a run, the time of each stage
+    and of the slowest layers, the whole profile (``ArtifactSchema.ENGINE_PROFILE``,
+    ``schema.deploy.EngineProfileDocument``), the profiler's own report, the checkpoint the engine came from, and the
+    GPU with its state during the profiled runs. A profiler slows a run down: ``measure`` says how long one takes.
+    """
+
+    graph: Identifier
+    totals: ProfileTotals
+    stages: list[StageTime] = []
+    slowest_layers: list[LayerTime]
+    profile: Ref
+    trace: Ref
+    checkpoint: Ref
+    hardware: HardwareProfile
+    gpu_state: GpuState
+    provenance: Object
+
+    @model_validator(mode="after")
+    def _a_profile(self) -> "EngineProfile":
+        """The profile is an engine profile object."""
+        if self.profile.schema_ != ArtifactSchema.ENGINE_PROFILE.value:
+            raise ValueError(f"the profile is a {ArtifactSchema.ENGINE_PROFILE.value} object")
+        return self
+
+
+def _one_graph(compiled: Compiled, graph: Optional[str], use: str) -> None:
+    """``ValueError`` unless ``graph`` is one of the compiled engines' (or the compile has only one)."""
+    graphs = [entry.graph for entry in compiled.engines]
+    if graph is None and len(graphs) > 1:
+        raise ValueError(f"name the graph to {use}: the compile has engines for {', '.join(graphs)}")
+    if graph is not None and graph not in graphs:
+        raise ValueError(f"the compile has no engine for graph {graph}")
 
 
 def _plugin_libraries(libraries: list[Ref]) -> None:
@@ -947,6 +1028,7 @@ KINDS = {
     ComponentKind.COMPILER: (CompileRequest, Compiled),
     ComponentKind.ENGINE_RUNNER: (EngineRunRequest, EngineOutputs),
     ComponentKind.PLUGIN_BUILDER: (PluginBuildRequest, PluginBuild),
+    ComponentKind.ENGINE_PROFILER: (EngineProfileRequest, EngineProfile),
     ComponentKind.FITTER: (GearRequest, Fitted),
     ComponentKind.LABELER: (GearRequest, Enriched),
     ComponentKind.VERIFIER: (GearRequest, Enriched),
