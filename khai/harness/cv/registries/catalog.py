@@ -38,7 +38,8 @@ def _task_kind(context: CvContext, profile: str) -> str:
 
 
 def _model_row(context: CvContext, key: str, host: HostBinding) -> Row:
-    """The row of site binding ``key``; it lists its metric only when the binding may evaluate."""
+    """The row of site binding ``key``; it lists its metric only when the binding may evaluate, and its
+    ``image`` only when that is one that a master skill names for the model."""
     binding = host.binding
     evaluates = Operation.EVALUATE in host.operations
     return {
@@ -52,6 +53,7 @@ def _model_row(context: CvContext, key: str, host: HostBinding) -> Row:
         "binding_digest": host.digest,
         "component_binding_digest": binding.fingerprint,
         "capabilities": list(host.operations),
+        **({} if binding.spec.image is None else {"image": binding.spec.image}),
         "metrics": [deepcopy(binding.spec.metric)] if evaluates else [],
         "workflows": _workflows_for(context, host.operations),
         "requirements": deepcopy(host.requirements),

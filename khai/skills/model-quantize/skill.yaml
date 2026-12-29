@@ -1,0 +1,30 @@
+# The step card of this skill: what KHAI runs for a step that uses model-quantize. SKILL.md says what the step
+# means and when to use it.
+apiVersion: khai.skill/v1
+name: model-quantize
+version: 1.0.0
+description: Make a copy of a trained model at a lower precision, FP16 or INT8.
+task:
+  type: docker
+  image: pytorch
+  job:
+    operation: quantize
+    component: student.quantize
+    method: {quantize: "ptq_${with.precision}"}
+    request:
+      checkpoint: ${inputs.checkpoint}
+      precision: ${with.precision}
+      calibration: ${inputs.calibration}
+      calibration_role: ${inputs.calibration.role}
+requirements: {gpu: 1, shm: 8g, network: none}
+after: [deft-data/check_disjoint]
+inputs:
+  checkpoint: {format: model-checkpoint}
+  calibration: {format: khai.dataset.v1, required: false}  # an INT8 copy needs it, an FP16 copy takes none
+params:
+  precision: {type: string, enum: [fp16, int8]}
+params_from: quantize
+outputs:
+  checkpoint: {format: model-checkpoint, from: result.checkpoint}
+timeout: 2h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

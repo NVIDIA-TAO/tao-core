@@ -19,13 +19,12 @@ except ModuleNotFoundError:  # Python 3.10
 
 from khai.core.errors import ValidationError
 from khai.harness.agents.intake import INTAKE_AGENT
-from khai.harness.cv.loop.session import SessionConfig
+from khai.harness.cv.site import CvConfig
 
 from khai.apps.bootstrap.logs import ACCESS_LOGGER, PollAccessFilter, configure_logging
 from khai.apps.config.app import DEFAULT_EXEC_IMAGE, DUMMY_USER_ID, AppConfig
 from khai.apps.config.cv import BUILTIN_CV_CONFIG
 from khai.apps.config.database import DEFAULT_DATABASE_PATH, DatabaseConfig
-from khai.apps.config.gpu_smoke import DEFAULT_GPU_SMOKE_DIR, GpuSmokeConfig
 from khai.apps.config.llm import LLMSettings
 from khai.apps.config.logs import LogFormat, LogSettings
 from khai.apps.config.server import ServerConfig
@@ -105,7 +104,7 @@ class AppConfigTests(unittest.TestCase):
 
     def test_children_must_be_typed(self):
         base = AppConfig.from_environment(AGENT)
-        for bad in ({"server": "127.0.0.1:8650"}, {"database": "/tmp/x.db"}, {"gpu_smoke": "/tmp/smoke"}):
+        for bad in ({"server": "127.0.0.1:8650"}, {"database": "/tmp/x.db"}):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
                 AppConfig(scope=base.scope, gateway_agent=base.gateway_agent, **bad)
 
@@ -121,17 +120,6 @@ class ServerConfigTests(unittest.TestCase):
     def test_non_loopback_host_is_rejected(self):
         with self.assertRaises(ValidationError):
             ServerConfig.from_environment({"KHAI_GATEWAY_HOST": "192.168.1.5"})
-
-
-class GpuSmokeConfigTests(unittest.TestCase):
-    def test_the_state_directory_defaults_and_expands_the_home_directory(self):
-        self.assertEqual(AppConfig.from_environment(AGENT).gpu_smoke.state_dir, DEFAULT_GPU_SMOKE_DIR)
-        config = GpuSmokeConfig.from_environment({"KHAI_GPU_SMOKE_DIR": "~/smoke"})
-        self.assertEqual(config.state_dir, Path.home() / "smoke")
-
-    def test_a_relative_state_directory_is_rejected(self):
-        with self.assertRaises(ValidationError):
-            GpuSmokeConfig.from_environment({"KHAI_GPU_SMOKE_DIR": "relative/smoke"})
 
 
 class DatabaseConfigTests(unittest.TestCase):
@@ -337,32 +325,24 @@ class AgentLimitSettingsTests(unittest.TestCase):
 
 
 class BuiltInCvConfigTests(unittest.TestCase):
-    """apps/config/khai-cv.json: the gear images and their routing; its files are in the working folder."""
+    """apps/config/khai-cv.json: its files are in the working folder, and it names no image."""
 
-    def test_every_path_is_in_the_working_folder_and_each_operation_has_its_image(self):
+    def test_every_path_is_in_the_working_folder_and_it_names_no_image(self):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
-            config = SessionConfig.load(BUILTIN_CV_CONFIG, work)
-        self.assertEqual(config.domain, "production")
-        for path in (config.db, config.workspace, config.site, config.scenario, config.data_gear_root):
+            config = CvConfig.load(BUILTIN_CV_CONFIG, work)
+        for path in (config.db, config.workspace, config.site, config.data_gear_root):
             self.assertTrue(path.is_relative_to(work), path)
-        execution = config.gear_execution
-        self.assertEqual(set(execution.images), {"pytorch", "deploy", "data_services"})
-        routes = {operation: execution.key_for(operation) for operation in ("compile", "probe", "analyze", "train", "measure")}
-        # measure runs where its default method is: the deploy stack's trt_latency (local_gpu only when chosen)
-        self.assertEqual(
-            routes,
-            {"compile": "deploy", "probe": "data_services", "analyze": "data_services", "train": "pytorch", "measure": "deploy"},
-        )
-        self.assertIsNone(execution.container_user)  # per machine: the working folder's site.json sets it
+        self.assertNotIn("images", BUILTIN_CV_CONFIG.read_text(encoding="utf-8"))  # the master skills do
+        self.assertIsNone(config.gear_execution.container_user)  # per machine: the working folder's site.json sets it
 
     def test_the_working_folders_site_file_sets_this_machines_values(self):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
-            site = {"bindings": [], "data_gear": {"gpus": 2, "execution": {"container_user": "1000:1001"}}}
+            site = {"bindings": [], "data_gear": {"execution": {"container_user": "1000:1001"}}}
             (work / "site.json").write_text(json.dumps(site), encoding="utf-8")
-            config = SessionConfig.load(BUILTIN_CV_CONFIG, work)
-        self.assertEqual((config.gpus, config.gear_execution.container_user), (2, "1000:1001"))
+            config = CvConfig.load(BUILTIN_CV_CONFIG, work)
+        self.assertEqual(config.gear_execution.container_user, "1000:1001")
         self.assertEqual(config.gear_execution.shm_size, "8g")  # the built-in value stays
 
     @unittest.skipIf(tomllib is None, "reading pyproject.toml needs Python 3.11")

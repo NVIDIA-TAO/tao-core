@@ -51,6 +51,7 @@ import khai.core
 import khai.op
 from khai.core.cv.container import (
     CONTRACT_VERSION,
+    CV_CONTRACT,
     DOMAIN,
     ENTRYPOINT,
     EXIT_CODES,
@@ -59,8 +60,10 @@ from khai.core.cv.container import (
     JOB_STATES,
     LOG_FILE,
     MANIFEST_FILE,
+    MANIFESTS,
     RESULT_FILE,
     VERBS,
+    VERSIONS,
     CheckResult,
     Describe,
     Exit,
@@ -82,7 +85,7 @@ from khai.op import flows, plugins, registry
 from khai.op.environment import nvidia_gpus
 from khai.op.jobs import JobArtifacts, JobContext, invoke
 from khai.op.jobs.jobs import OBJECTS_DIR, pack_directory
-from khai.op.loader import discover
+from khai.op.loader import discover, load_manifest
 from khai.op.progress import Cancelled, Pace, Progress, active
 from khai.op.resolved import Resolved
 
@@ -99,7 +102,6 @@ NAMED_SCHEMAS = {LOG_FILE: ArtifactSchema.OPERATION_LOG, OutputFile.CHECKPOINT.v
 SUFFIX_SCHEMAS = ((".onnx", ArtifactSchema.ONNX_MODEL), (".onnx.data", ArtifactSchema.ONNX_DATA),
                   (".json", ArtifactSchema.JSON), (".jsonl", ArtifactSchema.JSON))   # else a dataset file
 REQUEST_VERSION = 1                            # the JobRequest version this image reads
-VERSIONS = "versions"                          # Describe.capabilities: khai.core and CV contract versions
 EXIT_STATUS = {Exit.SUCCEEDED: OpStatus.SUCCEEDED, Exit.CANCELLED: OpStatus.CANCELLED}   # else: failed
 ALL_DEVICES, NO_DEVICES = "all", frozenset({"", "none", "void", "-1"})   # *_VISIBLE_DEVICES: every GPU / none
 LOG = logging.getLogger(__name__)
@@ -422,17 +424,18 @@ def versions() -> dict[str, Any]:
     """What this image was built from: the khai.core version and the CV contract version
     (``khai.core.cv.schema``); the khai.op version is the document's ``version``.
     """
-    versions = {"khai.core": khai.core.__version__, "cv_contract": PACK_CONTRACT_VERSION}
+    versions = {"khai.core": khai.core.__version__, CV_CONTRACT: PACK_CONTRACT_VERSION}
     return {**versions, **plugins.active_distributions()}
 
 
 def describe() -> dict[str, Any]:
-    """``khai-op describe``: the ``Describe`` document of this image (its exit codes and versions under
-    ``capabilities``).
+    """``khai-op describe``: the ``Describe`` document of this image (its models, its exit codes and versions
+    under ``capabilities``).
     """
+    manifests = {model: load_manifest(pack) for model, pack in sorted(discover().items())}
     document = {"container_contract": CONTRACT_VERSION, "domain": DOMAIN, "entrypoint": ENTRYPOINT,
                 "version": khai.op.__version__, "verbs": dict(VERBS), "operations": operations(),
-                "capabilities": {"payload_type": OPERATION_TYPE, "models": sorted(discover()),
+                "capabilities": {"payload_type": OPERATION_TYPE, "models": list(manifests), MANIFESTS: manifests,
                                  "stacks": stacks(), VERSIONS: versions(),
                                  "exit_codes": {str(int(code)): meaning for code, meaning in EXIT_CODES.items()},
                                  "job_states": dict(JOB_STATES)}}
@@ -480,5 +483,5 @@ def check() -> tuple[CheckResult, ...]:
     return tuple(checks)
 
 
-__all__ = ["COMPONENT_OPERATIONS", "VERSIONS", "JobOutcome", "JobPaths", "check", "describe", "execute", "idle", "native_job",
+__all__ = ["COMPONENT_OPERATIONS", "JobOutcome", "JobPaths", "check", "describe", "execute", "idle", "native_job",
            "operations", "places", "require_inside", "run", "settings", "versions", "visible_gpus", "write_manifest"]

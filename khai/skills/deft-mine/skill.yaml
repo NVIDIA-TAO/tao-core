@@ -1,0 +1,44 @@
+# The step card of this skill: what KHAI runs for a step that uses deft-mine. SKILL.md says what the step means
+# and when to use it.
+apiVersion: khai.skill/v1
+name: deft-mine
+version: 1.0.0
+description: Pick rows of the mining pool that look like the failures of the best model.
+task:
+  type: docker
+  image: pytorch
+  job:
+    operation: mine
+    component: mine.${plan.model}
+    method: {mining: "${with.method}"}
+    request:
+      checkpoint: ${inputs.best.checkpoint}
+      embeddings: ${inputs.best.embeddings}
+      proxy: ${inputs.proxy}
+      pool: ${inputs.pool}
+      heldout: ["${inputs.held_out}"]
+      report: ${inputs.gaps.provenance.report}
+      routing: ${inputs.routing}
+      exclude: ["${inputs.used.selection.sample_ids}"]
+requirements: {gpu: plan, shm: 8g, network: none}
+after: [deft-data/check_disjoint]
+inputs:
+  best: {format: khai.evaluation}
+  proxy: {format: khai.dataset.v1}
+  pool: {format: khai.dataset.v1}
+  gaps: {format: khai.gap-analysis}
+  routing: {format: khai.routing}  # empty: nothing to mine, so the step is skipped
+  used: {format: khai.training-rows, required: in_loop}  # all rows so far: none of them is picked again
+  held_out: {format: khai.dataset.v1, added_by: khai}  # the test set: no row that looks like it is picked
+params:
+  method:
+    type: string
+    enum: [knn_embedding, hybrid_mining, deterministic_v2]
+    default: ${plan.methods.mining}
+  max_samples: {type: integer, min: 1, max: 50000, required: false}
+params_from: mining
+outputs:
+  selection: {format: khai.selection, from: result}
+  count: {type: integer, from: result.count}
+timeout: 2h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

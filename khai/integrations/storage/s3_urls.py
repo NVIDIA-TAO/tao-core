@@ -14,17 +14,22 @@ A key ending in "/" names a prefix (a folder): every object whose key starts wit
 ``s3://<bucket>/`` names the whole bucket. The key is the URL path exactly as written, without
 percent-decoding, so keys containing ``%``, ``?``, ``#`` or a backslash cannot be named. URLs
 with a query, fragment or user information are rejected. Errors never echo the URL.
+
+``parse_transfer_url`` also accepts the URLs of files that go over the worker channel
+(``khai://gateway/<key>``, ``khai.core.contracts.jobs.GATEWAY_OBJECTS``). They are no S3 URLs: whoever signs
+URLs or opens a bucket uses ``parse_object_url``, which refuses them.
 """
 
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from khai.core.contracts.jobs import MAX_OBJECT_URL_CHARS
+from khai.core.contracts.jobs import GATEWAY_OBJECTS, MAX_OBJECT_URL_CHARS
 from khai.core.contracts.storage_objects import normalize_storage_directory, validate_storage_key
 from khai.core.errors import ValidationError
 
 S3_SCHEME = "s3"
+GATEWAY_SCHEME, _GATEWAY = GATEWAY_OBJECTS.rstrip("/").split("://")
 
 _ENDPOINT_SCHEMES = frozenset({"http", "https"})
 _BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
@@ -90,7 +95,8 @@ def normalize_endpoint_url(text: str) -> str:
 
 @dataclass(frozen=True)
 class ObjectUrl:
-    """A parsed object or prefix URL; ``endpoint`` is None for an ``s3://`` URL.
+    """A parsed object or prefix URL; ``endpoint`` is None for an ``s3://`` URL and
+    for one of the gateway, whose ``bucket`` is the gateway.
 
     ``key`` is the object key, or for a prefix the key prefix: "" or a path ending in "/".
     """
@@ -105,7 +111,7 @@ class ObjectUrl:
     def text(self) -> str:
         """The canonical URL: normalized endpoint, then bucket and key as written."""
         base = (
-            f"{S3_SCHEME}://{self.bucket}" if self.endpoint is None else f"{self.endpoint}/{self.bucket}"
+            f"{self.scheme}://{self.bucket}" if self.endpoint is None else f"{self.endpoint}/{self.bucket}"
         )
         return f"{base}/{self.key}"
 
@@ -117,7 +123,7 @@ class ObjectUrl:
         """
         if not self.is_prefix or type(relative_key) is not str:
             raise _invalid("url")
-        child = parse_object_url(f"{self.text}{relative_key}")
+        child = parse_transfer_url(f"{self.text}{relative_key}")
         if child.is_prefix:
             raise _invalid("key")
         return child
@@ -139,9 +145,23 @@ def parse_object_url(text: str) -> ObjectUrl:
     Raises ``invalid_object_url`` naming the rejected part (``url``, ``endpoint``, ``bucket``
     or ``key``), never its value.
     """
+    return _parse(text, (S3_SCHEME,))
+
+
+def parse_transfer_url(text: str) -> ObjectUrl:
+    """Parse the URL of a Job's transfer: an S3 one (``parse_object_url``), or one of the gateway
+    (``khai://gateway/<key>``). Raises ``invalid_object_url`` as ``parse_object_url`` does."""
+    target = _parse(text, (S3_SCHEME, GATEWAY_SCHEME))
+    if target.scheme == GATEWAY_SCHEME and target.bucket != _GATEWAY:
+        raise _invalid("url")
+    return target
+
+
+def _parse(text: str, schemes: tuple[str, ...]) -> ObjectUrl:
+    """Parse a URL with one of these ``schemes`` or on an endpoint."""
     text = _require_clean_text(text, "url")
     scheme = text.split(":", 1)[0].lower()
-    if scheme == S3_SCHEME:
+    if scheme in schemes:
         parts = urlsplit(text)
         if parts.query or parts.fragment or "@" in parts.netloc or ":" in parts.netloc:
             raise _invalid("url")

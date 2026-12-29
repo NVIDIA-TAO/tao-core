@@ -7,13 +7,20 @@ khai's own configurations are the only ones read: ``BUILT_IN`` declares
 ``config/models``) with its sibling ``common`` building blocks, and enables only ``siglip2_pas``:
 ``siglip2``'s folder holds the sections PAS extends and is not a model until it is enabled. Other
 repositories' ``khai.config`` entry points are ignored, so an installed gear repository never adds
-models to the catalog. ``specs()`` returns the built-in declaration and any test-installed ones in
-name order. Tests install a declaration for a block through ``installed()``, which resets every
+models to a host's catalog.
+
+An operation image has more models than khai knows: its stack plug-ins bring them, each with a
+declaration of its own (``khai.op.plugins.StackPlugin.config``). ``khai.op`` registers where these
+come from (``register_source``), and only there are they declared. A host never imports ``khai.op``;
+it asks the image (``khai-op describe``).
+
+``specs()`` returns the built-in declaration, the image's and any test-installed ones in name order.
+Tests install a declaration for a block through ``installed()``. That and ``reset()`` drop every
 cache that depends on the declarations (the config loader's and the catalog reader's register their
 resets through ``register_cache_reset``).
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
@@ -21,7 +28,7 @@ from functools import cache
 
 @dataclass(frozen=True)
 class ConfigSpec:
-    """One package of model configurations: the built-in one, or one a test installs.
+    """One package of model configurations: the built-in one, a stack plug-in's, or one a test installs.
 
     ``name`` is unique among the declarations ("khai" is the built-in one's); ``models`` is the
     import name of a package holding one folder per model configuration, or ``None`` when the
@@ -42,17 +49,21 @@ class ConfigSpec:
 BUILT_IN = ConfigSpec(name="khai", models="khai.core.cv.config.models", enabled=("siglip2_pas",))
 
 _EXTRA: tuple[ConfigSpec, ...] = ()
+_SOURCES: list[Callable[[], Iterable[ConfigSpec]]] = []
 _DEPENDENT_RESETS: list[Callable[[], None]] = []
 
 
 @cache
 def specs() -> tuple[ConfigSpec, ...]:
-    """The declarations in name order: ``BUILT_IN`` and the test-installed ones. ``ValueError``
+    """The declarations in name order: ``BUILT_IN``, those of an operation image's stacks and the
+    test-installed ones (a test may install one that a stack of its image brings too). ``ValueError``
     naming both origins when a name repeats.
     """
+    of_image = [spec for source in _SOURCES for spec in source()]
+    installed_only = [spec for spec in _EXTRA if spec not in of_image]
     declared = [
         ("khai", BUILT_IN),
-        *((spec.models or "test-installed", spec) for spec in _EXTRA),
+        *((spec.models or "test-installed", spec) for spec in (*of_image, *installed_only)),
     ]
     by_name: dict[str, ConfigSpec] = {}
     origins: dict[str, list[str]] = {}
@@ -67,18 +78,25 @@ def specs() -> tuple[ConfigSpec, ...]:
     return tuple(by_name[name] for name in sorted(by_name))
 
 
+def register_source(source: Callable[[], Iterable[ConfigSpec]]) -> None:
+    """Register what names the declarations of an operation image: those of its active stacks
+    (``khai.op.plugins``, the only caller). ``reset()`` when they change.
+    """
+    _SOURCES.append(source)
+
+
 def register_cache_reset(reset: Callable[[], None]) -> None:
     """Register a cache reset for a module whose caches derive from the declarations (the config
-    loader, the catalog reader); ``installed()`` runs every registered reset on entry and exit.
+    loader, the catalog reader); ``reset()`` runs every registered one.
     """
     _DEPENDENT_RESETS.append(reset)
 
 
-def _reset() -> None:
+def reset() -> None:
     """Drop the declaration cache and every dependent one."""
     specs.cache_clear()
-    for reset in _DEPENDENT_RESETS:
-        reset()
+    for drop in _DEPENDENT_RESETS:
+        drop()
 
 
 @contextmanager
@@ -90,9 +108,9 @@ def installed(spec: ConfigSpec) -> Iterator[ConfigSpec]:
         raise ValueError("installed() takes a ConfigSpec")
     global _EXTRA
     _EXTRA = (*_EXTRA, spec)
-    _reset()
+    reset()
     try:
         yield spec
     finally:
         _EXTRA = tuple(existing for existing in _EXTRA if existing is not spec)
-        _reset()
+        reset()

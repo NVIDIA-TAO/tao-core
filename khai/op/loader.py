@@ -175,8 +175,8 @@ def load_manifest(pack: str | Path) -> dict[str, Any]:
     else:
         raw = model_manifests().get(Path(pack).name) if _builtin(pack) else None
         if raw is None:
-            raise ValueError(f"Model pack has no manifest: {pack} (built-in: a catalog entry of khai's "
-                             f"built-in model configurations; other packs: {PACK_MANIFEST_FILE})")
+            raise ValueError(f"Model pack has no manifest: {pack} (built-in: a catalog entry in the model "
+                             f"configurations of khai or of its stack; other packs: {PACK_MANIFEST_FILE})")
         source = f"declared catalog entry {Path(pack).name}"
     manifest = PackManifest.check(raw, f"manifest {source}")
     if manifest.get("config_schema"):

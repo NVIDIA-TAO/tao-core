@@ -14,7 +14,7 @@ from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import ValidationError
 from khai.harness.agents.intake import INTAKE_AGENT
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 
 from khai.apps.config.cv import (
     PlanRuntimeSettings,
@@ -23,7 +23,6 @@ from khai.apps.config.cv import (
     plan_runtime_settings,
 )
 from khai.apps.config.database import DatabaseConfig
-from khai.apps.config.gpu_smoke import GpuSmokeConfig
 from khai.apps.config.knowledge import KnowledgeSettings
 from khai.apps.config.llm import LLMSettings
 from khai.apps.config.logs import LogSettings
@@ -40,6 +39,7 @@ DEFAULT_EXEC_IMAGE = "python:3.12-slim-bookworm"  # bash and python3, a WORKDIR 
 RETIRED_SETTINGS = {
     "KHAI_WORKER_LISTENER_HOST": "it was renamed to KHAI_WORKER_LISTENER_ADDRESS",
     "KHAI_GPU_SMOKE_TEST": "run the GPU smoke test with `khai smoke-test gpu` instead",
+    "KHAI_GPU_SMOKE_DIR": "the GPU smoke test keeps its files with the plans, in state/gpu-smoke of KHAI_WORK_DIR",
     "KHAI_GPU_SMOKE_WORKER_DATA_ROOT": "the worker now uses its own data directory (data_dir in its worker.json)",
     "KHAI_GATEWAY_AGENT_NAME": "the gateway agent is Intake (khai.harness agents/intake.py, INTAKE_AGENT)",
     "KHAI_GATEWAY_AGENT_VERSION": "the gateway agent is Intake (khai.harness agents/intake.py, INTAKE_AGENT)",
@@ -61,15 +61,14 @@ class AppConfig:
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     llm: LLMSettings | None = None
     worker_listener: WorkerListenerConfig | None = None
-    gpu_smoke: GpuSmokeConfig = field(default_factory=GpuSmokeConfig)
     cv: KhaiCvToolSettings | None = None
     cv_knowledge: bool = True
     plans: PlanRuntimeSettings = field(default_factory=PlanRuntimeSettings)
     logging: LogSettings = field(default_factory=LogSettings)
     knowledge: KnowledgeSettings | None = None
     telemetry: TelemetrySettings = field(default_factory=TelemetrySettings)
-    # The image of the OpenShell sandboxes agents run their scripts in; None: no such sandbox. Read but
-    # unused for now: those sandboxes are disabled (``khai.apps.bootstrap.factory._code_sandbox``).
+    # The image of the OpenShell sandboxes agents run their scripts in, for a gateway on the host with the
+    # OpenShell SDK (the extra ``sandbox``); None: no such sandbox.
     exec_image: str | None = None
     # Agents run their scripts in place, narrowed, in the gateway's own OpenShell sandbox.
     exec_in_place: bool = False
@@ -112,10 +111,6 @@ class AppConfig:
             raise ValidationError(
                 "invalid_config", "worker_listener must be a typed configuration"
             )
-        if not isinstance(self.gpu_smoke, GpuSmokeConfig):
-            raise ValidationError(
-                "invalid_config", "gpu_smoke must be a typed configuration"
-            )
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "AppConfig":
@@ -131,7 +126,6 @@ class AppConfig:
             database=DatabaseConfig.from_environment(environment),
             llm=LLMSettings.from_environment(environment),
             worker_listener=WorkerListenerConfig.from_environment(environment),
-            gpu_smoke=GpuSmokeConfig.from_environment(environment),
             cv=cv_tool_settings(environment),
             cv_knowledge=cv_knowledge_enabled(environment),
             plans=plan_runtime_settings(environment),
@@ -146,8 +140,8 @@ class AppConfig:
 def exec_image(environment: Mapping[str, str]) -> str | None:
     """The image of agents' code sandboxes, ``KHAI_EXEC_IMAGE`` (default ``DEFAULT_EXEC_IMAGE``), for a
     gateway on the host (``KHAI_DEPLOY_MODE`` unset or ``host``): it creates them with the OpenShell
-    SDK. None in a container or an OpenShell sandbox (see ``exec_in_place``). Disabled for now: the
-    gateway makes no such sandbox until the openshell SDK is an approved dependency."""
+    SDK, when that is installed (the extra ``sandbox``). None in a container or an OpenShell sandbox (see
+    ``exec_in_place``)."""
     if (environment.get("KHAI_DEPLOY_MODE") or "host") != "host":
         return None
     return environment.get("KHAI_EXEC_IMAGE", "").strip() or DEFAULT_EXEC_IMAGE

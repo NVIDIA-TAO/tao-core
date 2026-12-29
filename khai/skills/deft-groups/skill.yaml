@@ -1,0 +1,12 @@
+# The step card of this skill: what KHAI runs for a step that uses deft-groups. SKILL.md says what the step
+# means and when to use it.
+apiVersion: khai.skill/v1
+name: deft-groups
+version: 1.0.0
+description: Take the groups that the user has named as those to make images for. It is a fixed rule.
+task:
+  type: code
+  function: scripts/groups.py:to_generate
+  request: {groups: "${plan.image_groups}", task: "${plan.task}"}
+outputs:
+  to_generate: {format: khai.routing}

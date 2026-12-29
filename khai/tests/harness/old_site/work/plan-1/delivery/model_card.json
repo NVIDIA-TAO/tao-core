@@ -1,0 +1,52 @@
+{
+  "plan_id": "plan-1",
+  "revision": 2,
+  "task": [
+    "segmentation.semantic.v1"
+  ],
+  "workflow": "deft_mining",
+  "deployment": {
+    "device": "jetson-agx-orin",
+    "precision": "int8",
+    "runtime": "trt"
+  },
+  "model": "teacher-a",
+  "from": {
+    "attempt": 1,
+    "stage": "data"
+  },
+  "teacher": "teacher-a",
+  "targets": {
+    "kpi": {
+      "metric": "miou",
+      "target": 0.9,
+      "direction": "maximize",
+      "met": false,
+      "value": 0.85
+    },
+    "latency": {
+      "metric": "latency_ms",
+      "target": 33.3,
+      "direction": "minimize",
+      "met": true,
+      "value": 20.0
+    }
+  },
+  "file": null,
+  "sha256": null,
+  "size_bytes": null,
+  "size": null,
+  "source": "SITE_FOLDER/state/work/plan-1/attempt-1/data/train/model.ckpt",
+  "kpi_change": {
+    "metric": "miou",
+    "data_role": "tuning",
+    "baseline": 0.85,
+    "candidate": 0.85,
+    "absolute_change": 0.0,
+    "relative_change": 0.0
+  },
+  "test": {
+    "test_set": "not scored (this KHAI service has no benchmark scorer configured)",
+    "score": null
+  }
+}

@@ -471,6 +471,20 @@ def test_a_write_without_an_idempotency_key_or_with_an_unknown_repeat_is_not_rec
     assert len(calls) == 1  # run once, and its outcome is again unknown
 
 
+def test_a_call_that_cannot_outlive_the_gateway_is_reconciled_as_cut_off_without_a_repeat():
+    calls = []
+
+    async def write(args, ctx):
+        calls.append(args)
+        return {}
+
+    cut_off = ToolFailure(kind=ToolFailureKind.CANCELLED, message="The gateway stopped while it ran")
+    tool = dispatcher(write, effect=ToolEffect.SIDE_EFFECTING, interrupted=cut_off)
+    call = ToolCall(call_id="c", name="echo", arguments={"x": 2})
+    assert asyncio.run(tool.reconcile(call, context())) == ToolResult.failed("c", cut_off)
+    assert calls == []
+
+
 def test_reconciling_a_read_or_a_refused_call_gives_its_definite_result():
     async def echo(args, ctx):
         return {"answer": args["x"]}

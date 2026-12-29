@@ -1,0 +1,49 @@
+# Pick the rows of the mining pool that look like the failures of the start model, and hand them to the user.
+# Nothing is trained.
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata: {name: mining-only, plan: plan-7f3a91, gear: data, skill: deft}
+
+steps:
+  - id: proxy
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.proxy}"}
+    with: {role: proxy}
+  - id: pool
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.mining_pool}"}
+    with: {role: mining_pool}
+  - id: benchmark             # only when the plan has a test set: no row that looks like it is picked
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.benchmark}"}
+    with: {role: benchmark}
+  - id: disjoint
+    uses: deft-data/check_disjoint
+    inputs:
+      proxy: ${steps.proxy.outputs.dataset}
+      mining_pool: ${steps.pool.outputs.dataset}
+      benchmark: ${steps.benchmark.outputs.dataset}
+  - id: baseline
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      dataset: ${steps.proxy.outputs.dataset}
+  - id: gap
+    uses: deft-analyze
+    inputs: {evaluation: "${steps.baseline.outputs.evaluation}"}
+  - id: route
+    uses: deft-route
+    inputs: {gaps: "${steps.gap.outputs.gaps}"}
+  - id: mine
+    uses: deft-mine
+    inputs:
+      best: ${steps.baseline.outputs.evaluation}
+      proxy: ${steps.proxy.outputs.dataset}
+      pool: ${steps.pool.outputs.dataset}
+      gaps: ${steps.gap.outputs.gaps}
+      routing: ${steps.route.outputs.to_mine}
+
+deliver:
+  rows: ${steps.mine.outputs.selection}
+  gaps: ${steps.gap.outputs.gaps}
+  baseline: ${steps.baseline.outputs.evaluation}

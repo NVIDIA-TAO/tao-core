@@ -32,6 +32,9 @@ MIN_OPSET = {QuantizedPrecision.INT8.value: 13, QuantizedPrecision.FP8.value: 19
 # The methods that leave Q/DQ nodes in the graph (explicit quantization); fp16 is a cast.
 CALIBRATED_PRECISIONS = frozenset({QuantizedPrecision.INT8.value, QuantizedPrecision.FP8.value})
 
+# The precisions that KHAI can make a small copy of a model at, from the most accurate one on
+PRECISIONS_BY_ACCURACY = (QuantizedPrecision.FP16.value, QuantizedPrecision.INT8.value)
+
 
 def _relative_path(value: str) -> str:
     """``value`` when it is a relative POSIX path that stays inside the export directory; ``ValueError``
@@ -371,6 +374,7 @@ __all__ = [
     "EXPORT_FORMAT",
     "EXPORT_SCHEMA",
     "MIN_OPSET",
+    "PRECISIONS_BY_ACCURACY",
     "Calibration",
     "ColorOrder",
     "EmbeddingSpace",

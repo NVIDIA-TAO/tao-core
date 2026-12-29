@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Checking a value against the rule on a card: a setting before a step starts, an output after it ended."""
+
+from collections.abc import Mapping
+from typing import Any
+
+from khai.core.cv.validation import canonical_json
+from khai.core.workflow.names import Cause
+from khai.core.workflow.values import value_problem
+from khai.harness.workflow.steps import StepFailed
+
+
+def check_settings(settings: Mapping[str, Any], rules: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """``settings`` with the defaults of ``rules`` for the empty ones. ``StepFailed`` (``bad_request``) names
+    every setting that breaks its rule: a value that an earlier step gave is known only now."""
+    values, found = {name: value for name, value in settings.items() if value is not None}, []
+    for name, rule in rules.items():
+        if name not in values:
+            if rule.get("default") is not None:
+                values[name] = rule["default"]
+            elif rule.get("required", True):
+                found.append(f"{name} is empty")
+            continue
+        problem = value_problem(values[name], rule)
+        if problem:
+            found.append(f"{name} {problem}")
+    if found:
+        raise StepFailed(
+            Cause.BAD_REQUEST, f"The settings do not fit: {'; '.join(found)}", {"problems": found}
+        )
+    return values
+
+
+def check_outputs(outputs: Mapping[str, Any], rules: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """The outputs a card lists, every one of them there (None for an optional one that is empty).
+    ``StepFailed`` (``bad_output``) names each one that is missing or has the wrong type."""
+    values, found = {}, []
+    for name, rule in rules.items():
+        value = values[name] = outputs.get(name)
+        if value is None:
+            if rule.get("required", True):
+                found.append(f"{name} is missing")
+            continue
+        problem = value_problem(value, rule) or _not_json(value)
+        if problem:
+            found.append(f"{name} {problem}")
+    if found:
+        raise StepFailed(Cause.BAD_OUTPUT, f"The outputs do not fit: {'; '.join(found)}", {"problems": found})
+    return values
+
+
+def _not_json(value: Any) -> str | None:
+    """Why an output cannot be saved: a number that is not finite (a loss that became NaN), or no JSON."""
+    try:
+        canonical_json(value)
+    except ValueError:
+        return "holds a number that is not finite (NaN or infinity)"
+    except TypeError:
+        return "is not plain JSON"
+    return None
+
+
+__all__ = ["check_outputs", "check_settings"]

@@ -1,0 +1,35 @@
+# The step card of this skill: what KHAI runs for a step that uses deft-analyze. SKILL.md says what the step
+# means and when to use it.
+apiVersion: khai.skill/v1
+name: deft-analyze
+version: 1.0.0
+description: Find where the model fails on the proxy set, and rank the groups of failures.
+task:
+  type: docker
+  image: data_services
+  job:
+    operation: analyze
+    component: analyze.${plan.model}.${plan.task}
+    method: {gap_analysis: "${with.method}"}
+    request_from: ${inputs.evaluation.analysis_request}  # the evaluation has a ready request
+    request:  # added to it, but only in the rounds of a loop
+      options:
+        round: ${loop.round}
+        pool_used: {value: "${inputs.rows.pool_used}", or: 0.0}
+        previous_ledger: ${inputs.ledger}
+requirements: {gpu: 0, network: [vision_model], secrets: [vision_model]}
+inputs:
+  evaluation: {format: khai.evaluation}
+  rows: {format: khai.training-rows, required: in_loop}  # all rows so far
+  ledger: {format: khai.root-cause-ledger, required: in_loop}  # of the round before
+params:
+  method:
+    type: string
+    enum: [task_metrics, astra_attribute, deterministic_v2]
+    default: ${plan.methods.gap_analysis}
+params_from: gap_analysis
+outputs:
+  gaps: {format: khai.gap-analysis, from: result}
+  ledger: {format: khai.root-cause-ledger, from: result.provenance.ledger, required: false}
+timeout: 2h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed, rate_limited]}

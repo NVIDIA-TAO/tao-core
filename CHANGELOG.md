@@ -1,5 +1,93 @@
 # Changelog
 
+## Unreleased
+
+### Plans run on the workflow engine only
+
+KHAI has a new way to run plans: the plan supervisor writes one workflow file for each gear, and an engine runs its steps
+from start to end ([how it works](docs/harness/cv-workflow-plans.md)). The old way is removed.
+
+**Removed:**
+
+- The CV service and its actions, the workflow segments, the gear sessions and their runner, and the scripted demo.
+- The skills `deft-loop`, `workflow`, `next-teacher` and `run-report`.
+- The settings `"plans": "segments"` and `data_gear.gpus` of the site file, and `KHAI_GPU_SMOKE_DIR`. The gateway does not
+  start with one of them, and says what to do.
+
+**What to do when you update a site:**
+
+1. Let the plans that run now end, or stop them. A plan that has not ended cannot go on after the update.
+2. Remove `"plans": "segments"` and `data_gear.gpus` from `<KHAI_WORK_DIR>/site.json`, and `KHAI_GPU_SMOKE_DIR` from
+   `.env`.
+3. Update the gateway and all workers together.
+
+**What happens to the old plans:** they can still be read and searched, and their reports stay. They cannot be resumed or
+changed, and no new plan can go on from them. A plan that had not ended is shown as stopped. More in
+[plans of earlier versions](docs/harness/cv-workflow-plans.md#plans-of-earlier-versions).
+
+**Images, skills and pipelines are in `khai/skills` only:**
+
+- The master skills (`deft`, `hpo`, `model-gear` and your own) name the images with their address, in the front matter of their
+  `SKILL.md`. A tag such as `:v1.0` is enough. KHAI lets the workers pull the images before the first step of a gear, and keeps the
+  digest for the whole gear ([how](docs/harness/workflow-engine.md#the-images-of-a-run)).
+- The user sees the images in the proposal of a plan.
+- There is no pipeline card (`kind: Pipeline`) any more. A pipeline is a master skill: a `SKILL.md` with a `workflow.yaml`, or with
+  `steps:`. KHAI finds the questions for the user in the step cards, so only the others stand under `asks`
+  ([how](docs/harness/add-a-pipeline.md)).
+- Intake and the CV agent can load the master skills too. The answers of the user are still checked in code.
+- `images`, `models` and `skills` in `site.json`, and `data_gear.execution.images` in the config, are gone. The gateway does not
+  start with one of them, and says where it goes now.
+
+**What to do with your own skills, images and models:**
+
+1. Copy the folders of your skills into `khai/skills`.
+2. Write the addresses of their images under `images:` in the front matter of `khai/skills/deft/SKILL.md`, and your models under
+   `models:`. A pipeline names its images in its own `SKILL.md`.
+3. For a pipeline: move `asks` from its `skill.yaml` into the front matter of its `SKILL.md`. Without a `workflow.yaml`, also move
+   `uses` there, as `steps`. Then delete this `skill.yaml`.
+4. Remove `images`, `models` and `skills` from `<KHAI_WORK_DIR>/site.json`.
+5. Run `khai workflow check`, build the gateway image again, and start the gateway.
+
+**Changed for workers:**
+
+- Workers need no login any more. `KHAI_WORKER_TOKEN`, `khai worker token`, `khai worker add` and `khai worker remove` are gone.
+  Every machine that reaches the worker port can register, so keep this port on a trusted network. The files `worker-token` and
+  `worker-keys.json` in `KHAI_WORK_DIR`, and `worker-token` in the folder of a worker, are no longer used: you can delete them.
+- A worker pulls and starts every image that its gateway names. `KHAI_ALLOWED_IMAGES` is gone.
+- The worker service has a version, now `v1.1`. The gateway uses only workers with its own version. `khai worker list` shows
+  all workers and says which ones have to be upgraded, and KHAI names them before you approve a plan
+  ([how](docs/integrations/compute.md#versions-of-the-worker-service)).
+- A worker sees by itself, each time it starts, whether its machine can run the scripts of agents in OpenShell sandboxes. There is
+  no `KHAI_AGENT_SANDBOXES`. `khai worker list` shows the result and the reason
+  ([how](docs/integrations/code-sandbox.md#turn-it-on-for-a-gpu-worker)).
+- The encrypted channel stays, without keys. `KHAI_HOST_TLS=true` or a certificate chooses it at the setup of a worker.
+
+**New:**
+
+- Steps of one plan can run on different workers without shared folders and without object storage. Their files go through the
+  gateway, over the workers' own connections, and nothing stays there in transit ([how](Knowledge.md#steps-on-a-worker)).
+- A pipeline of a site can leave its workflow file to the plan supervisor (`steps:` in the front matter of its `SKILL.md`).
+  The supervisor writes one for each plan, only from the step cards that the user has approved
+  ([how](docs/harness/add-a-pipeline.md#or-let-the-plan-supervisor-connect-the-steps)).
+- In a plan for a pipeline, single steps can run on a worker or a GPU type of their own (`place` in the request, `worker` and
+  `gpu_type` in a step card), such as the training on an H200 and a test on a Jetson Thor
+  ([how](docs/harness/add-a-pipeline.md#run-a-step-on-another-machine)).
+- A step of a site can make new training rows with a method of its own, as a third path beside mining and generation. The user
+  names the groups of failures that go to it. `khai/examples/third-path/image-edit/` is an example
+  ([how](docs/harness/add-your-own.md#a-third-path-new-data-with-your-own-method)).
+- A plan can only make synthetic images, of groups that the user names, such as `shoe color=grey`. It needs no model and no
+  GPU, and it delivers a folder that a later training can use
+  ([how](docs/harness/cv-workflow-plans.md#a-plan-that-only-makes-images)).
+- A site can name servers that its own steps call (`servers` in `site.json`,
+  [how](docs/harness/add-your-own.md#a-server-of-your-own)).
+- The GPU of a Jetson has the name of its board, and `DGX Spark` can be asked for by this name.
+- `khai workflow check` refuses a step card whose output is a folder. Such a step always failed.
+- The gateway deletes large files that no plan needs any more, 7 days after the plan has ended (`data_gear.keep_files_days`), and
+  a worker those that no step has read for two weeks.
+
+**Also changed:** a gateway with `KHAI_WORK_DIR` needs the worker listener, and the GPU smoke test runs a small workflow
+with the engine of the plans.
+
 ## v0.1
 
 The first release of KHAI (TAO Core). You describe the computer-vision model you need in a chat

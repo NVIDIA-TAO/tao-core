@@ -7,9 +7,10 @@ import unittest
 from jsonschema import Draft202012Validator
 
 from khai.core.cv.catalog.reader import model_manifests, task_profiles
+from khai.core.cv.defaults import load
 from khai.core.errors import KhaiError
+from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.registries.packaged import model_manifests as packaged_manifests
-from khai.harness.cv.runner import default_models
 
 
 def test_every_model_manifest_satisfies_its_schema_and_tasks_exist():
@@ -25,7 +26,7 @@ def test_every_model_manifest_satisfies_its_schema_and_tasks_exist():
 
 class ModelRegistryTests(unittest.TestCase):
     def test_every_pack_is_a_model_spec_with_its_task_metric_and_operations(self):
-        models = default_models()
+        models = ModelRegistry(catalog_specs(), defaults=load())
         self.assertEqual(
             models.ids(),
             ["dinov3", "mask-grounding-dino", "oneformer", "segformer", "siglip2", "siglip2-pas"],

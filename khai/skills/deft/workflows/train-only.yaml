@@ -1,0 +1,61 @@
+# Train the start model on a training set that the user has, and keep the better one of the two models.
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata: {name: train-only, plan: plan-7f3a91, gear: data, skill: deft}
+
+steps:
+  - id: proxy
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.proxy}"}
+    with: {role: proxy}
+  - id: training
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.training}"}
+    with: {role: training}
+  - id: benchmark             # only when the plan has a test set
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.benchmark}"}
+    with: {role: benchmark}
+  - id: disjoint
+    uses: deft-data/check_disjoint
+    inputs:
+      proxy: ${steps.proxy.outputs.dataset}
+      training: ${steps.training.outputs.dataset}
+      benchmark: ${steps.benchmark.outputs.dataset}
+  - id: baseline
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      dataset: ${steps.proxy.outputs.dataset}
+  - id: train
+    uses: deft-train/train_on_set
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      validation: ${steps.proxy.outputs.dataset}
+      training: ${steps.training.outputs.dataset}
+  - id: evaluate
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${steps.train.outputs.checkpoint}
+      dataset: ${steps.proxy.outputs.dataset}
+  - id: keep
+    uses: deft-keep-best/keep
+    inputs:
+      best: ${steps.baseline.outputs.evaluation}
+      candidate: ${steps.evaluate.outputs.evaluation}
+
+final:                        # only when the plan has a test set
+  - id: best-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${steps.keep.outputs.best.checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+  - id: start-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+
+deliver:
+  best: ${steps.keep.outputs.best}
+  baseline: ${steps.baseline.outputs.evaluation}

@@ -6,6 +6,7 @@
 import asyncio
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -34,17 +35,27 @@ CONTINUE_ANSWER = (
     "Your answer above was cut off by the output limit. Continue it exactly where it stopped: do not "
     "repeat any of it, do not start over, and close any open code block or table."
 )
+# An agent with a final tool (``AgentDefinition.final_tool``) hears why its answer is none, and that its last
+# turn has come. The third wrong answer ends the run.
+MAX_ANSWERS_SENT_BACK = 2
+NOT_AN_ANSWER = (
+    "Nobody reads this text. Go on with your task. When you are done, call `{tool}`: only that call is your "
+    "answer."
+)
+LAST_TURN = "This is your last turn. Call `{tool}` now, with the best answer that you have."
 
 
 @dataclass(frozen=True, kw_only=True)
 class ToolLoopResult:
     """The model's final turn, the tool exchange before it (assistant calls, tool results), and
-    the content-free context report (history kept, evidence retrieved; None without retrieval)."""
+    the content-free context report (history kept, evidence retrieved; None without retrieval).
+    ``answer`` is what the final tool returned, for an agent that has one."""
 
     turn: LLMTurn
     exchange: tuple[Message, ...] = ()
     context_report: dict[str, Any] | None = None
     checkpoint: LoopCheckpoint | None = None
+    answer: Mapping[str, Any] | None = None
 
 
 async def run_tool_loop(
@@ -68,6 +79,11 @@ async def run_tool_loop(
     ``max_tool_calls``, ``context_budget_exceeded`` when a request used more than the input
     budget (the provider's count), ``model_timeout`` when one model call takes longer than
     ``model_timeout_seconds``, and ``run_timeout`` past ``invocation_timeout_seconds``.
+
+    An agent with a ``final_tool`` runs until a call of that tool succeeds; what it asked for after it in
+    the same turn is not run. A refused call and a turn without any call go back to the model with the
+    reason, ``MAX_ANSWERS_SENT_BACK`` times at most (``no_valid_answer``). Calls of the final tool are not
+    counted, and in the last turn that the limits leave, the model is told to answer.
     """
     with observe(
         builder.telemetry,
@@ -116,7 +132,15 @@ async def _run(
     context = replace(context, invocation_id=tool_context.invocation_id)
     exchange: tuple[Message, ...] = context.exchange
     calls, model_turns = 0, 0
+    final, wrong_answers = definition.final_tool, 0
     compactor = ContextCompactor(builder, llm)
+
+    def wrong_answer(reason: str) -> None:
+        nonlocal wrong_answers
+        wrong_answers += 1
+        log_event(_LOGGER, "agent.answer_refused", tool=final, count=wrong_answers)
+        if wrong_answers > MAX_ANSWERS_SENT_BACK:
+            raise ProviderError("no_valid_answer", f"The agent gave no valid answer: {reason}")
 
     async def save(current):
         snapshot = LoopCheckpoint(
@@ -182,20 +206,32 @@ async def _run(
                             summaries[call_id] = summary
                     context = replace(context, result_summaries=summaries)
                 context = await compactor.compact(context, save)
-                request = await asyncio.to_thread(builder.build, context, evidence)
+                asked = context
+                last = index + 1 == limits.max_model_turns or calls >= limits.max_tool_calls
+                if final is not None and last:  # only for the model, like the continuation messages
+                    asked = replace(context, exchange=(*context.exchange, _user(LAST_TURN, final)))
+                request = await asyncio.to_thread(builder.build, asked, evidence)
             else:
                 request = prepared.request
             model_turns += 1
             await save(context)
             turn = await _generate(llm, request, limits.model_timeout_seconds, builder.retries)
             continuable = len(parts) < MAX_ANSWER_CONTINUATIONS and index + 1 < limits.max_model_turns
-            if _cut_off(turn) and continuable:
+            if final is None and _cut_off(turn) and continuable:
                 parts.append(turn)
                 log_event(_LOGGER, "llm.answer_continued", continuation=len(parts), chars=len(turn.text))
                 continue
             if parts and not turn.tool_calls:
                 turn = _joined(parts, turn)
             parts.clear()
+            if final is not None and not turn.tool_calls:
+                builder.check_usage(definition, turn)
+                wrong_answer(f"it did not call {final}")
+                said = (turn.as_message(),) if turn.text.strip() else ()
+                exchange = (*exchange, *said, _user(NOT_AN_ANSWER, final))
+                context = replace(context, exchange=exchange)
+                await save(context)
+                continue
             if not turn.tool_calls or not definition.allowed_tools:
                 return ToolLoopResult(
                     turn=turn,
@@ -203,7 +239,7 @@ async def _run(
                     context_report=report,
                     checkpoint=tool_context.last_checkpoint,
                 )
-            calls += len(turn.tool_calls)
+            calls += sum(call.name != final for call in turn.tool_calls)
             exchange = (*exchange, turn.as_message())
             context = replace(context, exchange=exchange)
             await save(context)
@@ -219,6 +255,16 @@ async def _run(
                 exchange = (*exchange, Message.from_tool_result(result))
                 context = replace(context, exchange=exchange)
                 await save(context)
+                if call.name == final:
+                    if result.ok:
+                        return ToolLoopResult(
+                            turn=turn,
+                            exchange=exchange,
+                            context_report=report,
+                            checkpoint=tool_context.last_checkpoint,
+                            answer=result.output,
+                        )
+                    wrong_answer(result.failure.message)
                 if long_result(call, result, limits.long_tool_result_tokens):
                     key = summary_key(call, result)
                     if key in made:  # the same call returned the same result earlier in this run
@@ -230,11 +276,18 @@ async def _run(
                     summarizing[call.call_id] = made[key]
         raise ProviderError(
             "tool_rounds_exhausted",
-            f"The model still asked for tools after {limits.max_model_turns} calls",
+            f"The model still asked for tools after {limits.max_model_turns} calls"
+            if final is None
+            else f"The agent gave no valid answer in its {limits.max_model_turns} turns",
         )
     finally:  # a summary no request will carry: the run ended
         for task in made.values():
             task.cancel()
+
+
+def _user(text: str, tool: str) -> Message:
+    """What KHAI tells an agent about its final ``tool``."""
+    return Message(role=Role.USER, content=text.format(tool=tool))
 
 
 def _cut_off(turn: LLMTurn) -> bool:

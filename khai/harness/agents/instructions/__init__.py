@@ -14,9 +14,10 @@ CV_AGENT = "cv-agent"
 FEEDBACK = "feedback"
 PLAN_SUPERVISOR = "plan-supervisor"
 PLAN_OBSERVER = "plan-observer"
+STEP_AGENT = "step-agent"
 
 
 def agent_instructions(agent: str) -> str:
-    """The instructions of ``agent`` (``INTAKE``, ``CV_AGENT``, ``FEEDBACK``, ``PLAN_SUPERVISOR`` or
-    ``PLAN_OBSERVER``)."""
+    """The instructions of ``agent`` (``INTAKE``, ``CV_AGENT``, ``FEEDBACK``, ``PLAN_SUPERVISOR``,
+    ``PLAN_OBSERVER`` or ``STEP_AGENT``)."""
     return (files(__name__) / f"{agent}.md").read_text(encoding="utf-8").strip()

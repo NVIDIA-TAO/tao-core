@@ -27,7 +27,6 @@ from khai.core.cv.schema.decisions import (
 from khai.core.cv.schema.deploy import EngineMetadata, parse_engine_metadata
 from khai.core.cv.schema.events import EVENT_PAYLOADS, RunEvent
 from khai.core.cv.schema.export import ExportMetadata, parse_export_metadata
-from khai.core.cv.schema.gears import DataGearRequest, DataGearResult, ModelGearRequest, ModelGearResult
 from khai.core.cv.schema.graph import Condition, GraphStep, Link, StepGraph, StopRule
 from khai.core.cv.schema.memory import ExperienceRecord, MemoryHit, MemoryQuery
 from khai.core.cv.schema.methods import MethodInfo, MethodSpec
@@ -59,13 +58,14 @@ from khai.core.cv.schema.plan import (
     run_digest,
 )
 from khai.core.cv.schema.reports import GapReport, RootCauseReport, RunManifest, RunResult, SearchReport
-from khai.core.cv.schema.request import Request, canonical_role, workflow_id
+from khai.core.cv.schema.request import PipelineRequest, Request, canonical_role, workflow_id
 from khai.core.cv.schema.workflow import Deployment, SearchSpace, SelectionPolicy, Step, Workflow, WorkflowRef
 from khai.core.cv.validation import json_schema
 
 # Published name -> model. ``python -m khai.core.cv schemas --out DIR`` writes each as ``<name>.json``.
 SCHEMAS = {
     "request.v1": Request,
+    "pipeline-request.v1": PipelineRequest,
     "experiment-definition.v1": ExperimentDefinition,
     "workflow.v1": Workflow,
     "workflow-ref.v1": WorkflowRef,
@@ -87,10 +87,6 @@ SCHEMAS = {
     "gap-report.v1": GapReport,
     "root-cause-report.v1": RootCauseReport,
     "search-report.v1": SearchReport,
-    "data-gear-request.v1": DataGearRequest,
-    "data-gear-result.v1": DataGearResult,
-    "model-gear-request.v1": ModelGearRequest,
-    "model-gear-result.v1": ModelGearResult,
     **{f"decision-{point.value.replace('_', '-')}.v1": model for point, model in DECISION_POINTS.items()},
     "experience-record.v1": ExperienceRecord,
     "memory-query.v1": MemoryQuery,
@@ -143,10 +139,6 @@ __all__ = [
     "ExportMetadata",
     "parse_export_metadata",
     "parse_engine_metadata",
-    "DataGearRequest",
-    "DataGearResult",
-    "ModelGearRequest",
-    "ModelGearResult",
     "Condition",
     "GraphStep",
     "Link",
@@ -187,6 +179,7 @@ __all__ = [
     "RunManifest",
     "RunResult",
     "SearchReport",
+    "PipelineRequest",
     "Request",
     "canonical_role",
     "workflow_id",

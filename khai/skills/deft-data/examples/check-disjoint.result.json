@@ -1,0 +1,29 @@
+{
+ "benchmark": {
+  "classes": [],
+  "embedding_count": 0,
+  "embedding_spaces": [],
+  "format": "retrieval.identities",
+  "image_count": 981,
+  "role": "benchmark",
+  "sample_count": 3924
+ },
+ "mining_pool": {
+  "classes": [],
+  "embedding_count": 0,
+  "embedding_spaces": [],
+  "format": "retrieval.identities",
+  "image_count": 12208,
+  "role": "mining_pool",
+  "sample_count": 19766
+ },
+ "proxy": {
+  "classes": [],
+  "embedding_count": 0,
+  "embedding_spaces": [],
+  "format": "retrieval.identities",
+  "image_count": 560,
+  "role": "proxy",
+  "sample_count": 2240
+ }
+}

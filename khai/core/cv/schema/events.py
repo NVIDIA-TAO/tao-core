@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run events: the lines of ``events.jsonl`` in the run workspace (``khai.cv.run-event.v1``).
 
-The host runner appends them (``khai.harness.cv.runner``); readers page through them by ``seq``. Delivery is
+A program that runs a workflow of its own appends them; readers page through them by ``seq``. Delivery is
 at-least-once: consumers deduplicate by ``(run_id, seq)``. ``usage`` carries the run's resource counters
 (``wall_s``, ``failures``, ...); it never needs CV metrics. Types: ``vocab.EventType``.
 """

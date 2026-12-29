@@ -1,18 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Trusted-network worker registration and JSON-RPC over plaintext WebSockets.
+"""Worker registration and JSON-RPC over WebSockets, plain on a trusted network or encrypted.
 
-The host listens; local and remote workers connect back over INET. Binding
-labels partition traffic; they provide no
-authentication. A listener without configured bindings accepts any well-formed
-worker registration and applies no scope or target partitioning to its requests.
+The host listens; local and remote workers connect back over INET. There is no login: every
+peer that reaches the port can register as a worker, gets the Jobs that the host sends it, and can
+ask for the credentials that those Jobs name. So the port belongs on a trusted network. Without a
+certificate of the host the traffic is plain text; with one the channel is encrypted (``tls``), and a
+worker knows that it speaks to its host. Binding labels partition traffic; they are no login.
+A listener without configured bindings accepts any well-formed registration and applies no scope
+or target partitioning to its requests.
+
+A worker says which version of the worker service it runs (``khai.core.worker_version``). The host uses only
+workers with its own version. It refuses every other one (``worker_outdated``) and remembers it, so
+that people can be told which worker they have to upgrade (``HostWorkerListener.outdated_workers``).
 Accepted operations survive connection loss and are never replayed.
 
 Besides registration and heartbeats, a worker sends two other requests: it asks the
 host to sign an object URL for a transfer of the Job it runs (``worker.resolve_object_url``),
 and for the value of a credential of a Job whose operation it starts
-(``worker.resolve_credential``).
+(``worker.resolve_credential``). The host answers only for a Job that it sent to this worker and
+that has not ended, and only for what the Job's request names (``job_access``). At a site without
+object storage the files of a Job go over this channel too: the worker asks for each part of a file, or
+brings it (``worker.move_object_part``, ``object_part_messages``).
 """
 
 import asyncio
@@ -22,14 +32,18 @@ import logging
 import os
 import re
 import socket
+import ssl
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from khai.core.contracts.jobs import JobHandle, JobSpec
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import WorkerRegistration
+from khai.core.contracts.worker_channels import OutdatedWorker, WorkerRegistration, outdated_worker
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
 from khai.core.errors import (
     CapabilityError,
@@ -40,6 +54,7 @@ from khai.core.errors import (
     ValidationError,
 )
 from khai.core.telemetry import TelemetryRecorder
+from khai.core.worker_version import WORKER_SERVICE_VERSION, is_newer
 from khai.integrations.compute.channel import (
     RpcMessage,
     RpcProtocolError,
@@ -49,6 +64,8 @@ from khai.integrations.compute.channel import (
     rpc_request,
     rpc_result,
 )
+from khai.integrations.compute.job_access import MovedObjects, SentJobs, require_credential, require_object
+from khai.integrations.compute.object_part_messages import ObjectPartReply, ObjectPartRequest
 from khai.integrations.compute.object_url_messages import (
     CredentialReply,
     CredentialRequest,
@@ -57,6 +74,7 @@ from khai.integrations.compute.object_url_messages import (
 )
 from khai.integrations.compute.telemetry_delivery import METHOD as TELEMETRY_METHOD
 from khai.integrations.compute.telemetry_delivery import accept_batch, delivery_consumer, relay
+from khai.integrations.compute.tls import HostCertificate, HostTls
 from khai.integrations.compute.transport import (
     MAX_FRAME_BYTES,
     RequestNotSentCancelled,
@@ -67,13 +85,16 @@ from khai.integrations.compute.transport import (
 
 if TYPE_CHECKING:
     from khai.integrations.compute.object_urls import ObjectUrlSigner
+    from khai.integrations.compute.relay import GatewayFiles
     from khai.integrations.telemetry.store import SQLiteTelemetryStore
 
 _LOGGER = logging.getLogger(__name__)
 OBJECT_URL_METHOD = "worker.resolve_object_url"
 CREDENTIAL_METHOD = "worker.resolve_credential"
+OBJECT_PART_METHOD = "worker.move_object_part"
 DEFAULT_OBJECT_URL_WAIT_SECONDS = 120.0
 DEFAULT_CREDENTIAL_WAIT_SECONDS = 120.0
+DEFAULT_OBJECT_PART_WAIT_SECONDS = 600.0  # a file of many hours of work waits for a gateway that starts again
 _MAX_PENDING_REQUESTS = 64
 # A command the host stopped waiting for less than this long ago may still be running on the worker:
 # the host sends no new command meanwhile (``worker_busy``), so a slow worker drains its queue instead
@@ -84,6 +105,12 @@ _SLOW_COMMAND_SECONDS = 10.0  # a worker logs each host command that took longer
 _HOST_SLOW_CALL_SECONDS = 5.0  # the gateway logs each worker command that took longer
 _MAX_PENDING_OBJECT_URLS = 16
 _MAX_PENDING_CREDENTIALS = 16
+_MAX_PENDING_OBJECT_PARTS = 16
+_OBJECT_PARTS_AT_ONCE = 8  # the parts of files that the host reads or writes at the same time, of all workers
+# A file has many parts, and each one is checked against its Job. What a Job may move never changes, so it is
+# read from the journal again only after this long, to see whether the Job has ended.
+_JOB_KNOWN_SECONDS = 5.0
+_MAX_KNOWN_JOBS = 64
 _MAX_PENDING_CONTACTS = 64
 # Room in a worker's send queue beyond one reply per in-flight command: heartbeats,
 # refusals, object URL and credential requests.
@@ -91,6 +118,14 @@ _SEND_QUEUE_HEADROOM = 64
 _CREDENTIAL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Repeated failures to reach the host are logged at most this often.
 _CONNECT_FAILURE_LOG_INTERVAL_SECONDS = 60
+# So is each kind of refusal by the host: a refused peer may try again and again.
+_REFUSAL_LOG_INTERVAL_SECONDS = 60
+_MAX_LOGGED_NAME_CHARS = 300
+_MAX_LOGGED_REFUSALS = 128
+# A refused worker of another version tries again at least every 30 seconds. The host forgets one that has not
+# tried for this long: it was stopped, or upgraded under another name.
+_OUTDATED_KEPT_SECONDS = 300.0
+_MAX_OUTDATED_WORKERS = 64
 _WORKER_METHODS = frozenset("worker." + action.value for action in WorkerAction)
 
 
@@ -107,12 +142,20 @@ def _is_heartbeat_ack(message: RpcMessage, heartbeat_id: int) -> bool:
     )
 
 
+def _peer(websocket: Any) -> str:
+    """Where a connection comes from, for the log."""
+    address = getattr(websocket, "remote_address", None)
+    return address[0] if address else "an unknown address"
+
+
 def _failure_reason(error: BaseException) -> str:
     """Name a connection failure by a code only; messages can carry peer-supplied text."""
     if isinstance(error, KhaiError):
         return error.code
     if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
         return "timeout"
+    if isinstance(error, ssl.SSLError):  # its errno is a number of the TLS library
+        return "host_tls_failed"
     if isinstance(error, OSError) and error.errno in errno.errorcode:
         return errno.errorcode[error.errno]
     return "connection_failed"
@@ -129,6 +172,34 @@ async def _settle_resource_task(task: asyncio.Task) -> bool:
         except Exception:
             break
     return cancelled
+
+
+class _QuietLogger(logging.LoggerAdapter):
+    """A logger of the WebSocket library without its debug messages, whatever the level is set to: they
+    write out every message, so also the values of credentials."""
+
+    def isEnabledFor(self, level: int) -> bool:
+        return level > logging.DEBUG and super().isEnabledFor(level)
+
+    def process(self, msg: Any, kwargs: Any) -> tuple[Any, Any]:
+        return msg, kwargs
+
+
+class _ListenerLogger(_QuietLogger):
+    """The listener's own. For a peer that sends no WebSocket request, the library logs a long traceback at
+    each attempt: ``no_request`` gets the connection instead."""
+
+    def __init__(self, logger: logging.Logger, no_request: Callable[[Any], None]) -> None:
+        super().__init__(logger)
+        self._no_request = no_request
+
+    def log(self, level: int, msg: Any, *args: Any, **kwargs: Any) -> None:
+        from websockets.exceptions import InvalidMessage
+
+        if isinstance(sys.exc_info()[1], InvalidMessage):
+            self._no_request((kwargs.get("extra") or {}).get("websocket"))
+        else:
+            super().log(level, msg, *args, **kwargs)
 
 
 def _library():
@@ -225,17 +296,35 @@ def _credential_unavailable() -> ProviderError:
     )
 
 
+def _object_part_unavailable() -> ProviderError:
+    return ProviderError(
+        "object_part_unavailable",
+        "The host did not answer for a part of a file in time",
+        retryable=True,
+    )
+
+
 # What a worker asks its host on its own initiative, by JSON-RPC method: the reply's type, the
 # error code prefix of a rejected or mismatched reply, and the request's name in messages.
 _HOST_REQUESTS = {
     OBJECT_URL_METHOD: (ObjectUrlReply, "object_url", "object URL"),
     CREDENTIAL_METHOD: (CredentialReply, "credential", "credential"),
+    OBJECT_PART_METHOD: (ObjectPartReply, "object_part", "file part"),
 }
+
+
+def _job_name(job: JobHandle) -> str:
+    """A Job as the log names it, escaped and cut: a worker may write anything into its request."""
+    ids = job.key.execution
+    name = "/".join(str(part) for part in (ids.plan_id, ids.project_id, ids.run_id, ids.job_id))
+    return f"Job {name[:_MAX_LOGGED_NAME_CHARS]!r}"
 
 
 def _require_request_binding(request: WorkerRequest, scope: AccessScope, target_id: str) -> None:
     if not isinstance(request, WorkerRequest):
         raise ValidationError("invalid_worker_request", "Expected a WorkerRequest")
+    if request.action is WorkerAction.PULL_IMAGE:
+        return  # it names an image, which belongs to nobody
     key = request.key or request.project_key
     for item in (request.spec, request.handle, request.project_spec, request.project_handle):
         if item is not None:
@@ -246,7 +335,7 @@ def _require_request_binding(request: WorkerRequest, scope: AccessScope, target_
 
 @dataclass(frozen=True, kw_only=True)
 class WorkerBinding:
-    """Configured trusted-network identity; this is routing, not authentication."""
+    """A configured identity; this is routing, not authentication."""
 
     worker_id: str
     scope: AccessScope
@@ -277,6 +366,7 @@ class _HostConnection:
         self.abandoned: dict[str, _Abandoned] = {}
         self.object_url_answers: set[asyncio.Task] = set()
         self.credential_answers: set[asyncio.Task] = set()
+        self.object_part_answers: set[asyncio.Task] = set()
         self.telemetry_answers: set[asyncio.Task] = set()
 
     def abandon(self, request: WorkerRequest, future: asyncio.Future) -> None:
@@ -330,7 +420,13 @@ class HostWorkerListener:
     identities may register, and each request must belong to the addressed worker's binding.
     When omitted the listener uses open enrollment: any well-formed registration is accepted
     and a registered worker is handed whatever request names it, without comparing scope or
-    target. Neither mode authenticates peers.
+    target.
+
+    Only workers with this host's version of the worker service may register. ``outdated_workers`` names the
+    others.
+
+    ``certificate`` makes the channel encrypted: the listener then speaks TLS only. Without it, it speaks
+    plain text only. It reads the certificate when it starts.
 
     ``bind_host`` may be a wildcard address (``0.0.0.0`` or ``::``) to accept connections
     on every interface. Workers still need one explicit reachable address, so
@@ -342,8 +438,17 @@ class HostWorkerListener:
     ``credentials`` names the host environment variables whose values workers may ask for when
     they start a Job's operation (``ContainerSpec.credentials``), for instance the gateway's LLM API
     key. Each value is read from this process's environment when a worker asks; any other name is
-    refused with ``credential_not_served``. Like object URLs, a value goes to any registered worker
-    for a Job of its own scope and target: the Job's declaration is not checked.
+    refused with ``credential_not_served``.
+
+    ``files`` gives workers the files that the host offers, and takes those that it waits for, over this
+    channel. Without it, every such request is refused with ``object_parts_unsupported``.
+
+    ``jobs`` knows the Jobs that this host sent. A listener that signs URLs, moves files or gives out
+    credentials needs it: a worker gets them only for a Job that was sent to it and has not ended
+    (``job_not_running``),
+    and only those that the Job names (``object_not_in_job``, ``credential_not_in_job``). A Job names
+    its worker by scope and target, so two workers with the same ones cannot be connected at the same
+    time (``worker_target_in_use``).
     """
 
     def __init__(
@@ -361,6 +466,10 @@ class HostWorkerListener:
         object_urls: "ObjectUrlSigner | None" = None,
         telemetry_store: "SQLiteTelemetryStore | None" = None,
         credentials: tuple[str, ...] = (),
+        jobs: SentJobs | None = None,
+        certificate: HostCertificate | None = None,
+        files: "GatewayFiles | None" = None,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         _address(bind_host, allow_wildcard=True)
         if not isinstance(credentials, tuple) or any(
@@ -369,6 +478,11 @@ class HostWorkerListener:
             raise ValidationError(
                 "invalid_worker_credentials",
                 "Name the credentials workers may ask for by environment variable",
+            )
+        if jobs is None and (object_urls is not None or credentials or files is not None):
+            raise ValidationError(
+                "invalid_worker_listener",
+                "A listener that signs URLs, moves files or gives out credentials needs the Jobs it sent",
             )
         if advertise_host is None:
             advertise_host = None if ipaddress.ip_address(bind_host).is_unspecified else bind_host
@@ -403,6 +517,16 @@ class HostWorkerListener:
         self.object_urls = object_urls
         self.telemetry_store = telemetry_store
         self.credentials = frozenset(credentials)
+        # Those of the site file's own servers. ``credentials`` changes with ``/model``, these stay
+        self.site_credentials: frozenset[str] = frozenset()
+        self.jobs = jobs
+        self.certificate = certificate
+        self.wall_clock = wall_clock
+        self.files = files
+        self._parts_at_once = asyncio.Semaphore(_OBJECT_PARTS_AT_ONCE)
+        self._known_jobs: dict[JobHandle, tuple[float, MovedObjects]] = {}  # until when, and what it moves
+        self._outdated: dict[str, OutdatedWorker] = {}  # the refused workers of other versions, by ID
+        self._refusals_logged: dict[str, float] = {}  # time.monotonic() of the last log line of each kind
         self._registration_changed = asyncio.Event()
         self._connections: dict[str, _HostConnection] = {}
         self._handlers: set[asyncio.Task] = set()
@@ -460,6 +584,49 @@ class HostWorkerListener:
                 continue
             return tuple(item.registration for item in connections if item.ready and item.channel.active)
 
+    def outdated_workers(self) -> tuple[OutdatedWorker, ...]:
+        """The workers that tried to register in the last minutes and were refused, because they have another
+        version of the worker service, by ID. They are not among ``workers``. Safe to call from any
+        thread."""
+        known, now = self._outdated, self.wall_clock()  # it is replaced as a whole, never changed
+        return tuple(
+            known[worker_id]
+            for worker_id in sorted(known)
+            if now - known[worker_id].last_seen <= _OUTDATED_KEPT_SECONDS
+        )
+
+    def _refuse_outdated(self, data: Any) -> None:
+        """Refuse a worker with another version of the worker service, and remember it. It may try again: the
+        service then goes on watching its Jobs, and it registers by itself once the versions fit."""
+        now = self.wall_clock()
+        worker = outdated_worker(data, now)
+        if worker is None:
+            return
+        if not self._open_enrollment and worker.worker_id not in self._bindings:
+            return  # this host does not take it anyway, and says so
+        known = {
+            name: one for name, one in self._outdated.items() if now - one.last_seen <= _OUTDATED_KEPT_SECONDS
+        }
+        before = known.pop(worker.worker_id, None)
+        if worker.worker_id not in self._connections:  # else another machine uses the name of a good worker
+            while len(known) >= _MAX_OUTDATED_WORKERS:
+                del known[min(known, key=lambda name: known[name].last_seen)]
+            self._outdated = {**known, worker.worker_id: worker}
+        if before is None or before.service_version != worker.service_version:
+            self._log_refusal(
+                f"worker_outdated:{worker.worker_id}:{worker.service_version}",
+                "Refused the worker %.300r: it %s. %s",
+                worker.worker_id,
+                worker.problem,
+                worker.advice,
+            )
+        raise ConflictError(
+            "worker_outdated",
+            f"The worker {worker.problem}",
+            {"required_version": WORKER_SERVICE_VERSION},
+            retryable=True,
+        )
+
     def is_connected(self, worker_id: str) -> bool:
         """Report registered presence, independently from Project/container readiness."""
         self._require_worker(worker_id)
@@ -508,11 +675,14 @@ class HostWorkerListener:
             raise _unavailable() from None
 
     async def start(self) -> None:
-        """Start a plaintext WebSocket listener; composition chooses the trusted interface."""
+        """Start the WebSocket listener; composition chooses the interface and the certificate."""
         async with self._lifecycle:
             if self._server is not None or self._closing:
                 raise ConflictError("worker_listener_started", "Listener cannot be started twice")
             _, serve = _library()
+            tls = None
+            if self.certificate is not None:
+                tls = await asyncio.to_thread(self.certificate.context)
 
             async def bind():
                 return await serve(
@@ -529,6 +699,8 @@ class HostWorkerListener:
                     max_size=MAX_FRAME_BYTES,
                     max_queue=16,
                     compression=None,
+                    logger=_ListenerLogger(logging.getLogger("websockets.server"), self._log_no_request),
+                    ssl=tls,
                 )
 
             pending = asyncio.create_task(bind())
@@ -550,11 +722,37 @@ class HostWorkerListener:
             self._server = server
             self._bound_port = self._server.sockets[0].getsockname()[1]
 
+    def _log_no_request(self, websocket: Any) -> None:
+        text = "Refused a connection from %s: it sent no WebSocket request"
+        if self.certificate is None:
+            text += (
+                ". A worker that wants an encrypted channel needs KHAI_WORKER_LISTENER_CERTIFICATE on this"
+                " gateway"
+            )
+        self._log_refusal("request", text, _peer(websocket))
+
+    def _log_refusal(self, kind: str, text: str, *arguments: Any) -> None:
+        """Log that a peer was refused, but each kind of refusal only now and then."""
+        now = time.monotonic()
+        last = self._refusals_logged.get(kind)
+        if last is not None and now - last < _REFUSAL_LOG_INTERVAL_SECONDS:
+            return
+        recent = {
+            name: at for name, at in self._refusals_logged.items() if now - at < _REFUSAL_LOG_INTERVAL_SECONDS
+        }
+        if len(recent) >= _MAX_LOGGED_REFUSALS:
+            return  # a peer that tries many names must not fill the log
+        self._refusals_logged = {**recent, kind: now}
+        _LOGGER.warning(text, *arguments)
+
     async def _handshake(self, channel: WorkerChannel) -> _HostConnection:
         message = await channel.read()
         if message.method != "worker.register" or message.id is None:
             raise RpcProtocolError(-32600, "Register before sending worker traffic")
+        registration = None
         try:
+            # A message of another version can have another layout, so this comes before it is read as ours
+            self._refuse_outdated(message.value.get("params"))
             registration = WorkerRegistration.from_dict(message.value.get("params"))
             if self._open_enrollment:
                 _text(registration.worker_id)
@@ -568,22 +766,41 @@ class HostWorkerListener:
                 raise ConflictError(
                     "worker_already_connected", "Worker already has an active connection", retryable=True
                 )
+            if any(
+                (item.registration.scope, item.registration.target_id)
+                == (registration.scope, registration.target_id)
+                for item in self._connections.values()
+            ):
+                raise ConflictError(
+                    "worker_target_in_use", "Another worker with this target is connected", retryable=True
+                )
             if len(self._connections) >= self.max_connections:
                 raise ProviderError(
                     "worker_connection_limit", "Registered worker limit reached", retryable=True
                 )
         except KhaiError as error:
+            if error.code != "worker_outdated":  # that one is logged already, with what to do
+                self._log_refusal(
+                    error.code,
+                    "Refused the registration of worker %.300r: %s (%s)",
+                    registration.worker_id if registration is not None else "?",
+                    error.info.message,
+                    error.code,
+                )
             await channel.send(
                 rpc_error(
                     message.id,
                     -32001 if error.info.retryable else -32602,
                     "Worker registration was rejected",
-                    data={"code": error.code, "retryable": error.info.retryable},
+                    data={**error.info.details, "code": error.code, "retryable": error.info.retryable},
                 )
             )
             raise
         connection = _HostConnection(registration, channel)
         self._connections[registration.worker_id] = connection
+        self._outdated = {
+            name: one for name, one in self._outdated.items() if name != registration.worker_id
+        }
         try:
             await channel.send(
                 rpc_result(
@@ -644,11 +861,14 @@ class HostWorkerListener:
             if connection is not None:
                 unanswered = len(connection.pending) + len(connection.abandoned)
                 connection.fail_pending()
-                for answer in (*connection.object_url_answers, *connection.credential_answers):
-                    answer.cancel()
-                await asyncio.gather(
-                    *connection.object_url_answers, *connection.credential_answers, return_exceptions=True
+                answers = (
+                    *connection.object_url_answers,
+                    *connection.credential_answers,
+                    *connection.object_part_answers,
                 )
+                for answer in answers:
+                    answer.cancel()
+                await asyncio.gather(*answers, return_exceptions=True)
                 for answer in tuple(connection.telemetry_answers):
                     answer.cancel()
                 await asyncio.gather(*connection.telemetry_answers, return_exceptions=True)
@@ -719,6 +939,9 @@ class HostWorkerListener:
                     continue
                 if message.method == CREDENTIAL_METHOD:
                     self._answer_credential(connection, message)
+                    continue
+                if message.method == OBJECT_PART_METHOD:
+                    self._answer_object_part(connection, message)
                     continue
                 if message.method != "worker.heartbeat":
                     await connection.channel.send(rpc_error(message.id, -32601, "Method not found"))
@@ -833,21 +1056,98 @@ class HostWorkerListener:
             # The connection is closing; the worker asks again on its next one.
             pass
 
+    @staticmethod
+    def _require_own(registration: WorkerRegistration, job: JobHandle) -> None:
+        """Refuse a Job of another worker."""
+        key = job.key
+        if key.scope != registration.scope or key.target_id != registration.target_id:
+            raise ValidationError("worker_binding_mismatch", "Request does not belong to this worker")
+
+    async def _own_job(self, registration: WorkerRegistration, job: JobHandle) -> JobSpec:
+        """The request of a Job that this host sent to this worker and that has not ended."""
+        self._require_own(registration, job)
+        request = await asyncio.to_thread(self.jobs.running, job) if self.jobs is not None else None
+        if request is None:
+            raise ConflictError("job_not_running", "This host did not send the Job, or the Job has ended")
+        return request
+
     async def _object_url(
         self, registration: WorkerRegistration, request: ObjectUrlRequest
     ) -> ObjectUrlReply:
-        """Sign the requested URL for this worker's own Job, or reply with the refusal."""
+        """Sign the requested URL for an object of this worker's own Job, or reply with the refusal."""
         try:
             if self.object_urls is None:
                 raise CapabilityError("object_urls_unsupported", "This host does not sign object URLs")
-            key = request.job.key
-            if key.scope != registration.scope or key.target_id != registration.target_id:
-                raise ValidationError(
-                    "worker_binding_mismatch", "Request does not belong to this worker"
-                )
+            require_object(await self._own_job(registration, request.job), request)
             return await self.object_urls.resolve(registration, request)
         except KhaiError as error:
+            _LOGGER.warning(
+                "Refused an object URL to worker %s for %s (error=%s)",
+                registration.worker_id,
+                _job_name(request.job),
+                error.code,
+            )
             return ObjectUrlReply(request_id=request.request_id, error=error.info)
+
+    def _answer_object_part(self, connection: _HostConnection, message: RpcMessage) -> None:
+        """Answer for one part of a file in its own task, so the reader keeps reading."""
+        answer = asyncio.create_task(self._send_object_part_reply(connection, message))
+        connection.object_part_answers.add(answer)
+        answer.add_done_callback(connection.object_part_answers.discard)
+
+    async def _send_object_part_reply(self, connection: _HostConnection, message: RpcMessage) -> None:
+        try:
+            request = ObjectPartRequest.from_dict(message.value.get("params"))
+            if message.id != request.request_id:
+                raise ValidationError("worker_request_mismatch", "RPC and payload identities differ")
+        except KhaiError:
+            response = rpc_error(message.id, -32602, "Invalid file part request")
+        else:
+            if len(connection.object_part_answers) > _MAX_PENDING_OBJECT_PARTS:
+                busy = ProviderError(
+                    "object_part_busy", "Too many file part requests are pending", retryable=True
+                )
+                reply = ObjectPartReply(request_id=request.request_id, error=busy.info)
+            else:
+                reply = await self._object_part(connection.registration, request)
+            response = rpc_result(message.id, reply.to_dict())
+        try:
+            await connection.channel.send(response)
+        except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError):
+            # The connection is closing; the worker asks again on its next one.
+            pass
+
+    async def _object_part(
+        self, registration: WorkerRegistration, request: ObjectPartRequest
+    ) -> ObjectPartReply:
+        """Give or take one part of a file that this worker's own Job moves, or reply with the refusal."""
+        try:
+            if self.files is None:
+                raise CapabilityError("object_parts_unsupported", "This host moves no files over the channel")
+            moved = await self._moved_objects(registration, request.job)
+            moved.require(request.url, request.access)
+            async with self._parts_at_once:
+                return await asyncio.to_thread(self.files.answer, request)
+        except KhaiError as error:
+            _LOGGER.warning(
+                "Refused a part of a file to worker %s for %s (error=%s)",
+                registration.worker_id,
+                _job_name(request.job),
+                error.code,
+            )
+            return ObjectPartReply(request_id=request.request_id, error=error.info)
+
+    async def _moved_objects(self, registration: WorkerRegistration, job: JobHandle) -> MovedObjects:
+        """What a Job of this worker moves, as it was known at most ``_JOB_KNOWN_SECONDS`` ago."""
+        self._require_own(registration, job)
+        now = time.monotonic()
+        until, moved = self._known_jobs.get(job, (0.0, None))
+        if moved is None or until < now:
+            moved = MovedObjects(await self._own_job(registration, job))
+            known = {one: entry for one, entry in self._known_jobs.items() if entry[0] >= now}
+            self._known_jobs = known if len(known) < _MAX_KNOWN_JOBS else {}
+            self._known_jobs[job] = (now + _JOB_KNOWN_SECONDS, moved)
+        return moved
 
     def _answer_credential(self, connection: _HostConnection, message: RpcMessage) -> None:
         """Answer a worker's credential request in its own task, so the reader keeps reading."""
@@ -869,7 +1169,7 @@ class HostWorkerListener:
                 )
                 reply = CredentialReply(request_id=request.request_id, error=busy.info)
             else:
-                reply = self._credential(connection.registration, request)
+                reply = await self._credential(connection.registration, request)
             response = rpc_result(message.id, reply.to_dict())
         try:
             await connection.channel.send(response)
@@ -877,14 +1177,14 @@ class HostWorkerListener:
             # The connection is closing; the worker asks again on its next one.
             pass
 
-    def _credential(self, registration: WorkerRegistration, request: CredentialRequest) -> CredentialReply:
-        """The value of a credential this host gives out, for this worker's own Job, read from this
+    async def _credential(
+        self, registration: WorkerRegistration, request: CredentialRequest
+    ) -> CredentialReply:
+        """The value of a credential that this worker's own Job names and this host gives out, read from this
         process's environment now; or the refusal. Only names and codes are logged."""
         try:
-            key = request.job.key
-            if key.scope != registration.scope or key.target_id != registration.target_id:
-                raise ValidationError("worker_binding_mismatch", "Request does not belong to this worker")
-            if request.name not in self.credentials:
+            require_credential(await self._own_job(registration, request.job), request.name)
+            if request.name not in self.credentials | self.site_credentials:
                 raise CapabilityError(
                     "credential_not_served", f"This host gives workers no credential {request.name}"
                 )
@@ -893,22 +1193,19 @@ class HostWorkerListener:
                 raise ProviderError("credential_unset", f"{request.name} is not set on the host")
             reply = CredentialReply(request_id=request.request_id, value=value)
         except KhaiError as error:
-            _LOGGER.info(
-                "Refused credential %s to worker %s (error=%s)",
+            _LOGGER.warning(
+                "Refused credential %s to worker %s for %s (error=%s)",
                 request.name,
                 registration.worker_id,
+                _job_name(request.job),
                 error.code,
             )
             return CredentialReply(request_id=request.request_id, error=error.info)
-        execution = key.execution
         _LOGGER.info(
-            "Gave credential %s to worker %s for Job %s/%s/%s/%s",
+            "Gave credential %s to worker %s for %s",
             request.name,
             registration.worker_id,
-            execution.plan_id,
-            execution.project_id,
-            execution.run_id,
-            execution.job_id,
+            _job_name(request.job),
         )
         return reply
 
@@ -1087,6 +1384,9 @@ class WorkerConnection:
     A connection first registers with one request and its reply. Then an Rx task reads and
     routes every host message, while a Tx task, the channel's only writer, sends what the other
     tasks queue: command replies and refusals, heartbeats, object URL and credential requests.
+
+    ``tls``: the channel is encrypted, and how the worker checks the host; None: it is plain text. A worker
+    never changes from the encrypted channel to the plain one by itself.
     """
 
     def __init__(
@@ -1105,6 +1405,7 @@ class WorkerConnection:
         expected_host_timeout_seconds: float = 30,
         max_inflight_requests: int = _MAX_PENDING_REQUESTS,
         telemetry_store: "SQLiteTelemetryStore | None" = None,
+        tls: HostTls | None = None,
     ) -> None:
         _address(host)
         _port(port)
@@ -1134,6 +1435,7 @@ class WorkerConnection:
         self.reconnect_delay_seconds = reconnect_delay_seconds
         self.expected_host_timeout_seconds = expected_host_timeout_seconds
         self.max_inflight_requests = max_inflight_requests
+        self._tls = tls
         self.telemetry_store = telemetry_store
         self.telemetry = TelemetryRecorder(telemetry_store, registration.scope, registration.worker_id)
         self._telemetry_waiters: dict[str, asyncio.Future] = {}
@@ -1201,10 +1503,23 @@ class WorkerConnection:
             raise ValidationError("invalid_credential_request", "Expected a CredentialRequest")
         return await self._ask_host(CREDENTIAL_METHOD, request, wait_seconds, _credential_unavailable)
 
+    async def move_object_part(
+        self, request: ObjectPartRequest, *, wait_seconds: float = DEFAULT_OBJECT_PART_WAIT_SECONDS
+    ) -> ObjectPartReply:
+        """Ask the host for a part of a file, or bring it one, waiting up to ``wait_seconds`` for an answer.
+
+        It waits and retries as ``resolve_object_url`` does: a part says where it belongs, so it does no harm
+        to send it twice. A refusal is a reply carrying ``error``. Raises ``object_part_unavailable``
+        (retryable) when no answer arrives in time. The data is never logged.
+        """
+        if not isinstance(request, ObjectPartRequest):
+            raise ValidationError("invalid_object_part", "Expected an ObjectPartRequest")
+        return await self._ask_host(OBJECT_PART_METHOD, request, wait_seconds, _object_part_unavailable)
+
     async def _ask_host(
         self,
         method: str,
-        request: ObjectUrlRequest | CredentialRequest,
+        request: ObjectUrlRequest | CredentialRequest | ObjectPartRequest,
         wait_seconds: float,
         unavailable: Callable[[], ProviderError],
     ) -> Any:
@@ -1222,7 +1537,9 @@ class WorkerConnection:
                 continue
         raise unavailable()
 
-    async def _host_attempt(self, method: str, request: ObjectUrlRequest | CredentialRequest) -> Any:
+    async def _host_attempt(
+        self, method: str, request: ObjectUrlRequest | CredentialRequest | ObjectPartRequest
+    ) -> Any:
         await self._serving.wait()
         uplink = self._uplink
         if uplink is None or not uplink.open:
@@ -1242,8 +1559,8 @@ class WorkerConnection:
                 answer.cancel()
 
     def _settle_host_reply(self, message: RpcMessage) -> None:
-        """Deliver the host's answer to its waiting object URL or credential request; a malformed one
-        closes the channel."""
+        """Deliver the host's answer to its waiting request (``_HOST_REQUESTS``); a malformed one closes the
+        channel."""
         answer, method = self._host_waiters.pop(message.id)
         reply_type, code, label = _HOST_REQUESTS[method]
         if "error" in message.value:
@@ -1407,9 +1724,14 @@ class WorkerConnection:
         close_code = 1000
         try:
             host = f"[{self.host}]" if ipaddress.ip_address(self.host).version == 6 else self.host
+            scheme, encrypted = "ws", {}
+            if self._tls is not None:
+                scheme = "wss"
+                encrypted["ssl"] = await asyncio.to_thread(self._tls.context)
+                encrypted["server_hostname"] = self._tls.name or self.host
             try:
                 websocket = await connect(
-                    f"ws://{host}:{self.port}",
+                    f"{scheme}://{host}:{self.port}",
                     proxy=None,
                     open_timeout=self.connect_timeout_seconds,
                     close_timeout=self.connect_timeout_seconds,
@@ -1418,9 +1740,11 @@ class WorkerConnection:
                     max_size=MAX_FRAME_BYTES,
                     max_queue=16,
                     compression=None,
+                    logger=_QuietLogger(logging.getLogger("websockets.client")),
+                    **encrypted,
                 )
-            except WebSocketException:
-                raise ConnectionError("Worker WebSocket could not connect") from None
+            except (WebSocketException, OSError) as error:
+                raise self._not_connected(error) from None
             channel = WorkerChannel(websocket, timeout_seconds=self.connect_timeout_seconds)
 
             async def register() -> float:
@@ -1436,6 +1760,8 @@ class WorkerConnection:
                         reason = "worker_registration_rejected"
                     retryable = type(data) is dict and data.get("retryable") is True
                     failure = (reason, retryable)
+                    if reason == "worker_outdated":
+                        raise self._version_refused(data.get("required_version"))
                     if failure != self._registration_failure:
                         _LOGGER.warning(
                             "Worker registration rejected: code=%s retryable=%s", reason, retryable
@@ -1496,6 +1822,70 @@ class WorkerConnection:
         finally:
             if channel is not None:
                 await channel.close(code=close_code)
+
+    def _not_connected(self, error: Exception) -> Exception:
+        """What an attempt ends with when the host does not open the channel."""
+        from websockets.exceptions import InvalidMessage, InvalidStatus, WebSocketException
+
+        encrypted = self._tls is not None
+        if isinstance(error, InvalidStatus) and error.response.status_code == HTTPStatus.UNAUTHORIZED:
+            return self._explained(
+                "host_outdated",
+                "The host wants a login, which this worker (version %s of the worker service) does not"
+                " have any more. The gateway is the older one: update it",
+                WORKER_SERVICE_VERSION,
+            )
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return self._explained(
+                "host_certificate_refused",
+                "This worker does not accept the certificate of the host: %s. The worker checks it with"
+                " KHAI_HOST_CA_FILE and KHAI_HOST_CERTIFICATE_NAME of its setup",
+                error.verify_message.rstrip("."),
+            )
+        if encrypted and isinstance(error, (ssl.SSLError, ConnectionResetError)):
+            return self._explained(
+                "host_tls_failed",
+                "The host opened no encrypted channel, and this worker was set up to want one. Give"
+                " the gateway KHAI_WORKER_LISTENER_CERTIFICATE, or set this worker up again with"
+                " KHAI_HOST_TLS=false",
+            )
+        if not encrypted and isinstance(error, InvalidMessage):
+            return self._explained(
+                "host_answer_invalid",
+                "The host gave no WebSocket answer. If its channel is encrypted, set this worker up again"
+                " with KHAI_HOST_TLS=true",
+            )
+        if isinstance(error, WebSocketException):
+            return ConnectionError("Worker WebSocket could not connect")
+        return error
+
+    def _version_refused(self, required: Any) -> ProviderError:
+        """The host has another version of the worker service: what the worker's admin has to do."""
+        known = type(required) is str and re.fullmatch(r"[A-Za-z0-9.+_-]{1,32}", required) is not None
+        if known and not is_newer(required):
+            advice = "The gateway is the older one: update the gateway"
+        else:
+            advice = (
+                "Upgrade it: update the checkout on this machine, and run"
+                " khai/integrations/compute/scripts/setup_worker.sh again"
+            )
+        return self._explained(
+            "worker_outdated",
+            "The host does not use this worker: it has version %s of the worker service, and the host needs"
+            " %s. %s. This worker keeps trying, and goes on watching the containers that it has",
+            WORKER_SERVICE_VERSION,
+            required if known else "another one",
+            advice,
+        )
+
+    def _explained(self, code: str, text: str, *arguments: Any) -> ProviderError:
+        """The error for a connection that the worker's admin has to do something about. The log says what,
+        once and not at each attempt."""
+        failure = (code, True)
+        if failure != self._registration_failure:
+            _LOGGER.warning(text, *arguments)
+        self._registration_failure = failure
+        return ProviderError(code, "This worker cannot connect to its host", retryable=True)
 
     async def _serve(
         self,

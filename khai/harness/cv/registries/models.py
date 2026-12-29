@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The model registry and host-owned bindings.
 
-The registry holds a ``ModelSpec`` per model of the khai.core catalog
-(``registries.packaged.model_manifests``): its task profile, data format, metrics, operations and
+The registry holds a ``ModelSpec`` per model that the site knows: those of the khai.core catalog
+(``registries.packaged.model_manifests``), and those that the site adds with an image
+(``khai.harness.cv.site_models``). A spec has the model's task profile, data format, metrics, operations and
 analyzer, read as data. A ``ModelBinding`` binds one spec to a pack location the worker resolves (a
 built-in model id, or a research pack directory), a validated configuration and an operation timeout.
 Bindings are host decisions; JSON requests can select them but never create them. The pack's code runs
@@ -12,24 +13,27 @@ only in the operation container (``khai-op``); the host never imports it.
 
 import hashlib
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn, Protocol
 
 from jsonschema import Draft202012Validator
 
 from khai.core.cv.validation import digest
 from khai.core.cv.vocab import BINDING_OPERATIONS, ErrorCode, analyzer_component
+from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.harness.cv.errors import fail
 from khai.harness.cv.registries.packaged import model_manifests
 from khai.harness.cv.registries.tasks import TaskRegistry, default_tasks, manifest_tasks
 
 __all__ = [
     "BindingRequest",
+    "KnownModels",
     "ModelBinding",
     "ModelRegistry",
+    "ModelSource",
     "ModelSpec",
     "catalog_specs",
     "merge",
@@ -103,6 +107,8 @@ class ModelSpec:
     task's gap-analysis vocabulary; ``analyzer`` is the component id of the model's task analyzer;
     ``supports_epochs``: ``train`` honors a per-experiment epoch count.
     ``sources``: where the model's files are downloaded from (kept out of ``manifest``).
+    ``image``: the name of the image that runs the model's own operations; None: the one that the step cards
+    name.
     """
 
     id: str
@@ -117,6 +123,7 @@ class ModelSpec:
     supports_epochs: bool
     manifest: dict = field(compare=False, repr=False)
     sources: dict = field(default_factory=dict, compare=False, repr=False)
+    image: str | None = field(default=None, compare=False)
 
     @classmethod
     def from_manifest(cls, manifest: Mapping[str, Any], tasks: TaskRegistry) -> "ModelSpec":
@@ -159,7 +166,9 @@ class ModelSpec:
         schema = self.manifest.get("config_schema")
         error = next(Draft202012Validator(schema).iter_errors(merged), None) if schema else None
         if error:
-            raise ValueError(f"Invalid {self.id} configuration: {error.message}")
+            place = ".".join(map(str, error.absolute_path))
+            where = f"{place}: " if place else ""
+            raise ValueError(f"Invalid {self.id} configuration: {where}{error.message}")
         return merged
 
 
@@ -169,6 +178,29 @@ def catalog_specs(tasks: TaskRegistry | None = None) -> tuple[ModelSpec, ...]:
     return tuple(
         ModelSpec.from_manifest(manifest, tasks) for _, manifest in sorted(model_manifests().items())
     )
+
+
+class ModelSource(Protocol):
+    """Where KHAI finds a model (``ModelRegistry``, ``khai.harness.cv.site_models.SiteModels``)."""
+
+    def get(self, model_id: str) -> ModelSpec:
+        """The model with this id, also when only the plans of before still know it."""
+        ...
+
+
+@dataclass(frozen=True)
+class KnownModels:
+    """The models that a site knows.
+
+    ``specs``: the ones that a plan can use now. ``earlier``: what KHAI last knew of models that may be gone
+    or may have changed since. No new plan can use them, but the ones that did can still be read. One with an
+    ``image`` is only being described again, so the plans that use it go on there. ``waiting``: why a model
+    that the site names cannot be used yet, by its id. It is asked each time, because that changes without
+    the site being read again."""
+
+    specs: tuple[ModelSpec, ...]
+    earlier: tuple[ModelSpec, ...] = ()
+    waiting: Callable[[], Mapping[str, str]] = dict
 
 
 @dataclass(frozen=True)
@@ -236,7 +268,10 @@ class ModelBinding:
 
 
 class ModelRegistry:
-    """Model specs by id, each checked against its task profile's metric definition when registered."""
+    """Model specs by id, each checked against its task profile's metric definition when registered.
+
+    Only the ones that a plan can use now are listed (``ids``). ``get`` also finds an ``earlier`` one, and
+    says of a ``waiting`` one why it is not ready (``KnownModels``)."""
 
     def __init__(
         self,
@@ -244,12 +279,20 @@ class ModelRegistry:
         *,
         defaults: Mapping[str, Any],
         tasks: TaskRegistry | None = None,
+        earlier: Iterable[ModelSpec] = (),
+        waiting: Callable[[], Mapping[str, str]] = dict,
     ):
         self._defaults = defaults
         self.tasks = tasks if tasks is not None else default_tasks()
         self._specs = {}
         for spec in specs:
             self.register(spec)
+        self._earlier, self._waiting = {spec.id: spec for spec in earlier}, waiting
+
+    @classmethod
+    def of(cls, known: KnownModels, *, defaults: Mapping[str, Any]) -> "ModelRegistry":
+        """The registry of a site that knows these models."""
+        return cls(known.specs, defaults=defaults, earlier=known.earlier, waiting=known.waiting)
 
     @property
     def defaults(self) -> Mapping[str, Any]:
@@ -273,14 +316,42 @@ class ModelRegistry:
         self._specs[spec.id] = spec
 
     def get(self, model_id: str) -> ModelSpec:
-        """The spec of ``model_id``; ``unknown_model`` otherwise."""
-        if model_id not in self._specs:
-            fail(ErrorCode.UNKNOWN_MODEL, f"Supported models are {', '.join(self.ids())}")
-        return self._specs[model_id]
+        """The spec of ``model_id``, also of an earlier model; ``refuse`` otherwise."""
+        spec = self._specs.get(model_id) or self._earlier.get(model_id)
+        return spec if spec is not None else self.refuse(model_id)
 
     def ids(self) -> list[str]:
-        """Every registered model id, sorted."""
+        """The id of every model that a plan can use now, sorted."""
         return sorted(self._specs)
+
+    def is_earlier(self, model_id: str) -> bool:
+        """Whether only the plans of before can still use the model."""
+        return model_id in self._earlier and model_id not in self._specs
+
+    def waiting(self) -> dict[str, str]:
+        """The models that cannot be used yet, each with the reason of this moment."""
+        return dict(sorted(self._waiting().items()))
+
+    def missing(self, model_id: str) -> tuple[ErrorCode, str]:
+        """Why a plan cannot use a model that is not in ``ids``: the code of the error, and its text."""
+        if (reason := self.waiting().get(model_id)) is not None:
+            return ErrorCode.MODEL_NOT_READY, f"The model {model_id} cannot be used yet: {reason}"
+        return ErrorCode.UNKNOWN_MODEL, f"The site has no model {model_id}. It has: {', '.join(self.ids())}"
+
+    def refuse(self, model_id: str, unknown: type[KhaiError] = ValidationError) -> NoReturn:
+        """Raise ``missing``. A model that waits is no mistake of the request: it can be tried again
+        (``ProviderError``). ``unknown``: the kind of error for one that the site does not have."""
+        code, message = self.missing(model_id)
+        waits = code is ErrorCode.MODEL_NOT_READY
+        fail(code, message, kind=ProviderError if waits else unknown, retryable=waits)
+
+    def check_still_there(self, model_id: str) -> None:
+        """Nothing when a plan that was approved with the model can go on with it; ``refuse`` otherwise."""
+        if model_id in self._specs:
+            return
+        earlier = self._earlier.get(model_id)
+        if earlier is None or earlier.image is None:
+            self.refuse(model_id)
 
     def describe(self, model_id: str) -> dict[str, Any]:
         """One model's catalog description."""

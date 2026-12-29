@@ -1,0 +1,28 @@
+# The step card of this skill: what KHAI runs for a step that uses deft-generate. SKILL.md says what the step
+# means and when to use it.
+apiVersion: khai.skill/v1
+name: deft-generate
+version: 1.0.0
+description: Make new images for the groups of failures that the mining pool cannot fix.
+task:
+  type: docker
+  image: pytorch
+  job:
+    operation: generate
+    component: generate.synthetic
+    method: {synthetic: "${plan.methods.synthetic}"}
+    request:
+      routing: ${inputs.routing}
+      namespace: round-${loop.round}  # keeps the names of the new rows apart from those of other rounds
+requirements:
+  gpu: 0
+  network: [image_generator, image_checker, vision_model]
+  secrets: [image_generator, image_checker, vision_model]
+inputs:
+  routing: {format: khai.routing}  # empty: nothing to generate, so the step is skipped
+params_from: synthetic
+outputs:
+  rows: {format: khai.generated-rows, from: result}
+  count: {type: integer, from: result.count}
+timeout: 6h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed, rate_limited]}

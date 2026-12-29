@@ -1,0 +1,11 @@
+[
+ {
+  "epoch": 1,
+  "epochs": 1,
+  "loss": 2.296067318219817,
+  "val/pas/overall_R@1": 0.5428571428571428,
+  "val/pas/overall_R@10": 0.88125,
+  "val/pas/overall_R@5": 0.8040178571428571,
+  "val/pas/overall_mAP": 0.6083762054464646
+ }
+]

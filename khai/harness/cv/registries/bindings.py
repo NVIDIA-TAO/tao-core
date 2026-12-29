@@ -4,8 +4,8 @@
 
 A binding is a model id bound to its pack and configuration (``ModelRegistry.bind``), with its
 permitted operations and worker requirements. The composition root (khai-apps; the dev host before it
-exists) builds the catalog from khai's model configurations (``catalog_bindings``: one binding per
-model, whatever the site file says) and injects it into the CV context (``CvContext``). In
+exists) builds the catalog from the models that the site knows (``catalog_bindings``: one binding per
+model) and injects it into the CV context (``CvContext``). In
 the full system the catalog follows the registry release the GPU image serves (D103). Staging reads it
 (``runner.staging``: candidates, an experiment's binding); running a revision binds the run spec's own
 model (``runner.run_spec.bind_model``) and does not read it.
@@ -233,7 +233,9 @@ class BindingCatalog(Mapping):
 
     def host(self, key: str) -> HostBinding:
         """A binding by exact id, or by case-insensitive display name; ``ambiguous_name`` when several
-        bindings have that name, ``unknown_model`` when none has.
+        bindings have that name. Also the one of an earlier model, which the catalog does not list: a plan
+        that used it can still be read. ``unknown_model`` or ``model_not_ready`` when there is none
+        (``ModelRegistry.refuse``).
         """
         if key in self._bindings:
             return self._bindings[key]
@@ -248,9 +250,11 @@ class BindingCatalog(Mapping):
                 "Display name matches multiple bindings",
                 details={"candidates": sorted(matches)},
             )
-        if not matches:
-            fail(ErrorCode.UNKNOWN_MODEL, f"Unknown model binding: {key}")
-        return self._bindings[matches[0]]
+        if matches:
+            return self._bindings[matches[0]]
+        if not self.models.is_earlier(key):
+            self.models.refuse(key)
+        return self._register({"id": key, "model": key})
 
     def check_fresh(self, host: HostBinding) -> None:
         """Raise ``binding_changed`` if the pack's files, the binding's identity or the harness sources
@@ -265,9 +269,8 @@ class BindingCatalog(Mapping):
 
 
 def catalog_bindings(models: ModelRegistry) -> list[dict[str, Any]]:
-    """One binding per model of ``models`` (khai's built-in model configurations,
-    ``khai/core/cv/config/models``), with the model id as its id: the model's default configuration and
-    operations, and the checkpoint and weight sources of its catalog entry."""
+    """One binding per model of ``models`` that a plan can use now, with the model id as its id: the model's
+    default configuration and operations, and the checkpoint and weight sources of its catalog entry."""
     return [{"id": model, "model": model} for model in sorted(models.ids())]
 
 

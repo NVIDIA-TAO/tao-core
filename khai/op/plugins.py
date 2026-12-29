@@ -7,6 +7,9 @@ Each plug-in declares its ``operations`` (what ``khai-op run`` accepts for it) a
 that answer a Job's ``options.component``. ``active()`` loads the installed ``khai.stacks`` entry points;
 ``registries()`` runs each active plug-in's ``register()`` once. Tests install a fake plug-in through
 ``installed()`` — no entry point needed.
+
+A plug-in whose packs khai.core does not know also brings their configurations (``config``). In this image they
+are models as khai's own are, and ``khai-op describe`` tells a host about them.
 """
 
 import os
@@ -18,6 +21,7 @@ from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any, Callable
 
+from khai.core.cv.config import spec
 from khai.core.cv.vocab import ErrorCode, Operation
 from khai.core.errors import ValidationError
 
@@ -38,15 +42,16 @@ class Registries:
 
 @dataclass(frozen=True)
 class StackPlugin:
-    """One stack's declaration: its name, the operations it runs, its built-in packs (or ``None``),
-    its ``register()`` (fills the tables and imports its methods — nothing heavy outside it) and the
-    ``shared_sources`` that enter every binding's source identity."""
+    """One stack's declaration: its name, the operations it runs, its built-in packs (or ``None``) with the
+    ``config`` of those that khai.core does not know, its ``register()`` (fills the tables and imports its
+    methods — nothing heavy outside it) and the ``shared_sources`` that enter every binding's source identity."""
     name: str                                  # free text: "data", "model", "deploy", or a new one
     operations: frozenset[Operation]           # what `khai-op run` accepts for this stack
     packs_root: Path | None                    # folder of built-in model packs, or None
     register: Callable[[Registries], None]     # adds flows, services, components; imports its methods
     packs_package: str | None = None         # the import package of its built-in packs
     shared_sources: tuple[Path, ...] = ()
+    config: spec.ConfigSpec | None = None      # the model configurations that it brings to those of khai.core
 
 
 _EXTRA: tuple[StackPlugin, ...] = ()
@@ -75,6 +80,14 @@ def active() -> tuple[StackPlugin, ...]:
         raise ValidationError(ErrorCode.INVALID_ARGUMENTS.value,
                               f"Unknown stack {', '.join(unknown)} (installed: {', '.join(sorted(by_name))})")
     return tuple(by_name[name] for name in names)
+
+
+def _brought() -> list[spec.ConfigSpec]:
+    """The model configurations that the active plug-ins bring."""
+    return [plugin.config for plugin in active() if plugin.config is not None]
+
+
+spec.register_source(_brought)
 
 
 def active_distributions() -> dict[str, str]:
@@ -106,20 +119,18 @@ def installed(plugin: StackPlugin):
     """Install ``plugin`` for the block (tests): its register() joins the tables until the block exits."""
     global _EXTRA
     _EXTRA = (*_EXTRA, plugin)
-    _installed.cache_clear()
-    active.cache_clear()
-    _TABLES.clear()
+    reset()
     try:
         yield plugin
     finally:
         _EXTRA = tuple(existing for existing in _EXTRA if existing is not plugin)
-        _installed.cache_clear()
-        active.cache_clear()
-        _TABLES.clear()
+        reset()
 
 
 def reset() -> None:
-    """Drop every cached table (tests): the next read reloads entry points and ``KHAI_STACK``."""
+    """Drop every cached table and what was read of the models (tests): the next read reloads entry points and
+    ``KHAI_STACK``."""
     _installed.cache_clear()
     active.cache_clear()
     _TABLES.clear()
+    spec.reset()

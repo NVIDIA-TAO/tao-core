@@ -1,0 +1,22 @@
+{
+  "default_image": "pytorch",
+  "operation_images": {
+    "analyze": "data_services",
+    "check_disjoint": "data_services",
+    "check_embeddings": "data_services",
+    "compile": "deploy",
+    "distill": "pytorch",
+    "evaluate": "pytorch",
+    "export": "pytorch",
+    "generate": "pytorch",
+    "measure": "deploy",
+    "mine": "pytorch",
+    "predict": "pytorch",
+    "probe": "data_services",
+    "profile": "data_services",
+    "pseudo_label": "pytorch",
+    "quantize": "pytorch",
+    "snapshot": "data_services",
+    "train": "pytorch"
+  }
+}

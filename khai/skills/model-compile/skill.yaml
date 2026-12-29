@@ -1,0 +1,29 @@
+# The step card of this skill: what KHAI runs for a step that uses model-compile. SKILL.md says what the step
+# means and when to use it.
+apiVersion: khai.skill/v1
+name: model-compile
+version: 1.0.0
+description: Build a TensorRT engine from each graph of a model, on the GPU that it will run on.
+task:
+  type: docker
+  image: deploy
+  job:
+    operation: compile
+    component: student.compile
+    method: {compile: tensorrt}
+    request:
+      model: ${plan.model}
+      exported: ${inputs.graphs}
+      deployment:
+        device: ${plan.deployment.device}
+        runtime: ${plan.deployment.runtime}
+        batch: ${plan.deployment.batch}
+# an engine runs only on the type of GPU that it was built on
+requirements: {gpu: 1, gpu_type: "${plan.deployment.gpu_type}", shm: 8g, network: none}
+inputs:
+  graphs: {format: khai.export.v1}
+params_from: compile
+outputs:
+  engine: {format: khai.engine-set, from: result}
+timeout: 2h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

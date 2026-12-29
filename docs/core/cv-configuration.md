@@ -11,16 +11,17 @@ their building blocks (`common_config.py` and the field types). `BUILT_IN`
 (`khai.core.cv.config.spec`) declares them and enables only `siglip2_pas`
 (`siglip2-pas`, `embedding.retrieval.v1`): `siglip2` holds the SigLIP2 sections PAS
 extends and is not a model until `BUILT_IN.enabled` names it. `specs()` returns that
-declaration plus any test-installed one: khai reads no other repository's
+declaration, plus those of an operation image's stacks ([below](#the-models-of-an-operation-image))
+and any test-installed one. A host reads no other repository's
 configuration, and an installed gear repository's `khai.config` entry point is
 ignored. The loader and the catalog reader discover the folders each declaration
 enables in its `models` package (every folder when `enabled` is unset) plus each
 declaration's sibling `common` package when it has one. Tests install a declaration
 for a block through `installed()`, which resets every dependent cache. tao-pytorch
 keeps its own `siglip2` configuration for its SigLIP2 pack, and its
-`tests/config/test_cv_siglip2_config.py` keeps the two copies identical; its other
-model configurations (`tao-pytorch/docs/model-configuration.md`) are not declared
-until they move here.
+`tests/config/test_cv_siglip2_config.py` keeps the two copies identical. Its other
+model configurations (`tao-pytorch/docs/model-configuration.md`) are declared by its
+stack, so its image has them.
 
 ```text
 src/khai.core/cv/
@@ -47,6 +48,36 @@ src/khai.core/cv/
       <workflow>.yaml
   defaults.py                # existing planner, runner and worker-service settings
 ```
+
+## The models of an operation image
+
+An operation image can have more models than khai knows. Its stack plug-in then names the package with their configurations
+(`StackPlugin.config`, a `ConfigSpec` like `BUILT_IN`), and `khai.op` registers where the declarations of the active stacks come
+from (`cv.config.spec.register_source`). From then on the loader and the catalog reader find these models too, in this process
+only. A test may install the same declaration that a stack of its image brings.
+
+A host never imports `khai.op`, and it reads nothing of the image's packages. It asks the image: `khai-op describe` gives the
+whole `PackManifest` of each model (`capabilities.manifests` of `cv.container.Describe`), with its defaults and its configuration
+schema. How a site uses that is in [add a model of your own](../harness/add-a-model.md).
+
+## Settings that a search can try out
+
+A search for better training settings (HPO) tries out only settings that the model marks for it. The mark is part of the field in
+the configuration of the model (`cv.config.tuning.Tunable`), and it says between which values a search makes sense:
+
+```python
+from typing import Annotated
+
+from khai.core.cv.config.tuning import Tunable
+
+lr: Annotated[PositiveFloat, Tunable(1e-6, 1e-3, scale="log")] = 6e-5
+scheduler: Annotated[Scheduler, Tunable()] = "cosine"                  # a closed set of values: every one of them
+epochs: Annotated[Epochs, Tunable(1, 50, default_search=False)] = 10   # only when a request names it
+```
+
+The type and the bounds of the field still say which values are allowed, and the range of the mark must lie inside them. The mark
+reaches the JSON schema of the model (`automl`), so an image hands it on with the rest. A model without any mark cannot be
+searched, and a request for that is refused.
 
 ## Model presets
 
@@ -142,7 +173,7 @@ circular imports and keep configuration-only imports independent of workflow dat
 ## Configuration resolution
 
 `config/models/loader.py` applies the resolution rule over every declaration (the
-built-in one and any test-installed one): each declared `models` package contributes the
+built-in one, those of an image's stacks and any test-installed one): each declared `models` package contributes the
 folders its declaration enables, one per model, discovered lazily on first use — the
 folder name (`_` → `-`) is the model id, and the package must define
 `default_config.ExperimentConfig` (discovery fails otherwise, a model id declared by two
@@ -195,6 +226,27 @@ operations, is refused with what bounds a plan instead; a plan or gear request a
 release stored with it still loads (`schema.common.Budget` ignores it). A request's `gpu_count` (1 to 64) is
 how many GPUs of one worker its plan gets; with `gpu_devices` it must be their number. The gear
 requests (`data-gear-request.v1`, `model-gear-request.v1`) carry it as an optional field.
+
+A request's `gears` (optional) says what the plan may do after its Data Gear, by the name of the gear. Core only checks this
+form. What can be said about a gear is in the folder of its skill, so the planner checks it. A site can have
+[gears of its own](../harness/add-a-gear.md). Those of KHAI have these settings, and each one is optional:
+
+- `hpo` (`khai/skills/hpo/gear.py`): the search for better training settings, with `trials` (at most `MAX_TRIALS`, 50), `method`, `seed`,
+  `default_first`, `space` (a `HyperparameterSpace`), `gpus_per_trial` and `epochs`. `null` counts as not asked for.
+  What a request leaves out comes from the defaults' `planner.gears.hpo` (`trials` 8, `method` `random`, `seed` 0,
+  `default_first` true), which also has the limits of every search space: `grid_points` (3), how many values a grid takes
+  from a range without a `step`, and `sample_attempts` (20), how many draws in a row may be nothing new.
+- `model` (`khai/skills/model-gear/gear.py`): small copies of the best model, with `precisions` (each one of `QuantizedPrecision`, none twice).
+  The defaults' `planner.gears.model.precisions` are `[fp16, int8]`. `null` stays in the request, because it says something:
+  KHAI adds this gear by itself for a limit on the latency or the memory, and `null` turns that off.
+
+A defaults file without `planner.gears`, or without a part of it, loads with the same values. See [the plans](../harness/cv-workflow-plans.md#more-than-the-data-gear-the-block-gears).
+
+`pipeline-request.v1` (`schema.request.PipelineRequest`) is a request of another kind: for a [pipeline that a site has
+added](../harness/cv-workflow-plans.md#pipelines-of-the-site). It has the name of the `pipeline`, the user's answers
+(`values`, in the groups of its questions), and the same `budget`, `gpu_type`, `gpu_devices` and `gpu_count`. Only it has `place`: the worker or the GPU type
+of single steps, by step card. Core only checks
+this form. Which answers are right is in the skills of the pipeline, so the planner checks them.
 
 ## Compatibility and delivery
 

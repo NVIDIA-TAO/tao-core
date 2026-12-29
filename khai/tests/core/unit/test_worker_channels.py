@@ -10,15 +10,21 @@ import pytest
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import (
     MAX_GPUS,
+    MAX_SANDBOX_ERROR_CHARS,
+    NO_SANDBOXES,
+    UPGRADE_WORKER,
     GpuInfo,
+    OutdatedWorker,
     WorkerRegistration,
     gpu_matches,
     gpu_types,
     has_gpu_type,
     machine_identity,
+    outdated_worker,
     same_machine,
 )
 from khai.core.errors import SchemaVersionError, ValidationError
+from khai.core.worker_version import WORKER_SERVICE_VERSION, is_newer
 
 A100 = GpuInfo(index=0, name="NVIDIA A100 80GB PCIe", memory_mib=81920)
 GB10 = GpuInfo(index=0, name="NVIDIA GB10", memory_mib=122_571, shared_memory=True)
@@ -53,7 +59,8 @@ def test_bad_registration_identity(field, value):
 
 def test_schema_unknown_fields_and_nested_scope_fail_closed():
     wire = registration().to_dict()
-    for version in (2, 4):  # version 3 added the machine: peers of other versions reject each other
+    # Version 5 added the version of the worker service. Peers of other versions reject each other.
+    for version in (4, 6):
         with pytest.raises(SchemaVersionError):
             WorkerRegistration.from_dict({**wire, "schema_version": version})
     with pytest.raises(ValidationError):
@@ -71,10 +78,10 @@ def test_a_registration_carries_the_workers_gpus_or_why_it_lists_none():
     unlisted = registration(gpu_error="nvidia_driver_missing")
     for record in (listed, shared, unlisted, registration()):
         wire = record.to_dict()
-        assert wire["schema_version"] == 3
+        assert wire["schema_version"] == 5
         assert WorkerRegistration.from_dict(wire) == record
     assert shared.to_dict()["gpus"][0] == {
-        "schema_version": 3,
+        "schema_version": 5,
         "index": 0,
         "name": "NVIDIA GB10",
         "memory_mib": 122_571,
@@ -117,7 +124,10 @@ def test_a_malformed_gpu_is_refused(gpu):
         ("NVIDIA A10", "A100", False),
         ("NVIDIA H100 80GB HBM3", "H100 HBM3", True),  # in order, other words between
         ("NVIDIA H100 80GB HBM3", "HBM3 H100", False),
-        ("NVIDIA GB10", "GB10", True),  # DGX Spark
+        ("NVIDIA GB10", "GB10", True),
+        ("NVIDIA GB10", "DGX Spark", True),
+        ("NVIDIA GB10", "NVIDIA DGX Spark", True),
+        ("NVIDIA H200", "DGX Spark", False),
         ("NVIDIA GB200", "GB10", False),
         ("NVIDIA Jetson AGX Orin Developer Kit", "Jetson Orin", True),
         ("Orin (nvgpu)", "Orin", True),
@@ -170,3 +180,84 @@ def test_a_machine_id_that_is_not_a_digest_is_refused(machine_id):
     with pytest.raises(ValidationError) as refused:
         registration(machine_id=machine_id)
     assert refused.value.code == "invalid_worker_identity"
+
+
+def test_a_worker_says_whether_it_can_run_the_scripts_of_agents():
+    assert registration().sandbox_error == NO_SANDBOXES  # one that knows nothing of it cannot
+    for why in (None, "its Linux is too old"):
+        sent = registration(sandbox_error=why)
+        assert WorkerRegistration.from_dict(sent.to_dict()).sandbox_error == why
+
+
+@pytest.mark.parametrize("why", ["", "  ", "two\nlines", "x" * (MAX_SANDBOX_ERROR_CHARS + 1), 3])
+def test_a_reason_that_is_no_short_text_is_refused(why):
+    with pytest.raises(ValidationError):
+        registration(sandbox_error=why)
+
+
+# ---- the version of the worker service ---------------------------------------------------------------------
+def test_a_worker_tells_its_version_and_one_with_the_right_version_is_not_outdated():
+    wire = registration().to_dict()
+    assert wire["service_version"] == WORKER_SERVICE_VERSION
+    assert outdated_worker(wire, 1.0) is None
+
+
+@pytest.mark.parametrize("version", ["", "v 1", "v1\n", "x" * 33, 1])
+def test_a_version_that_is_no_short_word_is_refused(version):
+    with pytest.raises(ValidationError):
+        registration(service_version=version)
+
+
+def test_a_worker_with_another_version_is_outdated_and_keeps_what_is_known_of_it():
+    wire = registration(gpus=(A100,)).to_dict() | {"service_version": "v0.9"}
+    found = outdated_worker(wire, 7.5)
+    assert found == OutdatedWorker(
+        worker_id="worker-1", target_id="target-1", gpus=(A100,), service_version="v0.9", last_seen=7.5
+    )
+    assert found.problem == (
+        f"has version v0.9 of the worker service, and this gateway needs {WORKER_SERVICE_VERSION}"
+    )
+    assert found.advice == UPGRADE_WORKER
+
+
+def test_a_worker_from_before_there_were_versions_is_outdated():
+    wire = registration(gpus=(A100,)).to_dict()
+    del wire["service_version"]
+    wire["schema_version"] = wire["gpus"][0]["schema_version"] = 4
+    found = outdated_worker(wire, 0.0)
+    assert (found.worker_id, found.gpus, found.service_version) == ("worker-1", (A100,), None)
+    assert "before there were versions" in found.problem
+
+
+def test_of_an_unknown_layout_only_what_can_be_read_is_taken():
+    """A later KHAI may send anything."""
+    gpus = [{"index": 0, "name": "NVIDIA H200", "cores": 5}, {"name": "no index"}, "text", A100.to_dict()]
+    wire = {"worker_id": "new", "schema_version": 99, "service_version": "v99.1", "target_id": 5}
+    wire["gpus"] = gpus
+    found = outdated_worker(wire, 0.0)
+    assert (found.worker_id, found.target_id, found.service_version) == ("new", None, "v99.1")
+    assert [gpu.name for gpu in found.gpus] == ["NVIDIA H200", A100.name]
+    assert found.advice == "The gateway is the older one: update the gateway"
+    assert outdated_worker({**wire, "gpus": None, "service_version": ["v1"]}, 0.0).service_version is None
+
+
+@pytest.mark.parametrize("data", [None, [], {}, {"worker_id": ""}, {"worker_id": "a\nb"}, {"worker_id": 5}])
+def test_who_has_no_name_cannot_be_remembered(data):
+    assert outdated_worker(data, 0.0) is None
+
+
+@pytest.mark.parametrize(
+    ("version", "than", "newer"),
+    [
+        ("v1.1", "v1.0", True),
+        ("v1.10", "v1.9", True),
+        ("v2.0", "v1.9", True),
+        ("v1.0", "v1.0", False),
+        ("v1.0", "v1.1", False),
+        ("1.1", "v1.0", False),
+        (None, "v1.0", False),
+        ("latest", "v1.0", False),
+    ],
+)
+def test_versions_are_compared_as_numbers(version, than, newer):
+    assert is_newer(version, than) is newer

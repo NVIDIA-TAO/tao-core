@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The segformer fixture's Python defaults: a minimal valid ``ExperimentConfig``."""
 
+from typing import Any
+
 from pydantic import Field
 
 from khai.core.cv.schema.common import Document
@@ -25,5 +27,6 @@ class ExperimentConfig(Document):
 
     device: str = "cpu"
     seed: int = 1234
+    task_options: dict[str, Any] = Field(default_factory=dict)
     model: SegFormerModelConfig = Field(default_factory=SegFormerModelConfig)
     train: SegFormerTrainConfig = Field(default_factory=SegFormerTrainConfig)

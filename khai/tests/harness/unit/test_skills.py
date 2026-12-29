@@ -5,9 +5,11 @@
 and loads a skill's instructions or files through ``skill_load``."""
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, ModelRef, Role
@@ -15,7 +17,7 @@ from khai.core.contracts.tools import ToolCall, ToolFailureKind
 from khai.core.errors import ValidationError
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.agents.instructions import agent_instructions
-from khai.harness.agents.plan_supervisor import SKILLS, plan_supervisor_definition
+from khai.harness.agents.plan_supervisor import PROCEDURES, plan_supervisor_definition
 from khai.harness.skills import (
     MAX_FILE_BYTES,
     SKILL_LOAD,
@@ -38,6 +40,13 @@ LIMITS = ExecutionLimits(
     invocation_timeout_seconds=30,
 )
 MODEL = AgentModelConfig(model=ModelRef(provider="test", name="model"), max_output_tokens=512)
+AGENT = AgentDefinition(
+    ref=AgentRef(name="agent", version="1"),
+    instructions="Supervise.",
+    instruction_role=Role.SYSTEM,
+    model=MODEL,
+    limits=LIMITS,
+)
 
 
 def write_skill(root: Path, name: str, description: str = "Use it when testing.", body: str = "Do it.",
@@ -56,7 +65,7 @@ def load(skills, **arguments):
     """Call ``skill_load`` through the dispatcher, as an agent's tool call does."""
     dispatcher = ToolDispatcher(ToolRegistry((skills.binding(),)))
     context = DispatchContext(
-        allowed_tools=(SKILL_LOAD_REF,), tool_timeout_seconds=5, tool_context=ToolContext(owner="owner")
+        allowed_tools=(skills.ref,), tool_timeout_seconds=5, tool_context=ToolContext(owner="owner")
     )
     call = ToolCall(call_id="c1", name=SKILL_LOAD, arguments=arguments)
     return asyncio.run(dispatcher.invoke(call, context))
@@ -97,21 +106,14 @@ def test_the_index_lists_the_named_skills_names_and_descriptions_but_no_instruct
 def test_add_to_appends_the_index_and_the_skill_load_tool(tmp_path):
     write_skill(tmp_path, "mining", body="SECRET PROCEDURE")
     skills = load_skills(tmp_path)
-    definition = AgentDefinition(
-        ref=AgentRef(name="agent", version="1"),
-        instructions="Supervise.",
-        instruction_role=Role.SYSTEM,
-        model=MODEL,
-        limits=LIMITS,
-    )
 
-    added = skills.add_to(definition, ["mining"])
+    added = skills.add_to(AGENT, ["mining"])
 
     assert added.instructions == "Supervise.\n\n" + skills.index(["mining"])
     assert added.allowed_tools == (SKILL_LOAD_REF,)
     assert "SECRET PROCEDURE" not in added.instructions
     with pytest.raises(ValidationError) as error:
-        skills.add_to(definition, ["mining", "export"])
+        skills.add_to(AGENT, ["mining", "export"])
     assert error.value.code == "invalid_skill"
     assert list(error.value.detail["skills"]) == ["export"]
 
@@ -129,12 +131,52 @@ def test_skill_load_returns_the_instructions_and_file_names_or_one_file(tmp_path
     assert one.to_dict()["output"] == {"skill": "mining", "file": "reference/methods.md", "content": "knn"}
 
 
+def test_a_skill_with_steps_gives_its_step_cards_with_its_instructions(tmp_path):
+    write_skill(tmp_path, "mining", files={"skill.yaml": "steps: {}\n", "scripts/run.py": "print(1)"})
+
+    given = load(load_skills(tmp_path), name="mining").to_dict()["output"]
+
+    assert given == {
+        "skill": "mining",
+        "instructions": "Do it.\n",
+        "skill.yaml": "steps: {}\n",
+        "files": ["scripts/run.py"],
+    }
+
+
+def test_several_skills_come_in_one_call_as_each_would_alone(tmp_path):
+    write_skill(tmp_path, "mining", body="Mine the pool.", files={"skill.yaml": "steps: {}\n"})
+    write_skill(tmp_path, "export", body="Export it.")
+    write_skill(tmp_path, "report", body="Write it.")
+    skills = load_skills(tmp_path)
+
+    given = load(skills, names=["report", "mining", "report"]).to_dict()["output"]
+
+    assert given == {"skills": [load(skills, name=name).to_dict()["output"] for name in ("report", "mining")]}
+
+
+def test_skills_that_are_too_long_for_one_answer_say_how_long_each_is(tmp_path):
+    for name in ("one", "two", "three"):
+        write_skill(tmp_path, name, body="x" * 30_000)
+    skills = load_skills(tmp_path)
+
+    refused = load(skills, names=["one", "two", "three"])
+
+    assert refused.failure.kind is ToolFailureKind.INVALID_ARGUMENTS
+    assert "more than one call. Their sizes in KiB: one 30, two 30, three 30" in refused.failure.message
+    assert load(skills, names=["one", "two"]).ok
+
+
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
         ({"name": "mine"}, "No skill is named 'mine'. The skills are: mining"),
+        ({"names": ["mine", "mining", "dig"]}, "No skill is named 'mine' or 'dig'. The skills are: mining"),
         ({"name": "mining", "file": "../SKILL.md"}, "has no file '../SKILL.md'. Its files are: notes.md"),
         ({"name": "mining", "file": "SKILL.md"}, "has no file 'SKILL.md'"),
+        ({}, "Give the `name` of one skill"),
+        ({"name": "mining", "names": ["mining"]}, "Give the `name` of one skill"),
+        ({"names": ["mining"], "file": "notes.md"}, "Give the `name` of one skill"),
     ],
 )
 def test_skill_load_refuses_unknown_skills_and_files(tmp_path, arguments, message):
@@ -201,14 +243,19 @@ def test_a_skill_needs_front_matter_and_a_valid_name(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("content", "reason"),
-    [(b"x" * (MAX_FILE_BYTES + 1), "larger than"), (b"\xff\xfe binary", "is not UTF-8 text")],
+    "content, reason", [(b"x" * (MAX_FILE_BYTES + 1), "larger than"), (b"\xff\xfe binary", "not UTF-8 text")]
 )
-def test_oversized_or_binary_files_stop_loading(tmp_path, content, reason):
+def test_an_agent_can_read_every_text_of_a_skill_but_not_every_program(tmp_path, content, reason):
+    """Only the step reads a program. But a change of it still changes the digest."""
     folder = write_skill(tmp_path, "mining")
-    (folder / "data.bin").write_bytes(content)
+    before = load_skills(tmp_path)
+    (folder / "model.bin").write_bytes(content)
+    skills = load_skills(tmp_path)
+    assert load(skills, name="mining").to_dict()["output"]["files"] == []
+    assert skills.digest != before.digest
 
-    with pytest.raises(ValidationError, match=reason):
+    (folder / "model.bin").rename(folder / "notes.md")
+    with pytest.raises(ValidationError, match=f"notes.md is {reason}"):
         load_skills(tmp_path)
 
 
@@ -221,14 +268,60 @@ def test_missing_skill_file_and_missing_folder_stop_loading(tmp_path):
         load_skills(tmp_path / "absent")
 
 
+# ---- the skills of a site
+# ---- master skills -----------------------------------------------------------------------------------------
+MASTER = {
+    "name": "pose",
+    "description": "Train and score.",
+    "images": {"pose": "ghcr.io/example/pose:v1"},
+    "asks": {"epochs": "integer"},
+    "steps": ["mining"],
+}
+
+
+def test_a_master_skill_comes_with_its_images_and_what_the_user_is_asked(tmp_path):
+    write_skill(tmp_path, "mining", files={"skill.yaml": "name: mining"})
+    write_skill(tmp_path, "pose", front=yaml.safe_dump(MASTER))
+    write_skill(tmp_path, "score", files={"workflow.yaml": "steps: []"})
+    skills = load_skills(tmp_path)
+    assert (skills.masters(), skills.of_gears()) == (("pose", "score"), ("mining", "pose", "score"))
+    given = load(skills, name="pose").to_dict()["output"]
+    assert {name: given[name] for name in ("images", "asks", "steps")} == {
+        name: MASTER[name] for name in ("images", "asks", "steps")
+    }
+    assert "questions" not in given
+    questions = {"epochs": {"type": "integer", "required": True}}
+    known = replace(skills, questions={"pose": questions})
+    assert load(known, name="pose").to_dict()["output"]["questions"] == questions
+    assert "questions" not in load(known, name="score").to_dict()["output"]
+
+
+def test_an_agent_can_get_some_of_the_skills_only(tmp_path):
+    """Both tools can be in one registry: the version tells them apart."""
+    for name in ("mining", "pose"):
+        write_skill(tmp_path, name)
+    skills = load_skills(tmp_path)
+    some = skills.only(["pose"], "planning")
+    definition = some.add_to(AGENT, ["pose"])
+    assert "- `pose`: " in definition.instructions and "mining" not in definition.instructions
+    [ref] = definition.allowed_tools
+    assert ref != SKILL_LOAD_REF
+    registry = ToolRegistry((skills.binding(), some.binding()))
+    assert registry.fingerprint((SKILL_LOAD_REF,)) != registry.fingerprint((ref,))
+    refused = load(some, name="mining").to_dict()
+    assert "No skill is named 'mining'. The skills are: pose" in str(refused)
+    with pytest.raises(ValidationError, match="names skills that do not exist"):
+        some.add_to(AGENT, ["mining"])
+
+
 def test_the_shipped_skills_load_and_the_supervisor_names_only_shipped_skills():
     skills = load_skills()
 
     assert SKILLS_ROOT == PACKAGE / "skills"
-    assert set(SKILLS) <= set(skills.skills)
+    assert set(PROCEDURES) <= set(skills.skills)
     instructions = agent_instructions("plan-supervisor")
-    for name in SKILLS:
-        assert f"`{name}` skill" in instructions
+    for name in PROCEDURES:
+        assert f"`{name}`" in instructions
 
 
 def test_the_plan_supervisor_sees_its_skills_index_and_summarizes_long_tool_results():
@@ -238,7 +331,7 @@ def test_the_plan_supervisor_sees_its_skills_index_and_summarizes_long_tool_resu
 
     assert definition.limits.long_tool_result_tokens == 2_000  # every agent's default
     assert definition.allowed_tools[-1] == SKILL_LOAD_REF
-    assert definition.instructions.endswith(skills.index(SKILLS))
+    assert definition.instructions.endswith(skills.index((*PROCEDURES, *skills.of_gears())))
     for skill in skills.skills.values():
         assert skill.instructions not in definition.instructions
 
@@ -249,7 +342,7 @@ def test_the_plan_supervisor_refuses_a_bundle_without_its_skills(tmp_path):
     with pytest.raises(ValidationError) as error:
         plan_supervisor_definition(MODEL, LIMITS, load_skills(tmp_path))
 
-    assert list(error.value.detail["skills"]) == list(SKILLS)
+    assert list(error.value.detail["skills"]) == list(PROCEDURES)
 
 
 def test_every_shipped_skill_file_is_packaged():

@@ -84,5 +84,5 @@ class StepGraph(Document):
     """A step graph (``khai.cv.step-graph.v1``): the ordered steps the runner's engine runs."""
 
     schema_version: Literal[1]
-    steps: list[GraphStep] = Field(min_length=1)  # at most limits.graph_steps (checked by the engine)
+    steps: list[GraphStep] = Field(min_length=1)
     round_failures: Optional[ResolvedRoundFailures] = None

@@ -13,6 +13,7 @@ from khai.core.errors import ProviderError
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
 from khai.harness.tools.registry import ToolContext, ToolRegistry
 from khai.harness.tools.sandbox import (
+    CUT_OFF,
     EXEC_BASH,
     EXEC_PYTHON,
     SANDBOX_TOOL_REFS,
@@ -56,12 +57,15 @@ def test_the_tool_says_which_folder_a_script_may_change():
     assert "except /data/derived, which the script may change" in bash_writable.definition.description
 
 
-def call(sandbox, name, **arguments):
+def call(sandbox, name, *, after_a_restart=False, **arguments):
+    """The result of an agent's call. ``after_a_restart``: the gateway stopped while the call ran, and the
+    next one asks how it ended."""
     dispatcher = ToolDispatcher(ToolRegistry(sandbox_bindings(sandbox)))
     context = DispatchContext(
         allowed_tools=SANDBOX_TOOL_REFS, tool_timeout_seconds=5, tool_context=ToolContext(owner="alice")
     )
-    return asyncio.run(dispatcher.invoke(ToolCall(call_id="c1", name=name, arguments=arguments), context))
+    run = dispatcher.reconcile if after_a_restart else dispatcher.invoke
+    return asyncio.run(run(ToolCall(call_id="c1", name=name, arguments=arguments), context))
 
 
 def test_each_tool_runs_its_interpreter_in_the_owners_sandbox_with_a_default_timeout():
@@ -101,3 +105,12 @@ def test_a_sandbox_that_cannot_run_the_script_is_a_tool_error():
     result = call(FakeSandbox(error=error), EXEC_BASH, script="ls")
     assert result.failure.kind is ToolFailureKind.TOOL_ERROR
     assert result.failure.message == "No sandbox could be started: image not found"
+
+
+@pytest.mark.parametrize("name", [EXEC_BASH, EXEC_PYTHON])
+def test_a_script_that_a_restart_cut_off_does_not_run_again_and_does_not_block_its_agent(name):
+    """Its processes ended with the gateway, so how it ended is known: it was cut off. Without this answer
+    the agent's run stayed open for ever, and no new run could start for its plan."""
+    sandbox = FakeSandbox()
+    result = call(sandbox, name, after_a_restart=True, script="echo half")
+    assert (result.call_id, result.failure, sandbox.calls) == ("c1", CUT_OFF, [])

@@ -14,14 +14,14 @@ from harness_support import dataset_folder
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import ValidationError
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.loop.session import load_site
 from khai.harness.cv.planner.feasibility import (
-    _same_filesystem,
     dataset_folder_issues,
     dataset_issues,
     dataset_location_issues,
 )
 from khai.harness.cv.registries.workflows import resolve_workflow
+from khai.harness.cv.site import load_site
+from khai.harness.cv.site_files import same_filesystem
 from khai.harness.cv.stores import ContainerPaths, Stores
 
 ROOTS = load_cv_defaults()["packs"]["container"]["roots"]
@@ -118,7 +118,7 @@ def test_a_dataset_on_another_filesystem_is_copied_whole_and_paths_are_quoted(tm
     dataset.mkdir()
     store.mkdir()
     context = CvContext(bindings={}, stores=Stores(store, tmp_path / "m"))
-    with mock.patch("khai.harness.cv.planner.feasibility._same_filesystem", return_value=False):
+    with mock.patch("khai.harness.cv.site_files.same_filesystem", return_value=False):
         (issue,) = dataset_location_issues(context, {"proxy": str(dataset)})
     target = store / "my data"
     assert issue["commands"] == [f"cp -a '{dataset}' '{target}'", f"mv '{dataset}' '{target}'"]
@@ -204,9 +204,9 @@ def test_a_dataset_folder_the_gateway_cannot_read_is_reported_and_its_contents_l
 
 
 def test_the_same_filesystem_check_follows_the_nearest_existing_folder(tmp_path):
-    assert _same_filesystem(tmp_path / "missing" / "data", tmp_path)
+    assert same_filesystem(tmp_path / "missing" / "data", tmp_path)
     with mock.patch.object(Path, "stat", side_effect=OSError):  # nothing can be read
-        assert not _same_filesystem(tmp_path, tmp_path)
+        assert not same_filesystem(tmp_path, tmp_path)
 
 
 def test_store_paths_are_rewritten_to_the_container_roots_and_references_kept(tmp_path):

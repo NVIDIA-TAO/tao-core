@@ -1,0 +1,282 @@
+{
+ "operation": "evaluate",
+ "payload_type": "khai.cv.op.v1",
+ "payload": {
+  "checkpoint": "810ddc85ac019e6b2738b9130ae3602e41eb093a848a297a0ad296ca1f39dc67",
+  "config": {
+   "dataset": {
+    "augmentation": {
+     "color_jitter": [
+      0.8,
+      0.32,
+      0.32,
+      "... 2 more, 5 in all"
+     ],
+     "crop": true,
+     "enabled": false,
+     "grayscale": 0.2,
+     "horizontal_flip": 0.0,
+     "scale": [
+      0.4,
+      1.0
+     ]
+    },
+    "pin_memory": true,
+    "seed": 42,
+    "train": {
+     "balance_query_types": false,
+     "batch_size": 64,
+     "dataset_type": "custom",
+     "datasets": [],
+     "include_attribute_metadata": true,
+     "num_workers": 16,
+     "unique_caption_per_batch": false,
+     "wds": {
+      "root_dir": null,
+      "samples_per_shard": 10000,
+      "shard_list_file": null
+     }
+    },
+    "val": {
+     "batch_size": 16,
+     "datasets": [],
+     "metadata_match_eval": true,
+     "metadata_match_mode": "scalar_plus_accessories",
+     "num_workers": 4
+    }
+   },
+   "device": "cuda",
+   "dtype": "float32",
+   "encryption_key": null,
+   "evaluate": {
+    "batch_size": 16,
+    "checkpoint": null,
+    "datasets": [],
+    "gpu_ids": [
+     0
+    ],
+    "num_gpus": 1,
+    "num_nodes": 1,
+    "num_workers": 8,
+    "pas_ground_truth_mode": "paired_caption",
+    "results_dir": null,
+    "text_file": null,
+    "trt_engine": null
+   },
+   "export": {
+    "batch_size": -1,
+    "checkpoint": null,
+    "encoder_type": "combined",
+    "export_format": "onnx",
+    "gpu_id": 0,
+    "image_input": "float32",
+    "input_channel": 3,
+    "input_height": 224,
+    "input_width": 224,
+    "on_cpu": false,
+    "onnx_file": null,
+    "opset_version": 17,
+    "results_dir": null,
+    "verbose": false
+   },
+   "gap_options": {
+    "vocab_dir": "/khai/data/pas-v3.1-light/vocab"
+   },
+   "gen_trt_engine": {
+    "batch_size": -1,
+    "gpu_id": 0,
+    "onnx_file": null,
+    "results_dir": null,
+    "tensorrt": {
+     "data_type": "fp32",
+     "layers_precision": [],
+     "max_batch_size": 16,
+     "min_batch_size": 1,
+     "opt_batch_size": 1,
+     "workspace_size": 1024
+    },
+    "timing_cache": null,
+    "trt_engine": null,
+    "verbose": false
+   },
+   "inference": {
+    "batch_size": 16,
+    "checkpoint": null,
+    "datasets": [],
+    "gpu_ids": [
+     0
+    ],
+    "num_gpus": 1,
+    "num_nodes": 1,
+    "num_workers": 8,
+    "results_dir": null,
+    "text_file": null,
+    "trt_engine": null
+   },
+   "mining": {
+    "prompts": null
+   },
+   "model": {
+    "adaptor_name": null,
+    "canonicalize_text": false,
+    "freeze_text_encoder": false,
+    "freeze_vision_encoder": false,
+    "image_size": 256,
+    "init_logit_bias": null,
+    "init_logit_scale": null,
+    "lora": {
+     "text": {
+      "alpha": 128.0,
+      "rank": 64
+     },
+     "vision": {
+      "alpha": 128.0,
+      "rank": 64
+     }
+    },
+    "snapshot": "/khai/models/hf/google/siglip2-so400m-patch16-256/e8708ab72d125807e45b36fb7d4e0aacbb59f379",
+    "text_max_length": 64,
+    "variant": "siglip2-so400m-patch16-256"
+   },
+   "model_name": "siglip2-pas",
+   "peft": {
+    "enabled": true,
+    "method": "lora",
+    "text": {
+     "alpha": 128,
+     "dropout": 0.009450008726896691,
+     "enabled": null,
+     "mode": "lora",
+     "num_last_blocks": 24,
+     "rank": 64,
+     "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "out_proj"
+     ]
+    },
+    "train_logit_calibration": true,
+    "vision": {
+     "alpha": 128,
+     "dropout": 0.10093809460006695,
+     "enabled": null,
+     "mode": "lora",
+     "num_last_blocks": 24,
+     "rank": 64,
+     "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "out_proj"
+     ]
+    }
+   },
+   "regularization": {
+    "cosine_weight": 0.05,
+    "embedding_mse_weight": 0.05,
+    "enabled": false,
+    "similarity_weight": 0.1
+   },
+   "results_dir": null,
+   "schema_version": 2,
+   "task_options": {
+    "trace_depth": 5
+   },
+   "train": {
+    "accumulation_steps": 8,
+    "checkpoint_interval": 1,
+    "checkpoint_interval_unit": "epoch",
+    "...": "31 more entries, 34 in all"
+   },
+   "wandb": {
+    "enable": false,
+    "entity": "",
+    "group": "",
+    "mode": "offline",
+    "name": "KHAI training experiment",
+    "project": "KHAI",
+    "reinit": false,
+    "run_id": "",
+    "save_code": false,
+    "sync_tensorboard": false,
+    "tags": [
+     "training",
+     "khai"
+    ]
+   }
+  },
+  "contract_version": 1,
+  "model": "siglip2-pas",
+  "op_key": "e6f62d8ad34149c66ce37e7e16d4754fd3bcde51fa1861cdc5f40ff8952e9d21",
+  "operation": "evaluate",
+  "options": {
+   "binding_digest": "f1a1c0ef1c7781307fdd18f1bdde214b96847d764baa5df991e34834923e9de1",
+   "component": "evaluate.siglip2-pas",
+   "request": {
+    "checkpoint": {
+     "schema": "model-checkpoint",
+     "sha256": "810ddc85ac019e6b2738b9130ae3602e41eb093a848a297a0ad296ca1f39dc67",
+     "uri": "file:///khai/jobs/cas/810ddc85ac019e6b2738b9130ae3602e41eb093a848a297a0ad296ca1f39dc67"
+    },
+    "dataset": {
+     "schema": "khai.dataset.v1",
+     "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+     "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3"
+    },
+    "dataset_role": "proxy",
+    "schema_version": 1
+   },
+   "task_profiles": [
+    "embedding.retrieval.v1"
+   ]
+  },
+  "output": ".",
+  "pack": "siglip2-pas",
+  "scoring": {
+   "coco": {
+    "area_ranges": {
+     "large": null,
+     "medium": 9216,
+     "small": 1024
+    },
+    "iou_thresholds": [
+     0.5,
+     0.55,
+     0.6,
+     "... 7 more, 10 in all"
+    ],
+    "recall_points": 101
+   },
+   "retrieval": {
+    "block_scores": 8388608
+   },
+   "tolerance": {
+    "absolute": 1e-12,
+    "relative": 1e-09
+   }
+  }
+ },
+ "plan_id": "deft-82617f16",
+ "project_id": "r1",
+ "run_id": "manual",
+ "step_id": "baseline",
+ "stage": "run",
+ "idempotency_key": "e6f62d8ad34149c66ce37e7e16d4754fd3bcde51fa1861cdc5f40ff8952e9d21",
+ "inputs": [
+  {
+   "sha256": "0031c22c9fb16fcc363a0cdad7c712746c25ee2c9bab723553094ec88587e036",
+   "schema": "dataset-file"
+  },
+  {
+   "sha256": "01b47fa53ea4b82585822bc8cd5a0c9a8fe47fe26febf36f993fb7e6efab1119",
+   "schema": "dataset-file"
+  },
+  {
+   "sha256": "01f8843ccdf46198ace676c44b4b3ae1aa1a4862cb53811f1bf4e945c47371fa",
+   "schema": "dataset-file"
+  },
+  "... 560 more, 563 in all"
+ ],
+ "output_namespace": "operations/e6f62d8ad34149c66ce37e7e16d4754fd3bcde51fa1861cdc5f40ff8952e9d21"
+}

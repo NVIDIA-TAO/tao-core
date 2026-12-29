@@ -1,19 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""WorkerListenerConfig: where the host accepts worker connections (child of AppConfig)."""
+"""WorkerListenerConfig: where the host accepts worker connections, and whether they are encrypted (child of
+AppConfig)."""
 
 import ipaddress
 from dataclasses import dataclass
 from typing import Mapping
 
 from khai.core.errors import ValidationError
+from khai.integrations.compute.tls import HostCertificate
+
+from khai.apps.config.workspace import workspace_directory
 
 DEFAULT_WORKER_LISTENER_HOST = "0.0.0.0"
 DEFAULT_WORKER_LISTENER_PORT = 2333
 DEFAULT_OBJECT_URL_EXPIRY_SECONDS = 900
 MIN_OBJECT_URL_EXPIRY_SECONDS = 60
 MAX_OBJECT_URL_EXPIRY_SECONDS = 7 * 24 * 60 * 60
+CERTIFICATE = "KHAI_WORKER_LISTENER_CERTIFICATE"
+CERTIFICATE_KEY = "KHAI_WORKER_LISTENER_KEY"
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
@@ -21,19 +27,24 @@ _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 @dataclass(frozen=True, kw_only=True)
 class WorkerListenerConfig:
-    """Address of the worker channel; any worker that reaches it may register.
+    """Address of the worker channel, and whether it is encrypted.
 
-    The channel is plaintext and unauthenticated, and the listener accepts any well-formed
-    registration, so expose it only on a trusted network. Port 0 selects a free port.
-    ``object_url_expiry_seconds`` is how long the presigned URLs signed for workers' transfer
-    Jobs stay valid.
+    There is no login: whoever reaches the port can register as a worker, gets Jobs, and can ask for the
+    credentials that those Jobs name. So expose it only on a trusted network. Without ``certificate``
+    the channel is also plain text.
+
+    Port 0 selects a free port. ``object_url_expiry_seconds`` is how long the presigned URLs signed for
+    workers' transfer Jobs stay valid.
     """
 
+    certificate: HostCertificate | None = None
     host: str = DEFAULT_WORKER_LISTENER_HOST
     port: int = DEFAULT_WORKER_LISTENER_PORT
     object_url_expiry_seconds: int = DEFAULT_OBJECT_URL_EXPIRY_SECONDS
 
     def __post_init__(self) -> None:
+        if not isinstance(self.certificate, (HostCertificate, type(None))):
+            raise ValidationError("invalid_config", "The certificate of the worker listener is not one")
         try:
             address = ipaddress.ip_address(self.host) if type(self.host) is str else None
         except ValueError:
@@ -57,19 +68,36 @@ class WorkerListenerConfig:
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> "WorkerListenerConfig | None":
-        """Read KHAI_WORKER_LISTENER_ENABLED, _ADDRESS, _PORT and KHAI_OBJECT_URL_EXPIRY_SECONDS.
+        """Read KHAI_WORKER_LISTENER_ENABLED, _ADDRESS, _PORT, _CERTIFICATE, _KEY and
+        KHAI_OBJECT_URL_EXPIRY_SECONDS.
 
         Returns None when the listener is disabled.
         """
         if not _enabled(environment):
             return None
         return cls(
+            certificate=host_certificate(environment),
             host=environment.get("KHAI_WORKER_LISTENER_ADDRESS", DEFAULT_WORKER_LISTENER_HOST),
             port=_integer(environment, "KHAI_WORKER_LISTENER_PORT", DEFAULT_WORKER_LISTENER_PORT),
             object_url_expiry_seconds=_integer(
                 environment, "KHAI_OBJECT_URL_EXPIRY_SECONDS", DEFAULT_OBJECT_URL_EXPIRY_SECONDS
             ),
         )
+
+
+def host_certificate(environment: Mapping[str, str]) -> HostCertificate | None:
+    """The certificate that makes the worker channel encrypted, with its private key; None: the channel is
+    plain text. A relative path is below the working folder, the only one that a gateway in a container
+    or a sandbox sees. It reads neither file."""
+    files = [environment.get(name, "").strip() for name in (CERTIFICATE, CERTIFICATE_KEY)]
+    if not any(files):
+        return None
+    if not all(files):
+        raise ValidationError(
+            "invalid_config", f"{CERTIFICATE} and {CERTIFICATE_KEY} go together: give both files or neither"
+        )
+    certificate, key = (workspace_directory(environment) / file for file in files)
+    return HostCertificate(certificate=certificate, key=key)
 
 
 def _integer(environment: Mapping[str, str], name: str, default: int) -> int:

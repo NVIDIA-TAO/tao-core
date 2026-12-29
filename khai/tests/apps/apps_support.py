@@ -6,9 +6,13 @@
 import asyncio
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.scope import AccessScope
+from khai.harness.skills import SKILLS_ROOT
+from khai.harness.cv.plan.gateway import CvPlans
 
 from khai.apps.bootstrap.factory import Application, ApplicationFactory
 from khai.apps.config.app import DUMMY_USER_ID, AppConfig
@@ -37,6 +41,12 @@ class TemporaryDirectoryMixin:
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
         self.directory = Path(holder.name)
+
+
+def made_up_plans() -> CvPlans:
+    """The plans of a site, for agents that are made and that call none of its tools."""
+    skills = SimpleNamespace(root=SKILLS_ROOT, folders=SimpleNamespace(roots=(SKILLS_ROOT,)))
+    return mock.Mock(spec=CvPlans, skills=skills, pipelines={}, backend=object(), driver=object())
 
 
 # ---- chat fixtures -------------------------------------------------------------------------

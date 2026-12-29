@@ -1,0 +1,79 @@
+# The search for better training settings, after a DEFT loop. Copy it, set the four names under metadata, and
+# take out the steps that the plan does not need. SKILL.md says which ones.
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata:
+  name: hpo-siglip2-pas       # any name
+  plan: plan-7f3a91           # the approved plan that this file belongs to
+  gear: hpo                   # the gear of the plan that it runs
+  skill: hpo                  # the skill that it was made from
+
+steps:
+  # 1. The same frozen data as in the Data Gear. KHAI finds the saved results, so this costs nothing.
+  - id: proxy
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.proxy}"}
+    with: {role: proxy}
+  - id: pool
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.mining_pool}"}
+    with: {role: mining_pool}
+  - id: benchmark
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.benchmark}"}
+    with: {role: benchmark}
+  - id: disjoint
+    uses: deft-data/check_disjoint
+    inputs:
+      proxy: ${steps.proxy.outputs.dataset}
+      mining_pool: ${steps.pool.outputs.dataset}
+      benchmark: ${steps.benchmark.outputs.dataset}
+
+  # 2. The trials. One trial is one round.
+  - id: trials
+    loop:
+      max_rounds: ${plan.trials}
+      at_once: 2              # trials side by side, as far as there are free GPUs
+      allow_failed: 2         # so many trials may fail, for example because their settings need too much memory
+      vars:
+        best:                 # the best model so far; at first the one of the Data Gear
+          start: ${gears.data.best}
+          next: ${steps.keep.outputs.best}
+      steps:
+        - id: propose         # a fixed rule: the settings of this trial
+          uses: hpo-propose
+        - id: train           # always from the start model, on the rows that the Data Gear has collected
+          uses: deft-train/train
+          inputs:
+            checkpoint: ${plan.start_checkpoint}
+            validation: ${steps.proxy.outputs.dataset}
+            pool: ${steps.pool.outputs.dataset}
+            rows: ${gears.data.rows}
+          with: {hyperparameters: "${steps.propose.outputs.hyperparameters}"}
+        - id: evaluate
+          uses: deft-evaluate
+          inputs:
+            checkpoint: ${steps.train.outputs.checkpoint}
+            dataset: ${steps.proxy.outputs.dataset}
+        - id: keep            # a fixed rule: keep the better model
+          uses: deft-keep-best/keep
+          inputs:
+            best: ${vars.best}
+            candidate: ${steps.evaluate.outputs.evaluation}
+
+# 3. The test set. KHAI runs this part once, after the last gear of the plan.
+final:
+  - id: best-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${vars.best.checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+  - id: start-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+
+# 4. What this gear hands on. Without a better trial, this is the model of the Data Gear.
+deliver:
+  best: ${vars.best}

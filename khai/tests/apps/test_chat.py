@@ -4,10 +4,7 @@
 """ChatService: persisted turns, history, failures, serialization and survival of listeners."""
 
 import asyncio
-import json
 import unittest
-from dataclasses import replace
-from unittest import mock
 
 from khai.core.contracts.events import HarnessEventKind
 from khai.core.contracts.runtime import PublicationQuery
@@ -16,10 +13,7 @@ from khai.core.contracts.tools import ToolCall
 from khai.core.errors import ConflictError, NotFoundError, ProviderError, ValidationError
 
 from khai.apps.bootstrap.factory import ApplicationFactory
-from khai.apps.config.llm import DeftModelSettings, LLMSettings
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
 from khai.harness.agents.intake import INTAKE_BASE_PROMPT
-from khai.harness.context.tool_results import RESULT_SUMMARY_INSTRUCTIONS
 from khai.harness.runtime.engine import MAX_USER_TEXT_CHARS
 from khai.harness.planning.manager import automatic_message
 from apps_support import (
@@ -30,19 +24,6 @@ from apps_support import (
     make_chat_service,
     make_config,
 )
-
-
-def scripted(turns):
-    """The model's ``turns`` in order; a long tool result's summary call (``summarize_result``) gets a
-    short summary apart from them, whenever it runs."""
-    remaining = iter(turns)
-
-    async def generate(request):
-        if request.messages[0].content == RESULT_SUMMARY_INSTRUCTIONS:
-            return LLMTurn(text="summary", finish_reason=FinishReason.END_TURN)
-        return next(remaining)
-
-    return generate
 
 
 class FlakyRuntime:
@@ -106,151 +87,6 @@ class ChatServiceTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase
         invocation = await reopened.store.invocations.load(session.invocations[0])
         self.assertTrue(invocation.is_terminal)
         self.assertEqual([m.role for m in invocation.messages], [Role.USER, Role.ASSISTANT])
-
-    def _deft_site(self):
-        """A scripted khai-cv site with a DEFT profile: the chat config, its LLM settings and a task."""
-        cv = self.directory / "khai-cv.json"
-        cv.write_text(json.dumps({
-            "db": "loop.sqlite", "workspace": "work", "site": "site.json",
-            "execution": {"backend": "scripted", "scenario": "scenario.json", "state": "jobs"},
-        }))
-        (self.directory / "scenario.json").write_text("{}")
-        stores = {key: {"backend": "local", "root": key} for key in ("data", "models")}
-        (self.directory / "site.json").write_text(json.dumps({"stores": stores}))
-        for role in ("proxy", "mining_pool"):  # dataset folders in the prepared layout; the benchmark is optional
-            (self.directory / "data" / role / "images").mkdir(parents=True)
-            (self.directory / "data" / role / "annotations.jsonl").write_text("")
-        llm = LLMSettings(
-            model_name="harness-chat", base_url="https://chat.example/v1", max_context_tokens=32000,
-            max_output_tokens=512,
-            deft=DeftModelSettings(model="operator/deft-vision", base_url="https://deft.example/v1"),
-        )
-        task = {
-            "schema_version": 1, "workflow": "deft_mining", "model": {"id": "siglip2-pas"},
-            "data_root": str(self.directory / "data"), "kpi": {"objectives": [{"metric": "retrieval_map", "target": 0.8}]},
-            "deployment": {"device": "gpu", "runtime": "ort"}, "budget": {"gpu_hours": 2},
-            "methods": {module: {"name": "deterministic_v2"} for module in ("gap_analysis", "mining")},
-        }
-        return replace(self.config, llm=llm, cv=KhaiCvToolSettings(config_path=cv)), llm, task
-
-    async def test_proposal_shows_the_deft_model_even_when_both_agents_omit_it(self):
-        config, llm, task = self._deft_site()
-
-        def tool(name, **arguments):
-            return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE,
-                           tool_calls=(ToolCall(call_id=name, name=name, arguments=arguments),))
-
-        question = LLMTurn(text="Do you approve this plan?", finish_reason=FinishReason.END_TURN)
-        turns = [
-            tool("cv_agent", instruction="propose", intent="Train a retrieval model"),
-            tool("plan_propose", task=task, idempotency_key="proposal-1"),
-            LLMTurn(text="Proposal ready.", finish_reason=FinishReason.END_TURN), question,
-            tool("plan_proposal"), question,
-        ]
-        with (
-            mock.patch("khai.apps.bootstrap.factory.resolve_llm_settings", return_value=llm),
-            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=scripted(turns)),
-        ):
-            application = await ApplicationFactory(config).open()
-            self.addAsyncCleanup(application.close_resources)
-            for request, tool_call in (
-                ("Propose a plan", ("cv_agent", "Train a retrieval model")),
-                ("Show the pending plan again", ("plan_proposal", "{}")),
-            ):
-                events = await self.turn(application.chat, request)
-                # the gateway agent's own tool call is announced, with a snippet of its arguments
-                self.assertEqual([name for name, _ in events], ["accepted", "tool", "message", "done"])
-                self.assertEqual((events[1][1]["tool"], events[1][1]["summary"]), tool_call)
-                self.assertEqual((events[1][1]["api_version"], events[1][1]["session_id"]), (1, "s1"))
-                events = [events[0], *events[2:]]
-                self.assertEqual(events[1][1]["content"], (
-                    "The plan supervisor and all LLM-backed gear steps are configured to use operator/deft-vision"
-                    " at https://deft.example/v1."
-                    # siglip2-pas names its own synthetic method, but the site has no /model sdg services.
-                    "\n\nNo synthetic data generation is used in this plan: no text-to-image model and verifier"
-                    " are set (/model → sdg sets them), so every round mines the data pool."
-                    # The data root gives the benchmark if_present, which the proposal states before approval.
-                    f"\n\nWarning: The benchmark is taken from {self.directory / 'data' / 'benchmark'} if that"
-                    " folder exists when the plan starts; without it the plan is judged on the proxy (validation)"
-                    " set only and no samples are kept apart as a test set."
-                    "\n\nDo you approve this plan?"
-                ))
-            session = await application.sessions.restore("s1")
-            self.assertEqual(session.transcript[-1].content, events[1][1]["content"])
-            invocation = await application.store.invocations.load(session.invocations[-1])
-            self.assertEqual(invocation.messages[-1].content, question.text)
-
-    async def test_an_approved_plan_keeps_the_users_prompts_in_its_record(self):
-        config, llm, task = self._deft_site()
-
-        def tool(name, **arguments):
-            return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE,
-                           tool_calls=(ToolCall(call_id=name, name=name, arguments=arguments),))
-
-        turns = [
-            tool("cv_agent", instruction="propose", intent="Train a retrieval model"),
-            tool("plan_propose", task=task, idempotency_key="proposal-1"),
-            LLMTurn(text="Proposal ready.", finish_reason=FinishReason.END_TURN),
-            LLMTurn(text="Do you approve this plan?", finish_reason=FinishReason.END_TURN),
-            tool("plan_approve", idempotency_key="approve-1"),
-            LLMTurn(text="Plan created.", finish_reason=FinishReason.END_TURN),
-        ]
-        prompts = ["Train a retrieval model to mAP 0.8", "Yes, approve it"]
-        with (
-            mock.patch("khai.apps.bootstrap.factory.resolve_llm_settings", return_value=llm),
-            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=scripted(turns)),
-        ):
-            application = await ApplicationFactory(config).open()
-            self.addAsyncCleanup(application.close_resources)
-            for request in prompts:
-                await self.turn(application.chat, request)
-            session = await application.sessions.restore("s1")
-
-        [plan_id] = session.plan_ids
-        record = json.loads((self.directory / "work" / plan_id / "plan.json").read_text())
-        users = [message for message in session.transcript if message.role is Role.USER]
-        self.assertEqual(
-            record["user_prompts"],
-            [{"message_id": message.message_id, "text": message.content} for message in users],
-        )
-        self.assertEqual([prompt["text"] for prompt in record["user_prompts"]], prompts)
-
-    async def test_the_reply_to_an_approval_names_the_real_plan_whatever_the_model_writes(self):
-        """A model may write a plan id it did not read (``kcv-0066``): the gateway shows the id
-        ``plan_approve`` returned above the reply."""
-        config, llm, task = self._deft_site()
-
-        def tool(name, **arguments):
-            return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE,
-                           tool_calls=(ToolCall(call_id=name, name=name, arguments=arguments),))
-
-        invented = "Plan created: kcv-0066 \u2014 queued for execution."
-        turns = [
-            tool("cv_agent", instruction="propose", intent="Train a retrieval model"),
-            tool("plan_propose", task=task, idempotency_key="proposal-1"),
-            LLMTurn(text="Proposal ready.", finish_reason=FinishReason.END_TURN),
-            LLMTurn(text="Do you approve this plan?", finish_reason=FinishReason.END_TURN),
-            tool("plan_approve", idempotency_key="approve-1"),
-            LLMTurn(text=invented, finish_reason=FinishReason.END_TURN),
-        ]
-        with (
-            mock.patch("khai.apps.bootstrap.factory.resolve_llm_settings", return_value=llm),
-            mock.patch("khai.integrations.llm.openai.OpenAICompatibleProvider.generate", side_effect=scripted(turns)),
-        ):
-            application = await ApplicationFactory(config).open()
-            self.addAsyncCleanup(application.close_resources)
-            await self.turn(application.chat, "Train a retrieval model to mAP 0.8")
-            events = await self.turn(application.chat, "Yes, approve it")
-            session = await application.sessions.restore("s1")
-
-        [plan_id] = session.plan_ids
-        self.assertRegex(plan_id, r"^plan-[0-9a-f]{12}$")
-        self.assertEqual(
-            [name for name, _ in events], ["accepted", "tool", "message", "done"]
-        )  # plan_approve is announced before its reply
-        self.assertEqual(
-            events[2][1]["content"], f"Plan {plan_id} was created: queued for execution.\n\n{invented}"
-        )
 
     async def test_model_receives_system_prompt_then_history_then_new_message(self):
         llm = ScriptedLLM()

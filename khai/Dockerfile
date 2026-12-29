@@ -87,8 +87,6 @@ WORKDIR /sandbox
 # The worker listener binds every interface, unlike the gateway: in a sandbox the port forward
 # from scripts/sandbox.sh is its only way in, and with `docker run --network host`
 # (scripts/container.sh) KHAI_WORKER_LISTENER_ADDRESS from .env chooses the host interface.
-# KHAI_GPU_SMOKE_DIR keeps the GPU smoke test's journals and downloads in the writable
-# /var/lib/khai.
 ENV PATH=/app/.venv/bin:$PATH \
     UV_PROJECT=/app \
     UV_NO_SYNC=1 \
@@ -99,7 +97,6 @@ ENV PATH=/app/.venv/bin:$PATH \
     KHAI_GATEWAY_HOST=127.0.0.1 \
     KHAI_GATEWAY_PORT=8650 \
     KHAI_WORKER_LISTENER_ADDRESS=0.0.0.0 \
-    KHAI_GPU_SMOKE_DIR=/var/lib/khai/gpu-smoke \
     PYTHONUNBUFFERED=1
 
 # scripts/container.sh explicitly mounts a named state volume at /var/lib/khai. Direct Docker

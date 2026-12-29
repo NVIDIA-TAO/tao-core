@@ -22,9 +22,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from channel_support import certificate
 
+from khai.core.worker_version import WORKER_SERVICE_VERSION
+from khai.integrations.compute.tls import HostTls
 from khai.integrations.compute.workers import settings as worker_settings
-from khai.integrations.compute.workers.bootstrap import WorkerConfiguration
+from khai.integrations.compute.workers.bootstrap import WorkerConfiguration, load_configuration
 
 REPO_ROOT = Path(__file__).resolve().parents[3]  # khai/: the project root and the `khai` package
 PACKAGE_DIR = REPO_ROOT / "integrations"
@@ -36,6 +39,7 @@ SHIPPED_SCRIPTS = ("setup_worker.sh", "setup_worker.py", "khai-worker.service.in
 SERVICE_NAME = f"khai-worker-{pwd.getpwuid(os.getuid()).pw_name}.service"
 PYTHON = "python3"
 SECRET = "configuration-value-that-must-not-leak"
+TOKEN = "the-token-of-an-older-gateway-0123456789"
 
 
 # ---- the checkout and the machine ---------------------------------------------------------------
@@ -104,6 +108,7 @@ class FakeSystem:
         self.watch = None
         # Other units' (UnitFileState, ActiveState); a unit not listed is enabled.
         self.units = {}
+        self.sandbox_answer = ""  # why the installed worker can run no agents' scripts; None: it fails
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -123,6 +128,8 @@ class FakeSystem:
             self.active = True
         if argv[:4] == ["sudo", "-n", "systemctl", "stop"]:
             self.active = False
+        if "-c" in argv and "unavailable" in argv[-2]:
+            return result(int(self.sandbox_answer is None), (self.sandbox_answer or "").encode() + b"\n")
         if "-c" in argv:
             return result(1 if self.probe_code else 0, (self.probe_code or "").encode())
         if argv[0] == "systemd-analyze":
@@ -1042,6 +1049,198 @@ def test_install_writes_group_configuration_and_a_receipt_of_exactly_the_deploye
     assert set(json.loads(machine.receipt.read_text())) == {"khai", "worker.json"}
 
 
+# ---- settings of an earlier version ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("KHAI_WORKER_TOKEN", TOKEN), ("KHAI_ALLOWED_IMAGES", "nvcr.io/nvidia/tao:latest")]
+)
+def test_a_setting_that_is_no_longer_read_is_named_and_changes_nothing(
+    machine, monkeypatch, capsys, name, value
+):
+    machine.install()
+    before = deployed_files(machine.root)
+    machine.system.calls.clear()
+    capsys.readouterr()
+    monkeypatch.setenv(name, value)
+
+    machine.install()
+
+    assert capsys.readouterr().err.count(f"Note: {name} is ignored: ") == 1
+    assert f"{name} is ignored: " in machine.log.read_text()
+    assert deployed_files(machine.root) == before
+    assert machine.system.commands_named("sudo") == []  # the service runs on
+
+
+def test_a_token_of_an_older_gateway_is_kept_nowhere(machine, monkeypatch, capsys):
+    seen = []
+    machine.system.watch = lambda argv: seen.append("KHAI_WORKER_TOKEN" in os.environ)
+    monkeypatch.setenv("KHAI_WORKER_TOKEN", TOKEN)
+
+    machine.install()
+
+    assert not any(TOKEN.encode() in content for content in deployed_files(machine.root).values())
+    assert TOKEN not in machine.log.read_text() + "".join(capsys.readouterr())
+    assert seen and not any(seen)
+
+
+def test_the_setup_says_which_version_of_the_worker_service_it_installed(machine, capsys):
+    machine.install()
+    assert f"version     {WORKER_SERVICE_VERSION}\n" in capsys.readouterr().out
+
+
+# ---- the encrypted channel ------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def gateway_certificate(tmp_path_factory):
+    return certificate(tmp_path_factory.mktemp("gateway"), "192.0.2.10")
+
+
+@pytest.fixture
+def encrypted(machine, monkeypatch, gateway_certificate):
+    """The machine, for a worker with the encrypted channel."""
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(gateway_certificate.certificate))
+    return machine
+
+
+def worker_json(machine):
+    return json.loads((machine.root / "worker.json").read_text())
+
+
+def test_an_encrypted_worker_gets_a_copy_of_the_certificate(encrypted, gateway_certificate, capsys):
+    encrypted.install()
+
+    copy = encrypted.root / "host-ca.pem"
+    assert copy.read_bytes() == gateway_certificate.certificate.read_bytes()
+    assert stat.S_IMODE(copy.stat().st_mode) == 0o660
+    assert worker_json(encrypted)["host_tls"] == {"ca_file": str(copy), "name": None}
+    installed = load_configuration(encrypted.root / "worker.json")
+    assert installed.host_tls == HostTls(ca_file=copy)
+    assert "channel     encrypted" in capsys.readouterr().out
+
+
+def test_a_worker_without_these_settings_is_told_that_its_channel_is_plain(machine, capsys):
+    machine.install()
+
+    assert "host_tls" not in worker_json(machine)
+    assert "channel     plain text, only for a trusted network" in capsys.readouterr().out
+
+
+def test_without_a_certificate_the_worker_uses_those_that_its_machine_trusts(encrypted, monkeypatch):
+    monkeypatch.delenv("KHAI_HOST_CA_FILE")
+    monkeypatch.setenv("KHAI_HOST_CERTIFICATE_NAME", "gateway.example.com")
+
+    encrypted.install()
+
+    assert worker_json(encrypted)["host_tls"] == {"ca_file": None, "name": "gateway.example.com"}
+    assert not (encrypted.root / "host-ca.pem").exists()
+
+
+def test_a_later_setup_keeps_how_the_worker_checks_its_gateway(encrypted, monkeypatch, capsys):
+    monkeypatch.setenv("KHAI_HOST_CERTIFICATE_NAME", "gateway.example.com")
+    encrypted.install()
+    before = deployed_files(encrypted.root)
+    for name in ("KHAI_HOST_CA_FILE", "KHAI_HOST_CERTIFICATE_NAME"):
+        monkeypatch.delenv(name)
+    encrypted.system.calls.clear()
+
+    encrypted.install()
+
+    assert deployed_files(encrypted.root) == before
+    assert encrypted.system.commands_named("sudo") == []
+
+
+def test_another_certificate_is_installed_without_touching_the_running_service(
+    encrypted, monkeypatch, tmp_path
+):
+    encrypted.install()
+    newer = certificate(tmp_path / "newer", "192.0.2.10").certificate
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(newer))
+    encrypted.system.calls.clear()
+
+    encrypted.install()
+
+    assert (encrypted.root / "host-ca.pem").read_bytes() == newer.read_bytes()
+    assert encrypted.system.commands_named("sudo") == []
+
+
+@pytest.mark.parametrize("content", [None, "", "no certificate"], ids=["no file", "empty", "other text"])
+def test_a_file_without_a_certificate_stops_the_setup(encrypted, monkeypatch, capsys, tmp_path, content):
+    given = tmp_path / "given.pem"
+    if content is not None:
+        given.write_text(content)
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(given))
+
+    with failing_with(capsys, "invalid_khai_host_ca_file"):
+        encrypted.install()
+
+    assert f"{given} holds no certificate" in encrypted.log.read_text()
+    assert encrypted.system.calls == [] and not (encrypted.root / "host-ca.pem").exists()
+
+
+def test_the_private_key_of_the_gateway_is_never_copied_to_a_worker(
+    encrypted, monkeypatch, capsys, tmp_path, gateway_certificate
+):
+    both = tmp_path / "both.pem"
+    both.write_text(gateway_certificate.certificate.read_text() + gateway_certificate.key.read_text())
+    monkeypatch.setenv("KHAI_HOST_CA_FILE", str(both))
+
+    with failing_with(capsys, "invalid_khai_host_ca_file"):
+        encrypted.install()
+
+    assert "holds a private key" in encrypted.log.read_text()
+    assert not any(b"PRIVATE KEY" in content for content in deployed_files(encrypted.root).values())
+
+
+def test_only_an_explicit_setting_goes_back_to_the_plain_channel(encrypted, monkeypatch, capsys):
+    encrypted.install()
+    monkeypatch.delenv("KHAI_HOST_CA_FILE")
+    monkeypatch.setenv("KHAI_HOST_TLS", "false")
+
+    encrypted.install()
+
+    assert "host_tls" not in worker_json(encrypted)
+    assert "channel     plain text" in capsys.readouterr().out
+
+
+def test_settings_that_ask_for_both_channels_stop_the_setup(encrypted, monkeypatch, capsys):
+    """The admin gave a certificate, so the worker must not end up on the plain channel."""
+    monkeypatch.setenv("KHAI_HOST_TLS", "false")
+
+    with failing_with(capsys, "invalid_worker_settings"):
+        encrypted.install()
+
+    assert "KHAI_HOST_TLS" in encrypted.log.read_text()
+    assert encrypted.system.calls == []
+
+
+def test_an_upgrade_from_the_version_with_a_login_keeps_the_encrypted_channel(
+    encrypted, monkeypatch, capsys
+):
+    encrypted.install()
+    former = worker_json(encrypted)
+    former |= {"schema_version": 3, "token_file": str(encrypted.root / "worker-token"), "allowed_images": []}
+    (encrypted.root / "worker.json").write_text(json.dumps(former))
+    monkeypatch.delenv("KHAI_HOST_CA_FILE")
+
+    encrypted.install()
+
+    new = worker_json(encrypted)
+    assert new["schema_version"] == 4 and not {"token_file", "allowed_images"} & set(new)
+    assert new["host_tls"] == former["host_tls"] and new["target_id"] == former["target_id"]
+
+
+def test_the_readiness_check_finds_a_damaged_copy_of_the_certificate(encrypted):
+    encrypted.install()
+    probe = next(argv for argv in encrypted.system.calls if "-c" in argv)  # the next one is about sandboxes
+    (encrypted.root / "host-ca.pem").write_text("damaged")
+
+    checked = encrypted.system.real_run([sys.executable, *probe[1:]], capture_output=True, text=True)
+
+    assert (checked.returncode, checked.stdout) == (1, "host_ca_unavailable\n")
+
+
 def test_install_registers_the_named_service_running_as_the_installing_account(machine):
     machine.install()
 
@@ -1070,9 +1269,78 @@ def test_install_builds_the_environment_from_exactly_this_checkout(machine):
 
     checkout = str(machine.checkout)
     resolve, reinstall = (argv for argv in machine.system.calls if argv[1:4] == ["-m", "pip", "install"])
-    assert resolve[-2:] == ["--no-input", f"{checkout}[compute]"]
+    assert resolve[-2:] == ["--no-input", f"{checkout}[compute,sandbox]"]
     assert resolve.count("--force-reinstall") == 0
     assert reinstall[-3:] == ["--force-reinstall", "--no-deps", checkout]
+
+
+@pytest.mark.parametrize(
+    "said, shown",
+    [
+        ("", "may run scripts here, in OpenShell sandboxes"),
+        ("no OpenShell gateway was found", "run no scripts here: no OpenShell gateway was found"),
+    ],
+)
+def test_every_worker_gets_the_openshell_sdk_and_says_whether_it_can_run_agents_scripts(
+    machine, capsys, said, shown
+):
+    machine.system.sandbox_answer = said
+
+    machine.install()
+
+    resolve = next(argv for argv in machine.system.calls if argv[1:4] == ["-m", "pip", "install"])
+    assert resolve[-1] == f"{machine.checkout}[compute,sandbox]"
+    assert "agent_sandboxes" not in worker_json(machine)
+    assert f"  agents      {shown}\n" in capsys.readouterr().out
+
+    machine.install()  # nothing has changed, so the service runs on, and may have seen another machine
+    assert f"  agents      {shown} (a change since the service started" in capsys.readouterr().out
+
+
+def test_a_worker_is_installed_without_the_openshell_sdk_where_there_is_none(machine, monkeypatch):
+    def without_sdk(argv, **kwargs):
+        done = machine.system(argv, **kwargs)
+        return result(1) if str(argv[-1]).endswith("[compute,sandbox]") else done
+
+    monkeypatch.setattr(subprocess, "run", without_sdk)
+    machine.install()
+
+    installed = [argv[-1] for argv in machine.system.calls if argv[1:4] == ["-m", "pip", "install"]]
+    checkout = str(machine.checkout)
+    assert installed == [f"{checkout}[compute,sandbox]", f"{checkout}[compute]", checkout]
+    assert b"trying without the OpenShell SDK" in machine.log.read_bytes()
+
+
+def test_a_worker_whose_sandboxes_nobody_can_check_is_installed_all_the_same(machine, capsys):
+    """It does all its other work without them."""
+    machine.system.sandbox_answer = None
+
+    machine.install()
+
+    output = capsys.readouterr().out
+    assert output.startswith("KHAI worker ready.\n") and "agents      not known, see the setup log" in output
+
+
+def test_the_check_of_the_sandboxes_asks_the_installed_worker(machine, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(machine.base / "no-openshell-here"))
+    monkeypatch.delenv("OPENSHELL_GATEWAY", raising=False)
+    machine.install()
+    (probe,) = (argv for argv in machine.system.calls if "-c" in argv and "unavailable" in argv[-2])
+
+    no_docker = (  # a test asks none
+        "from khai.integrations.compute.workers import docker\n"
+        "docker.DockerRuntime = type('Docker', (), {'__init__': lambda self, endpoint: None,"
+        " 'info': lambda self: {}, 'close': lambda self: None})\n"
+    )
+    argv = [sys.executable, "-c", no_docker + probe[-2], probe[-1]]
+    checked = machine.system.real_run(argv, capture_output=True, text=True)
+
+    assert checked.returncode == 0, checked.stderr
+    assert checked.stdout.strip() in (
+        "no OpenShell gateway was found",
+        "the OpenShell SDK is not installed (khai[sandbox], with Python 3.11 or later)",
+        "its Linux is too old for OpenShell, which needs 6.2 or later",
+    )
 
 
 def test_install_fetches_and_installs_nothing_but_python_packages(machine):
@@ -1103,10 +1371,10 @@ def test_repeating_an_unchanged_install_only_probes_the_running_service(machine,
 
     machine.install()
 
-    calls = machine.system.calls
-    assert len(calls) == 2
-    assert calls[0][:2] == ["systemctl", "show"]
-    assert calls[1][0] == str(machine.root / "venv" / "bin" / "python") and "-c" in calls[1]
+    state, ready, sandboxes = machine.system.calls
+    assert state[:2] == ["systemctl", "show"]
+    for probe in (ready, sandboxes):
+        assert probe[0] == str(machine.root / "venv" / "bin" / "python") and "-c" in probe
     assert machine.system.commands_named("sudo") == []
     assert capsys.readouterr().out.startswith("KHAI worker ready.")
 
@@ -1298,6 +1566,16 @@ def test_invalid_worker_identity_fails_before_anything_is_installed(machine, mon
 
     assert machine.system.calls == []
     assert not (machine.root / "worker.json").exists()
+
+
+def test_the_log_says_which_setting_is_wrong(machine, monkeypatch, capsys):
+    monkeypatch.setenv("KHAI_HOST_TLS", "maybe")
+
+    with failing_with(capsys, "invalid_worker_settings"):
+        machine.install()
+
+    assert machine.system.calls == []
+    assert "KHAI_SETUP_ERROR:invalid_worker_settings (KHAI_HOST_TLS must be" in machine.log.read_text()
 
 
 def test_missing_docker_socket_fails_before_anything_is_installed(machine, monkeypatch, capsys):
@@ -1640,13 +1918,12 @@ def test_installer_imports_only_the_standard_library_at_module_level():
 def test_installer_reaches_framework_code_only_through_the_dependency_free_settings_module():
     tree = ast.parse((SCRIPTS_DIR / "setup_worker.py").read_text())
 
-    deferred = {
-        node.module
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.module and node not in tree.body
-    }
+    deferred = [node for node in ast.walk(tree) if node not in tree.body]
+    modules = {node.module for node in deferred if isinstance(node, ast.ImportFrom)}
+    modules |= {alias.name for node in deferred if isinstance(node, ast.Import) for alias in node.names}
 
-    assert deferred == {"khai.integrations.compute.workers.settings"}
+    # Both need the standard library only, as the next tests check.
+    assert modules == {"khai.integrations.compute.workers.settings", "khai.core.worker_version"}
 
 
 def test_settings_module_imports_nothing_outside_the_standard_library():
@@ -1662,6 +1939,16 @@ def test_settings_module_imports_nothing_outside_the_standard_library():
 
     assert names
     assert all(name in sys.stdlib_module_names for name in names), sorted(set(names))
+
+
+def test_the_version_of_the_worker_service_is_known_without_khai_dependencies():
+    outcome = subprocess.run(
+        [sys.executable, "-S", "-c", "from khai.core.worker_version import *; print(WORKER_SERVICE_VERSION)"],
+        env={"PYTHONPATH": str(REPO_ROOT.parent), "PATH": os.environ.get("PATH", "")},
+        capture_output=True,
+        text=True,
+    )
+    assert (outcome.returncode, outcome.stdout) == (0, f"{WORKER_SERVICE_VERSION}\n"), outcome.stderr
 
 
 def test_worker_defaults_compose_under_an_interpreter_without_khai_dependencies():

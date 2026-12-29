@@ -1,0 +1,45 @@
+{
+ "schema_version": 1,
+ "task_profile": "embedding.retrieval.v1",
+ "report_digest": "388347cb13b0035a2a3fe0aef6e06a7847ac9c714f5a00c3c4be28f9c1662331",
+ "rules_digest": "7caa400a14241e74cb00b04609f8c350c60dba218bc674e9a16581c7f124dda5",
+ "status": "proposed",
+ "decisions": [
+  {
+   "failure_id": "failure_72dd7347eb027383e9fa6160b582fb70ecafb34eaf93602c9aa5d1b5b45cf439",
+   "disposition": "propose",
+   "reason_code": "ADVISED_GENERATE",
+   "component": {
+    "component_id": "generate.synthetic",
+    "version": "1.0.0",
+    "configuration": {}
+   },
+   "selectors": {},
+   "query_sample_ids": [
+    "val-query-13091",
+    "val-query-13460",
+    "val-query-6814",
+    "... 51 more, 54 in all"
+   ]
+  }
+ ],
+ "choice": {
+  "actions": [
+   "generate"
+  ],
+  "share": 1.0,
+  "reason": "hand-made routing to test the generate Job",
+  "causes": [
+   {
+    "cause": "RC-99",
+    "name": "bottom color=grey",
+    "failures": 1
+   }
+  ],
+  "ledger": {
+   "schema": "json.v1",
+   "sha256": "9a7a0c746e5aac79ba2895bee6cb2451f1ef0835738b3036d5efd0268d4eaf74",
+   "uri": "file:///khai/jobs/jobs/round-2-gap/outputs/objects/9a7a0c746e5aac79ba2895bee6cb2451f1ef0835738b3036d5efd0268d4eaf74"
+  }
+ }
+}

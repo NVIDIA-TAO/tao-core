@@ -14,7 +14,7 @@ structured task, a ``CvTask``, handed over by Intake through the ``cv_agent`` to
   executor. When the request lacks something that neither it nor the defaults give, the run ends
   with a report saying what it needs; Intake asks the user and hands over the completed request.
 
-The CV agent only proposes plans. Everything after (judging each gear stage, deciding the next
+The CV agent only proposes plans. Everything after (judging each gear, deciding the next
 step, and the user's commands to change or stop a plan, posted as plan commands) is the plan
 supervisor's work in the plan executor (``agents/plan_supervisor.py``). The plan state always
 comes from the khai.cv tools.
@@ -30,16 +30,12 @@ from khai.core.contracts.llm import AgentModelConfig, Role
 from khai.core.contracts.tools import ToolDefinition
 from khai.harness import __version__
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits, ToolRef
-from khai.harness.agents.khai_cv_tool import (
-    CV_AGENT_NAME,
-    CV_AGENT_ROLE,
-    REPORTS_SCHEMA,
-    TEXT_SCHEMA,
-    khai_cv_instructions,
-    khai_cv_tool_refs,
-)
+from khai.harness.agents.instructions import CV_AGENT as CV_AGENT_FILE
+from khai.harness.agents.instructions import agent_instructions
+from khai.harness.agents.plan_tools import CV_AGENT_TOOLS, TOOL_RULES, plan_tool_refs
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.agents.task_agent import SubAgent, SubAgentHandler
+from khai.harness.agents.tool_support import CV_AGENT_NAME, REPORTS_SCHEMA, TEXT_SCHEMA
 from khai.harness.tools.registry import BoundTool, ToolEffect
 
 CV_AGENT = AgentRef(name=CV_AGENT_NAME, version=__version__)
@@ -49,7 +45,7 @@ DELEGATE_TOOL = ToolRef(name=DELEGATE_TOOL_NAME, version="1")
 
 CV_AGENT_RULES = """\
 You are the KHAI CV agent. You turn the user's request into a fine-tune plan proposal with the
-khai-cv tools, following your instructions below. You never create, run, change or stop plans:
+tools for plans, following your instructions below. You never create, run, change or stop plans:
 the user approves your proposal through Intake, then the plan executor and the plan supervisor
 run it.
 
@@ -129,18 +125,20 @@ class CvTask:
 
 
 def cv_agent_definition(
-    model: AgentModelConfig, limits: ExecutionLimits, retrieval: RetrievalPolicy | None = None
+    model: AgentModelConfig,
+    limits: ExecutionLimits,
+    retrieval: RetrievalPolicy | None = None,
 ) -> AgentDefinition:
-    """The CV agent: its rules, then the khai.cv tool rules and its agent instructions
-    (``instructions/cv-agent.md``); the CV-agent-role khai.cv tools."""
+    """The CV agent: its rules, then those of the tools for plans and its agent instructions
+    (``instructions/cv-agent.md``); its tools (``CV_AGENT_TOOLS``)."""
     return AgentDefinition(
         ref=CV_AGENT,
         task_name=CV_TASK_NAME,
-        instructions=f"{CV_AGENT_RULES}\n{khai_cv_instructions(CV_AGENT_ROLE)}",
+        instructions=f"{CV_AGENT_RULES}\n{TOOL_RULES}\n{agent_instructions(CV_AGENT_FILE)}",
         instruction_role=Role.SYSTEM,
         model=model,
         limits=limits,
-        allowed_tools=khai_cv_tool_refs(CV_AGENT_ROLE),
+        allowed_tools=plan_tool_refs(CV_AGENT_TOOLS),
         input_schema=TASK_SCHEMA,
         retrieval=retrieval,
     )

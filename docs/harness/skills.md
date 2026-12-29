@@ -15,41 +15,80 @@ copied into the gateway image) whose `SKILL.md` starts with YAML front matter:
   decides from this line alone.
 
 The instructions follow the front matter. Any other files in the folder (references, scripts) are
-served one at a time. Every file must be UTF-8 text of at most 32 KiB (`MAX_FILE_BYTES`); hidden
-files and `__pycache__` are skipped.
+served one at a time. A file for agents (`.md`, `.yaml`, `.yml`) must be UTF-8 text of at most 32 KiB
+(`MAX_FILE_BYTES`). A program may be larger, or no text at all: then no agent sees it, only the step
+that runs it. Hidden files and `__pycache__` are skipped.
 
 - `load_skills(root=SKILLS_ROOT)` reads every skill folder once, at start-up, in name order. A
-  folder that is not a valid skill raises `invalid_skill`, so the gateway does not start. Nothing
-  outside `khai/skills/` is loaded: an installation cannot add or override skills.
+  folder that is not a valid skill raises `invalid_skill`, so the gateway does not start.
+- **A skill of your own is one more folder there.** KHAI trusts everything in `khai/skills`. How to write
+  such a skill: [a step](add-your-own.md), [a gear](add-a-gear.md) or [a pipeline](add-a-pipeline.md).
+- **A master skill** (`Skills.masters()`) puts the steps of other skills together, such as `deft`. Its front
+  matter says more ([the files](workflow-engine.md#the-three-files)): `images`, `models`, `asks`, `steps`.
 - `Skills.add_to(definition, names)` appends the index of the agent's own skills (`names`) to its
   instructions and adds the `skill_load` tool; a name the bundle lacks raises `invalid_skill`. The
   index gives each skill's name and description and tells the agent to load a skill before it acts
   in the situation the skill covers. No skill's instructions are put in a prompt up front.
-- `skill_load` (`Skills.binding()`, read-only) takes `name` and an optional `file`. Without
-  `file`, it returns the skill's instructions (`SKILL.md` without its front matter) and the names
-  of its other files; with `file`, that file's text. An unknown skill or file is refused
-  (`invalid_arguments`), with the names that exist.
+- `skill_load` (`Skills.binding()`, read-only, version 3) takes the `name` of one skill, or the
+  `names` of several. For each one it returns the instructions (`SKILL.md` without its front
+  matter), the step cards (`skill.yaml`) when the skill has any, and the names of its other files. For a master
+  skill it also returns `images`, `models`, `asks`, `steps`, and `questions`: everything that the user
+  is asked, as KHAI's code has found it out from the step cards.
+  With `name` and `file` it returns that file's text. An unknown skill or file is refused
+  (`invalid_arguments`), with the names that exist. Several skills that are too long for one answer
+  (63 KiB, `MAX_ANSWER_BYTES`) are refused too, with the size of each one, so that the agent can
+  load them in two calls.
 - `Skills.digest` is a SHA-256 over every file's path and content. It is the `skill_load`
   binding's `implementation_version`, so changing any skill changes the fingerprint of every agent
   that can load skills.
 
-The factory registers the `skill_load` binding and gives each agent its skills. The plan supervisor
+The factory registers the `skill_load` bindings and gives each agent its skills. **Intake and the CV agent**
+can load the master skills only (`Skills.only(names, "planning")`): there they read what KHAI can do, for
+whom it is, and what to ask the user. Which answers are right is checked in code, not by them. **The plan
+supervisor** can load every skill. The plan supervisor
 (`plan_supervisor_definition(model, limits, skills)`) keeps in its instructions what it needs on
-every wake-up and names five skills (`SKILLS`):
+every wake-up. It writes [workflow](workflow-plans.md) files, and has these skills (`PROCEDURES` and
+`Skills.of_gears()`):
 
 | Skill | Loaded when |
 | --- | --- |
-| `deft-loop` | the plan waits for it: run an attempt's baseline or its next DEFT round, or stop the rounds; start the Model Gear when the status shows `model_gear_due`; what ends a teacher after a failed segment or gear stage; its templates `baseline.json` and `round.json` |
-| `workflow` | before it checks or runs a segment: the segment format, the steps and their inputs, the references, the workflow tools and their errors |
-| `plan-command` | it is woken for a plan command: `stop` or `replan` |
-| `next-teacher` | its decision is the next teacher: `catalog`, `model`, `revision_validate`, `propose` |
-| `run-report` | the plan ends: the final report Intake gives the user |
+| `next-gear` | a plan has just started or a gear has ended: which gear runs next, or whether the plan ends here |
+| `workflow-yaml` | before it writes a workflow file or repairs one: the format, the values of the plan, the answers of the compile step, and what to do about each kind of failure |
+| `plan-command` | the user wants a change: `replan` |
+| `deft`, `hpo`, `model-gear`, and `deft-data`, `deft-mine`, `model-quantize`… | it writes the file of a gear: the skill that `next_gears` in the status names, and the skills of the steps in its ready file |
+| a step skill that you have added, such as `label-check` | the plan has a step of it: a sentence of `change` in the status says so |
+
+`Skills.of_gears()` finds the skills of the last two rows by themselves: each one with step cards (`skill.yaml`)
+and each master skill. So a new gear or step is in the supervisor's index as soon as its
+folder is in `khai/skills`. The four or five skills that a DEFT file needs fit into one
+`skill_load` call.
 
 With a code sandbox (`tools/sandbox.py`), Intake, the CV agent and the plan supervisor also get
 `exec_bash`, `exec_python` and the `run-code` skill, which says what the sandbox holds (Python's
 standard library, bash tools, no network, the datasets read-only, a working folder kept between scripts),
 its limits and how to work in it. A long script result is summarized like any other long result
 (below), so the skill tells the agent to keep long output in a file and print only what it needs.
+
+The bundle also holds the DEFT skill set: `deft` and its op skills `deft-data`, `deft-evaluate`,
+`deft-analyze`, `deft-route`, `deft-review`, `deft-mine`, `deft-generate`, `deft-groups`, `deft-train` and `deft-keep-best`.
+It has two uses:
+
+- **In KHAI**, the `skill.yaml` of an op skill is its step card for the workflow engine, and `deft` has
+  ready workflow files ([computer-vision steps](cv-workflow-steps.md)). The part "In KHAI" of each
+  `SKILL.md` says how to use them.
+- **Outside the gateway**, other agent harnesses (Claude Code, Codex) run the DEFT loop with
+  `deft/scripts/deft.py` (`khai/skills/deft/README.md`).
+
+`deft-review` is the one skill whose step is done by an agent of its own. Its whole `SKILL.md` is what that agent
+follows ([agent steps](agent-steps.md)). The plan supervisor reads it too, to write the step into a file.
+
+Two more gears have a skill set of their own, for KHAI alone: `hpo` with `hpo-propose` (a search for better training
+settings), and `model-gear` with `model-ladder`, `model-quantize`, `model-export`, `model-compile` and `model-measure`
+(small copies of the best model). `khai/tests/checks/test_gear_skills.py` checks that they match their step cards and ready
+files.
+
+The plan supervisor has all of them in its index. `khai/tests/checks/test_deft_skills.py` checks that
+the loader accepts them and that they still match KHAI's contracts, step cards and ready files.
 
 ## Long tool results and skills in a run's context
 
@@ -74,10 +113,10 @@ a quarter of the result's JSON characters; None keeps every result whole).
   its arguments (strings over 1,000 characters cut) and the result.
 - A shorter result, a failure and a skill read stay whole. Either way, a result stays as the agent
   last saw it until compaction summarizes that part of the exchange.
-- Each summary is made once and kept with the run (`ContextInput.result_summaries`, by call id, and
-  the checkpoint's `result_summaries`). A later call of the run that returns the same result (same
-  tool, arguments and output: `summary_key`) reuses it, logged as `context.result_summary_reused`. It replaces a result near the end of the request, so the
-  requests before and after share their prefix, which the provider's prompt cache serves.
+- Each summary is made once and kept with the run (`ContextInput.result_summaries`, by call id, and the checkpoint's
+  `result_summaries`). A later call of the run that returns the same result (same tool, arguments and output: `summary_key`)
+  reuses it, logged as `context.result_summary_reused`. It replaces a result near the end of the request, so the requests before
+  and after share their prefix, which the provider's prompt cache serves.
 - A summary call that fails, times out (the agent's `model_timeout_seconds`), stops early or is no
   shorter than the result leaves the result whole. A summary still running when the run ends is
   cancelled. `context.result_summarized` logs each summary's sizes and token counts, and
@@ -88,7 +127,8 @@ a quarter of the result's JSON characters; None keeps every result whole).
 **A skill stays whole until compaction; then the skills the summary names come back.**
 
 - A skill the run loaded stays whole in every request. Of two successful reads of the same skill
-  file, the older carries a short stub instead.
+  file, the older carries a short stub instead. A read of several skills (`names`) stays whole until
+  each of them was read again.
 - When compaction (`context-compaction.md`) summarizes the part of the exchange that loaded skills,
   the summarizer is given the names of those skills (and of those an earlier summary kept) as
   `loaded_skills`, and ends the summary with a `Skills still needed:` section: one line per skill
@@ -98,7 +138,8 @@ a quarter of the result's JSON characters; None keeps every result whole).
 - In every later request, the reads of those skills come right after the summary, exactly as the
   agent read them (the newest read of each skill file, as an assistant message holding just its
   `skill_load` call, followed by its result), unless the agent read the file again after the
-  summary. The others are left to the summary; the agent loads one again if it needs it.
+  summary. A read of several skills comes back with only those that are still needed. The others are
+  left to the summary; the agent loads one again if it needs it.
 
 Only the request changes. The run's stored exchange (checkpoints, the invocation record,
 compaction's source) keeps every result whole. Compaction measures the request as sent and gives

@@ -5,23 +5,25 @@
 
 Docker is imported only when constructing an actual adapter. Engine calls are
 blocking; the execution worker must schedule them off its event loop. The
-adapter pulls only explicitly requested pinned images; it never invents a
+adapter pulls only explicitly requested images; it never invents a
 keepalive command, retries mutations,
 or treats a lost response as proof of failure/cancellation.
 """
 
+import logging
 import os
 import pwd
 import re
 from collections.abc import Callable, Iterator, Mapping
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
 
+from khai.core.contracts.images import is_image, untagged
 from khai.core.contracts.jobs import HOST_GATEWAY_ALIAS, ContainerSpec, ResourceRequirements
 from khai.core.errors import CapabilityError, KhaiError, ProviderError, ValidationError
 from khai.integrations.compute.workers.runtime import ContainerObservation, ExecObservation
-from khai.integrations.preflight.probes import require_gpu_prerequisites, run_gpu_probe
+from khai.integrations.preflight.probes import require_free_gpus, require_gpu_prerequisites, run_gpu_probe
 
 _CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _CHUNK_BYTES = 65536
@@ -30,7 +32,13 @@ NGC_REGISTRY = "nvcr.io"  # its logins use the user $oauthtoken and an NGC API k
 # How Docker words a registry's refusal of its login, and a registry's answer for an image it lacks
 # (read only to tell the two apart: Docker's own text is never passed on).
 _LOGIN_REFUSED = ("unauthorized", "denied", "authentication required", "no basic auth credentials")
-_NOT_IN_REGISTRY = ("manifest unknown", "name unknown")
+_NOT_IN_REGISTRY = ("manifest unknown", "name unknown", "not found", "does not exist")
+_UNREACHABLE = ("dial tcp", "timeout", "no such host", "connection refused", "connection reset", "eof")
+_DISK_FULL = "no space left"
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+# Docker writes the images of its own registry without these beginnings.
+_DOCKER_HUB_NAMES = ("index.docker.io/", "docker.io/", "library/")
+_LOGGER = logging.getLogger(__name__)
 
 
 def _invalid_response() -> ProviderError:
@@ -168,14 +176,25 @@ class DockerRuntime:
     def check_prerequisites(self, gpu_devices: tuple[str, ...] = ()) -> None:
         """Read Docker/GPU readiness without installation or container mutations."""
         resources = ResourceRequirements(gpu_devices=gpu_devices)
-        info = self._call("info")
-        if not isinstance(info, Mapping):
-            raise _invalid_response()
+        info = self.info()
         if info.get("OSType") != "linux":
             raise CapabilityError(
                 "unsupported_docker_os", "The worker requires a Linux container engine"
             )
         require_gpu_prerequisites(resources.gpu_devices, info, probe=self._gpu_probe)
+
+    def info(self) -> Mapping[str, Any]:
+        """What the engine says of itself, such as its version and the devices that it found."""
+        info = self._call("info")
+        if not isinstance(info, Mapping):
+            raise _invalid_response()
+        return info
+
+    def check_gpus_free(self, gpu_devices: tuple[str, ...]) -> None:
+        """Read the memory in use on ``gpu_devices`` (``require_free_gpus``)."""
+        require_free_gpus(
+            ResourceRequirements(gpu_devices=gpu_devices).gpu_devices, probe=self._gpu_probe
+        )
 
     def check_ready(self, profile: ContainerSpec) -> None:
         """Check Project prerequisites before persisting container creation intent."""
@@ -207,15 +226,7 @@ class DockerRuntime:
             if error.code != "container_image_missing":
                 raise
         registry = image_registry(profile.image)
-        try:
-            self._client.reload_config()
-        except (*self._sdk_errors, OSError, ValueError):
-            raise ProviderError(
-                "docker_login_unreadable",
-                f"The Docker login file of account {_account()} cannot be read; fix it, or log in"
-                f" again on the worker (docker login {registry})",
-                {"registry": registry},
-            ) from None
+        self._read_logins(registry)
         try:
             self._client.inspect_distribution(profile.image)
         except self._api_errors as error:
@@ -227,6 +238,116 @@ class DockerRuntime:
                 {"registry": registry},
                 retryable=True,
             ) from None
+
+    def _read_logins(self, registry: str) -> None:
+        """Read the account's Docker login file again: a login made since the worker started counts."""
+        try:
+            self._client.reload_config()
+        except (*self._sdk_errors, OSError, ValueError):
+            raise ProviderError(
+                "docker_login_unreadable",
+                f"The Docker login file of account {_account()} cannot be read; fix it, or log in"
+                f" again on the worker (docker login {registry})",
+                {"registry": registry},
+            ) from None
+
+    def fetch_image(self, image: str) -> str:
+        """Get ``image`` into this engine, named by its tag or its digest, and return its name by digest,
+        from which containers start.
+
+        An image named by its digest is pulled only when the engine does not hold it. The registry is asked
+        about a tag each time, because it can stand for another image since the last time. Only when the
+        registry cannot be reached, the image that this tag stood for last is used.
+
+        The errors are those of ``check_pull_access``. ``image_only_on_worker``: the image was built on this
+        machine, so no registry has it, and it has no digest. ``worker_disk_full`` and ``image_pull_failed``:
+        what the names say."""
+        if not is_image(image):
+            raise ValidationError("invalid_container_image", "This is no name of a container image")
+        name = untagged(image)
+        if "@" in image:
+            if self._held(image) is None:
+                self._pull(name)
+            self._require_held(name)
+            return name
+        tagged = image if name != image else f"{image}:latest"  # without a tag, Docker could pull them all
+        try:
+            pinned = f"{name}@{self._pull(tagged)}"
+        except KhaiError as error:
+            pinned = self._last_known(tagged, error)
+        self._require_held(pinned)
+        return pinned
+
+    def _pull(self, image: str) -> str | None:
+        """Pull ``image``; the digest that the registry gives for it."""
+        registry = image_registry(image)
+        self._read_logins(registry)
+        digest = None
+        output = None
+        try:
+            output = self._client.pull(image, stream=True, decode=True)
+            for item in output:
+                if not isinstance(item, Mapping):
+                    raise _invalid_response()
+                if item.get("error") or item.get("errorDetail"):
+                    detail = item.get("errorDetail")
+                    text = detail.get("message") if isinstance(detail, Mapping) else item.get("error")
+                    raise _streamed_error(str(text), image, registry)
+                status = item.get("status")
+                if type(status) is str and status.startswith("Digest: "):
+                    digest = status.removeprefix("Digest: ").strip()
+        except self._api_errors as error:
+            raise _pull_access_error(error, image, registry) from None
+        except (*self._transport_errors, *self._sdk_errors):
+            raise ProviderError(
+                "image_pull_interrupted",
+                f"Docker on this worker did not finish the pull of {image}",
+                {"registry": registry},
+                retryable=True,
+            ) from None
+        finally:
+            close = getattr(output, "close", None)
+            if close is not None:
+                close()
+        if digest is not None and _DIGEST.fullmatch(digest) is None:
+            raise _invalid_response()
+        return digest or _own_digest(self._held(image), image)
+
+    def _last_known(self, image: str, error: KhaiError) -> str:
+        """The image that the tag stood for last, when the registry cannot be reached; else ``error``, or a
+        clearer one for an image that was built here."""
+        held = self._held(image)
+        digest = None if held is None else _own_digest(held, image)
+        if error.code in ("registry_unreachable", "image_pull_interrupted") and digest is not None:
+            pinned = f"{untagged(image)}@{digest}"
+            _LOGGER.warning(
+                "Cannot ask %s which image %s is now (%s). Using the one that this worker has: %s",
+                image_registry(image),
+                image,
+                error.code,
+                pinned,
+            )
+            return pinned
+        if held is not None and digest is None:
+            raise CapabilityError(
+                "image_only_on_worker",
+                f"The image {image} was built on this worker's machine, and {image_registry(image)} does not"
+                " give it. Push it to a registry, so that it has a digest and every worker can pull it",
+                {"registry": image_registry(image)},
+            ) from None
+        raise error
+
+    def _held(self, image: str) -> Mapping[str, Any] | None:
+        """What this engine knows of ``image``; None when it does not hold it."""
+        try:
+            found = self._call("inspect_image", image)
+        except ProviderError as error:
+            if error.code == "docker_api_rejected" and error.info.details.get("status_code") == 404:
+                return None
+            raise
+        if not isinstance(found, Mapping):
+            raise _invalid_response()
+        return found
 
     def pull_image(self, profile: ContainerSpec) -> None:
         """Pull the exact approved digest through the SDK, then verify local content."""
@@ -257,8 +378,13 @@ class DockerRuntime:
         self._require_image(profile)
 
     def _require_image(self, profile: ContainerSpec) -> None:
+        self._require_held(profile.image)
+
+    def _require_held(self, reference: str) -> None:
+        """Confirm that this engine holds the image ``reference``, a name with a digest, and that it is one
+        for Linux."""
         try:
-            image = self._call("inspect_image", profile.image)
+            image = self._call("inspect_image", reference)
         except ProviderError as error:
             if error.code == "docker_api_rejected" and error.info.details.get("status_code") == 404:
                 raise CapabilityError(
@@ -270,10 +396,9 @@ class DockerRuntime:
             raise _invalid_response()
         # Docker may omit a supplied tag from RepoDigests while retaining the
         # same immutable manifest digest (repository:tag@sha256:... is valid).
-        digest = profile.image.rsplit("@", 1)[1]
+        digest = reference.rsplit("@", 1)[1]
         if not any(
-            type(reference) is str and reference.rsplit("@", 1)[-1] == digest
-            for reference in image["RepoDigests"]
+            type(known) is str and known.rsplit("@", 1)[-1] == digest for known in image["RepoDigests"]
         ):
             raise CapabilityError(
                 "image_digest_mismatch", "Loaded image does not match the pinned reference"
@@ -634,7 +759,8 @@ def _pull_access_error(error: Exception, image: str, registry: str) -> KhaiError
     if status == 404 or any(phrase in wording for phrase in _NOT_IN_REGISTRY):
         return CapabilityError(
             "image_not_in_registry",
-            f"{registry} has no image {image}: check the image reference in data_gear.execution.images",
+            f"{registry} has no image {image}. Check its name in the skill that lists the images, and that"
+            " this account may see it",
             details,
         )
     return ProviderError(
@@ -645,7 +771,50 @@ def _pull_access_error(error: Exception, image: str, registry: str) -> KhaiError
     )
 
 
+def _streamed_error(text: str, image: str, registry: str) -> KhaiError:
+    """Why a pull that had begun failed, from Docker's wording, which is not passed on."""
+    wording = text.lower()
+    if _DISK_FULL in wording:
+        return CapabilityError(
+            "worker_disk_full", f"The disk of this worker is too full for the image {image}. Free some space"
+        )
+    if any(phrase in wording for phrase in (*_LOGIN_REFUSED, *_NOT_IN_REGISTRY, *_UNREACHABLE)):
+        return _pull_access_error(SimpleNamespace(explanation=text), image, registry)
+    return ProviderError(
+        "image_pull_failed",
+        f"Docker on this worker could not pull the image {image}. The log of Docker says why"
+        " (journalctl -u docker)",
+        {"registry": registry},
+    )
+
+
+def _own_digest(image: Mapping[str, Any] | None, name: str) -> str | None:
+    """The digest under which an image came from the registry of ``name``; None when it came from none."""
+    known = image.get("RepoDigests") if image is not None else None
+    wanted = _familiar(untagged(name))
+    for reference in known if isinstance(known, list) else ():
+        repository, _, digest = str(reference).partition("@")
+        if _familiar(repository) == wanted and _DIGEST.fullmatch(digest):
+            return digest
+    return None
+
+
+def _familiar(repository: str) -> str:
+    """A repository as Docker writes it: ``docker.io/library/ubuntu`` is ``ubuntu``."""
+    for beginning in _DOCKER_HUB_NAMES:
+        repository = repository.removeprefix(beginning)
+    return repository
+
+
 _HOST_GATEWAY = MappingProxyType({HOST_GATEWAY_ALIAS: "host-gateway"})  # Docker 20.10 or later
+# The Linux capabilities a container may keep when it drops the others (``cap_drop: [ALL]``): a program
+# that runs as root needs them to write files of another user, change user and stop its own processes. All
+# are among Docker's defaults, so ``cap_add`` never gives a container more than it has without options.
+_KEPT_CAPABILITIES = frozenset(
+    {"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID"}
+)
+_NO_NEW_PRIVILEGES = "no-new-privileges:true"
+_MAX_PIDS = 4_194_304  # the largest pid limit of a 64-bit Linux
 
 
 def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -660,6 +829,10 @@ def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, An
         "read_only",
         "user",
         "hostname",
+        "cap_drop",
+        "cap_add",
+        "security_opt",
+        "pids_limit",
     }
     if set(profile.docker_options) - allowed:
         raise ValidationError(
@@ -692,6 +865,19 @@ def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, An
             )
         elif key in {"user", "hostname"}:
             valid = type(value) is str and bool(value.strip()) and "\x00" not in value
+        elif key == "cap_drop":
+            valid = isinstance(value, (tuple, list)) and list(value) == ["ALL"]
+        elif key == "cap_add":
+            valid = (
+                isinstance(value, (tuple, list))
+                and list(profile.docker_options.get("cap_drop", ())) == ["ALL"]
+                and set(value) <= _KEPT_CAPABILITIES
+                and len(set(value)) == len(value)
+            )
+        elif key == "security_opt":
+            valid = isinstance(value, (tuple, list)) and list(value) == [_NO_NEW_PRIVILEGES]
+        elif key == "pids_limit":
+            valid = type(value) is int and 0 < value <= _MAX_PIDS
         elif key == "ulimits":
             valid = isinstance(value, (tuple, list))
             if valid:
@@ -715,5 +901,7 @@ def docker_options(profile: ContainerSpec) -> tuple[dict[str, Any], dict[str, An
                 value = normalized
         if not valid:
             raise ValidationError("invalid_docker_option", "Docker setting has an invalid value")
+        if key in {"cap_drop", "cap_add", "security_opt"}:
+            value = list(value)
         (container if key in {"user", "hostname"} else host)[key] = value
     return host, container

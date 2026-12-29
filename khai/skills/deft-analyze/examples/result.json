@@ -1,0 +1,209 @@
+{
+ "context": {
+  "checkpoint": {
+   "schema": "model-checkpoint",
+   "sha256": "7d06d835c9c9eddfcb0a7707e6f183f1ed364f1883f806061dcfd1a6d7a2f443",
+   "uri": "file:///khai/jobs/jobs/round-1-train/outputs/objects/7d06d835c9c9eddfcb0a7707e6f183f1ed364f1883f806061dcfd1a6d7a2f443"
+  },
+  "dataset": {
+   "schema": "dataset-file",
+   "sha256": "2688ce6ad2fb80e983fea3f06f64010f0f64e8b9efe76d985053bd25c2256270",
+   "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/2688ce6ad2fb80e983fea3f06f64010f0f64e8b9efe76d985053bd25c2256270"
+  },
+  "dataset_role": "proxy",
+  "embeddings": {
+   "schema": "model-embeddings",
+   "sha256": "4f5a439cb811d8acc37223926537b5b001422a28ea0c91da5da748543cd82814",
+   "uri": "file:///khai/jobs/jobs/round-1-eval/outputs/objects/4f5a439cb811d8acc37223926537b5b001422a28ea0c91da5da748543cd82814"
+  },
+  "predictions": {
+   "schema": "model-predictions",
+   "sha256": "11374f7a90fc404b1627fe6125d9cff32368446b1a1a93a01b102f0f32accbe3",
+   "uri": "file:///khai/jobs/jobs/round-1-eval/outputs/objects/11374f7a90fc404b1627fe6125d9cff32368446b1a1a93a01b102f0f32accbe3"
+  },
+  "protocol": "khai-retrieval-cosine-map.v2",
+  "snapshot": {
+   "schema": "khai.dataset.v1",
+   "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+   "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3"
+  }
+ },
+ "failures": [
+  {
+   "affected_count": 172,
+   "affected_fraction": 0.63003663003663,
+   "id": "failure_66ff93321d48d3345fd90cc8480490986691acad18c91066aa8c5110e39c0cd0",
+   "kind": "attribute.violation",
+   "priority_score": 119.30521201413427,
+   "rank": 1,
+   "sample_ids": [
+    "val-query-1266",
+    "val-query-1268",
+    "val-query-18033",
+    "... 169 more, 172 in all"
+   ],
+   "slice": "top outer type=shirt",
+   "support": 273
+  },
+  {
+   "affected_count": 70,
+   "affected_fraction": 0.36649214659685864,
+   "id": "failure_7f2e8f1527f7838c3786fc4745ea957f8ccd8cb077e3324910f795185e1b48ed",
+   "kind": "attribute.violation",
+   "priority_score": 33.13295053003533,
+   "rank": 2,
+   "sample_ids": [
+    "val-query-13238",
+    "val-query-9326",
+    "val-query-15746",
+    "... 67 more, 70 in all"
+   ],
+   "slice": "viewpoint=front view",
+   "support": 191
+  },
+  {
+   "affected_count": 82,
+   "affected_fraction": 0.28975265017667845,
+   "id": "failure_0bf0cfa634d34bf915f4097b6794e9071dd1acb23a050a4663d944066320490f",
+   "kind": "attribute.violation",
+   "priority_score": 27.375,
+   "rank": 3,
+   "sample_ids": [
+    "val-query-380",
+    "val-query-9326",
+    "val-query-11980",
+    "... 79 more, 82 in all"
+   ],
+   "slice": "shoe color=black",
+   "support": 283
+  },
+  "... 34 more, 37 in all"
+ ],
+ "gap_report": {
+  "analyzer": "khai_data_services.ops.methods.gap_analysis.astra.astra_attribute:AstraAttribute",
+  "analyzer_version": "1.0.0",
+  "bad_sample_count": 727,
+  "kind": "khai.gap-report",
+  "limitations": [
+   "Failures are observed measurements, not causal explanations.",
+   "A violation counts as confirmed only when a VLM sees the claim in the reference and not in the retrieved image."
+  ],
+  "model": "siglip2-pas",
+  "options": {
+   "advice_max_output_tokens": 6000,
+   "api_key_env": "NVIDIA_API_KEY",
+   "attribute_prior_strength": 0.0,
+   "base_url": "https://<vlm-host>/v1",
+   "candidate_groups": 30,
+   "excluded_attributes": [],
+   "image_side": 512,
+   "max_calls": 800,
+   "max_groups_per_attribute": 0,
+   "max_output_tokens": 1024,
+   "min_confirm": 0.2,
+   "minimum_support": 20,
+   "model": "<vlm-model>",
+   "prior_strength": 5.0,
+   "rows_per_group": 256,
+   "samples_per_group": 20,
+   "selection": "budget",
+   "target_rows": 4096,
+   "timeout_s": 180.0,
+   "verify": false,
+   "weak_group_count": 4,
+   "workers": 8
+  },
+  "protocol": "khai-retrieval-cosine-map.v2",
+  "ranking_policy": "astra-attribute: (excess) violations x VLM confirmation rate, shrunk towards a prior; ties by queries asking for the group, then label",
+  "sample_count": 1607,
+  "schema_version": 1,
+  "summary": {
+   "candidate_groups": 37,
+   "failed_queries": 727,
+   "groups": 61,
+   "queries": 1607,
+   "skipped": {
+    "no_ranking": 3
+   },
+   "vlm": {
+    "cache_hits": 0,
+    "calls_made": 0,
+    "model": "<vlm-model>",
+    "planned_calls": 0,
+    "verified": false
+   },
+   "weak_groups": [
+    {
+     "confirm_rate": 1.0,
+     "label": "top outer type=shirt",
+     "num_queries": 273,
+     "num_violations": 172,
+     "score": 119.30521201413427,
+     "violation_rate": 0.63003663003663,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    {
+     "confirm_rate": 1.0,
+     "label": "viewpoint=front view",
+     "num_queries": 191,
+     "num_violations": 70,
+     "score": 33.13295053003533,
+     "violation_rate": 0.36649214659685864,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    {
+     "confirm_rate": 1.0,
+     "label": "shoe color=black",
+     "num_queries": 283,
+     "num_violations": 82,
+     "score": 27.375,
+     "violation_rate": 0.28975265017667845,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    "... 34 more, 37 in all"
+   ]
+  },
+  "task_profile": "embedding.retrieval.v1"
+ },
+ "hypotheses": [],
+ "limitations": [
+  "Observed errors do not establish a cause or guarantee that a data enhancement will improve the model.",
+  "Failure groups can overlap; priority scores must not be summed or compared across tasks.",
+  "Failures are observed measurements, not causal explanations.",
+  "A violation counts as confirmed only when a VLM sees the claim in the reference and not in the retrieved image."
+ ],
+ "provenance": {
+  "analyzer": "khai_data_services.ops.methods.gap_analysis.astra.astra_attribute:AstraAttribute",
+  "analyzer_version": "1.0.0",
+  "component_id": "analyze.siglip2-pas.retrieval",
+  "component_version": "1.0.0",
+  "implementation_digest": "2bc86b15c6d9d61dad30cbefe6930df6ce3c2259a5510b9c432781c0ade8b17e",
+  "ledger": {
+   "schema": "json.v1",
+   "sha256": "9a7a0c746e5aac79ba2895bee6cb2451f1ef0835738b3036d5efd0268d4eaf74",
+   "uri": "file:///khai/jobs/jobs/round-2-gap/outputs/objects/9a7a0c746e5aac79ba2895bee6cb2451f1ef0835738b3036d5efd0268d4eaf74"
+  },
+  "report": {
+   "schema": "json.v1",
+   "sha256": "e1aeadd47f528d8cbda622874c367158b5a51c99d0bb97dc9597ec1cc48afd15",
+   "uri": "file:///khai/jobs/jobs/round-2-gap/outputs/objects/e1aeadd47f528d8cbda622874c367158b5a51c99d0bb97dc9597ec1cc48afd15"
+  },
+  "request_digest": "1fca11f0512b0f28bd8d48484805232dd88f839d2c24e9d9fdc7c8fcc5c24b32",
+  "verdicts_detailed": {
+   "schema": "json.v1",
+   "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+   "uri": "file:///khai/jobs/jobs/round-2-gap/outputs/objects/4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+  }
+ },
+ "ranking_policy": {
+  "description": "astra-attribute: (excess) violations x VLM confirmation rate, shrunk towards a prior; ties by queries asking for the group, then label",
+  "id": "astra-attribute.v1",
+  "minimum_support": 20
+ },
+ "sample_count": 1607,
+ "schema_version": 1,
+ "task_profile": "embedding.retrieval.v1"
+}

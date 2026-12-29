@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from khai.core.errors import ValidationError
-from khai.harness.agents.khai_cv_tool import (
+from khai.harness.agents.tool_support import (
     DEFAULT_CV_MAX_TOOL_CALLS,
     DEFAULT_CV_MAX_TOOL_ROUNDS,
     DEFAULT_CV_RUN_TIMEOUT_SECONDS,

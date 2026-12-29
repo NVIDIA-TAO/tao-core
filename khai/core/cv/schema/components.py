@@ -327,7 +327,7 @@ _ONE_TRAINING_SOURCE = {
 class GenerateRequest(Versioned):
     """The ``generator`` request: the round's routing (its decisions for the generator name the failures to
     generate for, its ``choice`` their causes and the ledger they come from) and the ``namespace`` that keeps
-    the new rows' ids apart from every other round's (the segment's name)."""
+    the new rows' ids apart from every other round's (the round's name)."""
 
     routing: RoutingResult
     namespace: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,31}$")]

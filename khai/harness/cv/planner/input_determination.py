@@ -48,9 +48,10 @@ class RequestInputDetermination:
 
 def _filled(given: Any, completed: Any, path: str = "") -> list[tuple[str, Any]]:
     """``(path, value)`` of every value ``completed`` has and ``given`` lacks, but an empty block
-    (``{}``: no methods chosen, no workflow settings), which fills in nothing. A value given in a
-    shorthand form (a location string for ``{uri: ...}``, ``model.id`` for ``model.candidates``) is
-    the user's, so nothing under it is.
+    (``{}``: no methods chosen, no workflow settings), which fills in nothing, and a null that the user
+    gave and that stays one (``gears.model: null``: no Model Gear). A value given in a shorthand form (a
+    location string for ``{uri: ...}``, ``model.id`` for ``model.candidates``) is the user's, so nothing
+    under it is.
     """
     if isinstance(completed, list) and isinstance(given, list) and len(given) == len(completed):
         return [
@@ -59,7 +60,7 @@ def _filled(given: Any, completed: Any, path: str = "") -> list[tuple[str, Any]]
             for found in _filled(mine, theirs, f"{path}[{index}]")
         ]
     if not isinstance(completed, Mapping):
-        return [] if given is not None else [(path, completed)]
+        return [] if given is not None or completed is None else [(path, completed)]
     if given is not None and not isinstance(given, Mapping):
         return []
     if given and set(given) - set(completed):  # rewritten into its canonical form

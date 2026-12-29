@@ -15,9 +15,10 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import WorkerRegistration
 from khai.core.errors import ProviderError, ValidationError
 from khai.integrations.compute.connections import HostWorkerListener, WorkerConnection
+from khai.integrations.compute.tls import HostCertificate, HostTls
 from khai.integrations.llm.discovery import DiscoveredModelLimits
 
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 
 from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.cli.main import main
@@ -28,10 +29,15 @@ from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.gateway.app import create_app
 from khai.apps.gateway.service import SessionService
 from apps_support import TemporaryDirectoryMixin, make_config
+from channel_support import certificate, running, until
+from workflow_app_support import write_site
 
 AGENT = {}
-LOOPBACK_ANY_PORT = WorkerListenerConfig(host="127.0.0.1", port=0)
-WILDCARD_ANY_PORT = WorkerListenerConfig(host="0.0.0.0", port=0)
+
+
+def listener_config(host: str = "127.0.0.1", port: int = 0) -> WorkerListenerConfig:
+    """A listener on a free port of this machine."""
+    return WorkerListenerConfig(host=host, port=port)
 
 
 def routable_ipv4_address() -> str | None:
@@ -53,8 +59,39 @@ def routable_ipv4_address() -> str | None:
 
 class WorkerListenerConfigTests(unittest.TestCase):
     def test_defaults_listen_on_every_interface_at_port_2333(self):
-        self.assertEqual(WorkerListenerConfig(), WorkerListenerConfig(host="0.0.0.0", port=2333))
-        self.assertEqual(WorkerListenerConfig.from_environment({}), WorkerListenerConfig())
+        config = WorkerListenerConfig()
+        self.assertEqual((config.host, config.port), ("0.0.0.0", 2333))
+        self.assertEqual(WorkerListenerConfig.from_environment({"KHAI_WORK_DIR": "/unused"}), config)
+
+    def test_a_certificate_makes_the_channel_encrypted(self):
+        for given, folder in (("channel", Path("/srv/khai")), ("/etc/khai/channel", Path("/etc/khai"))):
+            with self.subTest(given=given):
+                config = WorkerListenerConfig.from_environment(
+                    {
+                        "KHAI_WORK_DIR": "/srv/khai",
+                        "KHAI_WORKER_LISTENER_CERTIFICATE": f"{given}.pem",
+                        "KHAI_WORKER_LISTENER_KEY": f" {given}.key ",
+                    }
+                )
+                self.assertEqual(
+                    config.certificate,
+                    HostCertificate(certificate=folder / "channel.pem", key=folder / "channel.key"),
+                )
+
+    def test_empty_settings_mean_no_certificate_and_one_of_the_two_is_an_error(self):
+        names = ("KHAI_WORKER_LISTENER_CERTIFICATE", "KHAI_WORKER_LISTENER_KEY")
+        for empty in ("", "  "):
+            environment = dict.fromkeys(names, empty)
+            self.assertIsNone(WorkerListenerConfig.from_environment(environment).certificate)
+            for name in names:
+                with self.subTest(empty=empty, given=name), self.assertRaises(ValidationError) as caught:
+                    WorkerListenerConfig.from_environment({**environment, name: "channel.pem"})
+                self.assertEqual(caught.exception.code, "invalid_config")
+
+    def test_a_certificate_of_another_type_is_refused(self):
+        with self.assertRaises(ValidationError) as caught:
+            WorkerListenerConfig(certificate="channel.pem")
+        self.assertEqual(caught.exception.code, "invalid_config")
 
     def test_environment_overrides_address_and_port(self):
         config = WorkerListenerConfig.from_environment(
@@ -93,7 +130,8 @@ class WorkerListenerConfigTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "invalid_config")
 
     def test_app_config_enables_the_listener_only_through_the_environment(self):
-        self.assertEqual(AppConfig.from_environment(AGENT).worker_listener, WorkerListenerConfig())
+        enabled = AppConfig.from_environment({**AGENT, "KHAI_WORK_DIR": "/unused"}).worker_listener
+        self.assertEqual(enabled, WorkerListenerConfig())
         disabled = {**AGENT, "KHAI_WORKER_LISTENER_ENABLED": "false"}
         self.assertIsNone(AppConfig.from_environment(disabled).worker_listener)
         self.assertIsNone(make_config(Path("/unused")).worker_listener)
@@ -105,23 +143,56 @@ class WorkerListenerConfigTests(unittest.TestCase):
 
 
 class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase):
-    def compose(self, listener_config):
-        config = dataclasses.replace(make_config(self.directory), worker_listener=listener_config)
+    def compose(self, config):
+        config = dataclasses.replace(make_config(self.directory), worker_listener=config)
         return asyncio.run(ApplicationFactory(config).open())
 
+    def test_the_channel_is_encrypted_only_with_a_certificate(self):
+        made = certificate(self.directory / "made", "127.0.0.1")
+        settings = dataclasses.replace(listener_config(), certificate=made)
+        self.assertEqual(self.compose(settings).worker_listener.certificate, made)
+        self.assertIsNone(self.compose(listener_config()).worker_listener.certificate)
+
+    def test_a_certificate_that_cannot_be_used_stops_the_start(self):
+        made = certificate(self.directory / "made", "127.0.0.1")
+        missing = dataclasses.replace(made, key=self.directory / "none.key")
+        with self.assertRaises(ProviderError) as caught:
+            self.compose(dataclasses.replace(listener_config(), certificate=missing))
+        self.assertEqual(caught.exception.code, "worker_certificate_unavailable")
+
+    def test_the_gateway_makes_no_login_files(self):
+        self.compose(listener_config())
+        self.assertEqual([path.name for path in self.directory.rglob("worker-*")], [])
+
     def test_the_listener_is_built_with_open_enrollment_but_not_started(self):
-        listener = self.compose(WorkerListenerConfig(host="0.0.0.0", port=2333)).worker_listener
+        listener = self.compose(listener_config("0.0.0.0", 2333)).worker_listener
         self.assertIsInstance(listener, HostWorkerListener)
         self.assertTrue(listener.open_enrollment)
         self.assertEqual((listener.bind_host, listener.port), ("0.0.0.0", 2333))
         self.assertFalse(listener.is_listening)
         self.assertIsNone(listener.bound_port)
 
+    def site(self):
+        """The CV settings of a gateway whose working folder has a site file."""
+        write_site(self.directory)
+        return KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=self.directory)
+
+    def test_the_listener_knows_the_jobs_that_the_gateway_sends(self):
+        config = dataclasses.replace(
+            make_config(self.directory),
+            worker_listener=listener_config(),
+            cv=self.site(),
+        )
+        application = asyncio.run(ApplicationFactory(config).open())
+        self.assertEqual(
+            application.worker_listener.jobs.paths, (application.cv_compute.journals / "jobs.sqlite",)
+        )
+
     def test_no_listener_is_built_when_it_is_not_configured(self):
         self.assertIsNone(self.compose(None).worker_listener)
 
     def test_without_an_llm_the_listener_gives_workers_no_credential(self):
-        listener = self.compose(WorkerListenerConfig(host="127.0.0.1", port=2333)).worker_listener
+        listener = self.compose(listener_config()).worker_listener
         self.assertEqual(listener.credentials, frozenset())
 
     def test_without_cv_tools_the_listener_gives_workers_no_credential_even_with_an_llm(self):
@@ -134,7 +205,7 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
         )
         config = dataclasses.replace(
             make_config(self.directory),
-            worker_listener=WorkerListenerConfig(host="127.0.0.1", port=2333),
+            worker_listener=listener_config(),
             llm=llm,
         )
         application = asyncio.run(ApplicationFactory(config).open())
@@ -150,9 +221,9 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
         )
         config = dataclasses.replace(
             make_config(self.directory),
-            worker_listener=WorkerListenerConfig(host="127.0.0.1", port=2333),
+            worker_listener=listener_config(),
             llm=llm,
-            cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=self.directory),
+            cv=self.site(),
         )
         with mock.patch.dict("os.environ", {"KHAI_TEST_LLM_KEY": "secret-value"}), mock.patch(
             # startup asks the endpoint for its limits; this test reaches no network
@@ -183,9 +254,9 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
                 )
                 config = dataclasses.replace(
                     make_config(self.directory),
-                    worker_listener=WorkerListenerConfig(host="127.0.0.1", port=2333),
+                    worker_listener=listener_config(),
                     llm=llm,
-                    cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=self.directory),
+                    cv=self.site(),
                 )
                 with mock.patch(
                     "khai.integrations.llm.discovery.discover_model_limits",
@@ -220,6 +291,12 @@ class FakeListener:
     def __init__(self, close_failure=None, start_failure=None):
         self.events, self.close_failure, self.start_failure = [], close_failure, start_failure
 
+    def workers(self):
+        return ()
+
+    def outdated_workers(self):
+        return ()
+
     async def start(self):
         self.events.append("start")
         if self.start_failure is not None:
@@ -251,12 +328,26 @@ class FakePlans:
 
 
 class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsyncioTestCase):
-    async def compose(self, listener_config):
-        config = dataclasses.replace(make_config(self.directory), worker_listener=listener_config)
+    async def compose(self, config):
+        config = dataclasses.replace(make_config(self.directory), worker_listener=config)
         return await ApplicationFactory(config).open()
 
+    async def test_on_an_encrypted_channel_a_worker_needs_the_certificate_and_no_key(self):
+        made = certificate(self.directory / "made", "127.0.0.1")
+        application = await self.compose(dataclasses.replace(listener_config(), certificate=made))
+        listener = application.worker_listener
+        app = create_app(SessionService(application.sessions), application.chat, worker_listener=listener)
+        async with (
+            app.router.lifespan_context(app),
+            running(listener.bound_port, "plain") as plain,
+            running(listener.bound_port, "encrypted", tls=HostTls(ca_file=made.certificate)),
+        ):
+            await listener.wait_for_worker("encrypted", timeout_seconds=5)
+            await until(lambda: plain._connect_attempts >= 2)
+            self.assertEqual([item.worker_id for item in listener.workers()], ["encrypted"])
+
     async def test_any_worker_registers_while_the_app_runs_and_the_port_closes_afterwards(self):
-        application = await self.compose(LOOPBACK_ANY_PORT)
+        application = await self.compose(listener_config())
         listener = application.worker_listener
         app = create_app(SessionService(application.sessions), application.chat, worker_listener=listener)
         registration = WorkerRegistration(
@@ -296,7 +387,7 @@ class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsy
         address = routable_ipv4_address()
         if address is None:
             self.skipTest("this host has no non-loopback IPv4 address to dial")
-        application = await self.compose(WILDCARD_ANY_PORT)
+        application = await self.compose(listener_config("0.0.0.0"))
         listener = application.worker_listener
         app = create_app(SessionService(application.sessions), application.chat, worker_listener=listener)
         remote = WorkerRegistration(
@@ -334,7 +425,7 @@ class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsy
             occupied.bind(("127.0.0.1", 0))
             occupied.listen()
             application = await self.compose(
-                WorkerListenerConfig(host="127.0.0.1", port=occupied.getsockname()[1])
+                listener_config(port=occupied.getsockname()[1])
             )
             app = create_app(
                 SessionService(application.sessions),
@@ -423,7 +514,9 @@ class RealServerTests(TemporaryDirectoryMixin, unittest.TestCase):
 
         application = asyncio.run(
             ApplicationFactory(
-                dataclasses.replace(make_config(self.directory), worker_listener=LOOPBACK_ANY_PORT)
+                dataclasses.replace(
+                    make_config(self.directory), worker_listener=listener_config()
+                )
             ).open()
         )
         listener = application.worker_listener
@@ -493,13 +586,37 @@ class GatewayServeWiringTests(TemporaryDirectoryMixin, unittest.TestCase):
     def test_serving_hands_the_listener_to_the_app_and_announces_its_address(self):
         code, err, run, built = self.serve()
         self.assertEqual(code, 0)
-        self.assertIn("info: worker listener on 0.0.0.0:2333 accepts any worker", err)
+        self.assertIn("info: worker listener on 0.0.0.0:2333; the channel is not encrypted", err)
+        self.assertIn("Every machine that reaches this port can register as a worker", err)
         self.assertNotIn("warning", err)
         listener = built.call_args.kwargs["worker_listener"]
         self.assertTrue(listener.open_enrollment)
         self.assertEqual((listener.bind_host, listener.port), ("0.0.0.0", 2333))
         self.assertFalse(listener.is_listening)  # uvicorn is mocked, so the app never started
         self.assertEqual(run.call_args.kwargs["host"], "127.0.0.1")  # the REST gateway stays on loopback
+
+    def test_a_certificate_that_is_given_after_the_first_start_makes_the_channel_encrypted(self):
+        """The first start saves the gateway's settings, and saved ones win later: an empty certificate
+        must not be one of them."""
+        names = ("KHAI_WORKER_LISTENER_CERTIFICATE", "KHAI_WORKER_LISTENER_KEY")
+        _, err, _, built = self.serve(dict.fromkeys(names, ""))
+        self.assertIn("the channel is not encrypted", err)
+        self.assertIsNone(built.call_args.kwargs["worker_listener"].certificate)
+
+        work = self.directory / ".khai" / "working_directory"
+        made = certificate(work, "127.0.0.1")
+        _, err, _, built = self.serve({names[0]: "certificate.pem", names[1]: "key.pem"})
+        self.assertIn("the channel is encrypted", err)
+        self.assertEqual(built.call_args.kwargs["worker_listener"].certificate, made)
+        self.assertNotIn(names[0], (work / "config.yaml").read_text())
+
+    def test_serving_with_a_certificate_that_cannot_be_read_stops_before_anything_starts(self):
+        code, err, run, _ = self.serve(
+            {"KHAI_WORKER_LISTENER_CERTIFICATE": "none.pem", "KHAI_WORKER_LISTENER_KEY": "none.key"}
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("worker_certificate_unavailable", err)
+        run.assert_not_called()
 
     def test_serving_without_a_listener_when_it_is_disabled(self):
         code, err, _, built = self.serve({"KHAI_WORKER_LISTENER_ENABLED": "false"})

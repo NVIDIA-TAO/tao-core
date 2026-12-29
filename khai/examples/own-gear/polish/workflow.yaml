@@ -1,0 +1,66 @@
+# The gear polish: train the best model of the plan a few epochs more, and keep the better one. Copy it, set the four
+# names under metadata, and take out the steps that the plan does not need. SKILL.md explains it.
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata:
+  name: polish
+  plan: plan-7f3a91           # the approved plan that this file belongs to
+  gear: polish
+  skill: polish
+
+steps:
+  # 1. The same frozen data as in the Data Gear. KHAI finds the saved results, so this costs nothing.
+  - id: proxy
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.proxy}"}
+    with: {role: proxy}
+  - id: pool
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.mining_pool}"}
+    with: {role: mining_pool}
+  - id: benchmark
+    uses: deft-data/snapshot
+    inputs: {folder: "${plan.data.benchmark}"}
+    with: {role: benchmark}
+  - id: disjoint
+    uses: deft-data/check_disjoint
+    inputs:
+      proxy: ${steps.proxy.outputs.dataset}
+      mining_pool: ${steps.pool.outputs.dataset}
+      benchmark: ${steps.benchmark.outputs.dataset}
+
+  # 2. One more training, from the best model.
+  - id: train
+    uses: deft-train/train
+    inputs:
+      checkpoint: ${gears.data.best.checkpoint}
+      validation: ${steps.proxy.outputs.dataset}
+      pool: ${steps.pool.outputs.dataset}
+      rows: ${gears.data.rows}
+    with: {epochs: "${plan.extra_epochs}"}    # the answer of the user
+  - id: evaluate
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${steps.train.outputs.checkpoint}
+      dataset: ${steps.proxy.outputs.dataset}
+  - id: keep
+    uses: deft-keep-best/keep
+    inputs:
+      best: ${gears.data.best}
+      candidate: ${steps.evaluate.outputs.evaluation}
+
+# 3. The test set. KHAI runs this part once, after the last gear of the plan.
+final:
+  - id: best-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${steps.keep.outputs.best.checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+  - id: start-on-benchmark
+    uses: deft-evaluate
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+
+deliver:
+  best: ${steps.keep.outputs.best}

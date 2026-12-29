@@ -1,0 +1,21 @@
+# The step card of this skill: what KHAI runs for a step that uses model-export. SKILL.md says what the step
+# means and when to use it.
+apiVersion: khai.skill/v1
+name: model-export
+version: 1.0.0
+description: Write a model as ONNX graphs.
+task:
+  type: docker
+  image: pytorch
+  job:
+    operation: export
+    component: export.${plan.model}
+    request:
+      checkpoint: ${inputs.checkpoint}
+requirements: {gpu: 1, shm: 8g, network: none}
+inputs:
+  checkpoint: {format: model-checkpoint}
+outputs:
+  graphs: {format: khai.export.v1, from: result}
+timeout: 1h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

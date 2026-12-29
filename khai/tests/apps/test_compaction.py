@@ -14,7 +14,7 @@ from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import ModelRef
 from khai.core.errors import ValidationError
 from khai.harness.agents.cv_agent import DELEGATE_TOOL
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.context import EstimatedTokenCounter
 from khai.harness.context.retrieval import RetrievalPorts
 
@@ -25,7 +25,7 @@ from khai.apps.bootstrap.factory import (
 )
 from khai.apps.config.compaction import CompactionSettings
 from khai.apps.config.llm import LLMSettings
-from apps_support import make_config
+from apps_support import made_up_plans, make_config
 
 LLM_ENV = {
     "KHAI_LLM_MODEL": "configured-model",
@@ -124,7 +124,12 @@ def test_composition_uses_estimator_for_configured_model_and_all_shared_loop_age
     configured = settings(KHAI_DEFT_MODEL="plan", KHAI_DEFT_BASE_URL="https://plan.example/v1")
     cv = KhaiCvToolSettings(config_path=Path("/configured/cv.json")) if with_cv else None
     agents = _build_agents(
-        _AgentSettings(llm=configured, cv=cv, gateway=AgentRef(name="intake", version="1")),
+        _AgentSettings(
+            llm=configured,
+            cv=cv,
+            gateway=AgentRef(name="intake", version="1"),
+            plans=made_up_plans() if with_cv else None,
+        ),
         RetrievalPorts(),
     )
     assert agents.intake.definition.model.model == ModelRef(

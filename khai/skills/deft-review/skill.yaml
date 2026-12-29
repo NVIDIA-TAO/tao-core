@@ -1,0 +1,28 @@
+# The step card of this skill: what KHAI runs for a step that uses deft-review. SKILL.md is what the agent of
+# the step follows.
+apiVersion: khai.skill/v1
+name: deft-review
+version: 1.0.0
+description: Look at the failures of a round, and choose how many rows it may mine.
+task:
+  type: agent
+  tools: [read_input, exec_python, exec_bash, submit_result]
+  limits: {model_turns: 12, tool_calls: 32, seconds: 600}
+requirements: {sandbox: gateway, network: none}
+inputs:
+  gaps: {format: khai.gap-analysis}
+  routing: {format: khai.routing}  # empty: nothing to mine, so the step is skipped
+  best: {format: khai.evaluation}  # the model that the round mines with, and how it did on the proxy set
+outputs:
+  max_samples:
+    type: integer
+    min: 500
+    max: 20000
+    required: false
+    description: The most rows that the round may mine. Leave it out for no limit
+  note:
+    type: string
+    description: What you saw and why you decided so, in one or two short sentences. The user reads it
+retry: {max_attempts: 2, on: [rate_limited]}
+on_error:  # an agent that fails never stops the loop: the round then mines without a limit
+  use: {max_samples: null, note: "The review did not finish: no limit."}

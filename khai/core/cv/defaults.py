@@ -7,7 +7,6 @@ Model experiment defaults live separately in the built-in model configurations
 ``load(overrides)`` merges and validates deployment settings without starting a runtime.
 """
 
-import math
 from collections.abc import Mapping
 from copy import deepcopy
 from functools import lru_cache
@@ -17,12 +16,19 @@ from typing import Any, Literal, Optional
 import yaml
 from pydantic import Field, field_validator
 
-from khai.core.cv.schema.common import Document, Fraction, Positive, PositiveFloat, Text
+from khai.core.cv.schema.common import Count, Document, Fraction, Positive, PositiveFloat, Text
 from khai.core.cv.schema.methods import PARAMS, params_model
 from khai.core.cv.schema.packs import Requirements
-from khai.core.cv.vocab import BudgetPart, Gear, Module, Orientation, Role
+from khai.core.cv.vocab import (
+    Gear,
+    HpoMethod,
+    Module,
+    Orientation,
+    QuantizedPrecision,
+)
 
 # Read workflow identities only when validating a supplied configuration.
+MAX_TRIALS = 50  # of a search for better training settings
 WORKFLOWS = Path(__file__).resolve().parent / "workflows"
 Seconds = float
 # The PAS failure groups (gap analysis slices, ``attribute=value``) the ``pas-sdg`` run can make: its
@@ -55,11 +61,6 @@ class Limits(Document):
     """Caps checked at CV boundaries; each value has one definition in the common defaults."""
 
     candidates: Positive
-    event_page: Positive
-    graph_steps: Positive
-    student_id_chars: Positive
-    report_error_chars: Positive
-    report_metrics: Positive
     # the largest GPU-hour budget (GPUs x hours) and maximum runtime (seconds) a plan may be given
     max_gpu_hours: PositiveFloat
     max_wall_clock_s: PositiveFloat
@@ -81,15 +82,11 @@ class Catalog(Document):
 class Plan(Document):
     """The ``planner.plan`` section: the selection policy, what "already used" means for pool samples, and
     the GPU hours of a plan's one sealed benchmark scoring (``final_benchmark_gpu_hours``: its own
-    allowance, apart from the plan's budget, so a plan its budget stopped is still scored), and the largest
-    file the cleanup of an ended plan run in segments keeps (``clean_keep_bytes``: every Job output, cached
-    object and step file up to it stays as the evidence of what ran; larger ones, such as checkpoints and
-    embeddings, go)."""
+    allowance, apart from the plan's budget, so a plan its budget stopped is still scored)."""
 
     selection_policy: Text
     reuse_identity: Text
     final_benchmark_gpu_hours: PositiveFloat = 1.0
-    clean_keep_bytes: Positive = 64 * 1024 * 1024
 
 
 class BindingIdentity(Document):
@@ -109,12 +106,9 @@ class Bindings(Document):
 
 
 class Datasets(Document):
-    """The ``planner.datasets`` section: the files a probe counts as images, and the roles whose embeddings
-    mining compares.
-    """
+    """The ``planner.datasets`` section: the files a probe counts as images."""
 
     image_extensions: list[Text] = Field(min_length=1)
-    embedding_roles: list[Role] = Field(min_length=1)
 
 
 class GearWorkflows(Document):
@@ -127,12 +121,6 @@ class GearWorkflows(Document):
     hpo_gear: Text
 
 
-class DeploymentPlanning(Document):
-    """The ``planner.deployment`` section: the share of a revision's GPU budget per part, by gear."""
-
-    budget_splits: dict[Gear, dict[BudgetPart, Fraction]]  # per gear; each split sums to 1
-
-
 class PlanBudget(Document):
     """The ``planner.budget`` section: the GPU-hour budget and the maximum runtime (``wall_clock_s``, the
     plan's wall time from its start) of a plan whose request and site task defaults give none."""
@@ -141,10 +129,39 @@ class PlanBudget(Document):
     wall_clock_s: PositiveFloat
 
 
+class HpoPlan(Document):
+    """The ``planner.gears.hpo`` section: the search for better training settings of a plan whose request asks
+    for one and does not say these values (the questions of the skill ``hpo``). ``grid_points``: how many
+    values a grid has for each range. ``sample_attempts``: how many draws in a row may be nothing new."""
+
+    trials: int = Field(8, ge=1, le=MAX_TRIALS)
+    method: HpoMethod = HpoMethod.RANDOM
+    seed: Count = 0
+    default_first: bool = True
+    grid_points: int = Field(3, ge=2, le=1000)
+    sample_attempts: int = Field(20, ge=1, le=100)
+
+
+class ModelPlan(Document):
+    """The ``planner.gears.model`` section: the small copies of a plan that does not say their
+    ``precisions`` (the questions of the skill ``model-gear``)."""
+
+    precisions: list[QuantizedPrecision] = Field(
+        [QuantizedPrecision.FP16, QuantizedPrecision.INT8], min_length=1
+    )
+
+
+class ExtraGears(Document):
+    """The ``planner.gears`` section: the gears that a plan may run after its Data Gear."""
+
+    hpo: HpoPlan = HpoPlan()
+    model: ModelPlan = ModelPlan()
+
+
 class Planner(Document):
-    """The ``planner`` section: the values the host's planner and runner plan with: model selection, the
+    """The ``planner`` section: the values that plans are made with: model selection, the
     catalog view, the plan's selection policy, binding requirements and identity, dataset probing, each
-    gear's workflow and budget split, and the default plan budget.
+    gear's workflow, the default plan budget, and the extra gears of a plan.
     """
 
     selection: Selection
@@ -153,8 +170,8 @@ class Planner(Document):
     bindings: Bindings
     datasets: Datasets
     workflows: GearWorkflows
-    deployment: DeploymentPlanning
     budget: PlanBudget
+    gears: ExtraGears = ExtraGears()
 
 
 class Environment(Document):
@@ -167,49 +184,17 @@ class Environment(Document):
     error_tail_chars: Positive
 
 
-class Hpo(Document):
-    """The ``runner.hpo`` section: the trial proposer's grid fan-out and random-sampling attempts."""
-
-    grid_points: int = Field(ge=2)
-    sample_attempts: int = Field(ge=1)
-
-
 class Operations(Document):
     """The ``runner.operations`` section: the longest one model operation on a binding may run."""
 
     timeout_s: Seconds = Field(gt=0)
 
 
-class Engine(Document):
-    """The ``runner.engine`` section: the host runner's default event page, run heartbeat, worker-process
-    polling and SIGTERM-to-SIGKILL grace.
-    """
-
-    event_page: Positive
-    heartbeat_s: Seconds = Field(gt=0)
-    process_poll_s: Seconds = Field(gt=0)
-    terminate_grace_s: Seconds = Field(ge=0)
-    # A parked decision's deadline before the run stops with ``decision_unanswered``.
-    decision_timeout_s: Seconds = Field(gt=0)
-
-
 class Runner(Document):
-    """The ``runner`` section: the host runner's values: the run id when a start names none, the
-    readiness checks, the model-operation timeout and the engine's paging and process handling.
-    """
+    """The ``runner`` section: the readiness checks and the model-operation timeout."""
 
-    default_run_id: Text
     environment: Environment
     operations: Operations
-    engine: Engine
-    hpo: Hpo
-
-
-class Display(Document):
-    """The ``display`` section: how numbers are shown and recorded."""
-
-    digest_chars: Positive
-    seconds_decimals: int = Field(ge=0)
 
 
 class EmbeddingSpace(Document):
@@ -262,13 +247,6 @@ class Scoring(Document):
     retrieval: RetrievalScoring
 
 
-class Execution(Document):
-    """The ``execution`` section: how often the runner polls a submitted Job and how long the Job may run."""
-
-    poll_s: Seconds = Field(gt=0)
-    timeout_s: Seconds = Field(gt=0)
-
-
 class ContainerRoots(Document):
     """The ``packs.container.roots`` section: the absolute path of each operation-container mount
     (``container.Root``).
@@ -309,41 +287,29 @@ class Defaults(Document):
     schema_version: Literal[1]
     limits: Limits
     planner: Planner
-    display: Display
     runner: Runner
-    execution: Execution
     packs: Packs
     # Per gear module: ``default`` + each method's params (checked in ``check``)
     methods: dict[Module, dict[str, Any]]
 
 
-# Mappings whose entries an override replaces whole (a budget split is one value: its shares must sum to 1).
-_REPLACED_WHOLE = {("planner", "deployment", "budget_splits")}
-_SUM_TOLERANCE = 1e-9  # float rounding allowed when a budget split's shares add up to 1
-
-
-def _merge(
-    base: Mapping[str, Any], overrides: Mapping[str, Any] | None, path: tuple[str, ...] = ()
-) -> dict[str, Any]:
-    """``base`` with ``overrides`` applied: mappings merge key by key, except the entries of a
-    ``_REPLACED_WHOLE`` mapping; anything else (lists included) replaces.
-    """
+def _merge(base: Mapping[str, Any], overrides: Mapping[str, Any] | None) -> dict[str, Any]:
+    """``base`` with ``overrides`` applied: mappings merge key by key; anything else (lists included)
+    replaces."""
     merged = deepcopy(dict(base))
     for key, value in (overrides or {}).items():
-        nested = isinstance(value, dict) and isinstance(merged.get(key), dict) and path not in _REPLACED_WHOLE
-        merged[key] = _merge(merged[key], value, (*path, key)) if nested else deepcopy(value)
+        nested = isinstance(value, dict) and isinstance(merged.get(key), dict)
+        merged[key] = _merge(merged[key], value) if nested else deepcopy(value)
     return merged
 
 
 def check(value: dict[str, Any]) -> dict[str, Any]:
-    """Validate a defaults document and return it: the model, then one budget split per gear,
-    each summing to 1, ``planner.selection.k`` within ``limits.candidates``, the default plan budget
-    (``planner.budget``) within ``limits.max_gpu_hours`` and ``limits.max_wall_clock_s``, every
-    module's methods complete and valid, and each gear naming a predefined workflow. ``ValueError``
-    names the first problem.
+    """Validate a defaults document and return it: the model, ``planner.selection.k`` within
+    ``limits.candidates``, the default plan budget (``planner.budget``) within ``limits.max_gpu_hours`` and
+    ``limits.max_wall_clock_s``, every module's methods complete and valid, and each gear naming a predefined
+    workflow. ``ValueError`` names the first problem.
     """
     Defaults.check(value, "khai.op defaults")
-    _check_budget_splits(value["planner"]["deployment"]["budget_splits"], value["planner"]["workflows"])
     if value["planner"]["selection"]["k"] > value["limits"]["candidates"]:
         raise ValueError("CV defaults: planner.selection.k exceeds limits.candidates")
     budget, limits = value["planner"]["budget"], value["limits"]
@@ -393,17 +359,6 @@ def _check_methods(methods: Mapping[str, Mapping[str, Any]]) -> None:
             )
         for name, values in entry.items():
             known[name].check(values, f"khai.op defaults: methods.{module.value}.{name}")
-
-
-def _check_budget_splits(splits: Mapping[str, Mapping[str, float]], workflows: Mapping[str, Any]) -> None:
-    """One split per gear that names a workflow, each summing to 1; ``ValueError`` otherwise."""
-    gears = {gear for gear in Gear.values() if workflows.get(gear)}
-    if set(splits) != gears:
-        raise ValueError(f"khai.op defaults: budget splits are given for exactly the gears {sorted(gears)}")
-    for gear, split in splits.items():
-        total = sum(split.values())
-        if not math.isclose(total, 1, rel_tol=0, abs_tol=_SUM_TOLERANCE):
-            raise ValueError(f"khai.op defaults: budget split for {gear} sums to {total}, not 1")
 
 
 @lru_cache(maxsize=1)
@@ -472,11 +427,6 @@ def default_values() -> dict[str, Any]:
         "schema_version": 1,
         "limits": {
             "candidates": 10,
-            "event_page": 1000,
-            "graph_steps": 256,
-            "student_id_chars": 48,
-            "report_error_chars": 500,
-            "report_metrics": 32,
             # a plan's largest GPU-hour budget (GPUs x hours) and maximum runtime (30 days); a request
             # above either is refused
             "max_gpu_hours": 10000,
@@ -492,7 +442,6 @@ def default_values() -> dict[str, Any]:
                 "selection_policy": "best_proxy_then_one_final_benchmark",
                 "reuse_identity": "sample_id",
                 "final_benchmark_gpu_hours": 1.0,
-                "clean_keep_bytes": 64 * 1024 * 1024,
             },
             "bindings": {
                 "requirements": {"device": "cuda", "modules": ["torch"]},
@@ -503,35 +452,27 @@ def default_values() -> dict[str, Any]:
             },
             "datasets": {
                 "image_extensions": [".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"],
-                "embedding_roles": ["proxy", "mining_pool"],
             },
             "workflows": {"data_gear": "deft_mining", "model_gear": "compress", "hpo_gear": "hpo"},
             # a plan's GPU-hour budget and maximum runtime (100 hours) when neither the request nor the
             # site's task defaults give them
             "budget": {"gpu_hours": 200, "wall_clock_s": 360000},
-            "deployment": {
-                "budget_splits": {
-                    "data_gear": {"teacher": 0.9, "reserve": 0.1},
-                    "model_gear": {"search": 0.6, "distill": 0.25, "reserve": 0.15},
-                    "hpo_gear": {"search": 0.9, "reserve": 0.1},
-                }
+            "gears": {
+                "hpo": {
+                    "trials": 8,
+                    "method": "random",
+                    "seed": 0,
+                    "default_first": True,
+                    "grid_points": 3,
+                    "sample_attempts": 20,
+                },
+                "model": {"precisions": ["fp16", "int8"]},
             },
         },
-        "display": {"digest_chars": 12, "seconds_decimals": 3},
         "runner": {
-            "default_run_id": "default",
             "environment": {"selfcheck_timeout_s": 600, "probe_timeout_s": 120, "error_tail_chars": 500},
             "operations": {"timeout_s": 86400},
-            "engine": {
-                "event_page": 100,
-                "heartbeat_s": 2,
-                "process_poll_s": 0.1,
-                "terminate_grace_s": 5,
-                "decision_timeout_s": 3600,
-            },
-            "hpo": {"grid_points": 3, "sample_attempts": 20},
         },
-        "execution": {"poll_s": 1, "timeout_s": 86400},
         "packs": {
             "container": {
                 "roots": {
