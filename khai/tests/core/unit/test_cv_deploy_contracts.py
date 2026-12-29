@@ -246,6 +246,7 @@ def test_a_deployment_check_types_engine_and_checkpoint_measurements_alike():
             "runs": 100,
             "batch": 8,
             "hardware": HARDWARE,
+            "gpu_state": {"clock_mhz": 1575, "clock_lowest_mhz": 1431, "clocks_locked": False, "power_mode": "MAXN"},
         },
         "method": "trt_latency",
         "checkpoint": CHECKPOINT,
@@ -266,6 +267,8 @@ def test_a_deployment_check_types_engine_and_checkpoint_measurements_alike():
         DeploymentCheck.check(_with(engine, ("measured",), {"memory_mb": 998}))
     with pytest.raises(ValueError, match="runs"):
         DeploymentCheck.check(_with(engine, ("target", "runs"), 0))
+    with pytest.raises(ValueError, match="clock_mhz"):
+        DeploymentCheck.check(_with(engine, ("target", "gpu_state", "clock_mhz"), 0))
 
 
 def test_an_engine_evaluation_feeds_the_engines_as_the_export_says_and_reports_task_metrics():

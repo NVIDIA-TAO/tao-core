@@ -25,7 +25,7 @@ class TrtLatency(Document):
     """
 
     warmup_runs: Positive  # untimed runs first
-    timed_runs: Positive  # runs timed: median, p95, throughput
+    timed_runs: Positive  # runs timed: median, p95, p99, throughput
     batch: Positive
     use_samples: bool
     combine: Identifier = "sum"  # "sum" or the name of one timed graph

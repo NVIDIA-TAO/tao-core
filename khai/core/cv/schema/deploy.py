@@ -331,6 +331,7 @@ def parse_engine_outputs(value: Any) -> EngineOutputsManifest:
 class Measurement(OpenDocument):
     """What a deployment check measured: the ``system`` metrics the KPI's guards read. ``latency_ms`` is the
     typical time of one run at the target's batch (``trt_latency``: the median; ``local_gpu``: the mean);
+    ``latency_p95_ms`` / ``latency_p99_ms`` its tail (a p99 of few timed runs is close to their slowest);
     ``memory_mb`` the device memory the model holds while it runs (engine, activations and I/O buffers);
     ``engine_mb`` the size of the engine files; ``cuda_graph`` whether the engine was launched as a captured CUDA
     graph (``trt_latency``), which only compares with a measurement launched the same way.
@@ -338,16 +339,31 @@ class Measurement(OpenDocument):
 
     latency_ms: NonNegativeFloat
     latency_p95_ms: Optional[NonNegativeFloat] = None
+    latency_p99_ms: Optional[NonNegativeFloat] = None
     throughput_per_s: Optional[NonNegativeFloat] = None
     memory_mb: Optional[NonNegativeFloat] = None
     engine_mb: Optional[NonNegativeFloat] = None
     cuda_graph: Optional[bool] = None
 
 
+class GpuState(Document):
+    """The clocks and power setting a measurement was taken at; numbers of different states do not compare. A field
+    is None where the machine does not say.
+    """
+
+    clock_mhz: Optional[Positive] = None  # the GPU clock while the timed runs ran: the median sample
+    clock_lowest_mhz: Optional[Positive] = None  # the lowest sample
+    clock_limit_mhz: Optional[Positive] = None  # the highest clock the GPU may run at as it is set now
+    memory_clock_mhz: Optional[Positive] = None  # the median sample (not readable on a Jetson)
+    clocks_locked: Optional[bool] = None  # a Jetson: whether its GPU is held at the limit (jetson_clocks)
+    power_mode: Optional[Text] = None  # a Jetson's nvpmodel mode, e.g. "MAXN"
+    power_limit_w: Optional[NonNegativeFloat] = None  # a discrete GPU's power limit
+
+
 class MeasureTarget(OpenDocument):
     """Where a measurement was taken: the deployment's ``device``, the device it ran on (``measured_on``),
-    whether the deployment's numbers are estimated from another device, the timed runs, the batch and the
-    hardware (an engine measurement).
+    whether the deployment's numbers are estimated from another device, the timed runs, the batch, the
+    hardware and the GPU's clocks and power setting (an engine measurement).
     """
 
     device: Text
@@ -356,6 +372,7 @@ class MeasureTarget(OpenDocument):
     runs: Positive
     batch: Optional[Positive] = None
     hardware: Optional[HardwareProfile] = None
+    gpu_state: Optional[GpuState] = None
 
 
 __all__ = [
@@ -369,6 +386,7 @@ __all__ = [
     "EngineSource",
     "EngineTensor",
     "GpuPlatform",
+    "GpuState",
     "HardwareCompatibility",
     "HardwareProfile",
     "LayerCounts",
