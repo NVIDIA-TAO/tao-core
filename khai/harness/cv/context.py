@@ -21,7 +21,8 @@ from khai.harness.cv.registries.workflows import WorkflowRegistry, default_workf
 from khai.harness.cv.stores import Stores
 
 # The params of a method that calls an LLM endpoint (``gap_analysis.astra_attribute``, whose VLM checks
-# the failures): the model, the OpenAI-compatible base URL and the environment variable holding the API key.
+# the failures, and ``gap_analysis.astra_discover``, whose VLM describes them): the model, the
+# OpenAI-compatible base URL and the environment variable holding the API key.
 # The gateway's own endpoints (``CvContext.endpoints``) are these params too, the model being their default.
 ENDPOINT_PARAMS = ("model", "base_url", "api_key_env")
 

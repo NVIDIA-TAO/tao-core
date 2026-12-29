@@ -46,7 +46,8 @@ and its digest is the plan's `reason`.
 - A generate step makes synthetic training rows for the report's failure groups. A mine and a generate
   step on the same report share one router, which splits the round's failures: the groups the gap
   analysis advised generating that the generator can make go to generation, when the user registered
-  its services (`/model sdg`), and every other group to mining, so a round may do both. A step that
+  its services (`/model sdg`), and every other group to mining, so a round may do both (a failure type
+  of `astra_discover` is generated for through the attribute groups its failures violate). A step that
   gets no failure runs and returns nothing (`count` 0). You never choose: write both steps and the
   router decides.
 - A train step trains on its selection and on every synthetic set of its `generated` list.

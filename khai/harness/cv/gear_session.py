@@ -1423,7 +1423,7 @@ class GearSite:
         for module, method in sorted((options.get("methods") or {}).items()):
             params = method.get("params") or {}
             profile = self.context.vlm_endpoint
-            if profile and module == "gap_analysis" and method.get("name") == "astra_attribute":
+            if profile and module == "gap_analysis" and method.get("name") in VLM_GAP_METHODS:
                 if (
                     params.get("model") != profile["model"]
                     or str(params.get("base_url", "")).rstrip("/") != profile["base_url"].rstrip("/")
@@ -2696,16 +2696,22 @@ class GearSessions:
             yield True
 
 
+# The gap-analysis methods that call Astra's VLM (``VLM_GAP_METHODS``): the DEFT profile's endpoint is pinned
+# into their params, checked from inside the containers and its credential given to their Jobs alike.
+VLM_GAP_METHODS = (Method.ASTRA_ATTRIBUTE, Method.ASTRA_DISCOVER)
+
+
 def pin_vlm(context: CvContext, methods: dict[str, Any]) -> Mapping[str, Any]:
-    """Astra's VLM endpoint (the gateway's, else the CV defaults'), pinned into ``methods`` (changed in
-    place) when their gap analysis runs Astra: the worker's route and its credential reference then stay
-    the same across gateway restarts."""
+    """Astra's VLM endpoint (the gateway's, else the CV defaults' for the gap analysis' method), pinned
+    into ``methods`` (changed in place) when their gap analysis runs Astra (``VLM_GAP_METHODS``): the
+    worker's route and its credential reference then stay the same across gateway restarts."""
     gap = with_methods(context.defaults, methods)["methods"]["gap_analysis"]
-    astra = context.vlm_endpoint or gap[Method.ASTRA_ATTRIBUTE]
-    if gap["default"] == Method.ASTRA_ATTRIBUTE:
+    name = gap["default"] if gap["default"] in VLM_GAP_METHODS else Method.ASTRA_ATTRIBUTE
+    astra = context.vlm_endpoint or gap[name]
+    if gap["default"] in VLM_GAP_METHODS:
         params = methods.get("gap_analysis", {}).get("params", {})
         methods["gap_analysis"] = {
-            "name": Method.ASTRA_ATTRIBUTE.value,
+            "name": Method(name).value,
             "params": {**params, **{key: astra[key] for key in ENDPOINT_PARAMS}},
         }
     return astra
@@ -2744,9 +2750,9 @@ def astra_endpoint(defaults: Mapping[str, Any], methods: Mapping[str, Any]) -> M
     """The VLM endpoint a session checks from inside its containers (``GearSite.check_vlm``) when
     ``methods``' gap analysis runs Astra with its VLM checks (``verify``); None otherwise."""
     gap = with_methods(defaults, methods)["methods"]["gap_analysis"]
-    if gap["default"] != Method.ASTRA_ATTRIBUTE:
+    if gap["default"] not in VLM_GAP_METHODS:
         return None
-    params = gap[Method.ASTRA_ATTRIBUTE.value]
+    params = gap[Method(gap["default"]).value]
     if params.get("verify") is False or not all(params.get(key) for key in ("model", "base_url")):
         return None
     return {key: str(params.get(key) or "") for key in ENDPOINT_PARAMS}

@@ -47,6 +47,43 @@ class AstraAttribute(Document):
     image_side: Positive  # longest image side sent to the VLM (pixels)
 
 
+class AstraDiscover(Document):
+    """Failure types a VLM (Astra) defines itself: it describes a stratified sample of the failing queries,
+    merges its free labels into types (the first round; later rounds reuse the taxonomy their previous ledger
+    carries) and assigns every described query to one type. Each type is a failure group of the task's own
+    failure kind."""
+
+    # failing queries the VLM describes (one call with images each), spread over dataset / query type
+    samples: Positive
+    min_types: Positive  # the fewest failure types the first round's taxonomy may have
+    max_types: Positive  # the most
+    assign_batch: Positive  # described queries per text-only assignment call
+    max_labels_in_consolidate: Positive  # most frequent free labels shown to the consolidation call
+    examples_per_type: Count  # described examples kept per type in the report
+    # failing queries reported per type (for mining): its described ones, then those failing its main groups
+    rows_per_type: Positive
+    # attribute groups (most frequent in a type's described queries) that define its other queries
+    task_groups_per_type: Positive
+    # a type whose label errors reach this share of its described queries is for a person (review_labels)
+    label_share_for_review: Fraction
+    # a type whose unclear answers reach this share is for a person (check_visibility)
+    unclear_share: Fraction
+    # tell the VLM which attributes the labels say are missing (false: the VLM is not steered)
+    show_label_hints: bool
+    seed: Text  # the sample's random seed
+    workers: Positive  # parallel describe calls
+    model: Text  # VLM model name
+    base_url: Text  # OpenAI Responses API endpoint
+    # name of the environment variable holding the API key (the key itself never enters a Job)
+    api_key_env: Text
+    max_output_tokens: Positive  # each describe call
+    # the consolidation and assignment calls (a reasoning model spends much of it on hidden reasoning)
+    text_max_output_tokens: Positive
+    advice_max_output_tokens: Positive  # the router's answer for every open cause at once
+    timeout_s: PositiveFloat  # per VLM request
+    image_side: Positive  # longest image side sent to the VLM (pixels)
+
+
 class DeterministicV2(Document):
     """The lowest-AP tuning queries of each dataset and difficulty, each with the attribute confusion its
     ranking shows (a retrieved image above the weakest relevant one that has another value of an attribute
@@ -60,5 +97,6 @@ class DeterministicV2(Document):
 PARAMS = {
     Method.TASK_METRICS: TaskMetrics,
     Method.ASTRA_ATTRIBUTE: AstraAttribute,
+    Method.ASTRA_DISCOVER: AstraDiscover,
     Method.DETERMINISTIC_V2: DeterministicV2,
 }
