@@ -60,12 +60,12 @@ layer that takes 10% of the time saves at most 10%.
 - **Tensor Cores.** For GEMM-shaped work use cuBLAS or CUTLASS with FP16/BF16 (FP8 on CC 8.9+) and FP32
   accumulation; WMMA only for small fused ops. Align dimensions to 16 bytes.
 
-Each has a reference page with tested code: [global memory](../references/cuda-global-memory.md),
-[shared memory](../references/cuda-shared-memory.md),
-[execution and occupancy](../references/cuda-execution-and-occupancy.md),
-[warp primitives](../references/cuda-warp-primitives.md),
-[streams and graphs](../references/cuda-streams-and-graphs.md),
-[Tensor Cores](../references/cuda-tensor-cores-and-precision.md).
+Each has a reference page with tested code: [global memory](../../gpu-kernels/cuda-global-memory.md),
+[shared memory](../../gpu-kernels/cuda-shared-memory.md),
+[execution and occupancy](../../gpu-kernels/cuda-execution-and-occupancy.md),
+[warp primitives](../../gpu-kernels/cuda-warp-primitives.md),
+[streams and graphs](../../gpu-kernels/cuda-streams-and-graphs.md),
+[Tensor Cores](../../gpu-kernels/cuda-tensor-cores-and-precision.md).
 
 ## Sketch: fused preprocessing
 
@@ -119,7 +119,7 @@ __device__ float warpSum(float v) {           // every lane of a converged warp 
 //   CUDA_CHECK(cudaStreamSynchronize(stream)); // in debug builds: execution faults
 ```
 
-The full block reduction is in [warp primitives](../references/cuda-warp-primitives.md).
+The full block reduction is in [warp primitives](../../gpu-kernels/cuda-warp-primitives.md).
 
 ## As a TensorRT plugin
 
@@ -131,7 +131,7 @@ op type must equal the plugin name. Load it with `trtexec --dynamicPlugins=libx.
 `runtime.engine_host_code_allowed = True`. The plugin must declare the types and formats it supports
 (`supportsFormatCombination`) and return 0 from `enqueue`. Python plugins (`tensorrt.plugin`) are quicker to
 write; an ahead-of-time (`@trtp.aot_impl`) one needs no Python at run time. Details:
-[tensorrt-plugins](../references/tensorrt-plugins.md).
+[tensorrt-plugins](../compile/tensorrt-plugins.md).
 
 ## Correctness checks
 
@@ -147,7 +147,7 @@ compute-sanitizer --tool synccheck --error-exitcode 1 ./test_kernel
 Test edge sizes (0, 1, not a multiple of the block, larger than one grid wave, the largest supported) against
 a reference with a relative tolerance. racecheck sees shared memory only: review global-memory races between
 blocks and stream ordering by hand. Then compare the engine with the plugin against the reference graph
-([verify](../verify/README.md)). Checklist: [cuda-correctness](../references/cuda-correctness.md).
+([verify](../verify/README.md)). Checklist: [cuda-correctness](../../gpu-kernels/cuda-correctness.md).
 
 ## Settings that change it
 

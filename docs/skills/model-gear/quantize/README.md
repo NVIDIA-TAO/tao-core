@@ -90,7 +90,7 @@ python -m modelopt.onnx.quantization --onnx_path model.onnx --quantize_mode int8
 
 FP16 or BF16 on the ONNX file is `python -m modelopt.onnx.autocast --low_precision_type fp16`; it keeps in
 FP32 the nodes whose values would overflow. Details:
-[tensorrt-precision](../references/tensorrt-precision.md).
+[tensorrt-precision](../compile/tensorrt-precision.md).
 
 **5. QAT or QKD** when PTQ loses too much: quantize as above, then fine-tune with the normal training loop
 (about 10% of the original epochs, a small learning rate) or, for QKD, distill from the FP model. Both need
@@ -110,7 +110,7 @@ the labelled training data and GPU time; KHAI's `qkd` is not implemented yet.
 - `print_quant_summary`: every Conv, Linear and MatMul you meant to quantize has an input and a weight
   quantizer; excluded modules are the ones you listed.
 - After export: Q/DQ nodes sit on the inputs of Conv/Gemm/MatMul, per-channel on weights (axis = output
-  channel), per-tensor on activations ([tensorrt-precision](../references/tensorrt-precision.md)).
+  channel), per-tensor on activations ([tensorrt-precision](../compile/tensorrt-precision.md)).
 - After compile: `engine.json`'s `layers.by_precision` shows the share of `int8` layers you expect.
 
 ## Common failures
@@ -124,5 +124,5 @@ the labelled training data and GPU time; KHAI's `qkd` is not implemented yet.
 | Build fails: could not find any implementation | no INT8 kernel for that Q/DQ pattern on this GPU | remove that pair (keep the layer in FP16) and re-verify |
 | FP16 NaN | overflow past 65504 | `keep_fp32` for the overflowing layers; BF16 where the GPU has it |
 
-Deeper: [quantization](../references/quantization.md),
-[tensorrt-precision](../references/tensorrt-precision.md).
+Deeper: [quantization](quantization.md),
+[tensorrt-precision](../compile/tensorrt-precision.md).

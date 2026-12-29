@@ -73,7 +73,7 @@ polygraphy run folded.onnx --trt --onnxrt --trt-outputs '*' --onnx-outputs '*' -
 ```
 
 Marking every tensor as an output can block fusions and hide the failure; then reduce the model with
-`polygraphy debug reduce` ([tensorrt-debugging](../references/tensorrt-debugging.md)). On TensorRT 10.16,
+`polygraphy debug reduce` ([tensorrt-debugging](../compile/tensorrt-debugging.md)). On TensorRT 10.16,
 `polygraphy run --trt` can still build with precision flags; on 11.x pass an already cast or quantized ONNX.
 
 **5. Score the task.** Run the task's evaluation on the engine's predictions on the same role as the

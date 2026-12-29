@@ -3,7 +3,7 @@
 Use this page when a latency or throughput number will gate a decision: a KPI guard, a choice between
 candidates, a claim that a change made the model faster. It covers what to count, how to control the GPU, how
 many runs, which statistics, and how to time a TensorRT engine yourself. The step-level procedure is in
-[benchmark](../benchmark/README.md).
+[benchmark](README.md).
 
 ## Decide what the number means
 

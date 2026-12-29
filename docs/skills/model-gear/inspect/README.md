@@ -58,7 +58,7 @@ print(f"{counter.get_total_flops() / 1e9:.2f} GFLOP per sample")
 ```
 
 FLOPs and bytes give the arithmetic intensity that the roofline in
-[cuda-optimization-workflow](../references/cuda-optimization-workflow.md) compares with the GPU.
+[cuda-optimization-workflow](../../gpu-kernels/cuda-optimization-workflow.md) compares with the GPU.
 
 **3. ONNX ops and dynamic axes.** Export once ([export](../export/README.md)), then:
 
@@ -84,7 +84,7 @@ trtexec --onnx=model.onnx --skipInference --verbose 2>&1 | tee parse.log
 
 Look for `getPluginCreator() could not find Plugin <op>` (no importer and no plugin) and for
 `must be an initializer` (fold constants first). Check unusual ops against
-[tensorrt-plugins](../references/tensorrt-plugins.md), which lists the limits that often hit vision models
+[tensorrt-plugins](../compile/tensorrt-plugins.md), which lists the limits that often hit vision models
 (Resize modes, TopK `K`, ScatterND reductions, GridSample, DeformConv).
 
 ## Settings and methods that change it

@@ -2,8 +2,8 @@
 
 Use this page when choosing a precision and a quantization method for a vision model, preparing calibration
 data, or finding the layers that lose the accuracy. TensorRT-specific rules (Q/DQ placement, what the builder
-accepts per version) are in [tensorrt-precision](tensorrt-precision.md); KHAI's methods and defaults are in
-[quantize](../quantize/README.md).
+accepts per version) are in [tensorrt-precision](../compile/tensorrt-precision.md); KHAI's methods and defaults are in
+[quantize](README.md).
 
 ## Formats
 
@@ -108,5 +108,5 @@ followed by large reductions. Keep them in FP16 (`keep_fp16`, `exclude`) and re-
 | Accuracy collapses with INT8 | an outlier-dominated tensor; or wrong preprocessing in calibration | percentile/entropy/smoothquant; calibrate with the inference preprocessing |
 | Accuracy fine in PyTorch (fake quant), bad in the engine | export or Q/DQ placement differs from the simulated model | compare engine and fake-quantized model layer by layer |
 | Scores change between calibration runs | too few samples, random selection | more samples, fixed seed |
-| INT8 no faster than FP16 | Q/DQ placement blocks fusion; reformat layers; layer already memory-bound in FP16 | inspect layer info; move Q/DQ per [tensorrt-precision](tensorrt-precision.md) |
+| INT8 no faster than FP16 | Q/DQ placement blocks fusion; reformat layers; layer already memory-bound in FP16 | inspect layer info; move Q/DQ per [tensorrt-precision](../compile/tensorrt-precision.md) |
 | QAT diverges | learning rate too high for the quantized model | start from PTQ scales, lower the learning rate |

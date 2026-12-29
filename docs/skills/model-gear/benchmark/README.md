@@ -109,5 +109,5 @@ including the CUDA context. `trtexec --verbose` logs the engine's device memory 
 | Latency of 11.x lower than 10.16 for the same engine type | 11.x excludes copies and uses CUDA graphs by default | compare with the same flags |
 | Guard met on the build machine, missed on the device | another GPU model, clocks or power mode | measure on the deployment device; mark estimates as `estimated` |
 
-Deeper: [benchmarking](../references/benchmarking.md),
-[tensorrt-tuning-and-profiling](../references/tensorrt-tuning-and-profiling.md).
+Deeper: [benchmarking](benchmarking.md),
+[tensorrt-tuning-and-profiling](../compile/tensorrt-tuning-and-profiling.md).

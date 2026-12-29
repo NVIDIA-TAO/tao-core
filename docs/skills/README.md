@@ -20,13 +20,14 @@ Today's loader and the five skills of the plan supervisor are described in
 | `workflow` | `workflow` | Same name and procedure |
 | none | `model-gear` | New: the Model Gear's steps |
 | none | `hpo-gear` | New, placeholder |
+| none | `gpu-kernels` | New: writing and optimizing CUDA kernels |
 
 ## The tree and its status
 
 Two statuses are given for each folder. **Doc** says whether this tree has a written document for it or
 only a placeholder. **KHAI** says whether the behaviour it documents exists in the code today. The
-`data-gear`, `model-gear`, `model-catalog` and `hpo-gear` folders are written separately; their own
-documents give the status of each step.
+`data-gear`, `model-gear`, `model-catalog`, `hpo-gear` and `gpu-kernels` folders are written separately;
+their own documents give the status of each step.
 
 | Folder | Doc | KHAI today |
 | --- | --- | --- |
@@ -40,6 +41,8 @@ documents give the status of each step.
 | `model-catalog/depth-estimation/foundation-stereo/` | placeholder | Not built: named in the task catalog only (`khai/core/cv/catalog/tasks/depth/stereo.yaml`), no model config |
 | `model-catalog/pose-estimation/foundation-pose/` | placeholder | Not built |
 | `model-gear/` | written | Built in part (`khai/harness/cv/runner/gears/model_gear/`); see its folder |
+| `model-gear/references/` | placeholder | For reference code and implementations; none yet |
+| [`gpu-kernels/`](gpu-kernels/SKILL.md) | written | Not built: no step writes or loads a custom kernel |
 | [`run-code/`](run-code/SKILL.md) | written | Built where the gateway has a code sandbox; see [environments](run-code/environments/README.md) |
 | [`plan-command/`](plan-command/SKILL.md) | written | Built |
 | [`run-report/`](run-report/SKILL.md) | written | Built |
@@ -55,7 +58,9 @@ khai/skills/
 ├── model-catalog/   SKILL.md, multimodal/siglip2/, depth-estimation/foundation-stereo/ (placeholder),
 │                    pose-estimation/foundation-pose/ (placeholder)
 ├── model-gear/      SKILL.md, inspect/, baseline/, profile/, export/, quantize/, compile/,
-│                    optimize-kernel/, verify/, benchmark/, select-best/, references/, workflow.yaml
+│                    optimize-kernel/, verify/, benchmark/, select-best/, references/ (placeholder),
+│                    workflow.yaml
+├── gpu-kernels/     SKILL.md, cuda-*.md (one page per topic)
 ├── run-code/        SKILL.md, environments/, workspace/, execute/, approval/, processes/, artifacts/,
 │                    compare/, recovery/
 ├── plan-command/    SKILL.md
@@ -120,7 +125,7 @@ folders to be loaded, it must be moved there and meet every rule below. Any brok
    names `baseline.json` and `round.json`; under `templates/` they would be `templates/baseline.json`
    and `templates/round.json`), and the tests that name them (`tests/apps/test_plan_wiring.py`,
    `tests/harness/unit/test_actions.py`, `tests/harness/unit/test_planning_contract_regressions.py`).
-   New skills (`model-gear`, `hpo-gear`) reach no agent until an agent's names include them.
+   New skills (`model-gear`, `hpo-gear`, `gpu-kernels`) reach no agent until an agent's names include them.
 8. **Every change changes the fingerprint.** `Skills.digest` is a SHA-256 over every file's path and
    content and is the `skill_load` binding's implementation version, so any edit to any skill file
    changes the fingerprint of every agent that can load skills.

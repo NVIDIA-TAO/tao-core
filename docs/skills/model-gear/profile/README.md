@@ -64,7 +64,7 @@ ncu --set full -k regex:<kernel-name> -s 5 -c 1 -o top_kernel ./app
 `-s` skips warm-up launches, `-c 1` profiles one. Read GPU Speed Of Light (achieved % of peak compute and
 memory), Memory Workload Analysis, Occupancy, and Warp State Statistics. `--set roofline` places the kernel
 on the roofline: left of the ridge point it is memory-bound, right of it compute-bound
-([cuda-optimization-workflow](../references/cuda-optimization-workflow.md)).
+([cuda-optimization-workflow](../../gpu-kernels/cuda-optimization-workflow.md)).
 
 **4. PyTorch (optional).** `torch.profiler.profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA])`
 ranks PyTorch ops when the model has not been exported yet; it tells you what will matter, not what the
@@ -98,6 +98,6 @@ engine will do.
 | Nsight Compute reports a kernel slower than the timeline | caches flushed and clocks at base for each pass | read ratios from Nsight Compute, durations from Nsight Systems |
 | Profile changes between builds | different tactics chosen from timing noise | lock clocks and reuse the timing cache ([compile](../compile/README.md)) |
 
-Deeper: [tensorrt-tuning-and-profiling](../references/tensorrt-tuning-and-profiling.md),
-[cuda-optimization-workflow](../references/cuda-optimization-workflow.md),
-[benchmarking](../references/benchmarking.md).
+Deeper: [tensorrt-tuning-and-profiling](../compile/tensorrt-tuning-and-profiling.md),
+[cuda-optimization-workflow](../../gpu-kernels/cuda-optimization-workflow.md),
+[benchmarking](../benchmark/benchmarking.md).

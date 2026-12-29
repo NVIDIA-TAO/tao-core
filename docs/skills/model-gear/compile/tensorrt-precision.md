@@ -13,7 +13,7 @@ Check the version before applying a rule from this page: `trtexec --version`, or
 - **TensorRT 10.16 (KHAI's deploy image of this release).** `trtexec --fp16`, `--int8` and `--best` still
   work. Networks are weakly typed unless `--stronglyTyped` (or the `STRONGLY_TYPED` network creation flag) is
   given. Implicit INT8 calibration still exists but is deprecated. KHAI's `compile.tensorrt` method always
-  builds strongly typed (see [compile](../compile/README.md)).
+  builds strongly typed (see [compile](README.md)).
 - **TensorRT 11.x.** Networks are always strongly typed, the precision flags are gone, and quantization is
   explicit Q/DQ only. These rules apply once an image moves to TensorRT 11. Build quantized models with
   explicit Q/DQ now, so the same ONNX file works on both.

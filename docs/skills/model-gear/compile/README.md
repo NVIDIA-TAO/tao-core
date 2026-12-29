@@ -107,7 +107,7 @@ the layer information (`--dumpLayerInfo`) and count layers by precision, then go
 The autotuner picks kernels for the `opt` shape; other shapes in `min..max` run with those kernels. Set `opt`
 to the batch that carries most traffic (the deployment `batch`). A wide `max` raises activation memory even if
 it is never used. Some tactics exist only when `min = opt = max`, so a static profile at the deployment batch
-can be faster; measure both. Details: [tensorrt-dynamic-shapes](../references/tensorrt-dynamic-shapes.md).
+can be faster; measure both. Details: [tensorrt-dynamic-shapes](tensorrt-dynamic-shapes.md).
 
 ## Precision
 
@@ -115,7 +115,7 @@ The engine's precision comes from the ONNX graph in a strongly typed build: an F
 layers, a Q/DQ graph INT8 or FP8 layers around the quantized ops. FP32 math may still use TF32 Tensor Cores
 (on by default, `--noTF32` turns it off). FP8 needs compute capability 8.9 or higher, BF16 8.0 or higher. On
 10.16 a weakly typed build (`--fp16`, `--int8`, `--best`) lets TensorRT choose lower precisions itself; KHAI
-does not build that way. Details: [tensorrt-precision](../references/tensorrt-precision.md).
+does not build that way. Details: [tensorrt-precision](tensorrt-precision.md).
 
 ## Timing cache
 
@@ -128,7 +128,7 @@ with the engine as a trusted artifact: it holds compiled code.
 An op TensorRT cannot run needs a graph rewrite first; a plugin (`IPluginV3`, the only recommended interface
 since 10.0) only when no rewrite works. Load a plugin library at build with `--dynamicPlugins=libx.so`, and
 store it in the plan with `--setPluginsToSerialize`. KHAI ships no plugins. See
-[optimize-kernel](../optimize-kernel/README.md) and [tensorrt-plugins](../references/tensorrt-plugins.md).
+[optimize-kernel](../optimize-kernel/README.md) and [tensorrt-plugins](tensorrt-plugins.md).
 
 ## Portability and versions
 
@@ -139,7 +139,7 @@ capability 8.0 or later GPU, at a cost in speed; it is not available on Jetson. 
 (`--versionCompatible`) carry a lean runtime and run on later minors of the same major; a TensorRT 10
 version-compatible engine also runs on TensorRT 11. KHAI has no version-compatible setting. Build on the
 target, and key any engine cache on version, GPU, platform, compatibility mode, profiles and the ONNX digest.
-Details: [tensorrt-portability](../references/tensorrt-portability.md).
+Details: [tensorrt-portability](tensorrt-portability.md).
 
 ## What to check
 
@@ -159,6 +159,17 @@ Details: [tensorrt-portability](../references/tensorrt-portability.md).
 | Slower engine than expected | `opt` far from the run shape, low optimization level, small workspace | set `opt` to the deployment batch, level 3 or more, check the log for skipped tactics |
 | Engine differs between builds | tactic timing noise | lock clocks; reuse one timing cache |
 
-Deeper: [tensorrt-build](../references/tensorrt-build.md),
-[tensorrt-tuning-and-profiling](../references/tensorrt-tuning-and-profiling.md),
-[tensorrt-debugging](../references/tensorrt-debugging.md).
+## TensorRT guides
+
+One topic per page, in this folder. They describe TensorRT 11.5.1 and the 10.x differences; KHAI's deploy
+image of this release runs TensorRT 10.16, so read each page's version notes before applying a rule.
+
+| Page | Covers |
+| --- | --- |
+| [tensorrt-build](tensorrt-build.md) | Builder objects, 10.x and 11.x API differences, Python build and inference, `trtexec` |
+| [tensorrt-precision](tensorrt-precision.md) | Strong typing, precision by GPU, AutoCast, ModelOpt PTQ/QAT, Q/DQ placement |
+| [tensorrt-dynamic-shapes](tensorrt-dynamic-shapes.md) | Optimization profiles, min/opt/max, runtime call order, data-dependent shapes |
+| [tensorrt-tuning-and-profiling](tensorrt-tuning-and-profiling.md) | Clocks, fusion, optimization level, timing cache, workspace, CUDA graphs, per-layer profiles |
+| [tensorrt-plugins](tensorrt-plugins.md) | Parser support, operator limits, graph fixes, `IPluginV3`, Python plugins, shipping |
+| [tensorrt-portability](tensorrt-portability.md) | What an engine is tied to, version- and hardware-compatible engines, caching |
+| [tensorrt-debugging](tensorrt-debugging.md) | Polygraphy comparison, first diverging layer, `debug reduce`, build and load errors |

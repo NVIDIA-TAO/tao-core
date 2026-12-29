@@ -16,9 +16,11 @@ The Model Gear starts from a teacher that meets the accuracy KPI and misses a de
 memory), or from a request to quantize and export a model. It ends with one model that meets every target on
 the deployment device, or with the best candidate and the target it misses.
 
-This page is the procedure. Each step has a folder with its details; `references/` holds the CUDA, TensorRT,
-quantization and benchmarking guides. Rules that depend on the TensorRT version say which version they apply
-to: KHAI's deploy image of this release runs **TensorRT 10.16**.
+This page is the procedure. Each step has a folder with its details: `compile/` holds the TensorRT guides,
+`quantize/` the quantization guide and `benchmark/` the benchmarking guide. Writing CUDA kernels is its
+own skill, `gpu-kernels`; `references/` is a placeholder for reference code. Rules that depend on the
+TensorRT version say which version they apply to: KHAI's deploy image of this release runs
+**TensorRT 10.16**.
 
 ## What KHAI runs today
 
@@ -147,5 +149,5 @@ KHAI's `compile.tensorrt` builds strongly typed on both, so the export decides e
 | [verify/](verify/README.md) | Numerical comparison, Polygraphy, task-metric check |
 | [benchmark/](benchmark/README.md) | Latency and throughput method, `trtexec` flags |
 | [select-best/](select-best/README.md) | Choosing among candidates against the targets |
-| [references/](references/README.md) | CUDA, TensorRT, quantization and benchmarking guides |
+| [references/](references/README.md) | Placeholder: reference code and implementations |
 | [workflow.yaml](workflow.yaml) | The step order with KHAI's step and method names |

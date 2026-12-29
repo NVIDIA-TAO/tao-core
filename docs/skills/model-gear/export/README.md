@@ -128,5 +128,5 @@ The ONNX Runtime outputs, saved once, become the reference for [verify](../verif
 | `QLinearConv` or `ConvInteger` in the graph | an exporter that writes integer ops | re-export with QuantizeLinear/DequantizeLinear pairs |
 | Q/DQ export rejected at opset < 13 (INT8) or < 19 (FP8) | opset below `MIN_OPSET` | raise `export.opset_version` |
 
-Deeper: [tensorrt-plugins](../references/tensorrt-plugins.md) (operator limits and graph fixes),
-[tensorrt-dynamic-shapes](../references/tensorrt-dynamic-shapes.md).
+Deeper: [tensorrt-plugins](../compile/tensorrt-plugins.md) (operator limits and graph fixes),
+[tensorrt-dynamic-shapes](../compile/tensorrt-dynamic-shapes.md).
