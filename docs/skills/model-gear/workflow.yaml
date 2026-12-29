@@ -1,0 +1,106 @@
+# Documentation only: KHAI does not load this file. It lists the Model Gear steps of this skill in the order
+# they run and maps each to the KHAI step type or method that does it today, mirroring the workflows in
+# khai/core/cv/workflows/model_gear/*.yaml (compress, quantize) and the step catalog
+# khai/core/cv/workflows/steps/model_gear.yaml. "status" is KHAI's state on this branch: built, skeleton
+# (registered, raises not_implemented) or not_built. Setting defaults come from khai/core/cv/defaults.py.
+id: model-gear
+version: 1
+title: Trained teacher to deployable model (documentation)
+mirrors:
+  - khai/core/cv/workflows/model_gear/compress.yaml
+  - khai/core/cv/workflows/model_gear/quantize.yaml
+
+targets:
+  # The KPI's objectives (accuracy) and its guards on the "system" task (latency_ms, memory_mb), read on the
+  # request's deployment block. Accuracy-only runs use max_drop on gate_metrics instead.
+  accuracy: {from: kpi.objectives, accuracy_only: {max_drop: 0.01, gate_metrics: null}}
+  latency: {from: kpi.guards, task: system, metric: latency_ms}
+  memory: {from: kpi.guards, task: system, metric: memory_mb}
+  deployment: {device: null, runtime: trt, precision: null, batch: null}
+
+steps:
+  # 1. Read the model before changing it: modules, ONNX ops, dynamic axes, parameters and FLOPs.
+  - id: inspect
+    doc: inspect/README.md
+    khai: null
+    status: not_built
+
+  # 2. Score and time the unchanged model (FP32, then FP16) on the proxy role; every later drop and speed-up
+  #    is measured against this.
+  - id: baseline
+    doc: baseline/README.md
+    khai: {step: evaluate, role: proxy, stop_at_kpi: false, measure: local_gpu}
+    status: built
+
+  # 3. Find where the time goes: Nsight Systems timeline, trtexec per-layer profile, Nsight Compute per kernel.
+  - id: profile
+    doc: profile/README.md
+    khai: null
+    status: not_built
+
+  # 4. Export the FP32 reference graph(s) to ONNX with export.json (khai.export.v1); every graph passes
+  #    onnx.checker. The opset comes from the model config (export.opset_version, default 17).
+  - id: export
+    doc: export/README.md
+    khai: {step: export, operation: "export.<model>"}
+    status: built
+
+  # 5-9 repeat once per rung of the fit ladder, cheapest first; the ladder decision picks the next rung.
+  - id: fit_ladder
+    khai: {step: fit, decision: next_fit_action, rungs: [fp16, int8, mixed_precision, qkd]}
+    status: not_built    # the fit step has no fitter component yet
+    repeat:
+      # 5. Quantize the checkpoint to the rung's precision (ModelOpt fake quantization), calibrated on the
+      #    calibration role, then export it again (Q/DQ nodes for INT8 / FP8).
+      - id: quantize
+        doc: quantize/README.md
+        khai: {module: quantize, methods: [ptq_fp16, ptq_int8, mixed_precision, qkd], default: ptq_int8}
+        status: {ptq_fp16: built, ptq_int8: built, mixed_precision: built, qkd: skeleton}
+
+      # 6. Build one strongly typed TensorRT engine per exported graph on the target GPU; writes engine.json
+      #    (khai.engine.v1). Batch profile min/opt/max 1/8/32, workspace 8192 MB, optimization level 3.
+      - id: compile
+        doc: compile/README.md
+        khai: {step: compile, method: tensorrt}
+        status: skeleton    # the step is built; compile.tensorrt waits for the deploy stack's engine builder
+
+      # 7. Only when the profile shows one kernel or an unfused op dominates and no tactic or graph rewrite
+      #    fixes it: a custom CUDA kernel or TensorRT plugin, checked with compute-sanitizer.
+      - id: optimize_kernel
+        doc: optimize-kernel/README.md
+        khai: null
+        status: not_built
+        optional: true
+
+      # 8. Compare engine outputs with the reference (Polygraphy), then score the task metric; the rung's drop
+      #    against the baseline must stay within max_drop / the KPI.
+      - id: verify
+        doc: verify/README.md
+        khai: {step: student_eval, method: trt_accuracy}
+        status: skeleton    # trt_accuracy is registered, not implemented
+
+      # 9. Time the engine on the deployment device: warm-up, timed runs, median and p95, at the deployment
+      #    batch; memory and engine size.
+      - id: benchmark
+        doc: benchmark/README.md
+        khai: {module: measure, method: trt_latency, warmup_runs: 10, timed_runs: 100, batch: 1}
+        status: skeleton    # local_gpu (PyTorch timing, mean) is built
+
+  # 10. Keep the rung (or student) that holds every guard and is best on the KPI; fall back to a student
+  #     search when INT8 misses latency or memory.
+  - id: select_best
+    doc: select-best/README.md
+    khai: {decisions: [next_fit_action, pareto_pick, student_shortfall], step: keep_pareto}
+    status: built
+
+fallback:
+  # The compress workflow's student branch: NAS proposals, profiling on the target, short distillation,
+  # scoring and a Pareto pick, then full distillation and the same ladder for the chosen student.
+  student_search:
+    khai: [search_student, measure_students, distill, student_eval, keep_pareto]
+    # distill and student_eval: the step builders are built; their methods (logit_kd, trt_accuracy) are
+    # skeletons. search_student runs the rule strategy on a catalog search space only.
+    status: {search_student: built, measure_students: not_built, distill: skeleton, student_eval: skeleton,
+             keep_pareto: built}
+
+stops: [target_met, no_gain, max_rounds]
