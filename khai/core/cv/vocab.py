@@ -98,7 +98,7 @@ class ArtifactSchema(Name):
     OUTPUT_TENSOR = "model-output-tensor"  # run_engine: one engine output of one sample (.npy), as it is
     ENGINE_OUTPUTS = "model-engine-outputs"  # run_engine: every sample's output tensors (``schema.deploy``)
     ENGINE_PROFILE = "model-engine-profile"  # profile_engine: every layer's GPU time (``schema.deploy``)
-    PROFILER_TRACE = "profiler-trace"  # profile_engine: the profiler's own report (.nsys-rep)
+    PROFILER_TRACE = "profiler-trace"  # profile_engine, profile_kernels: the profiler's own report
 
 
 # ---- workflows ---------------------------------------------------------------------------------------------
@@ -195,6 +195,7 @@ class Module(Name):
     RUN_ENGINE = "run_engine"  # run deployment engines on given input tensors and keep their raw outputs
     BUILD_PLUGIN = "build_plugin"  # build custom layers' source files into a plugin library for compile
     PROFILE_ENGINE = "profile_engine"  # where a deployment engine's GPU time goes: per layer and per stage
+    PROFILE_KERNELS = "profile_kernels"  # what limits the kernels of chosen engine layers: hardware counters
 
 
 class Gear(Name):
@@ -222,6 +223,7 @@ MODULE_GEAR = {
     Module.RUN_ENGINE: Gear.MODEL_GEAR,
     Module.BUILD_PLUGIN: Gear.MODEL_GEAR,
     Module.PROFILE_ENGINE: Gear.MODEL_GEAR,
+    Module.PROFILE_KERNELS: Gear.MODEL_GEAR,
 }
 
 
@@ -256,6 +258,7 @@ class Method(Name):
     TENSORRT = "tensorrt"  # compile, run_engine
     NVCC = "nvcc"  # build_plugin: a TensorRT plugin library from CUDA C++ sources
     NSYS = "nsys"  # profile_engine: a TensorRT engine's kernels traced with Nsight Systems
+    NCU = "ncu"  # profile_kernels: a TensorRT engine's kernels measured with Nsight Compute
     LOCAL_GPU = "local_gpu"  # measure
     TRT_LATENCY = "trt_latency"  # measure: latency and memory of a TensorRT engine on the target
     TRT_ACCURACY = "trt_accuracy"  # measure: a TensorRT engine's task metrics on a dataset role
@@ -436,6 +439,7 @@ class Operation(Name):
     RUN_ENGINE = "run_engine"  # deployment engines on given input tensors (not the model's own infer)
     BUILD_PLUGIN = "build_plugin"  # a TensorRT plugin library from source files
     PROFILE_ENGINE = "profile_engine"  # a deployment engine's GPU time per layer (``profile`` is a dataset's)
+    PROFILE_KERNELS = "profile_kernels"  # hardware counters of the kernels of chosen engine layers
     AUGMENT = "augment"
     VERIFY = "verify"
     PROBE = "probe"  # dataset services: read data on a worker, return a small report
@@ -463,6 +467,7 @@ OPERATION_MODULE = {
     Operation.RUN_ENGINE: Module.RUN_ENGINE,
     Operation.BUILD_PLUGIN: Module.BUILD_PLUGIN,
     Operation.PROFILE_ENGINE: Module.PROFILE_ENGINE,
+    Operation.PROFILE_KERNELS: Module.PROFILE_KERNELS,
     Operation.AUGMENT: Module.AUGMENT,
     Operation.VERIFY: Module.VERIFY,
 }
@@ -499,6 +504,7 @@ class ComponentKind(Name):
     ENGINE_RUNNER = "engine-runner"
     PLUGIN_BUILDER = "plugin-builder"
     ENGINE_PROFILER = "engine-profiler"
+    KERNEL_PROFILER = "kernel-profiler"
     KPI_CHECKER = "kpi-checker"
     LABELER = "labeler"
     VERIFIER = "verifier"
@@ -527,6 +533,7 @@ class ComponentId(Name):
     ENGINE_RUNNER = "student.run-engine"
     PLUGIN_BUILDER = "student.build-plugin"
     ENGINE_PROFILER = "student.profile-engine"
+    KERNEL_PROFILER = "student.profile-kernels"
     TRIAL_PROPOSER = "hpo.propose"
     GENERATOR = "generate.synthetic"  # synthetic training rows for the failure groups routed to generation
 

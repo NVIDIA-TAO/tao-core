@@ -21,6 +21,7 @@ from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
 from khai.core.cv.kpi import Guard, Kpi
 from khai.core.cv.schema.common import (
+    Count,
     Deployment,
     Document,
     Fraction,
@@ -842,6 +843,60 @@ class EngineProfile(Versioned):
         return self
 
 
+class KernelProfileRequest(Versioned):
+    """The ``kernel-profiler`` request: read the hardware counters of every kernel of ``layers`` in the engine of
+    ``graph`` from ``compiled`` (its only engine when ``graph`` is not given).
+    """
+
+    model: Text
+    compiled: Compiled
+    graph: Optional[Identifier] = None  # needed when compiled has more than one engine
+    layers: list[Text] = Field(min_length=1)  # TensorRT's names, as an engine profile gives them
+
+    @model_validator(mode="after")
+    def _one_engine_and_distinct_layers(self) -> "KernelProfileRequest":
+        """The graph names one of the compiled engines (needed when there are several); a layer is given once."""
+        _one_graph(self.compiled, self.graph, "profile")
+        if len(self.layers) != len(set(self.layers)):
+            raise ValueError("a layer is given once")
+        return self
+
+
+class KernelCounters(Document):
+    """One kernel launch of a layer: its hardware counters by the profiler's section and metric (``"Memory Throughput
+    [%]"``: the metric and its unit) and what limits it: ``compute``, ``memory``, ``both``, ``latency`` (neither is
+    busy: it waits, or runs too few threads), ``unclear``, or None when the sections read do not say.
+    """
+
+    name: Text
+    launch: Count  # which of the run's launches of kernels of this name it is, from 0
+    bound: Optional[Literal["compute", "memory", "both", "latency", "unclear"]] = None
+    counters: dict[Text, dict[Text, Union[float, str]]]
+
+
+class LayerKernels(Document):
+    """A layer's kernels in the order they are launched; none for a layer that launches none."""
+
+    layer: Text
+    kernels: list[KernelCounters]
+
+
+class KernelProfile(Versioned):
+    """The ``kernel-profiler`` result: the graph whose engine was profiled, its batch, the counters of each requested
+    layer's kernels, the profiler's own report, the checkpoint the engine came from and the GPU with its state. The
+    profiler runs each kernel alone and several times over: its durations are not the engine's.
+    """
+
+    graph: Identifier
+    batch: Annotated[int, Field(ge=1)]
+    layers: list[LayerKernels] = Field(min_length=1)
+    trace: Ref
+    checkpoint: Ref
+    hardware: HardwareProfile
+    gpu_state: GpuState
+    provenance: Object
+
+
 def _one_graph(compiled: Compiled, graph: Optional[str], use: str) -> None:
     """``ValueError`` unless ``graph`` is one of the compiled engines' (or the compile has only one)."""
     graphs = [entry.graph for entry in compiled.engines]
@@ -1029,6 +1084,7 @@ KINDS = {
     ComponentKind.ENGINE_RUNNER: (EngineRunRequest, EngineOutputs),
     ComponentKind.PLUGIN_BUILDER: (PluginBuildRequest, PluginBuild),
     ComponentKind.ENGINE_PROFILER: (EngineProfileRequest, EngineProfile),
+    ComponentKind.KERNEL_PROFILER: (KernelProfileRequest, KernelProfile),
     ComponentKind.FITTER: (GearRequest, Fitted),
     ComponentKind.LABELER: (GearRequest, Enriched),
     ComponentKind.VERIFIER: (GearRequest, Enriched),

@@ -23,6 +23,8 @@ from khai.core.cv.schema.components import (
     EngineProfile,
     EngineProfileRequest,
     EngineRunRequest,
+    KernelProfile,
+    KernelProfileRequest,
     PluginBuild,
     PluginBuildRequest,
 )
@@ -712,3 +714,39 @@ def test_an_engine_is_profiled_with_the_configured_nsys_params():
     for wrong in ({"profiled_runs": 0}, {"batch": 0}, {"timeout_s": 0}, {"cuda_graph": True}):
         with pytest.raises(ValueError, match=next(iter(wrong))):
             model.check({**params, **wrong})
+
+
+KERNELS_REQUEST = {"schema_version": 1, "model": "ffs", "compiled": FFS_COMPILED, "layers": [LAYER["name"], "gwc"]}
+KERNELS_PROFILED = {
+    "schema_version": 1, "graph": "ffs", "batch": 1,
+    "layers": [
+        {"layer": LAYER["name"], "kernels": [
+            {"name": "sm80_conv", "launch": 0, "bound": "memory",
+             "counters": {"Speed Of Light": {"Memory Throughput [%]": 80.51, "Note": "n/a"}}}]},
+        {"layer": "gwc", "kernels": []},
+    ],
+    "trace": _ref("profiler-trace", "8"), "checkpoint": CHECKPOINT, "hardware": HARDWARE, "gpu_state": {},
+    "provenance": {},
+}
+
+
+def test_a_kernel_profile_takes_distinct_layers_of_one_engine():
+    request_schema, result_schema = kind_schemas("kernel-profiler")
+    KernelProfileRequest.check(KERNELS_REQUEST)
+    validate_json(KERNELS_REQUEST, request_schema)
+    KernelProfile.check(KERNELS_PROFILED)
+    validate_json(KERNELS_PROFILED, result_schema)
+    for change, match in (
+        ({"layers": []}, "layers"), ({"layers": ["a", "a"]}, "a layer is given once"), ({"graph": "x"}, "no engine for"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            KernelProfileRequest.check({**KERNELS_REQUEST, **change})
+
+
+def test_kernels_are_profiled_with_the_configured_ncu_params():
+    choice = method_choice(load(), Module.PROFILE_KERNELS, {})
+    assert choice["name"] == "ncu" and choice["params"]["sections"] == ["SpeedOfLight", "Occupancy"]
+    model = params_model(Module.PROFILE_KERNELS, "ncu")
+    for wrong in ({"sections": []}, {"sections": ["--x"]}, {"idle_percent": 60}, {"busy_percent": 101}, {"batch": 0}):
+        with pytest.raises(ValueError, match=next(iter(wrong))):
+            model.check({**choice["params"], **wrong})

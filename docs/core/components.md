@@ -122,7 +122,9 @@ Additional implemented modules:
   plugin builder, operation and module `build_plugin`: a tree of `trt-plugin-source` files, with the macros to set,
   built into one `trt-plugin-library`; the plugins it registers and the compiler's log); `EngineProfileRequest`/`EngineProfile` (the engine
   profiler, operation and module `profile_engine`, as `profile` is a dataset's: where one engine's GPU time goes, per layer
-  and per stage of the model, a name for a group of ONNX nodes); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
+  and per stage of the model, a name for a group of ONNX nodes);
+  `KernelProfileRequest`/`KernelProfile` (the kernel profiler, operation and module `profile_kernels`: the hardware counters
+  of the kernels of chosen layers, and whether compute, memory or latency limits each); `EngineMeasureRequest` and `EngineEvaluateRequest`/`EngineEvaluation` are the
   deployment checker's and student evaluator's requests on engines, bound to their kinds once the deploy
   stack's `measure.trt_latency` / `trt_accuracy` are built (the kinds take `GearRequest` until then, which
   the model stack's `measure.local_gpu` also reads). The default measure method is `trt_latency`: a
@@ -133,7 +135,8 @@ Additional implemented modules:
   `trt_latency` (`combine`: the timed graphs' numbers added, `sum`, or one graph's) and `trt_accuracy`;
   `methods/run_engine.py` the TensorRT run (warm-up runs); `methods/build_plugin.py` the nvcc build (C++ standard,
   host optimization level, time limit); `methods/profile_engine.py` the Nsight Systems trace (runs, batch, how many layers
-  the result lists, time limit).
+  the result lists, time limit); `methods/profile_kernels.py` the Nsight Compute counters (sections, batch, the throughput
+  that counts as busy or idle, time limit).
 - `cv/workflows/`: workflow YAML, `data/steps.yaml`, step types and workflow validation;
   no orchestration or model-selection metadata. `model_gear/quantize.yaml` is the Model Gear up to ONNX without a
   deployment target: baseline, accuracy-only fit ladder (`actions`, `max_drop`, `gate_metrics`,
