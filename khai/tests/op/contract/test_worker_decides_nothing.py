@@ -3,7 +3,8 @@
 """The worker decides nothing from its own khai.core defaults: the host resolves every decision value into the Job.
 
 * importing any khai.op module reads no defaults (checked with every defaults reader made to raise);
-* only the worker-local modules (settings that describe the image: CUDA smoke tensor, distribution names, pack module
+* only ``commands.py`` (a gear's command has no host, so it resolves the values itself, as the host does) and the
+  worker-local modules (settings that describe the image: CUDA smoke tensor, distribution names, pack module
   digest, self-check timeouts) read the image's defaults, and only inside functions; ``core/resolved.py`` imports
   khai.core's schema models of those values to validate the Job's, nothing else.
 """
@@ -19,7 +20,7 @@ SRC = Path(__file__).resolve().parents[4]
 PACKS = Path(__file__).resolve().parents[3] / "op"
 DEFAULTS = "khai.core.cv.defaults"
 READERS = {"load", "method_params", "default_method"}
-WORKER_LOCAL = {"loader.py", "cli.py", "container.py", "environment.py"}   # may call load(), in functions
+WORKER_LOCAL = {"loader.py", "cli.py", "container.py", "environment.py", "commands.py"}   # may call load(), in functions
 SCHEMA_ONLY = {"resolved.py": {"Coco", "EmbeddingSpace", "RetrievalScoring", "Tolerance"}}  # may import these models only
 
 

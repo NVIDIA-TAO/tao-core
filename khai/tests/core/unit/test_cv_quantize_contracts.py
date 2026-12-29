@@ -170,6 +170,83 @@ def test_a_quantize_request_calibrates_int8_and_fp8_only():
         QuantizeRequest.check({**calibrated, "precision": "fp16"})
 
 
+TENSOR = {"uri": "cache://t", "sha256": "e" * 64, "schema": "model-input-tensor"}
+EXPORTED = {
+    "schema_version": 1,
+    "metadata": {**REF, "schema": "model-export-metadata"},
+    "files": [{**REF, "schema": "model-onnx"}],
+    "provenance": {},
+}
+
+
+def _sample(name):
+    return {"id": name, "inputs": {"left_image": TENSOR, "right_image": TENSOR}}
+
+
+def test_a_quantize_request_takes_an_export_with_its_own_calibration_samples():
+    request = {
+        "schema_version": 1,
+        "model": "fast-foundation-stereo",
+        "exported": EXPORTED,
+        "precision": "int8",
+        "samples": [_sample("scene_1"), _sample("scene_2")],
+    }
+    QuantizeRequest.check(request)
+    validate_json(request, kind_schemas("quantizer")[0])
+    QuantizeRequest.check({**request, "graphs": ["model"]})
+    QuantizeRequest.check({**request, "precision": "fp16", "samples": []})
+    dataset = {"calibration": DATA, "calibration_role": "calibration"}
+    checkpoint = {**{key: request[key] for key in ("schema_version", "model", "samples")}, "checkpoint": REF}
+    for wrong, match in (
+        ({**request, "checkpoint": REF}, "one of them"),
+        ({key: value for key, value in request.items() if key != "exported"}, "one of them"),
+        ({**request, "samples": []}, "needs calibration samples"),
+        ({**request, "precision": "fp16"}, "not calibrated"),
+        ({**request, **dataset}, "not on a calibration dataset"),
+        ({**request, "samples": [_sample("scene_1")] * 2}, "given once"),
+        ({**checkpoint, "precision": "int8", **dataset}, "belong to an export"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            QuantizeRequest.check(wrong)
+
+
+def test_a_quantized_result_is_a_checkpoint_or_an_export_with_its_quantized_nodes():
+    node = {
+        "graph": "model",
+        "node": "/cost_agg/conv1_up/conv/ConvTranspose",
+        "op_type": "ConvTranspose",
+        "activations": {"/relu": 9.868},
+        "weight_axis": 1,
+    }
+    result = {
+        "schema_version": 1,
+        "exported": EXPORTED,
+        "precision": "int8",
+        "method": "ptq_int8",
+        "included": ["/cost_agg/conv1_up/*"],
+        "calibration": CALIBRATION,
+        "nodes": [node],
+        "provenance": {},
+    }
+    Quantized.check(result)
+    validate_json(result, kind_schemas("quantizer")[1])
+    for wrong in ({**result, "checkpoint": QREF}, {**result, "exported": None}):
+        with pytest.raises(ValueError, match="one of them"):
+            Quantized.check(wrong)
+
+
+def test_an_export_quantized_from_an_export_keeps_its_source_and_names_that_export():
+    quantization = {key: value for key, value in EXPORT["quantization"].items() if key != "checkpoint"}
+    made = {**quantization, "export": "9" * 64, "included": ["/conv"], "other_precision": "fp16"}
+    document = {**_with(("source",), SHA), "quantization": made}
+    parsed = parse_export_metadata(document)
+    assert parsed.source == SHA and parsed.quantization.checkpoint is None
+    validate_json(document, ExportMetadata.model_json_schema(by_alias=True))
+    for wrong in (quantization, {**made, "checkpoint": SHA}):
+        with pytest.raises(ValueError, match="names its quantized checkpoint or the export"):
+            parse_export_metadata({**document, "quantization": wrong})
+
+
 def test_a_quantized_result_reports_its_calibration_exactly_for_int8_and_fp8():
     result = {
         "schema_version": 1,
@@ -250,6 +327,9 @@ def test_int8_params_take_several_calibration_algorithms_and_exclusions():
         model.check({"calibration_samples": 256, "algorithm": "max", "alpha": 0.5})
     with pytest.raises(ValueError):
         model.check({"calibration_samples": 256, "algorithm": "awq"})
+    model.check({"calibration_samples": 256, "include": ["/cost_agg/*/Conv"], "other_precision": "fp16"})
+    with pytest.raises(ValueError, match="other_precision"):
+        model.check({"calibration_samples": 256, "other_precision": "int8"})
     mixed = params_model(Module.QUANTIZE, "mixed_precision")
     mixed.check({"calibration_samples": 256, "keep_fp16": ["vision_model.head.*"]})
     with pytest.raises(ValueError, match="keep_fp16 or sensitive_layers"):

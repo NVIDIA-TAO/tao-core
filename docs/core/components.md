@@ -113,7 +113,9 @@ Additional implemented modules:
   (`khai.engine-outputs.v1`: the engine by digest, the GPU, and each sample's output tensors with their
   type, shape and `model-output-tensor` file) and an engine's profile (`khai.engine-profile.v1`: the GPU time of a run
   for each layer, with its ONNX nodes and kernels, and for each stage).
-- `cv/schema/components.py` quantizer / exporter / fitter / compiler: typed `QuantizeRequest`/`Quantized`,
+- `cv/schema/components.py` quantizer / exporter / fitter / compiler: typed `QuantizeRequest`/`Quantized` (a checkpoint
+  calibrated on a dataset, or the ONNX graphs of an export calibrated on `model-input-tensor` samples; the result is of
+  the same kind),
   `ExportRequest`/`Exported`, `Fitted` with its `FitRung` history and `CompileRequest`/`Compiled` (one
   engine per exported graph; the plugin libraries, `trt-plugin-library` objects, that the build loads and
   that whoever loads the engines loads first); `EngineRunRequest`/`EngineOutputs` (the engine runner,
@@ -129,7 +131,7 @@ Additional implemented modules:
   stack's `measure.trt_latency` / `trt_accuracy` are built (the kinds take `GearRequest` until then, which
   the model stack's `measure.local_gpu` also reads). The default measure method is `trt_latency`: a
   deployment is measured on its engine; `local_gpu` runs only when chosen. `DeploymentCheck` types its `measured`, `target`, `method` and
-  `checkpoint`. `cv/schema/methods/quantize.py` holds the PTQ params (calibration algorithm, exclusions,
+  `checkpoint`. `cv/schema/methods/quantize.py` holds the PTQ params (calibration algorithm, layers to include or exclude, precision of the others,
   mixed-precision layers); `methods/compile.py` the TensorRT build (workspace, optimization level, batch
   range, hardware compatibility, timing cache, strict precision); `methods/measure.py` `local_gpu`,
   `trt_latency` (`combine`: the timed graphs' numbers added, `sum`, or one graph's) and `trt_accuracy`;

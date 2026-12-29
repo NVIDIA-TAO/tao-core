@@ -522,24 +522,80 @@ class ParetoChoice(OpenDocument):
     guards_hold: Optional[bool] = None
 
 
+class TensorSample(Document):
+    """One sample of input tensors, for an engine run or the calibration of an ONNX graph: its id and, for each
+    input by name, the tensor fed as it is (``ArtifactSchema.INPUT_TENSOR``: an ``.npy`` of the input's element
+    type and shape, already preprocessed).
+    """
+
+    id: Identifier
+    inputs: dict[Text, Ref] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _input_tensors(self) -> "TensorSample":
+        """Every input is an input tensor object."""
+        for name, tensor in self.inputs.items():
+            if tensor.schema_ != ArtifactSchema.INPUT_TENSOR.value:
+                wanted = ArtifactSchema.INPUT_TENSOR.value
+                raise ValueError(f"sample {self.id}: input {name} is a {wanted} object")
+        return self
+
+
+class Exported(Versioned):
+    """The ``exporter`` result: ``export.json`` (``ArtifactSchema.EXPORT_METADATA``) and every file it lists
+    (graphs, external data, sidecars).
+    """
+
+    metadata: Ref
+    files: list[Ref] = Field(min_length=1)
+    provenance: Object
+
+
 class QuantizeRequest(Versioned):
-    """The ``quantizer`` request: quantize ``checkpoint`` of the bound model (``model``, ``pack`` and its
-    ``config``, so the worker can load it) to ``precision`` with the resolved quantize method (the Job's
-    options), calibrating INT8 / FP8 on ``calibration`` (a dataset of role ``calibration_role``).
+    """The ``quantizer`` request: quantize a model to ``precision`` with the resolved quantize method (the Job's
+    options). The model is one of:
+
+    * ``checkpoint``: a checkpoint of the bound model (``model``, ``pack`` and its ``config``, so the worker can load
+      it), calibrated for INT8 / FP8 on ``calibration`` (a dataset of role ``calibration_role``);
+    * ``exported``: the ONNX graphs of an export (every graph, or those ``graphs`` names; the others stay as they
+      are), calibrated for INT8 / FP8 on ``samples``: input tensors already at the graph's size and preprocessed.
+      The worker needs no pack; it reads ``config.device`` only (where the calibration runs).
     """
 
     model: Text
-    pack: str  # the pack directory, or "" for the image's built-in pack of ``model``
+    pack: str = ""  # the pack directory, or "" for the image's built-in pack of ``model``
     config: Object = {}
-    checkpoint: Ref
+    checkpoint: Optional[Ref] = None
+    exported: Optional[Exported] = None
+    graphs: list[Identifier] = []  # of ``exported``; empty: every graph
     precision: QuantizedPrecision
     calibration: Optional[Ref] = None
     calibration_role: Optional[Role] = None
+    samples: list[TensorSample] = []
+
+    @model_validator(mode="after")
+    def _one_model(self) -> "QuantizeRequest":
+        """A checkpoint or an export, each with its own kind of calibration data."""
+        if (self.checkpoint is None) == (self.exported is None):
+            raise ValueError("quantize takes a checkpoint or an export (exported), one of them")
+        if self.exported is None and (self.samples or self.graphs):
+            raise ValueError("samples and graphs belong to an export; a checkpoint is calibrated on a dataset")
+        if self.exported is not None and (self.calibration is not None or self.calibration_role is not None):
+            raise ValueError("an export is calibrated on samples, not on a calibration dataset")
+        ids = [sample.id for sample in self.samples]
+        if len(ids) != len(set(ids)):
+            raise ValueError("a sample id is given once")
+        return self
 
     @model_validator(mode="after")
     def _calibration(self) -> "QuantizeRequest":
-        """INT8 / FP8 name their calibration dataset and its role; FP16 names neither."""
+        """INT8 / FP8 name their calibration data (a dataset and its role, or samples); FP16 names none."""
         calibrated = self.precision in CALIBRATED_PRECISIONS
+        if self.exported is not None:
+            if calibrated != bool(self.samples):
+                need = "needs calibration samples" if calibrated else "is not calibrated"
+                raise ValueError(f"{self.precision} quantization {need}")
+            return self
         given = self.calibration is not None and self.calibration_role is not None
         if calibrated and not given:
             raise ValueError(f"{self.precision} quantization needs calibration and calibration_role")
@@ -548,21 +604,40 @@ class QuantizeRequest(Versioned):
         return self
 
 
-class Quantized(Versioned):
-    """The ``quantizer`` result: the quantized checkpoint (weights with the quantizer state,
-    ``ArtifactSchema.QUANTIZED_CHECKPOINT``), how it was quantized and the modules left unquantized.
+class QuantizedNode(Document):
+    """One quantized node of an ONNX graph: the largest absolute value the calibration gave each activation it
+    takes (the range is symmetric), by tensor name, and the axis its weight has a scale per index of (None: one
+    scale, or no weight).
     """
 
-    checkpoint: Ref
+    graph: Identifier
+    node: Text
+    op_type: Text
+    activations: dict[Text, Annotated[float, Field(ge=0)]] = {}
+    weight_axis: Optional[Annotated[int, Field(ge=0)]] = None
+
+
+class Quantized(Versioned):
+    """The ``quantizer`` result, of the request's kind: the quantized checkpoint (weights with the quantizer state,
+    ``ArtifactSchema.QUANTIZED_CHECKPOINT``) or the quantized export (``exported``: the graphs with a new
+    ``export.json``, and the quantized ``nodes``); how it was quantized and what was left unquantized.
+    """
+
+    checkpoint: Optional[Ref] = None
+    exported: Optional[Exported] = None
     precision: QuantizedPrecision
     method: Method
-    excluded: list[Text] = []  # module-name patterns left unquantized
+    included: list[Text] = []  # the only name patterns quantized (empty: every layer the method quantizes)
+    excluded: list[Text] = []  # name patterns left unquantized: modules, or an export's ONNX nodes
     calibration: Optional[Calibration] = None
+    nodes: list[QuantizedNode] = []  # of an export with Q/DQ nodes
     provenance: Object
 
     @model_validator(mode="after")
     def _calibrated(self) -> "Quantized":
-        """INT8 / FP8 report their calibration; FP16 has none."""
+        """One quantized model; INT8 / FP8 report their calibration, FP16 has none."""
+        if (self.checkpoint is None) == (self.exported is None):
+            raise ValueError("the result is a quantized checkpoint or a quantized export, one of them")
         if (self.precision in CALIBRATED_PRECISIONS) != (self.calibration is not None):
             raise ValueError("calibration is reported exactly for int8 / fp8")
         return self
@@ -574,16 +649,6 @@ class ExportRequest(Versioned):
     """
 
     checkpoint: Ref
-
-
-class Exported(Versioned):
-    """The ``exporter`` result: ``export.json`` (``ArtifactSchema.EXPORT_METADATA``) and every file it lists
-    (graphs, external data, sidecars).
-    """
-
-    metadata: Ref
-    files: list[Ref] = Field(min_length=1)
-    provenance: Object
 
 
 class CompileRequest(Versioned):
@@ -640,25 +705,6 @@ class Compiled(Versioned):
         if len(graphs) != len(set(graphs)):
             raise ValueError("each graph has one engine")
         _plugin_libraries(self.plugins)
-        return self
-
-
-class TensorSample(Document):
-    """One sample of an engine run: its id and, for each engine input by name, the tensor fed as it is
-    (``ArtifactSchema.INPUT_TENSOR``: an ``.npy`` of the engine's element type and shape, already
-    preprocessed).
-    """
-
-    id: Identifier
-    inputs: dict[Text, Ref] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def _input_tensors(self) -> "TensorSample":
-        """Every input is an input tensor object."""
-        for name, tensor in self.inputs.items():
-            if tensor.schema_ != ArtifactSchema.INPUT_TENSOR.value:
-                wanted = ArtifactSchema.INPUT_TENSOR.value
-                raise ValueError(f"sample {self.id}: input {name} is a {wanted} object")
         return self
 
 

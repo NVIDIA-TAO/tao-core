@@ -20,7 +20,7 @@ from typing import Annotated, Any, Literal, Optional, Union
 from pydantic import AfterValidator, Field, model_validator
 
 from khai.core.cv.schema.common import Document, Identifier, Positive, Sha256, Text
-from khai.core.cv.vocab import CalibrationAlgorithm, Method, Name, QuantizedPrecision, Role
+from khai.core.cv.vocab import CalibrationAlgorithm, Method, Name, Precision, QuantizedPrecision, Role
 
 EXPORT_SCHEMA = "khai.export.v1"
 EXPORT_FORMAT = "onnx"
@@ -244,8 +244,9 @@ def check_algorithm_options(algorithm: str, percentile: Optional[float], alpha: 
 
 
 class Calibration(Document):
-    """The calibration a quantized model was made with: the dataset (sha256 of its reference) and role, how
-    many samples, the algorithm and its options.
+    """The calibration a quantized model was made with: the dataset (sha256 of its reference; for an export's
+    samples, of the canonical JSON of each one's id and tensor digests) and role, how many samples, the algorithm and
+    its options.
     """
 
     dataset: Sha256
@@ -264,9 +265,9 @@ class Calibration(Document):
 
 
 class Quantization(Document):
-    """How the exported model was quantized: precision, method, tool, the layers kept unquantized, the
-    calibration (INT8 / FP8) and the quantized checkpoint it was exported from. ``explicit``: the graph
-    carries Q/DQ nodes.
+    """How the exported model was quantized: precision, method, tool, the layers quantized and kept unquantized,
+    the calibration (INT8 / FP8) and what it was made from: the quantized ``checkpoint`` it was exported from, or
+    the unquantized ``export`` whose graphs were quantized. ``explicit``: the graph carries Q/DQ nodes.
     """
 
     precision: QuantizedPrecision
@@ -275,13 +276,19 @@ class Quantization(Document):
     tool_version: Text
     explicit: bool
     per_channel_weights: Optional[bool] = None
-    excluded: list[Text] = []  # module-name patterns left unquantized (e.g. "text_model.*", "*layer_norm*")
+    included: list[Text] = []  # the only name patterns quantized (empty: every layer the method quantizes)
+    excluded: list[Text] = []  # name patterns left unquantized (e.g. "text_model.*", "*layer_norm*")
+    other_precision: Optional[Precision] = None  # of the layers without Q/DQ nodes (None: fp32)
+    keep_fp32: list[Text] = []  # name patterns left in FP32 where the other layers are FP16
     calibration: Optional[Calibration] = None
-    checkpoint: Sha256  # the quantized checkpoint (``ArtifactSchema.QUANTIZED_CHECKPOINT``) exported
+    checkpoint: Optional[Sha256] = None  # the quantized checkpoint (``ArtifactSchema.QUANTIZED_CHECKPOINT``)
+    export: Optional[Sha256] = None  # the ``export.json`` of the unquantized graphs
 
     @model_validator(mode="after")
     def _calibrated(self) -> "Quantization":
-        """INT8 / FP8 are explicit (Q/DQ) and calibrated; FP16 is neither."""
+        """INT8 / FP8 are explicit (Q/DQ) and calibrated, FP16 is neither; one origin is named."""
+        if (self.checkpoint is None) == (self.export is None):
+            raise ValueError("a quantized export names its quantized checkpoint or the export it was made from")
         calibrated = self.precision in CALIBRATED_PRECISIONS
         if calibrated and (self.calibration is None or not self.explicit):
             raise ValueError(f"{self.precision} quantization needs Q/DQ nodes (explicit) and its calibration")
@@ -316,7 +323,7 @@ class ExportMetadata(Document):
     format: Literal[EXPORT_FORMAT]
     opset_version: Positive
     batch_size: int = Field(ge=-1)  # -1: a dynamic batch dimension
-    source: Sha256  # the checkpoint the graphs were exported from
+    source: Sha256  # the checkpoint the graphs were exported from (not changed by quantizing the graphs)
     producer: Producer
     graphs: list[Graph] = Field(min_length=1)
     sidecars: list[FileEntry] = []
@@ -326,7 +333,7 @@ class ExportMetadata(Document):
     @model_validator(mode="after")
     def _consistent(self) -> "ExportMetadata":
         """Graph names and file paths are unique; batch size 0 is invalid; a quantized precision has the opset
-        its Q/DQ nodes need; a quantized export comes from its quantized checkpoint; a text tokenizer is a
+        its Q/DQ nodes need; an export of a quantized checkpoint names it as its source; a text tokenizer is a
         sidecar.
         """
         if self.batch_size == 0:
@@ -342,7 +349,7 @@ class ExportMetadata(Document):
             needed = MIN_OPSET.get(self.quantization.precision)
             if needed and self.opset_version < needed:
                 raise ValueError(f"{self.quantization.precision} Q/DQ needs opset {needed} or later")
-            if self.quantization.checkpoint != self.source:
+            if self.quantization.checkpoint not in (None, self.source):
                 raise ValueError("a quantized export comes from its quantized checkpoint (source)")
         sidecars = {entry.path for entry in self.sidecars}
         for graph in self.graphs:

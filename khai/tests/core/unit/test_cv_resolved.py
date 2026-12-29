@@ -35,7 +35,15 @@ def test_a_requests_method_and_configuration_win_over_the_defaults():
     request = {"method": {"name": "ptq_int8", "params": {"calibration_samples": 64}}}
     assert method_choice(load(), Module.QUANTIZE, request) == {
         "name": "ptq_int8",
-        "params": {"calibration_samples": 64, "algorithm": "max", "exclude": [], "per_channel_weights": True},
+        "params": {
+            "calibration_samples": 64,
+            "algorithm": "max",
+            "include": [],
+            "exclude": [],
+            "per_channel_weights": True,
+            "other_precision": "fp16",
+            "keep_fp32": [],
+        },
     }
     policy = {"configuration": {"top_k": 2, "embedding_space": "x"}}
     assert method_choice(load(OVERRIDES), Module.MINING, policy)["params"]["top_k"] == 2
