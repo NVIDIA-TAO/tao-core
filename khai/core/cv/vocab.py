@@ -251,9 +251,7 @@ class Method(Name):
     )
     AGENTIC_EDIT = "agentic_edit"  # nas: an Astra-proposed typed architecture edit (experimental)
     LOGIT_KD = "logit_kd"  # distill
-    PTQ_FP16 = "ptq_fp16"  # quantize
-    PTQ_INT8 = "ptq_int8"  # quantize
-    MIXED_PRECISION = "mixed_precision"  # quantize
+    PTQ = "ptq"  # quantize: a precision per layer (FP32, FP16, INT8 or FP8), without training
     QKD = "qkd"  # quantize: quantization-aware distillation
     TENSORRT = "tensorrt"  # compile, run_engine
     NVCC = "nvcc"  # build_plugin: a TensorRT plugin library from CUDA C++ sources
@@ -335,7 +333,7 @@ class HpoMethod(Name):
 
 
 class CalibrationAlgorithm(Name):
-    """How INT8 / FP8 calibration picks activation ranges (``ptq_int8`` param ``algorithm``)."""
+    """How INT8 / FP8 calibration picks activation ranges (``ptq`` param ``algorithm``; FP8 takes ``max``)."""
 
     MAX = "max"  # absolute max of the calibration activations
     ENTROPY = "entropy"  # histogram, KL-divergence minimizing range

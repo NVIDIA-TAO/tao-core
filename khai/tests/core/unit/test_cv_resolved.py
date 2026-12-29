@@ -14,7 +14,7 @@ from khai.core.cv.vocab import Method, Module
 from khai.core.errors import ValidationError
 
 OVERRIDES = {
-    "methods": {"mining": {"knn_embedding": {"top_k": 7}}, "quantize": {"default": "ptq_fp16"}},
+    "methods": {"mining": {"knn_embedding": {"top_k": 7}}, "quantize": {"default": "qkd"}},
     "packs": {"scoring": {"coco": {"recall_points": 11}}},
     "planner": {"plan": {"reuse_identity": "image_id"}, "datasets": {"image_extensions": [".png"]}},
 }
@@ -24,7 +24,7 @@ def test_values_are_resolved_from_the_given_defaults():
     values = resolve(load(OVERRIDES), Uses((Module.MINING, Module.QUANTIZE), (POOL, SCORING)))
     options, scoring = values["options"], values["scoring"]
     assert options["methods"]["mining"]["params"]["top_k"] == 7
-    assert options["methods"]["quantize"] == {"name": "ptq_fp16", "params": {"keep_fp32": []}}
+    assert options["methods"]["quantize"] == {"name": "qkd", "params": {}}
     assert options["pool"] == {"identity_policy": "image_id"}
     assert scoring["coco"]["recall_points"] == 11
     assert set(options) == {"methods", "pool"}
@@ -32,17 +32,15 @@ def test_values_are_resolved_from_the_given_defaults():
 
 
 def test_a_requests_method_and_configuration_win_over_the_defaults():
-    request = {"method": {"name": "ptq_int8", "params": {"calibration_samples": 64}}}
+    request = {"method": {"name": "ptq", "params": {"calibration_samples": 64}}}
     assert method_choice(load(), Module.QUANTIZE, request) == {
-        "name": "ptq_int8",
+        "name": "ptq",
         "params": {
+            "precision": "fp16",
+            "layers": [],
             "calibration_samples": 64,
             "algorithm": "max",
-            "include": [],
-            "exclude": [],
             "per_channel_weights": True,
-            "other_precision": "fp16",
-            "keep_fp32": [],
         },
     }
     policy = {"configuration": {"top_k": 2, "embedding_space": "x"}}

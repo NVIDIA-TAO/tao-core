@@ -88,7 +88,7 @@ EXPORT = {
     "sidecars": [_file("tokenizer/tokenizer.json", "1")],
     "quantization": {
         "precision": "int8",
-        "method": "ptq_int8",
+        "method": "ptq",
         "tool": "modelopt",
         "tool_version": "0.37",
         "explicit": True,
@@ -158,16 +158,16 @@ def test_export_metadata_of_another_schema_is_rejected():
         parse_export_metadata([EXPORT])
 
 
-def test_a_quantize_request_calibrates_int8_and_fp8_only():
+def test_a_quantize_request_names_its_calibration_data_with_its_role():
     base = {"schema_version": 1, "model": "siglip2-pas", "pack": "", "config": {}, "checkpoint": REF}
-    calibrated = {**base, "precision": "int8", "calibration": DATA, "calibration_role": "calibration"}
+    calibrated = {**base, "calibration": DATA, "calibration_role": "calibration"}
+    QuantizeRequest.check(base)
     QuantizeRequest.check(calibrated)
     validate_json(calibrated, kind_schemas("quantizer")[0])
-    QuantizeRequest.check({**base, "precision": "fp16"})
-    with pytest.raises(ValueError, match="needs calibration"):
-        QuantizeRequest.check({**base, "precision": "fp8"})
-    with pytest.raises(ValueError, match="not calibrated"):
-        QuantizeRequest.check({**calibrated, "precision": "fp16"})
+    with pytest.raises(ValueError, match="given together"):
+        QuantizeRequest.check({**base, "calibration": DATA})
+    with pytest.raises(ValueError, match="precision"):  # the method's params give it
+        QuantizeRequest.check({**calibrated, "precision": "int8"})
 
 
 TENSOR = {"uri": "cache://t", "sha256": "e" * 64, "schema": "model-input-tensor"}
@@ -188,23 +188,20 @@ def test_a_quantize_request_takes_an_export_with_its_own_calibration_samples():
         "schema_version": 1,
         "model": "fast-foundation-stereo",
         "exported": EXPORTED,
-        "precision": "int8",
         "samples": [_sample("scene_1"), _sample("scene_2")],
     }
     QuantizeRequest.check(request)
     validate_json(request, kind_schemas("quantizer")[0])
     QuantizeRequest.check({**request, "graphs": ["model"]})
-    QuantizeRequest.check({**request, "precision": "fp16", "samples": []})
+    QuantizeRequest.check({**request, "samples": []})
     dataset = {"calibration": DATA, "calibration_role": "calibration"}
     checkpoint = {**{key: request[key] for key in ("schema_version", "model", "samples")}, "checkpoint": REF}
     for wrong, match in (
         ({**request, "checkpoint": REF}, "one of them"),
         ({key: value for key, value in request.items() if key != "exported"}, "one of them"),
-        ({**request, "samples": []}, "needs calibration samples"),
-        ({**request, "precision": "fp16"}, "not calibrated"),
         ({**request, **dataset}, "not on a calibration dataset"),
         ({**request, "samples": [_sample("scene_1")] * 2}, "given once"),
-        ({**checkpoint, "precision": "int8", **dataset}, "belong to an export"),
+        ({**checkpoint, **dataset}, "belong to an export"),
     ):
         with pytest.raises(ValueError, match=match):
             QuantizeRequest.check(wrong)
@@ -222,8 +219,9 @@ def test_a_quantized_result_is_a_checkpoint_or_an_export_with_its_quantized_node
         "schema_version": 1,
         "exported": EXPORTED,
         "precision": "int8",
-        "method": "ptq_int8",
-        "included": ["/cost_agg/conv1_up/*"],
+        "method": "ptq",
+        "default_precision": "fp16",
+        "layers": [{"match": ["/cost_agg/conv1_up/*"], "precision": "int8"}],
         "calibration": CALIBRATION,
         "nodes": [node],
         "provenance": {},
@@ -237,7 +235,7 @@ def test_a_quantized_result_is_a_checkpoint_or_an_export_with_its_quantized_node
 
 def test_an_export_quantized_from_an_export_keeps_its_source_and_names_that_export():
     quantization = {key: value for key, value in EXPORT["quantization"].items() if key != "checkpoint"}
-    made = {**quantization, "export": "9" * 64, "included": ["/conv"], "other_precision": "fp16"}
+    made = {**quantization, "export": "9" * 64, "default_precision": "fp16"}
     document = {**_with(("source",), SHA), "quantization": made}
     parsed = parse_export_metadata(document)
     assert parsed.source == SHA and parsed.quantization.checkpoint is None
@@ -247,12 +245,18 @@ def test_an_export_quantized_from_an_export_keeps_its_source_and_names_that_expo
             parse_export_metadata({**document, "quantization": wrong})
 
 
+@pytest.mark.parametrize("method", ["ptq_int8", "mixed_precision"])
+def test_an_export_a_released_version_quantized_still_reads(method):
+    parsed = parse_export_metadata(_with(("quantization", "method"), method))
+    assert parsed.quantization.method == "ptq" and parsed.quantization.default_precision is None
+
+
 def test_a_quantized_result_reports_its_calibration_exactly_for_int8_and_fp8():
     result = {
         "schema_version": 1,
         "checkpoint": QREF,
         "precision": "int8",
-        "method": "ptq_int8",
+        "method": "ptq",
         "excluded": ["text_model.*"],
         "calibration": CALIBRATION,
         "provenance": {},
@@ -262,7 +266,7 @@ def test_a_quantized_result_reports_its_calibration_exactly_for_int8_and_fp8():
     with pytest.raises(ValueError, match="calibration"):
         Quantized.check({**result, "calibration": None})
     with pytest.raises(ValueError, match="calibration"):
-        Quantized.check({**result, "precision": "fp16", "method": "ptq_fp16"})
+        Quantized.check({**result, "precision": "fp16"})
 
 
 def test_the_exporter_takes_a_checkpoint_and_returns_export_json_with_its_files():
@@ -316,24 +320,32 @@ def test_a_fit_records_every_rung_and_names_the_model_it_kept():
         Fitted.check({**fitted, "model": None})
 
 
-def test_int8_params_take_several_calibration_algorithms_and_exclusions():
-    model = params_model(Module.QUANTIZE, "ptq_int8")
-    model.check({"calibration_samples": 256, "algorithm": "entropy", "exclude": ["*layer_norm*"]})
-    model.check({"calibration_samples": 256, "algorithm": "percentile", "percentile": 99.99})
-    model.check({"calibration_samples": 256, "algorithm": "smoothquant", "alpha": 0.5})
-    with pytest.raises(ValueError, match="percentile"):
-        model.check({"calibration_samples": 256, "algorithm": "percentile"})
-    with pytest.raises(ValueError, match="alpha"):
-        model.check({"calibration_samples": 256, "algorithm": "max", "alpha": 0.5})
-    with pytest.raises(ValueError):
-        model.check({"calibration_samples": 256, "algorithm": "awq"})
-    model.check({"calibration_samples": 256, "include": ["/cost_agg/*/Conv"], "other_precision": "fp16"})
-    with pytest.raises(ValueError, match="other_precision"):
-        model.check({"calibration_samples": 256, "other_precision": "int8"})
-    mixed = params_model(Module.QUANTIZE, "mixed_precision")
-    mixed.check({"calibration_samples": 256, "keep_fp16": ["vision_model.head.*"]})
-    with pytest.raises(ValueError, match="keep_fp16 or sensitive_layers"):
-        mixed.check({"calibration_samples": 256})
+def test_ptq_params_give_a_precision_per_layer_and_the_calibration():
+    model = params_model(Module.QUANTIZE, "ptq")
+
+    def check(**params):
+        return model.check({"calibration_samples": 256, **params})
+
+    int8, fp8, fp32 = ({"match": [f"/{name}/*"], "precision": name} for name in ("int8", "fp8", "fp32"))
+    assert model.parse(check()).precision == "fp16"
+    check(layers=[int8, fp32])
+    check(layers=[fp8, fp32])
+    check(precision="fp32", layers=[int8])
+    check(precision="int8", algorithm="percentile", percentile=99.99)
+    check(precision="int8", algorithm="smoothquant", alpha=0.5)
+    for wrong, match in (
+        ({"layers": [int8, fp8]}, "not both"),
+        ({"precision": "int8", "layers": [fp8]}, "not both"),
+        ({"precision": "fp32"}, "nothing to quantize"),
+        ({"precision": "fp8", "algorithm": "entropy"}, "FP8 is calibrated with max"),
+        ({"layers": [{"match": [], "precision": "int8"}]}, "match"),
+        ({"layers": [{"match": ["/a"], "precision": "int4"}]}, "precision"),
+        ({"algorithm": "percentile"}, "percentile"),
+        ({"alpha": 0.5}, "alpha"),
+        ({"algorithm": "awq"}, "algorithm"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            check(**wrong)
 
 
 def test_the_quantize_workflow_scores_fits_then_exports_without_a_deployment():

@@ -14,10 +14,11 @@ produced the model and the producer's versions. ``parse_export_metadata`` reject
 are POSIX paths relative to the directory that holds ``export.json``.
 """
 
+from collections.abc import Iterable
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, Optional, Union
 
-from pydantic import AfterValidator, Field, model_validator
+from pydantic import AfterValidator, Field, field_validator, model_validator
 
 from khai.core.cv.schema.common import Document, Identifier, Positive, Sha256, Text
 from khai.core.cv.vocab import CalibrationAlgorithm, Method, Name, Precision, QuantizedPrecision, Role
@@ -34,6 +35,9 @@ CALIBRATED_PRECISIONS = frozenset({QuantizedPrecision.INT8.value, QuantizedPreci
 
 # The precisions that KHAI can make a small copy of a model at, from the most accurate one on
 PRECISIONS_BY_ACCURACY = (QuantizedPrecision.FP16.value, QuantizedPrecision.INT8.value)
+
+# Methods of released versions, now ``ptq``: export.json files on disk still name them.
+RELEASED_METHODS = frozenset({"ptq_int8", "ptq_fp16", "mixed_precision"})
 
 
 def _relative_path(value: str) -> str:
@@ -264,10 +268,33 @@ class Calibration(Document):
         return self
 
 
+class LayerPrecision(Document):
+    """The precision of the layers whose name matches one of the ``match`` patterns (``fnmatch``: module names of a
+    checkpoint, ONNX node names of an export).
+    """
+
+    match: list[Text] = Field(min_length=1)
+    precision: Precision
+
+
+def quantized_precision(default: str, layers: Iterable[LayerPrecision]) -> QuantizedPrecision:
+    """What a model is said to be quantized to: INT8 or FP8 when ``default`` or one of ``layers`` asks for it, else
+    FP16. ``ValueError`` for INT8 and FP8 together (they are calibrated one at a time) and for FP32 everywhere.
+    """
+    wanted = {Precision(default), *(Precision(layer.precision) for layer in layers)}
+    calibrated = wanted & {Precision.INT8, Precision.FP8}
+    if len(calibrated) > 1:
+        raise ValueError("a model has INT8 or FP8 layers, not both")
+    if wanted == {Precision.FP32}:
+        raise ValueError("every layer is fp32: nothing to quantize")
+    return QuantizedPrecision(next(iter(calibrated), Precision.FP16).value)
+
+
 class Quantization(Document):
-    """How the exported model was quantized: precision, method, tool, the layers quantized and kept unquantized,
-    the calibration (INT8 / FP8) and what it was made from: the quantized ``checkpoint`` it was exported from, or
-    the unquantized ``export`` whose graphs were quantized. ``explicit``: the graph carries Q/DQ nodes.
+    """How the exported model was quantized: its lowest ``precision`` (INT8 or FP8 when any layer has it, else FP16),
+    method, tool, the precision asked for each layer, the calibration (INT8 / FP8) and what it was made from: the
+    quantized ``checkpoint`` it was exported from, or the unquantized ``export`` whose graphs were quantized.
+    ``explicit``: the graph carries Q/DQ nodes.
     """
 
     precision: QuantizedPrecision
@@ -276,13 +303,18 @@ class Quantization(Document):
     tool_version: Text
     explicit: bool
     per_channel_weights: Optional[bool] = None
-    included: list[Text] = []  # the only name patterns quantized (empty: every layer the method quantizes)
-    excluded: list[Text] = []  # name patterns left unquantized (e.g. "text_model.*", "*layer_norm*")
-    other_precision: Optional[Precision] = None  # of the layers without Q/DQ nodes (None: fp32)
-    keep_fp32: list[Text] = []  # name patterns left in FP32 where the other layers are FP16
+    default_precision: Optional[Precision] = None  # of the layers ``layers`` does not match (None: not recorded)
+    layers: list[LayerPrecision] = []  # the last entry that matches a layer gives its precision
+    excluded: list[Text] = []  # name patterns left without Q/DQ nodes whatever ``layers`` says (e.g. by the model pack)
     calibration: Optional[Calibration] = None
     checkpoint: Optional[Sha256] = None  # the quantized checkpoint (``ArtifactSchema.QUANTIZED_CHECKPOINT``)
     export: Optional[Sha256] = None  # the ``export.json`` of the unquantized graphs
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def _released_method(cls, value: Any) -> Any:
+        """The exports KHAI 0.1 and 0.2 wrote name one of the methods ``ptq`` replaced."""
+        return Method.PTQ.value if value in RELEASED_METHODS else value
 
     @model_validator(mode="after")
     def _calibrated(self) -> "Quantization":
@@ -392,6 +424,7 @@ __all__ = [
     "ImageLayout",
     "ImagePreprocess",
     "Interpolation",
+    "LayerPrecision",
     "Normalize",
     "Producer",
     "Quantization",
@@ -402,4 +435,5 @@ __all__ = [
     "Validation",
     "check_algorithm_options",
     "parse_export_metadata",
+    "quantized_precision",
 ]

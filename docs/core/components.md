@@ -131,8 +131,8 @@ Additional implemented modules:
   stack's `measure.trt_latency` / `trt_accuracy` are built (the kinds take `GearRequest` until then, which
   the model stack's `measure.local_gpu` also reads). The default measure method is `trt_latency`: a
   deployment is measured on its engine; `local_gpu` runs only when chosen. `DeploymentCheck` types its `measured`, `target`, `method` and
-  `checkpoint`. `cv/schema/methods/quantize.py` holds the PTQ params (calibration algorithm, layers to include or exclude, precision of the others,
-  mixed-precision layers); `methods/compile.py` the TensorRT build (workspace, optimization level, batch
+  `checkpoint`. `cv/schema/methods/quantize.py` holds the `ptq` params (a precision, `layers` that get another one by name, the calibration), which
+  the fit ladder's rungs are values of; `methods/compile.py` the TensorRT build (workspace, optimization level, batch
   range, hardware compatibility, timing cache, strict precision); `methods/measure.py` `local_gpu`,
   `trt_latency` (`combine`: the timed graphs' numbers added, `sum`, or one graph's) and `trt_accuracy`;
   `methods/run_engine.py` the TensorRT run (warm-up runs); `methods/build_plugin.py` the nvcc build (C++ standard,

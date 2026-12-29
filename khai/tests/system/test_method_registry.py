@@ -16,8 +16,7 @@ from khai.op import registry
 
 # the methods with a real ``run``:
 BUILT = {(Module.MINING, Method.KNN_EMBEDDING), (Module.MINING, Method.HYBRID_MINING),
-         (Module.MEASURE, Method.LOCAL_GPU), (Module.QUANTIZE, Method.PTQ_FP16),
-         (Module.QUANTIZE, Method.PTQ_INT8), (Module.QUANTIZE, Method.MIXED_PRECISION),
+         (Module.MEASURE, Method.LOCAL_GPU), (Module.QUANTIZE, Method.PTQ),
          (Module.COMPILE, Method.TENSORRT), (Module.MEASURE, Method.TRT_LATENCY), (Module.RUN_ENGINE, Method.TENSORRT),
          (Module.BUILD_PLUGIN, Method.NVCC), (Module.PROFILE_ENGINE, Method.NSYS),
          (Module.PROFILE_KERNELS, Method.NCU),

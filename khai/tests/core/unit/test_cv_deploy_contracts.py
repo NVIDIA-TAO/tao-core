@@ -191,7 +191,7 @@ def test_an_engine_runs_at_the_exports_precision_or_fp32():
     fp16 = Quantization.parse(
         {
             "precision": "fp16",
-            "method": "ptq_fp16",
+            "method": "ptq",
             "tool": "torch",
             "tool_version": "2.15",
             "explicit": False,

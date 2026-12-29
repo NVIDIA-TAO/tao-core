@@ -45,7 +45,7 @@ from khai.core.cv.schema.deploy import (
     ProfileTotals,
     StageTime,
 )
-from khai.core.cv.schema.export import CALIBRATED_PRECISIONS, Calibration
+from khai.core.cv.schema.export import CALIBRATED_PRECISIONS, Calibration, LayerPrecision
 from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.workflow import HyperparameterSpace, SelectionPolicy
 from khai.core.cv.validation import json_schema
@@ -552,8 +552,8 @@ class Exported(Versioned):
 
 
 class QuantizeRequest(Versioned):
-    """The ``quantizer`` request: quantize a model to ``precision`` with the resolved quantize method (the Job's
-    options). The model is one of:
+    """The ``quantizer`` request: quantize a model with the resolved quantize method (the Job's options), whose params
+    give the precision of every layer. The model is one of:
 
     * ``checkpoint``: a checkpoint of the bound model (``model``, ``pack`` and its ``config``, so the worker can load
       it), calibrated for INT8 / FP8 on ``calibration`` (a dataset of role ``calibration_role``);
@@ -568,7 +568,6 @@ class QuantizeRequest(Versioned):
     checkpoint: Optional[Ref] = None
     exported: Optional[Exported] = None
     graphs: list[Identifier] = []  # of ``exported``; empty: every graph
-    precision: QuantizedPrecision
     calibration: Optional[Ref] = None
     calibration_role: Optional[Role] = None
     samples: list[TensorSample] = []
@@ -582,25 +581,11 @@ class QuantizeRequest(Versioned):
             raise ValueError("samples and graphs belong to an export; a checkpoint is calibrated on a dataset")
         if self.exported is not None and (self.calibration is not None or self.calibration_role is not None):
             raise ValueError("an export is calibrated on samples, not on a calibration dataset")
+        if (self.calibration is None) != (self.calibration_role is None):
+            raise ValueError("calibration and calibration_role are given together")
         ids = [sample.id for sample in self.samples]
         if len(ids) != len(set(ids)):
             raise ValueError("a sample id is given once")
-        return self
-
-    @model_validator(mode="after")
-    def _calibration(self) -> "QuantizeRequest":
-        """INT8 / FP8 name their calibration data (a dataset and its role, or samples); FP16 names none."""
-        calibrated = self.precision in CALIBRATED_PRECISIONS
-        if self.exported is not None:
-            if calibrated != bool(self.samples):
-                need = "needs calibration samples" if calibrated else "is not calibrated"
-                raise ValueError(f"{self.precision} quantization {need}")
-            return self
-        given = self.calibration is not None and self.calibration_role is not None
-        if calibrated and not given:
-            raise ValueError(f"{self.precision} quantization needs calibration and calibration_role")
-        if not calibrated and (self.calibration is not None or self.calibration_role is not None):
-            raise ValueError(f"{self.precision} quantization is not calibrated")
         return self
 
 
@@ -620,15 +605,16 @@ class QuantizedNode(Document):
 class Quantized(Versioned):
     """The ``quantizer`` result, of the request's kind: the quantized checkpoint (weights with the quantizer state,
     ``ArtifactSchema.QUANTIZED_CHECKPOINT``) or the quantized export (``exported``: the graphs with a new
-    ``export.json``, and the quantized ``nodes``); how it was quantized and what was left unquantized.
+    ``export.json``, and the quantized ``nodes``); how it was quantized, as ``Quantization`` records it.
     """
 
     checkpoint: Optional[Ref] = None
     exported: Optional[Exported] = None
     precision: QuantizedPrecision
     method: Method
-    included: list[Text] = []  # the only name patterns quantized (empty: every layer the method quantizes)
-    excluded: list[Text] = []  # name patterns left unquantized: modules, or an export's ONNX nodes
+    default_precision: Optional[Precision] = None
+    layers: list[LayerPrecision] = []
+    excluded: list[Text] = []  # name patterns left without quantizers whatever ``layers`` says
     calibration: Optional[Calibration] = None
     nodes: list[QuantizedNode] = []  # of an export with Q/DQ nodes
     provenance: Object

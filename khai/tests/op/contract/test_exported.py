@@ -140,7 +140,7 @@ def test_only_a_dynamic_batch_axis_is_built(job, inputs, outputs, match):
 
 def test_a_quantized_exports_source_is_the_checkpoint_it_was_exported_from(job):
     calibration = {"dataset": "d" * 64, "role": "calibration", "samples": 4, "algorithm": "max"}
-    record = {"precision": "int8", "method": "ptq_int8", "tool": "modelopt", "tool_version": "0", "explicit": True,
+    record = {"precision": "int8", "method": "ptq", "tool": "modelopt", "tool_version": "0", "explicit": True,
               "calibration": calibration}
 
     def schema(origin):
