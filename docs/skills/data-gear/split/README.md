@@ -89,4 +89,4 @@ each row needs `sample_id`, `file_name` and `identity`, and may give `role` (`qu
 | mining finds nothing useful | the pool lacks the failing attribute values | add data to the pool, or let the round generate (see [generate](../generate/README.md)) |
 | "Prepare it in the task's layout (annotations.jsonl and images/)" | a role folder is not in KHAI's layout | convert it; see [data](../data/README.md) |
 
-Background: [dataset splits and leakage](../references/dataset-splits-and-leakage.md).
+Background: [dataset splits and leakage](dataset-splits-and-leakage.md).

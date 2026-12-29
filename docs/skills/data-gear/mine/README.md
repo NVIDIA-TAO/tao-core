@@ -76,4 +76,4 @@ Rules the code enforces:
 | KPI flat while `count` is large | mined rows are near duplicates or off-target | lower `top_k`, set `max_samples`, use `hybrid_mining`, or check the pool's coverage |
 | mine Job out of memory | pool scored in large blocks | lower `chunk_size` |
 
-Background: [hard-example mining with embeddings](../references/hard-example-mining.md).
+Background: [hard-example mining with embeddings](hard-example-mining.md).

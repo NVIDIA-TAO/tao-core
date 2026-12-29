@@ -74,5 +74,5 @@ analysis' advice; its mining-pool gate (`sdg_min_pool_used`) belongs to the anal
 | "the generate path must name a registered generator and exact version" | the generate path's component is missing | a setup error: every teacher hits it; `finish` with `exhausted` and name it |
 | a gear-stage run fails on a parked routing decision | its answerer is not `policy` | use `decisions.answerer: policy` in the request |
 
-Background: [gap and failure analysis](../references/gap-analysis.md),
-[synthetic data](../references/synthetic-data.md).
+Background: [gap and failure analysis](../analyze/gap-analysis.md),
+[synthetic data](../generate/synthetic-data.md).

@@ -74,4 +74,4 @@ evaluate step is what measures the candidate.
 | segment cancelled midway | the round passed the attempt's GPU allowance | do not start a round whose expected cost does not fit; see [scripts](../scripts/README.md) |
 | candidate worse than the baseline every round | too many off-target or synthetic rows, or overfitting the small mined set | check mined relevance; fewer rows per seed; report the epochs observation |
 
-Background: [choosing epochs and early stopping](../references/epochs-and-early-stopping.md).
+Background: [choosing epochs and early stopping](epochs-and-early-stopping.md).

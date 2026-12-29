@@ -59,5 +59,5 @@ are refused. Before any keep_best, `@best` is `@start` and `@best.eval` the base
 | "... requires the same evaluation protocol" | the task protocol changed between evaluations | evaluate both under the plan's current protocol; report it |
 | kept checkpoint never changes | every candidate worse: off-target data or too much synthetic data | see [mine](../mine/README.md) and [generate](../generate/README.md); stop after two such rounds |
 
-Background: [epochs and early stopping](../references/epochs-and-early-stopping.md),
-[dataset splits and leakage](../references/dataset-splits-and-leakage.md).
+Background: [epochs and early stopping](../train/epochs-and-early-stopping.md),
+[dataset splits and leakage](../split/dataset-splits-and-leakage.md).

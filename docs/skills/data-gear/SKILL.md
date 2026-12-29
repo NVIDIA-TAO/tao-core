@@ -111,7 +111,7 @@ ends the loop with `target_met`, `max_rounds`, `no_gain`, `no_data_left` or `nee
 | [mine](mine/README.md), [generate](generate/README.md) | getting new training data |
 | [train](train/README.md), [keep-best](keep-best/README.md) | training and choosing the checkpoint |
 | [examples](examples/) | worked requests and what each step produces |
-| [references](references/) | background: splits, gap analysis, mining, synthetic data, epochs |
+| [references](references/README.md) | placeholder: reference code and implementations |
 | [scripts](scripts/README.md) | stdlib checks: the dataset layout, the round budget |
 | [templates](templates/README.md) | `baseline.json` and `round.json`, field by field |
 | [workflow.yaml](workflow.yaml) | the step order as YAML |

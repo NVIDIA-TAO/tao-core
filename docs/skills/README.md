@@ -35,6 +35,7 @@ their own documents give the status of each step.
 | `data-gear/` | written | Built: the DEFT loop as workflow segments (`khai/harness/cv/segments.py`) |
 | `data-gear/data-aug/` | placeholder | Not built: the Data Gear's `augment` step is `not_built` (`khai/harness/cv/runner/gears/data_gear/steps.py`) |
 | `data-gear/data-gen/` | placeholder | Synthetic rows come from the segment `generate` op today |
+| `data-gear/references/` | placeholder | For reference code and implementations; none yet |
 | `hpo-gear/` | placeholder | An HPO gear exists in the runner (`khai/harness/cv/runner/gears/hpo_gear/`); no skill |
 | `model-catalog/` | written | Built: `next-teacher`, `catalog` and `model` tools |
 | `model-catalog/multimodal/siglip2/` | written | Model configs `siglip2` and `siglip2_pas` (`khai/core/cv/config/models/`) |
@@ -53,7 +54,7 @@ khai/skills/
 ├── README.md
 ├── data-gear/       SKILL.md, split/, data-aug/ (placeholder), data-gen/ (placeholder), data/,
 │                    evaluate/, analyze/, route/, mine/, generate/, train/, keep-best/, examples/,
-│                    references/, scripts/, templates/, workflow.yaml
+│                    references/ (placeholder), scripts/, templates/, workflow.yaml
 ├── hpo-gear/        SKILL.md (placeholder)
 ├── model-catalog/   SKILL.md, multimodal/siglip2/, depth-estimation/foundation-stereo/ (placeholder),
 │                    pose-estimation/foundation-pose/ (placeholder)

@@ -3,7 +3,7 @@
 Gap analysis turns "the model scores 0.71" into "the model misses people in knee-length coats and confuses
 beige with grey bottoms". The rest of a round depends on it: mining searches near the failures it names,
 generation makes data for the groups it advises. KHAI's step and methods are in
-[analyze](../analyze/README.md); this page is about doing it well.
+[analyze](README.md); this page is about doing it well.
 
 ## Good failure groups
 

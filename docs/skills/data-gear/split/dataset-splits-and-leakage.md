@@ -2,7 +2,7 @@
 
 A DEFT loop makes many decisions on one proxy set: which failures to fix, which pool samples to mine, which
 checkpoint to keep. Each decision is only as honest as the split behind it. This page says how to split
-data for the loop and how to detect leakage. KHAI's own rules are in [split](../split/README.md) and
+data for the loop and how to detect leakage. KHAI's own rules are in [split](README.md) and
 [data](../data/README.md).
 
 ## What each role must be

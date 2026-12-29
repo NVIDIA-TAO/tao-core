@@ -2,7 +2,7 @@
 
 Mining picks, from a large labelled pool, the samples most likely to fix the model's current failures. In
 KHAI it runs in the bound model's own embedding space, seeded by the proxy failures the router sent to
-mining ([mine](../mine/README.md)). This page explains the choices behind its parameters.
+mining ([mine](README.md)). This page explains the choices behind its parameters.
 
 ## Why nearest neighbours of failures
 
@@ -51,7 +51,7 @@ is KHAI's `deterministic_v2` mining, paired with the gap analysis of the same na
 - Exclude what was already trained on (KHAI does, by sample id) so the pool's useful part is not mined
   twice.
 - Exclude anything that is, or is close to, a proxy or benchmark sample; see
-  [dataset splits and leakage](dataset-splits-and-leakage.md).
+  [dataset splits and leakage](../split/dataset-splits-and-leakage.md).
 - Track how much of the pool is spent (`pool_used`). When most of it is used, mining returns the leftovers,
   which are by construction the samples least like the failures.
 

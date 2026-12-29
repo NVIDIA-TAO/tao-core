@@ -84,4 +84,4 @@ verifier endpoint, so a segment round with it never generates.
 | `count` 0 with causes routed | the verifier rejected every candidate | check the domain config and the verifier; raise `candidates` only after a look at rejects |
 | synthetic rows lower the KPI | domain gap or wrong labels | exclude the targets (`exclude`) by a plan command; keep mining for those groups |
 
-Background: [synthetic data and when it helps](../references/synthetic-data.md).
+Background: [synthetic data and when it helps](synthetic-data.md).

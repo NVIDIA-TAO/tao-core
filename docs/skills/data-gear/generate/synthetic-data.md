@@ -3,7 +3,7 @@
 Synthetic images can supply what the real data lacks: attribute combinations that are rare in the pool,
 controlled variations of one factor, and labels that are correct by construction. They also bring a domain
 gap and label errors of their own. In KHAI a round generates only for advised failure groups the generator
-can make ([generate](../generate/README.md)); this page is about when that pays off and how to tell.
+can make ([generate](README.md)); this page is about when that pays off and how to tell.
 
 ## When it helps
 

@@ -2,7 +2,7 @@
 
 Each DEFT round trains the start weights on a training set that grows every round. The number of epochs
 decides how much each round costs and whether the model underfits the new data or overfits it. In KHAI the
-user approves the epochs (`data_gear.epochs`) and the agent never changes them ([train](../train/README.md));
+user approves the epochs (`data_gear.epochs`) and the agent never changes them ([train](README.md));
 this page helps choose them before the plan and read the results after.
 
 ## Two levels of stopping
@@ -15,7 +15,7 @@ this page helps choose them before the plan and read the results after.
   after two rounds in a row that kept the previous checkpoint", the round limit, and the GPU allowance.
 
 Both levels use the proxy set, so both add to its reuse; see
-[dataset splits and leakage](dataset-splits-and-leakage.md).
+[dataset splits and leakage](../split/dataset-splits-and-leakage.md).
 
 ## Choosing epochs for a round
 

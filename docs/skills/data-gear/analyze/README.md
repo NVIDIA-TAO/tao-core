@@ -80,4 +80,4 @@ ledger), so the ledger carries causes across rounds (`khai/harness/cv/segments.p
 | `deterministic_v2` mining refused | mining method paired with another gap analysis | choose both as `deterministic_v2` |
 | analysis slow or VLM calls capped | `max_calls` or `timeout_s` reached | lower `candidate_groups` or `samples_per_group`; raise `workers` if the endpoint allows |
 
-Background: [gap and failure analysis](../references/gap-analysis.md).
+Background: [gap and failure analysis](gap-analysis.md).
