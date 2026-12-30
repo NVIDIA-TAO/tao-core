@@ -33,7 +33,10 @@ khai chat turn                      AGENT   session.id = the KHAI session
 ```
 
 A plan-supervisor run is a trace of its own (`khai-plan-supervisor`, with `openai.responses` calls),
-with the session id of the plan's chat.
+with the session id of the plan's chat. So is a run of an agent that does a step of a plan
+(`khai-step-agent`), but with the plan id as its session id.
+
+A failed tool call's span ends with an error and has no output: the failure is in its status message.
 
 ## Turn it on
 
@@ -47,11 +50,18 @@ with the session id of the plan's chat.
    `config.yaml`:
 
    ```sh
-   KHAI_NEMO_RELAY=true                               # off when unset
-   KHAI_NEMO_RELAY_OTLP_ENDPOINT=<OTLP traces URL>    # optional: also export spans, e.g. to AURA
-   KHAI_NEMO_RELAY_SERVICE_NAME=khai                  # optional: the spans' service.name
-   AURA_OTLP_AUTHORIZATION="Basic …"                  # the backend's credential, with the OTLP endpoint
+   # Off when unset
+   KHAI_NEMO_RELAY=true
+   # Optional: also export spans, e.g. to AURA
+   KHAI_NEMO_RELAY_OTLP_ENDPOINT=<OTLP traces URL>
+   # Optional: the spans' service.name
+   KHAI_NEMO_RELAY_SERVICE_NAME=khai
+   # The backend's credential, with the OTLP endpoint
+   AURA_OTLP_AUTHORIZATION="Basic …"
    ```
+
+   Put no comment behind a quoted value: `.env` then keeps the quotes as part of it, and the
+   credential is wrong.
 
 3. Restart the gateway. Its log says `NeMo Relay SDK tracing on`.
 
@@ -84,7 +94,8 @@ time                 agent         turn      session     tokens in->out  reply
 2026-12-22 09:26:47  -             -         i:01a29b92  10 -> 5         OK
 ```
 
-`agent`, `turn` and `session` come from the scopes around the call; a plan-supervisor run has no turn.
+`agent`, `turn` and `session` come from the scopes around the call; a run of the plan supervisor
+or of a step's agent has no turn, so `--turns` shows each of its calls on a line of its own.
 For a Relay gateway you run yourself they come from the trace headers, and `i:` marks Relay's own
 session for a call without them (trace headers off, the VLM, the `/model` check). `--full` shows every
 call, `--raw` prints the request and response JSON as recorded.
