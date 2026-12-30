@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import importlib.util
 import logging
+import os
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -52,6 +53,7 @@ from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.context import EstimatedTokenCounter
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.context.retrieval import RetrievalPorts
+from khai.harness.cv.jobs import JobTracing
 from khai.harness.cv.knowledge import catalog_policy, ingest_catalog
 from khai.harness.cv.plan.gateway import CvPlans, plan_paths
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
@@ -566,7 +568,8 @@ def _workflow_plans(
             "The steps of plans run on workers. Set KHAI_WORKER_LISTENER_ENABLED to true, or unset KHAI_WORK_DIR"
             " for a gateway that only talks",
         )
-    listener.site_credentials = config.server_keys
+    tracing = _job_tracing(os.environ)
+    listener.site_credentials = config.server_keys | ({tracing.key} if tracing else set())
     recorder = cv.telemetry
     counts = recorder is not None and isinstance(recorder.sink, ModelUsageReader)
     return CvPlans(
@@ -579,7 +582,23 @@ def _workflow_plans(
         sandbox=sandbox,
         usage=partial(recorder.sink.model_usage, recorder.scope) if counts else None,
         log_dir=cv.log_dir,
+        tracing=tracing,
     )
+
+
+def _job_tracing(environment: Mapping[str, str]) -> JobTracing | None:
+    """Where the gap analyses export the traces of their VLM calls: the gateway's own OTLP endpoint and
+    credential (``KHAI_NEMO_RELAY*``, ``AURA_OTLP_AUTHORIZATION``); None unless tracing is on and has both."""
+    from khai.integrations.llm.relay import AUTHORIZATION_ENV
+
+    try:
+        options = NemoRelaySettings.from_environment(environment)
+    except ValidationError as error:  # tracing must never stop KHAI
+        _LOGGER.warning("The gap analyses are not traced: %s", error.message)
+        return None
+    if options is None or options.otlp_endpoint is None or not environment.get(AUTHORIZATION_ENV, "").strip():
+        return None
+    return JobTracing(options.otlp_endpoint, options.service_name, AUTHORIZATION_ENV)
 
 
 async def _move_objects(

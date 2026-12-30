@@ -174,9 +174,10 @@ it, run it as gear stages of GPU Jobs on a worker machine. This release covers t
   `relay-sdk` extra, Python 3.11 or later), with an optional OTLP export, for example to AURA: one
   trace per chat turn and per plan-supervisor run, each span with the session id.
   `khai/scripts/relay_calls.py` lists, shows and exports the recorded model calls by session, turn and
-  time, for long sessions too. To record the gap-analysis VLM's calls, point `KHAI_DEFT_BASE_URL` at a
-  NeMo Relay gateway you run; `KHAI_LLM_TRACE_HEADERS=true` (off by default) sends such a gateway the
-  session, turn, plan and agent of each KHAI call as request headers.
+  time, for long sessions too. With an OTLP endpoint and its credential, each gap analysis exports the
+  trace of its VLM calls there as well, with the plan id as its session, when its image can.
+  `KHAI_LLM_TRACE_HEADERS=true` (off by default) sends a NeMo Relay gateway you run the session, turn,
+  plan and agent of each KHAI call as request headers.
 
 #### Compute and storage
 

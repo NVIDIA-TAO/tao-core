@@ -159,6 +159,34 @@ def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scri
     assert not {"exec_bash", "exec_python"} & tools(FEEDBACK_AGENT)
 
 
+TRACED = {
+    "KHAI_NEMO_RELAY": "true",
+    "KHAI_NEMO_RELAY_OTLP_ENDPOINT": "https://traces.example/v1/traces",
+    "KHAI_NEMO_RELAY_SERVICE_NAME": "khai-test",
+    "AURA_OTLP_AUTHORIZATION": "Basic dGVzdA==",
+}
+
+
+def test_the_gap_analyses_export_their_traces_where_the_gateway_does():
+    tracing = factory._job_tracing(TRACED)
+    assert (tracing.endpoint, tracing.service_name, tracing.key) == (
+        "https://traces.example/v1/traces", "khai-test", "AURA_OTLP_AUTHORIZATION",
+    )
+    assert "dGVzdA" not in repr(tracing)
+
+
+@pytest.mark.parametrize("changes", [
+    {"KHAI_NEMO_RELAY": "false"},
+    {"KHAI_NEMO_RELAY": "perhaps"},
+    {"KHAI_NEMO_RELAY_OTLP_ENDPOINT": ""},
+    {"KHAI_NEMO_RELAY_OTLP_ENDPOINT": "not a url"},
+    {"AURA_OTLP_AUTHORIZATION": " "},
+])
+def test_without_tracing_an_endpoint_or_a_credential_no_job_is_traced(changes):
+    """A Job must not ask for a credential that the gateway does not have: it would fail."""
+    assert factory._job_tracing({**TRACED, **changes}) is None
+
+
 class CodeSandboxTests(unittest.TestCase):
     """``_code_sandbox``: where agents run their scripts, by where the gateway runs."""
 

@@ -7,8 +7,9 @@ such as AURA. KHAI's own telemetry (`llm.call` in `telemetry.sqlite`) keeps coun
 never content.
 
 Relay runs inside the gateway process: there is no Relay process or port, and the model calls go
-straight to `KHAI_LLM_BASE_URL` and `KHAI_DEFT_BASE_URL`. Calls made outside that process, such as the
-gap-analysis VLM's, need a [Relay gateway you run yourself](#recording-calls-made-outside-the-gateway).
+straight to `KHAI_LLM_BASE_URL` and `KHAI_DEFT_BASE_URL`. The gap analysis calls the VLM from its own
+container, which [traces these calls itself](#the-vlm-calls-of-a-gap-analysis). Other calls made outside
+the gateway need a [Relay gateway you run yourself](#recording-calls-made-outside-the-gateway).
 
 ## Data flow
 
@@ -19,6 +20,10 @@ khai gateway serve
   └─ NeMo Relay (in process)
         ├─► nemo-relay/logs/events.jsonl
         └─► OTLP/HTTP, OpenInference spans ──► AURA project   (when an endpoint is set)
+
+gap analysis (a container on a worker)
+  ├─ VLM calls ───────────────────► KHAI_DEFT_BASE_URL
+  └─ NeMo Relay (in process) ─────► the same AURA project     (when an endpoint and its credential are set)
 ```
 
 One chat turn is one trace, exported when the turn ends:
@@ -74,6 +79,34 @@ A failed tool call's span ends with an error and has no output: the failure is i
 - Without the extra, with KHAI telemetry off, or when Relay does not start, the gateway logs a warning
   and runs without tracing.
 - Tracing changes no endpoint, request or result: a failure inside Relay is logged and the work goes on.
+
+## The VLM calls of a gap analysis
+
+A gap analysis that calls the VLM (`astra_attribute` with `verify`, or `astra_discover`) runs in the data
+container, not in the gateway. With `KHAI_NEMO_RELAY=true`, an OTLP endpoint and `AURA_OTLP_AUTHORIZATION`
+the gateway tells that Job, and no other, to trace its calls:
+
+```
+the Job's environment
+  KHAI_NEMO_RELAY=true
+  KHAI_NEMO_RELAY_OTLP_ENDPOINT=<the gateway's>     a localhost address becomes host.docker.internal
+  KHAI_NEMO_RELAY_SERVICE_NAME=khai
+  KHAI_NEMO_RELAY_SESSION_ID=plan-42
+  AURA_OTLP_AUTHORIZATION                           only named; the worker asks the gateway for the value
+
+khai-gap-analysis                   AGENT   session.id = the plan id
+├─ openai.responses                 LLM     question, answer, tokens; "[image]" for each image
+└─ …                                        one for each VLM call
+```
+
+- One Job is one trace, exported while it runs. A Job can make hundreds of VLM calls.
+- The credential goes to the worker as the VLM's own key does ([a Job's credentials](README.md#a-jobs-credentials)):
+  use one that can only write traces.
+- The container needs an image whose `khai-data-services` has this tracing and the `nemo-relay` package. An
+  older image ignores the settings; one without the package says so in the Job's log. The Job runs untraced.
+- Nor does a Job fail because of its trace: when the backend is down or refuses the spans, they are lost.
+- An endpoint on the gateway's own machine is out of reach for a worker on another one. The gateway's log then
+  says so, and the Job runs untraced.
 
 ## Reading the recorded calls
 
@@ -141,9 +174,10 @@ Without `AURA_OTLP_AUTHORIZATION` the gateway records locally only and says so.
 
 ## Recording calls made outside the gateway
 
-The gap-analysis VLM runs in the gear containers and the synthetic-data services (`/model sdg`) are
-called from there, so the gateway cannot trace them. To record these calls, run a Relay gateway, a
-proxy on the model path, and point their base URLs at it.
+The synthetic-data services (`/model sdg`) are called from the gear containers, so the gateway cannot
+trace them. To record these calls, run a Relay gateway, a proxy on the model path, and point their base
+URLs at it. The same works for the gap-analysis VLM with an image that cannot
+[trace its calls itself](#the-vlm-calls-of-a-gap-analysis).
 
 1. Start the Relay gateway (the `nemo-relay` CLI from the NeMo Relay release) with the real endpoint
    as its upstream, and an exporter in the `plugins.toml` beside its `config.toml`. Checked with
@@ -257,12 +291,13 @@ forwards them to the upstream endpoint, which must accept unknown headers.
 
 ## Limitations
 
-- **The VLM calls are not grouped.** The gap-analysis VLM client (tao-data-services) is not KHAI's
-  provider and sends no trace headers: a Relay gateway records its calls, but not under a plan or
-  session.
+- **A Relay gateway does not group the VLM calls.** The gap-analysis VLM client (tao-data-services) sends no
+  trace headers: a Relay gateway records its calls, but not under a plan or session.
+- **The VLM calls of a gap analysis are not in the gateway's `events.jsonl`.** The container traces them, and
+  its own event file goes with the container: they stay in the OTLP backend only.
 - **One DEFT URL for both callers.** `KHAI_DEFT_BASE_URL` serves the plan supervisor and the VLM (and the
   gateway's VLM model check). With `KHAI_NEMO_RELAY=true` and a Relay gateway at that URL, the
-  supervisor's model calls are recorded twice, once by each. Keep `KHAI_LLM_BASE_URL` at the real
+  supervisor's and the gap analysis's model calls are recorded twice, once by each. Keep `KHAI_LLM_BASE_URL` at the real
   endpoint for the same reason.
 - **The gear containers must reach the gateway.** For a worker on the same machine a
   `localhost`/`127.0.0.1` DEFT URL is rewritten to the containers' host-gateway alias

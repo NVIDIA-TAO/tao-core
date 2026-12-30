@@ -19,9 +19,11 @@ answer. The worker decides nothing itself: every value it uses is in the Job.
 """
 
 import json
+import logging
 import shutil
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +54,7 @@ from khai.core.workflow.names import Cause
 from khai.core.workflow.references import fill, look_up
 from khai.harness.cv.contracts import Contract, check_json, contract, without_empty
 from khai.harness.cv.documents import SCHEMA_VERSION, plain
-from khai.harness.cv.methods import as_service, called_servers
+from khai.harness.cv.methods import VISION_MODEL, as_service, called_servers
 from khai.harness.cv.objects import ObjectStore
 from khai.harness.cv.registries.models import ModelSource
 from khai.harness.cv.schema import merged
@@ -62,6 +64,8 @@ from khai.harness.workflow.objects import bare, is_artifact
 from khai.harness.workflow.services import Service, Services
 from khai.harness.workflow.steps import StepCall, StepFailed
 from khai.harness.workflow.steps.docker import Program
+
+_LOGGER = logging.getLogger(__name__)
 
 COMPONENT, REQUEST = "component", "request"  # in the options of a Job that runs a component
 JOB_FOLDER = "job"  # in a try's folder: the Job, its result and its log
@@ -88,14 +92,49 @@ _LISTING = {
 }
 
 
+@dataclass(frozen=True)
+class JobTracing:
+    """Where a gap analysis exports the NeMo Relay trace of its vision model calls, as the gateway exports its
+    own: the OTLP ``endpoint``, the ``service_name``, and ``key``, the environment variable that holds the
+    credential. The image does the tracing; one that cannot runs the Job without it."""
+
+    endpoint: str
+    service_name: str
+    key: str
+
+    def told(
+        self, plan_id: str, services: Services, worker: WorkerRegistration
+    ) -> tuple[dict[str, str], tuple[str, ...]]:
+        """The environment variables of a Job, and the names of the keys that it needs. The plan is the
+        trace's session. Nothing when the worker does not reach the endpoint: no Job fails for its trace."""
+        try:
+            endpoint = services.reached(self.endpoint, worker)
+        except StepFailed:
+            _LOGGER.warning("The worker %s does not reach the trace endpoint: no trace", worker.worker_id)
+            return {}, ()
+        return {
+            "KHAI_NEMO_RELAY": "true",
+            "KHAI_NEMO_RELAY_OTLP_ENDPOINT": endpoint,
+            "KHAI_NEMO_RELAY_SERVICE_NAME": self.service_name,
+            "KHAI_NEMO_RELAY_SESSION_ID": plan_id,
+        }, (self.key,)
+
+
 class JobTask:
     """Runs the Job of a card. ``store``: where the steps' files are. ``services``: the servers that a plan
-    calls, by its id. ``models``: the models that the site knows."""
+    calls, by its id. ``models``: the models that the site knows. ``tracing``: where a gap analysis exports
+    the trace of its vision model calls; None: nowhere."""
 
     report = RESULT_FILE
 
-    def __init__(self, store: ObjectStore, services: Callable[[str], Services], models: ModelSource) -> None:
-        self.store, self.services, self.models = store, services, models
+    def __init__(
+        self,
+        store: ObjectStore,
+        services: Callable[[str], Services],
+        models: ModelSource,
+        tracing: JobTracing | None = None,
+    ) -> None:
+        self.store, self.services, self.models, self.tracing = store, services, models, tracing
 
     # ---- what the program gets ---------------------------------------------------------------------------
     def program(self, call: StepCall, files: StepFiles, worker: WorkerRegistration) -> Program:
@@ -111,13 +150,21 @@ class JobTask:
         job = files.document(JOB_FILE, document)
         argv = (ENTRYPOINT, WorkerVerb.RUN.value, "--job", job)
         argv += ("--inputs", str(files.folder / INPUTS), "--outputs", files.outputs)
+        traced, trace_keys = self._traced(call, worker)
         return Program(
             argv,
-            {IMAGE_DIGEST_ENV: call.step.task["image"].rsplit("@", 1)[1]},
-            keys,
+            {IMAGE_DIGEST_ENV: call.step.task["image"].rsplit("@", 1)[1], **traced},
+            tuple(dict.fromkeys((*keys, *trace_keys))),
             progress=str(files.folder / PROGRESS_FILE),
             cancel=str(files.folder / CANCEL_FILE),
         )
+
+    def _traced(self, call: StepCall, worker: WorkerRegistration) -> tuple[dict[str, str], tuple[str, ...]]:
+        """What a gap analysis that calls the vision model is told about tracing; nothing for another Job."""
+        analyzes = call.step.task["job"]["operation"] == Operation.ANALYZE
+        if self.tracing is None or not analyzes or VISION_MODEL not in _network(call.step.requirements):
+            return {}, ()
+        return self.tracing.told(call.plan_id, self.services(call.plan_id), worker)
 
     def _request(self, call: StepCall) -> dict[str, Any]:
         """What the Job is asked: the card's lines with their values, on top of the ready request that the
