@@ -259,7 +259,7 @@ SDG = {  # the gateway's /model sdg services, as the synthetic method's params n
     },
 }
 DEFT_VLM = {"model": "deft-vlm", "base_url": "https://deft.example/v1", "api_key_env": "KHAI_DEFT_API_KEY"}
-ZIMAGE = {**task()["methods"], "synthetic": {"name": "zimage_t2i_v2"}}
+ZIMAGE = {**astra(), "synthetic": {"name": "zimage_t2i_v2"}}
 
 
 def synthetic_data(context, request):
@@ -311,6 +311,14 @@ def test_the_proposal_says_plainly_when_the_plan_generates_no_synthetic_data_and
     assert plain["reason"] == (
         f"neither the request nor the model {TEACHER_A} names a synthetic method, so every round mines the "
         "data pool"
+    )
+    # a gap analysis that writes no advice: such a plan said that its rounds may generate, and none ever did
+    metrics = {**ZIMAGE, "gap_analysis": {"name": "task_metrics"}}
+    never = synthetic_data(with_sdg, task(methods=metrics))
+    assert (never["used"], never["method"]) == (False, "zimage_t2i_v2")
+    assert never["reason"] == (
+        "only a gap analysis with a VLM advises a round to generate, and task_metrics asks none, so every "
+        "round mines the data pool"
     )
     # a workflow without DEFT rounds
     evaluate = _without_benchmark(task(workflow="evaluate", kpi={"objectives": [{"metric": "miou"}]}))

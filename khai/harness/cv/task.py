@@ -680,7 +680,8 @@ class PlanCompiler:
         never a key; the verifier is a ``chat VLM`` when it has a model, else a ``PAS verify service``), the
         ``follow_up_vlm`` (the DEFT VLM, for dress and cropped jacket; None without one: those are not made),
         how much a round makes (``per_round``) and ``when`` a round generates. When they may not, the
-        ``reason``: a workflow without rounds, no synthetic method that can generate, or no ``/model sdg``.
+        ``reason``: a workflow without rounds, no synthetic method that can generate, no ``/model sdg``, or a
+        gap analysis that never advises a round to generate.
         A plan that only makes images says the same of its one step, with the ``groups`` that the user named.
         """
         module, model = Module.SYNTHETIC.value, gears["model"]["model_id"]
@@ -697,6 +698,8 @@ class PlanCompiler:
             reason = f"its synthetic method {name} cannot generate for a DEFT round (only zimage_t2i_v2 can)"
         elif not self._context.sdg_endpoint:
             reason = "no text-to-image model and verifier are set (/model → sdg sets them)"
+        elif asked is None and (gap := self._gap_method(gears)) not in VLM_GAP_METHODS:
+            reason = f"only a gap analysis with a VLM advises a round to generate, and {gap} asks none"
         else:
             reason = None
         if reason is not None:
@@ -731,6 +734,10 @@ class PlanCompiler:
             "when": GENERATION_RULE if asked is None else "once: it is all that this plan does",
             **({} if asked is None else {"groups": list(asked)}),
         }
+
+    def _gap_method(self, gears: Mapping[str, Any]) -> str:
+        """The gap analysis method of the teacher of ``gears``."""
+        return self._teacher_methods(gears)[Module.GAP_ANALYSIS.value]["name"]
 
     def _teacher_methods(self, gears: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         """The CV method of each Data Gear module of the teacher of ``gears``: its ``name`` and
