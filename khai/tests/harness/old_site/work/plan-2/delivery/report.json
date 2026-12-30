@@ -1,0 +1,176 @@
+{
+  "header": {
+    "schema_version": "khai.run-record.v0.17",
+    "run_id": "plan-2",
+    "record_state": "final",
+    "generated_at": "1970-01-12T13:46:40Z",
+    "status": "exhausted",
+    "parent_plan_id": null,
+    "continues": null,
+    "replaced_by": null,
+    "stop": {
+      "case": "teachers_tried",
+      "rule": "stop when every allowed teacher was tried without meeting the targets",
+      "observed": "1 of 3 teachers tried; 0.83 of 10 GPU-hours used",
+      "problem": null,
+      "planner_note": "it is over"
+    },
+    "target_met": false,
+    "other_targets": [],
+    "headline": {
+      "metric": "miou",
+      "data_role": "tuning",
+      "start": 0.85,
+      "end": 0.85,
+      "absolute_change": 0.0,
+      "relative_change": 0.0,
+      "change": null,
+      "end_is": "start",
+      "target": 0.9,
+      "direction": "maximize",
+      "gap": 0.050000000000000044
+    },
+    "test_set": "not scored (this KHAI service has no benchmark scorer configured)",
+    "main_caveat": "not scored (this KHAI service has no benchmark scorer configured)"
+  },
+  "vocabulary": {
+    "data_roles": {
+      "tuning": "scored every round to choose what to try and which round is best; never trained on",
+      "pool": "where KHAI searches for new training images",
+      "test": "scores the final result once, at the end; never trained on, never used to choose",
+      "training": "the user's own training set: trained on as it is, never used to choose",
+      "calibration": "shows which values are usual inside the model, for its int8 copy; never trained on, never used to choose"
+    },
+    "gears": "the parts of the plan's work, in the order in which they ran: data (the DEFT loop, or the one workflow that the user asked for), hpo (the search for better training settings) and model (small copies of the best model); data-2 is the second gear of its kind. Each has why it ended (stop), how many rounds, trials or copies it ran, and the tuning-set score of the best model when it ended (none for a gear model without a copy that meets every target)",
+    "trial": "one round of the gear hpo: the start model was trained once more, on the same rows, with other training settings. Its settings name only what differs from the plan's own settings: none for the trial that uses exactly those",
+    "copy": "one round of the gear model: a copy of the best model at a lower precision, which is smaller and faster and loses some accuracy. Its score is the one of the copy as a PyTorch model. What was measured (latency_ms, memory_mb and so on) is of the TensorRT engines that were built from it, all together, on the GPU measured_on. The engines themselves were not scored: their answers can differ a little from those of the copy. misses names the targets that the copy misses; none: it was taken",
+    "test_change": "the winner's test-set score minus the baseline's (the start checkpoint's), scored once on the held-out benchmark after the final checkpoint was chosen; independent of tuning: it chose nothing. original is the score of the model that a delivered small copy was made from",
+    "times_used": "how many plans have scored a model on this test set: this plan, unless it took the score over (taken_from), and the plans that it builds on. Whoever knows an earlier score can be guided by it, so a test set that is used many times is a weaker proof",
+    "taken_over": "what the plan did not have to do again: finished steps of the plans that it builds on, with the GPU-hours that they took there, which this plan's own GPU-hours do not count. The plan builds on the one whose place it took (parent_plan_id), or on the ended one that it goes on from (continues), and on those before them. A round whose work was all done before names the plans that did it (taken_from)",
+    "group_map": "mean average precision over measured query IDs supplied for the group",
+    "gain_over_failed": "the group's mAP change minus the change over measured mining seed queries",
+    "change": "the delivered round's mean AP change over the searches scored both before and after that round, with the half-width of its 95% range (a paired bootstrap)",
+    "absolute_change": "the later tuning-set score minus the earlier one, in the metric's units: for the plan, end minus start (the delivered model against the start checkpoint, the baseline); for a round, after minus before. None when a score is missing or the plan trains no candidate",
+    "relative_change": "the absolute change divided by the earlier score (0.1 is 10%); also None when that score is 0",
+    "outcome": "what a plan that runs one workflow (not the DEFT loop) found: what its evaluation scored, its gap analysis summarized and what it mined, copied or counted from their results",
+    "choice": "how a DEFT round split its failures between mining and generating, made by the loop code from the gap analysis's advice per failure group: the round generates synthetic images for the groups advised to generate that the generator can make, when a generator is set (/model sdg), and searches the data pool for the failed samples of every other group, so it may do both (``actions``). Its share is the generated groups' part of the open failures",
+    "review": "what an agent (the skill deft-review) said before a round mined, after a look at its failures: the most pool rows that the round may take (max_samples; none: no limit), and why, in its own words (note). The plan that the user approved says that an agent may do this. None for a round without such an agent",
+    "extra_steps": "the steps of the site's own skills that the plan ran because the user asked for them: what each is for (purpose), its settings, and what it gave each time that it ran (gave), with the round, or None for a step outside the rounds. Of rows it says only how many (rows)",
+    "added": "the samples (rows) a round added to training: the pool rows it mined plus the synthetic rows it generated (pas-sdg writes three captioned rows for each image it accepts)",
+    "training_set": "the samples (rows) a round's training read, as its train Job counts them: every pool row mined and every synthetic row generated so far; training_synthetic is how many of them are synthetic",
+    "verifier_pass_rate": "for a round that generated: the share of its generated images the synthetic-data verifier (a VLM) confirmed, of the images it judged (verifier_judged); an image dropped before the verifier (by the generator, the person detector's framing check or a verifier error) is not judged. None for a round that did not generate, a method without a verifier, or when it judged no image",
+    "generation_seconds": "for a round that generated: how long its synthetic data generation step took, from its start to its result (wall time); None for a round that did not generate",
+    "scores": "every metric the tuning-set evaluation reported after the round's training (scores_before: the checkpoint the round started from). For PAS retrieval, retrieval_map is the mean average precision (mAP), recall_at_1 the rank-1 and recall_at_5 the rank-5 accuracy: the share of searches with a relevant image among their first 1 or 5 results",
+    "gap_analysis": {
+      "failed": "tuning-set samples with at least one failure (the analyzer's count); None when the analyzer counted them by a hardness threshold, which is not the population of its failure groups",
+      "affected": "distinct samples the kind's failure groups list; a lower bound (at_least) when a group lists fewer samples than it affects",
+      "group": "the failure group's slice of the data; None for the failure kind as a whole"
+    },
+    "verdicts": {
+      "improved": "the cause's gain over failed searches is 0.05 or more mAP on the tuning set",
+      "hurt": "the cause's gain over failed searches is -0.05 or less",
+      "unclear": "anything else: too small to call from one training run"
+    },
+    "statuses": {
+      "open": "found; tried at most once without a clear result",
+      "improved": "the last attempt improved it",
+      "paused": "2 measured attempts without a clear improvement; reopens when new data for it arrives. An attempt is only measured for an image search"
+    },
+    "bars": "placeholders until Applied Science sets them",
+    "gpu_hours": "GPU-hours as the plan's budget counts them: the hours its GPU Jobs ran times the GPUs the plan's containers get (a plan approved before the budget counted GPUs: the hours alone); a round recorded before its Jobs' run time was kept has none",
+    "status_written_by": "the loop code, from the measurements and the rules above; never by a model"
+  },
+  "constraints": {
+    "datasets": {
+      "benchmark": {
+        "role": "test",
+        "may_train": false,
+        "may_choose": false
+      },
+      "mining_pool": {
+        "role": "pool",
+        "may_train": true,
+        "may_choose": false
+      },
+      "proxy": {
+        "role": "tuning",
+        "may_train": false,
+        "may_choose": true
+      }
+    },
+    "data_sent_off_site": [],
+    "budget": {
+      "unit": "GPU-hours",
+      "limit": 10,
+      "spent": 0.8333333333333334,
+      "left": 9.166666666666666,
+      "gpu_count": null,
+      "gpu_count_basis": "every_gpu_of_worker",
+      "wall_clock_s": 360000
+    }
+  },
+  "final": {
+    "checkpoints": {
+      "delivered": "start",
+      "selection_rule": "keep a round only when it beats the best tuning-set score so far",
+      "made_from": null
+    },
+    "model": {
+      "file": null,
+      "sha256": null,
+      "size_bytes": null,
+      "name": "teacher-a",
+      "teacher": "teacher-a"
+    },
+    "tuning": {
+      "metric": "miou",
+      "start": 0.85,
+      "end": 0.85
+    },
+    "test": null,
+    "files": {},
+    "mined": null
+  },
+  "outcome": null,
+  "gears": [],
+  "taken_over": [],
+  "agreed_settings": {},
+  "extra_steps": [],
+  "failure_base": null,
+  "root_causes": {},
+  "unexplained_share": null,
+  "iterations": {},
+  "next_actions": [
+    {
+      "who": "you",
+      "what": "allow another teacher or more rounds",
+      "from_cause": null
+    }
+  ],
+  "do_not_retry": [],
+  "not_checked": [
+    "the test set: not scored (this KHAI service has no benchmark scorer configured)",
+    "near copies and the same person or object across the tuning set and the data pool: not measured",
+    "whether the gain holds on live traffic",
+    "what the planning model receives: not audited"
+  ],
+  "progress": null,
+  "cost": {
+    "gpu_hours": 0.8333333333333334,
+    "wall_hours": 0.0,
+    "gpu_hours_by_round": {},
+    "images_added": 0,
+    "planning_model": null
+  },
+  "resume": {
+    "possible": false,
+    "how": null,
+    "new_plan": null
+  },
+  "provenance": {
+    "teachers": [
+      "teacher-a"
+    ],
+    "checkpoint_source": "SITE_FOLDER/state/work/plan-2/attempt-1/data/train/model.ckpt"
+  }
+}

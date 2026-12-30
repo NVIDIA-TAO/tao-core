@@ -1,0 +1,86 @@
+{
+ "schema_version": 1,
+ "task_profile": "embedding.retrieval.v1",
+ "report_digest": "119ec1e00b52d38a3ff9d41f3e15478301bf7a3a9584e919c36ecda5db3ac99d",
+ "rules_digest": "7caa400a14241e74cb00b04609f8c350c60dba218bc674e9a16581c7f124dda5",
+ "status": "proposed",
+ "decisions": [
+  {
+   "failure_id": "failure_66ff93321d48d3345fd90cc8480490986691acad18c91066aa8c5110e39c0cd0",
+   "disposition": "propose",
+   "reason_code": "MATCHED_EXPLICIT_RULE",
+   "component": {
+    "component_id": "mine.siglip2-pas",
+    "version": "1.0.0",
+    "configuration": {
+     "top_k": 25,
+     "max_samples": null,
+     "similarity_threshold": -1.0
+    }
+   },
+   "selectors": {},
+   "query_sample_ids": [
+    "val-query-1268",
+    "val-query-12866",
+    "val-query-15592",
+    "... 175 more, 178 in all"
+   ]
+  },
+  {
+   "failure_id": "failure_7f2e8f1527f7838c3786fc4745ea957f8ccd8cb077e3324910f795185e1b48ed",
+   "disposition": "propose",
+   "reason_code": "MATCHED_EXPLICIT_RULE",
+   "component": {
+    "component_id": "mine.siglip2-pas",
+    "version": "1.0.0",
+    "configuration": {
+     "top_k": 25,
+     "max_samples": null,
+     "similarity_threshold": -1.0
+    }
+   },
+   "selectors": {},
+   "query_sample_ids": [
+    "val-query-12866",
+    "val-query-13238",
+    "val-query-9326",
+    "... 75 more, 78 in all"
+   ]
+  },
+  {
+   "failure_id": "failure_72dd7347eb027383e9fa6160b582fb70ecafb34eaf93602c9aa5d1b5b45cf439",
+   "disposition": "propose",
+   "reason_code": "MATCHED_EXPLICIT_RULE",
+   "component": {
+    "component_id": "mine.siglip2-pas",
+    "version": "1.0.0",
+    "configuration": {
+     "top_k": 25,
+     "max_samples": null,
+     "similarity_threshold": -1.0
+    }
+   },
+   "selectors": {},
+   "query_sample_ids": [
+    "val-query-14160",
+    "val-query-13091",
+    "val-query-13460",
+    "... 63 more, 66 in all"
+   ]
+  },
+  "... 33 more, 36 in all"
+ ],
+ "choice": {
+  "actions": [
+   "mine"
+  ],
+  "share": 0.0,
+  "reason": "no cause is advised generate: every failure goes to mining",
+  "causes": [],
+  "ledger": {
+   "schema": "json.v1",
+   "sha256": "0cd6b142f87899a1f7660d320b7e88ffad660f0dc1a2bcff9ec886b3982070ff",
+   "uri": "file:///khai/jobs/jobs/round-1-gap/outputs/objects/0cd6b142f87899a1f7660d320b7e88ffad660f0dc1a2bcff9ec886b3982070ff"
+  }
+ }
+}

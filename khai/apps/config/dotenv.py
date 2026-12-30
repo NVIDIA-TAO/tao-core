@@ -5,7 +5,7 @@
 
 import os
 import re
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 
 from khai.core.errors import ValidationError
@@ -51,6 +51,13 @@ def load_dotenv_file(path: Path) -> dict[str, str]:
     except OSError:
         raise ValidationError("env_file_unreadable", "The env file could not be read") from None
     return parse_dotenv(text)
+
+
+def load_settings_file(environment: Mapping[str, str]) -> dict[str, str]:
+    """The values of the settings file, ``KHAI_ENV_FILE`` or else ``.env`` in the current folder; none when
+    there is no such file."""
+    path = Path(environment.get("KHAI_ENV_FILE", ".env"))
+    return load_dotenv_file(path) if path.is_file() else {}
 
 
 def apply_dotenv(values: dict[str, str], environ: MutableMapping[str, str] = os.environ) -> None:

@@ -10,6 +10,15 @@
 #   export KHAI_HOST=<gateway address> KHAI_HOST_PORT=2333
 #   bash khai/integrations/compute/scripts/setup_worker.sh
 #
+# The worker starts every image that the gateway names, and the gateway accepts every worker that reaches its
+# port. So connect the two only over a network that you trust.
+#
+# When the gateway's channel is encrypted:
+#
+#   export KHAI_HOST_TLS=true
+#   export KHAI_HOST_CA_FILE=<the gateway's certificate, or the one that signed it (PEM)>
+#   export KHAI_HOST_CERTIFICATE_NAME=<name>      # only when it does not hold the address KHAI_HOST
+#
 # This script fetches nothing. The sources it installs are the checkout it lives
 # in (its khai/ folder), so the operator owns cloning and updating. Keep
 # package-install diagnostics out of ordinary output.

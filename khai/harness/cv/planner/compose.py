@@ -26,6 +26,8 @@ The intent (``INTENT_SCHEMA``):
                        ``analyze``; it is implied); never with training: that is ``deft_mining``
 ``mine_kinds``         only with ``mine``: the failure kinds to mine for; failures of other kinds are left
                        out (default: every kind the task reports)
+``generate``           make synthetic images for these groups (``attribute=value``); never with another field:
+                       it reads no model and no evaluation
 =====================  ==============================================================================
 
 Without training, ``evaluate_after_train`` and ``keep`` may only be at the value that asks for nothing
@@ -35,6 +37,10 @@ Mining runs as one round after the baseline evaluation: ``analyze`` (the gap rep
 kind to mining; with ``mine_kinds``, only those kinds) and ``mine`` (the pool's samples nearest to the routed
 failures). A benchmark the request gives is accepted and kept apart from the pool by the session's staging (no
 two roles share a sample), so the mine step names no held-out role.
+
+Making images is one round with the step ``make_images``. Which groups a model's method can make, and whether
+the site has the services for it, is checked with the request (``khai.harness.cv.plan.image_groups``). How
+many images it tries is a setting of that method (``methods.synthetic``).
 """
 
 from collections.abc import Mapping
@@ -43,12 +49,14 @@ from typing import Any
 from khai.core.cv.validation import digest
 from khai.core.cv.vocab import Slot
 from khai.core.errors import ValidationError
+from khai.harness.cv.registries.workflows import MAKE_IMAGES
 from khai.harness.cv.schema import schema_issues
 
 INTENT_FIELD = "intent"
 COMPOSED_PREFIX = "user_"
 ID_DIGEST_CHARS = 8
 TRAINING = "training"
+GENERATE = "generate"
 KEEP_BETTER = "better"
 KEEP_TRAINED = "trained"
 MINING_POOL = "mining_pool"
@@ -56,6 +64,7 @@ BENCHMARK = "benchmark"
 
 # Training fields at the value that asks for nothing: an intent without training may give them so
 UNTRAINED = {"evaluate_after_train": False, "keep": KEEP_TRAINED}
+_NOTHING = (False, "none", KEEP_TRAINED)  # what a field says that asks for nothing
 _ASKS = object()  # a field without such a value (``epochs``) asks for training whatever it is
 
 INTENT_SCHEMA = {
@@ -70,6 +79,12 @@ INTENT_SCHEMA = {
         "epochs": {"type": "integer", "minimum": 1, "maximum": 1000},
         "mine": {"type": "boolean"},
         "mine_kinds": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "minItems": 1,
+            "uniqueItems": True,
+        },
+        GENERATE: {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
             "minItems": 1,
@@ -102,8 +117,15 @@ def compose(intent: Mapping[str, Any]) -> dict[str, Any]:
             "workflow/intent/mine: mining to train on is the DEFT loop: give the predefined deft_mining "
             "workflow, not an intent"
         )
-    if not issues and not (intent.get("evaluate") or intent.get("analyze") or trains or mines):
-        issues.append("workflow/intent: asks for no step (evaluate, analyze, train or mine)")
+    makes = GENERATE in intent
+    others = [name for name in intent if name != GENERATE and intent[name] not in _NOTHING]
+    if not issues and makes and others:
+        issues.append(
+            f"workflow/intent/generate: not together with {', '.join(others)}: images are made on their own,"
+            " or in the rounds of the DEFT loop (the predefined deft_mining workflow)"
+        )
+    if not issues and not (intent.get("evaluate") or intent.get("analyze") or trains or mines or makes):
+        issues.append("workflow/intent: asks for no step (evaluate, analyze, train, mine or generate)")
     if issues:
         raise ValidationError("invalid_intent", "The workflow intent cannot be composed", {"issues": issues})
     better = intent.get("keep") == KEEP_BETTER
@@ -112,6 +134,8 @@ def compose(intent: Mapping[str, Any]) -> dict[str, Any]:
         baseline.append({"step": "evaluate", "id": "baseline", "role": "proxy", "stop_at_kpi": False})
     if mines:
         round_.extend(_mining(intent.get("mine_kinds")))
+    if makes:
+        round_.append({"step": MAKE_IMAGES, "id": "images", "groups": list(intent[GENERATE])})
     if trains:
         train = {"step": "train", "data": TRAINING, "validate_on": "proxy"}
         if "epochs" in intent:
@@ -160,6 +184,8 @@ def _title(intent: Mapping[str, Any]) -> str:
         parts.append("training")
     if intent.get("mine"):
         parts.append("mining")
+    if intent.get(GENERATE):
+        parts.append("image generation")
     return " and ".join(parts).capitalize() + " (composed)"
 
 
@@ -184,6 +210,8 @@ _STEP_TEXT = {
 
 def _step_text(step: Mapping[str, Any]) -> str:
     """One step as text: its type and what it reads."""
+    if step["step"] == MAKE_IMAGES:
+        return f"make synthetic images of {', '.join(step['groups'])}"
     if step["step"] == "route":
         kinds = step.get("only_kinds")
         return f"route the {', '.join(kinds)} failures to mining" if kinds else "route every failure kind"

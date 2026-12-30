@@ -50,6 +50,23 @@ def test_a_predefined_workflow_and_an_intent_are_still_drafted():
     assert composed["task"]["workflow"]["id"].startswith("user_")
 
 
+@pytest.mark.parametrize(
+    ("block", "value", "what"),
+    [
+        ("gears", {"hpo": {"trials": 4}}, "other gears than the Data Gear"),
+        (
+            "extra_steps",
+            [{"uses": "label-check", "purpose": "Check the captions"}],
+            "steps of the site's own skills",
+        ),
+    ],
+)
+def test_a_draft_without_the_sites_extras_has_only_the_data_gear_of_khai(block, value, what):
+    with pytest.raises(ValidationError) as caught:
+        PlanCompiler(site()).draft(task(**{block: value}))
+    assert caught.value.info.to_dict()["details"]["issues"] == [f"{block}: this plan cannot have {what}"]
+
+
 def test_the_request_check_refuses_a_workflow_object_without_an_id():
     """Below the draft (another caller of the request schema), the check refuses it too."""
     with pytest.raises(ValueError, match="your own workflow config with its text 'id'"):

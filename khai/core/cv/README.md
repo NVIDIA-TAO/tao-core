@@ -9,7 +9,7 @@ implemented in khai.harness; GPU operations in khai.op; neither lives here. The 
 
 | Module | Responsibility |
 | --- | --- |
-| `schema/` | every CV document as a pydantic model (request, experiment definition, workflow, plan revision / run spec, step graph, run events, reports, decisions, pack and job formats, components, experience-memory records and recall queries, gear sessions); `SCHEMAS` names the published ones |
+| `schema/` | every CV document as a pydantic model (request, experiment definition, workflow, plan revision / run spec, step graph, run events, reports, decisions, pack and job formats, components, experience-memory records and recall queries); `SCHEMAS` names the published ones |
 | `vocab.py` | every closed set of CV names as enums (roles, branches, run / execution states, stop reasons, events, operations, ...) |
 | `kpi.py` | the metric and KPI convention (objectives, guards, met / better) |
 | `catalog/` | task profiles as YAML plus `reader.py`, the one catalog reader (model manifests from the declared packages, task profiles); [layout and APIs](../../../docs/core/cv-configuration.md) |
@@ -18,7 +18,7 @@ implemented in khai.harness; GPU operations in khai.op; neither lives here. The 
 | `defaults.py` | shared deployment defaults for host and worker callers (`planner.workflows`, per-gear budget splits, limits) |
 | `payloads.py` | the `payload_type` of every CV document a generic khai.core record carries |
 | `container.py`, `validation.py` | the operation container contract (Job layout, exit codes, image labels, the Job execution port); canonical JSON, digests, schema export |
-| `planning.py`, `runs.py` | the planning envelopes (TaskSpec, CatalogQuery, Candidate, ...) and the runner's workspace layout |
+| `planning.py` | the planning envelopes (TaskSpec, CatalogQuery, Candidate, ...) |
 | `resolved.py` | the decision values a Job carries (methods, embedding space, pool, datasets, scoring), resolved once from the defaults; the host builds Jobs with them and the worker reads only them |
 
 ## Decisions
@@ -40,8 +40,7 @@ implemented in khai.harness; GPU operations in khai.op; neither lives here. The 
   `SCHEMAS`/`export_schemas` are in `cv.schema`. No generated JSON Schema is committed
   (`python -m khai.core.cv schemas --out DIR`).
 - **Placement.** Every CV contract, name and value is here, once: the ones the host and the GPU worker share,
-  and the ones only khai.harness parts exchange (the planning envelopes, the runner's workspace layout, the
-  catalog query, the gear sessions of the fine-tune loop). khai.harness keeps
+  and the ones only khai.harness parts exchange (the planning envelopes, the catalog query). khai.harness keeps
   the logic and builds its tools' JSON Schema from these models (`validation.json_schema`); agent tools and
   agent I/O are the harness's (`khai.op` command and its skills); GPU operation code is khai.op's.
 - **Workflows.** A workflow is one loop (gate, baseline, round x rounds, final), no stages. A gate stop ends
@@ -64,7 +63,7 @@ implemented in khai.harness; GPU operations in khai.op; neither lives here. The 
 |---|---|
 | Data gear | `workflows/data_gear/deft.yaml`, `deft_mining.yaml`; `workflows/steps/data_gear.yaml`; `schema/gears.py` (`DataGearRequest`, `DataGearResult`); `schema/methods/` `gap_analysis.py`, `mining.py`, `augment.py`, `synthetic.py`, `auto_labeling.py`, `verify.py`; `schema/mining.py`; `schema/decisions.py` (failure modes, routing); `defaults.py`: `methods.<module>` of those six modules; the SigLIP2 prompt bank (`mining.prompts`) is defined in `config/models/siglip2/mining.py` |
 | Model gear | `workflows/model_gear/compress.yaml`; `workflows/steps/model_gear.yaml`; `schema/gears.py` (`ModelGearRequest`, `ModelGearResult`); `schema/methods/` `nas.py`, `distill.py`, `quantize.py`, `compile.py`, `measure.py`; `schema/decisions.py` (next fit action, student precision, student shortfall, search space, students, Pareto pick); `kpi.py` (the system guards: latency, memory); `defaults.py`: `methods.<module>` of those five modules |
-| All gears | `workflows/common/train.yaml`, `evaluate.yaml`; `workflows/steps/common.yaml`; `workflows/definitions.py`, `steps.py` (the loaders); `vocab.py`; `defaults.py`; `resolved.py`; `container.py`, `payloads.py`; `schema/`; `catalog/`; `config/`; `kpi.py`, `planning.py`, `runs.py`, `document.py`, `validation.py` |
+| All gears | `workflows/common/train.yaml`, `evaluate.yaml`; `workflows/steps/common.yaml`; `workflows/definitions.py`, `steps.py` (the loaders); `vocab.py`; `defaults.py`; `resolved.py`; `container.py`, `payloads.py`; `schema/`; `catalog/`; `config/`; `kpi.py`, `planning.py`, `document.py`, `validation.py` |
 
 How a gear is told apart: `vocab.Gear` names it; `vocab.MODULE_GEAR` maps a method module to its gear
 and `vocab.OPERATION_MODULE` an operation to its module; a step type's gear is the file it is declared

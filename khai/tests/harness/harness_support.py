@@ -1,11 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Shared fixtures: a site (bindings over built-in catalog models), a TaskSpec (a CV request), a
-scenario and a controllable clock."""
+"""Shared fixtures: a site (bindings over built-in catalog models) and a TaskSpec (a CV request)."""
 
 import copy
-import dataclasses
-import itertools
 import json
 import sys
 from pathlib import Path
@@ -13,11 +10,6 @@ from typing import Any
 
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.execution.fake import ScriptedExecution, ScriptedModelGear
-from khai.harness.cv.loop.plan_index import index_path
-from khai.harness.cv.loop.records import DEFAULT_OWNER
-from khai.harness.cv.loop.service import CvService, ServicePorts
-from khai.harness.cv.loop.store import LoopStore
 from khai.harness.cv.registries.bindings import BindingCatalog
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.cv.schema import digest
@@ -65,27 +57,6 @@ TASK = {
     "budget": {"gpu_hours": 10},
 }
 
-# The diagram: teacher A misses accuracy; teacher B meets accuracy but not latency; the Model
-# Gear distills B into a student that meets both.
-SCENARIO = {
-    "polls_to_finish": 1,
-    "gpu_seconds_per_job": GPU_SECONDS_PER_JOB,
-    "models": {
-        MODEL_A: {
-            "baseline": {"metrics": {"miou": 0.80}},
-            "evaluate": {"metrics": {"miou": 0.85}},
-            "latency": {"metrics": {"latency_ms": 20.0}},
-        },
-        MODEL_B: {
-            "baseline": {"metrics": {"miou": 0.82}},
-            "evaluate": {"metrics": {"miou": 0.93}},
-            "latency": {"metrics": {"latency_ms": 83.0}},
-        },
-    },
-    "model_gear": {TEACHER_B: {"student": STUDENT, "metrics": {"miou": 0.91, "latency_ms": 24.0}}},
-}
-TASK_PROFILES = {MODEL_A: PROFILE, MODEL_B: PROFILE}
-
 
 def task(**changes: Any) -> dict[str, Any]:
     value = copy.deepcopy(TASK)
@@ -100,12 +71,6 @@ def dataset_folder(root: Path, name: str) -> str:
     (folder / "images").mkdir(parents=True, exist_ok=True)
     (folder / "annotations.jsonl").write_text('{"sample_id": "s1", "file_name": "s1.jpg"}\n')
     return str(folder)
-
-
-def scenario(**changes: Any) -> dict[str, Any]:
-    value = copy.deepcopy(SCENARIO)
-    value.update(changes)
-    return value
 
 
 # The fixture site file: local stores beside it, as onboarding writes them. It names no models: its
@@ -127,96 +92,6 @@ def site(bindings: list[dict[str, Any]] | None = None) -> CvContext:
     models = ModelRegistry(catalog_specs(), defaults=defaults)
     catalog = BindingCatalog(models, copy.deepcopy(bindings or BINDINGS), defaults=defaults)
     return CvContext(catalog, defaults=defaults)
-
-
-class Clock:
-    def __init__(self) -> None:
-        self.now = START
-
-    def __call__(self) -> float:
-        return self.now
-
-
-class Harness:
-    """A service over a real SQLite file, the fixture site and scripted backends."""
-
-    def __init__(self, root: Path, script: dict[str, Any] | None = None) -> None:
-        self.root = root
-        self.context = site()
-        self.clock = Clock()
-        self.script = script or SCENARIO
-        self.model_gear = ScriptedModelGear(self.script)
-        self._plan_numbers = itertools.count(1)  # plan-1, plan-2, ... across reopens
-        self.reopen(ScriptedExecution(self.script, TASK_PROFILES))
-
-    def reopen(
-        self, execution: Any, model_gear: Any = None, owner: str = DEFAULT_OWNER, **ports: Any
-    ) -> CvService:
-        """A new service on the same database, as after a process restart: ``owner``'s, with any other
-        ``ServicePorts`` values in ``ports`` (the diagnosis folders)."""
-        self.execution = execution
-        self.model_gear = model_gear or self.model_gear
-        service_ports = ServicePorts(
-            store=LoopStore(self.root / "loop.sqlite"),
-            execution=execution,
-            model_gear=self.model_gear,
-            context=self.context,
-            clock=self.clock,
-            new_plan_id=lambda: f"plan-{next(self._plan_numbers)}",
-            **{"plan_index": index_path(self.root / "loop.sqlite"), **ports},
-        )
-        self.service = CvService(service_ports, self.root / "work", owner)
-        return self.service
-
-    def create_queued(self, value: dict[str, Any] | None = None) -> str:
-        value = value or task()
-        draft = self.service.draft_task(value)
-        return self.service.create_plan("create-1", value, draft["digest"])["plan_id"]
-
-    def create(self, value: dict[str, Any] | None = None) -> str:
-        """Create a plan and start it, as the plan executor does."""
-        plan_id = self.create_queued(value)
-        self.service.start("start-1", plan_id, EXECUTOR)
-        return plan_id
-
-    def reconcile_until_decision(self, plan_id: str) -> dict[str, Any]:
-        for _ in range(30):
-            self.service.reconcile()
-            status = self.service.status(plan_id)
-            if status["next"] != "wait":
-                return status
-        raise AssertionError("the loop never needed a decision")
-
-    def record_session(
-        self, plan_id: str, rounds: list[Any], artifacts: dict[str, str] | None = None
-    ) -> None:
-        """Record the plan's one stage as a Data Gear session would, which the scripted backend does not:
-        its ``rounds`` (``signals.rounds``) and what else it made (``artifacts``, name -> location); the
-        service is reopened on the store, as after a restart."""
-        store = LoopStore(self.root / "loop.sqlite")
-        (stage,) = store.stages(plan_id)
-        outcome = {
-            **stage.outcome,
-            "signals": {**stage.outcome["signals"], "rounds": rounds},
-            "artifacts": {**stage.outcome["artifacts"], **(artifacts or {})},
-        }
-        with store.transaction():
-            store.update_stage(dataclasses.replace(stage, outcome=outcome))
-        self.reopen(self.execution)
-
-
-def judgment(status: dict[str, Any]) -> dict[str, Any]:
-    """The judgment of the latest stage, copying extracted values as the instructions say."""
-    latest = status["attempts"][-1]["stages"][-1]
-    stage_targets = status["targets"]
-    judged = {}
-    for name, target in stage_targets.items():
-        value = latest["values"][name]
-        met = value is not None and target["target"] is not None and (
-            value >= target["target"] if target["direction"] == "maximize" else value <= target["target"]
-        )
-        judged[name] = {"value": value, "met": met}
-    return {"attempt": status["attempts"][-1]["attempt"], "stage": latest["stage"], "targets": judged}
 
 
 def teacher(model_id: str = TEACHER_B, **changes: Any) -> dict[str, Any]:

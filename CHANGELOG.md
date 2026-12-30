@@ -1,5 +1,88 @@
 # Changelog
 
+## Unreleased
+
+### Plans run on the workflow engine only
+
+KHAI has a new way to run plans: the plan supervisor writes one workflow file for each gear, and an engine runs its steps
+from start to end ([how it works](docs/harness/cv-workflow-plans.md)). The old way is removed.
+
+**Removed:**
+
+- The CV service and its actions, the workflow segments, the gear sessions and their runner, and the scripted demo.
+- The skills `deft-loop`, `workflow`, `next-teacher` and `run-report`.
+- The setting `data_gear.gpus` of the site file, and `KHAI_GPU_SMOKE_DIR`. The gateway does not start with one of them, and says
+  what to do.
+- The file `khai/apps/config/khai-cv.json`, with its list of images and of the operations in each of them. The master skills name
+  the images now, and the rest are values in the code (`khai/harness/cv/site.py`).
+
+**What to do when you update a site:**
+
+1. Let the plans that run now end, or stop them. A plan that has not ended cannot go on after the update.
+2. Remove `data_gear.gpus` from `<KHAI_WORK_DIR>/site.json`, and `KHAI_GPU_SMOKE_DIR` from `.env`.
+3. Update the gateway and all workers together.
+
+**What happens to the old plans:** they can still be read and searched, and their reports stay. They cannot be resumed or
+changed, and no new plan can go on from them. A plan that had not ended is shown as stopped. More in
+[plans of earlier versions](docs/harness/cv-workflow-plans.md#plans-of-earlier-versions).
+
+**The gears are skills now, in `khai/skills`:**
+
+- Each gear is a master skill: `data-gear` (the DEFT loop), `hpo-gear` and `model-gear`. It has the workflow file, what KHAI has to know
+  about the gear (`gear.py`), and the steps in its folder. A workflow file names a step by both folders, such as `data-gear/mine`
+  ([where a skill is](khai/skills/README.md#where-a-skill-is)).
+- The master skills name the images with their address, in the front matter of their `SKILL.md`. A tag such as `:v1.0` is enough.
+  KHAI lets the workers pull the images before the first step of a gear, and keeps the digest for the whole gear
+  ([how](docs/harness/workflow-engine.md#the-images-of-a-run)). The user sees the images in the proposal of a plan.
+- A site can add its own without a change of KHAI's Python code: [a step](docs/harness/add-your-own.md),
+  [a gear](docs/harness/add-a-gear.md), [a pipeline](docs/harness/add-a-pipeline.md) or [a model](docs/harness/add-a-model.md).
+  `khai workflow check` says what is wrong with it.
+- Intake and the CV agent can load the master skills too. The answers of the user are checked in code.
+
+**Changed for workers:**
+
+- The worker service has a version, now `v1.1`. The gateway uses only workers with its own version. `khai worker list` shows
+  all workers and says which ones have to be upgraded, and KHAI names them before you approve a plan
+  ([how](docs/integrations/compute.md#versions-of-the-worker-service)).
+- As before, a worker starts every image that its gateway names, and the worker port has no login: every machine that reaches it
+  can register. So keep this port on a trusted network.
+- The channel between the gateway and a worker can be encrypted ([how](docs/integrations/compute.md#encrypted-channel)).
+- A worker sees by itself, each time it starts, whether its machine can run the scripts of agents in OpenShell sandboxes.
+  `khai worker list` shows the result and the reason
+  ([how](docs/integrations/code-sandbox.md#turn-it-on-for-a-gpu-worker)).
+
+**New:**
+
+- Steps of one plan can run on different workers without shared folders and without object storage. Their files go through the
+  gateway, over the workers' own connections, and nothing stays there in transit ([how](Knowledge.md#steps-on-a-worker)).
+- A pipeline of a site can leave its workflow file to the plan supervisor (`steps:` in the front matter of its `SKILL.md`).
+  The supervisor writes one for each plan, only from the step cards that the user has approved
+  ([how](docs/harness/add-a-pipeline.md#or-let-the-plan-supervisor-connect-the-steps)).
+- In a plan for a pipeline, single steps can run on a worker or a GPU type of their own (`place` in the request, `worker` and
+  `gpu_type` in a step card), such as the training on an H200 and a test on a Jetson Thor
+  ([how](docs/harness/add-a-pipeline.md#run-a-step-on-another-machine)).
+- A step of a site can make new training rows with a method of its own, as a third path beside mining and generation. The user
+  names the groups of failures that go to it. `khai/examples/third-path/image-edit/` is an example
+  ([how](docs/harness/add-your-own.md#a-third-path-new-data-with-your-own-method)).
+- A plan can only make synthetic images, of groups that the user names, such as `shoe color=grey`. It needs no model and no
+  GPU, and it delivers a folder that a later training can use
+  ([how](docs/harness/cv-workflow-plans.md#a-plan-that-only-makes-images)).
+- The site file `<KHAI_WORK_DIR>/site.json` is optional. Onboarding does not write it any more, and a site needs one only for what is
+  different there. An existing file still works ([all settings](Architecture.md#the-site-file)).
+- A site can name servers that its own steps call (`servers` in `site.json`,
+  [how](docs/harness/add-your-own.md#a-server-of-your-own)).
+- The GPU of a Jetson has the name of its board, and `DGX Spark` can be asked for by this name.
+- `khai workflow check` refuses a step card whose output is a folder. Such a step always failed.
+- The gateway deletes large files that no plan needs any more, 7 days after the plan has ended (`data_gear.keep_files_days`), and
+  a worker those that no step has read for two weeks.
+
+**Also changed:** a gateway with `KHAI_WORK_DIR` needs the worker listener, and the GPU smoke test runs a small workflow
+with the engine of the plans.
+
+**New gap analysis `astra_discover`:** plans on the engine can use it. The VLM looks at failed queries and defines the failure types
+itself, instead of sorting the failures by attribute. Failures go to mining, and the image method generates for the attributes that a
+type is about. The data-services image must have this method: `khai-op describe` lists the methods of an image.
+
 ## v0.1
 
 The first release of KHAI (TAO Core). You describe the computer-vision model you need in a chat

@@ -37,19 +37,35 @@ STOPPED = {
         "folder and print just what you need from it."
     ),
 }
+# A script ends with the gateway that started it, so an agent's run does not have to wait for it.
+CUT_OFF = ToolFailure(
+    kind=ToolFailureKind.CANCELLED,
+    message=(
+        "The gateway stopped while this script ran, and the script with it. What it printed is lost, and "
+        "the working folder is empty again."
+    ),
+)
 
 
-def _definition(name: str, language: str, writable: tuple[str, ...] = ()) -> ToolDefinition:
+def _own_sandbox(writable: tuple[str, ...]) -> str:
+    """The sandbox of an agent that talks with a user, in the words of its tools."""
     kept = "the datasets read-only, "
     if writable:
         kept = f"the datasets read-only except {', '.join(writable)}, which the script may change, "
+    return (
+        f"your sandbox (load the `{SANDBOX_SKILL}` skill first): no network, {kept}the files in your working "
+        "folder kept between calls"
+    )
+
+
+def _definition(name: str, language: str, place: str) -> ToolDefinition:
     return ToolDefinition(
         name=name,
         version="1",
         description=(
-            f"Run a {language} script in your sandbox (load the `{SANDBOX_SKILL}` skill first): no "
-            f"network, {kept}the files in your working folder kept between calls. "
-            "Returns its exit code and the start and end of its stdout and stderr."
+            f"Run a {language} script in {place}. "
+            "Returns its exit code and the start and end of its stdout and stderr. "
+            "A program that it leaves running in the background ends with it."
         ),
         input_schema={
             "type": "object",
@@ -75,8 +91,9 @@ def _definition(name: str, language: str, writable: tuple[str, ...] = ()) -> Too
     )
 
 
-def sandbox_bindings(sandbox: CodeSandbox) -> tuple[BoundTool, ...]:
-    """``exec_bash`` and ``exec_python`` over ``sandbox``, for the owner of each agent turn."""
+def sandbox_bindings(sandbox: CodeSandbox, place: str | None = None) -> tuple[BoundTool, ...]:
+    """``exec_bash`` and ``exec_python`` over ``sandbox``, for the owner of each agent turn. ``place``: what
+    the agent hears about the sandbox, when it is not the one of a user."""
 
     def bind(name: str, language: str, interpreter: str) -> BoundTool:
         async def run(
@@ -95,10 +112,11 @@ def sandbox_bindings(sandbox: CodeSandbox) -> tuple[BoundTool, ...]:
             return result
 
         return BoundTool(
-            definition=_definition(name, language, sandbox.writable),
+            definition=_definition(name, language, place or _own_sandbox(sandbox.writable)),
             handler=run,
             effect=ToolEffect.SIDE_EFFECTING,
             timeout_seconds=MAX_TIMEOUT_SECONDS + 60,  # the script's own timeout, then the kill
+            interrupted=CUT_OFF,
         )
 
     return bind(EXEC_BASH, "bash", "bash"), bind(EXEC_PYTHON, "Python 3", "python")

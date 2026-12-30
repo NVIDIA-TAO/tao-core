@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 
 from khai.core.contracts.jobs import BindMount, ContainerSpec, ResourceRequirements
-from khai.core.errors import CapabilityError, ProviderError, ValidationError
+from khai.core.errors import CapabilityError, ConflictError, ProviderError, ValidationError
 from khai.integrations.compute.workers.docker import DockerRuntime, image_registry
 
 IMAGE = "registry.example.invalid/team/cv@sha256:" + "a" * 64
@@ -669,6 +669,16 @@ def test_docker_options_cannot_bypass_ownership_or_mount_confinement(option):
         {"network_mode": " bad network "},
         {"network_mode": "container:other"},
         {"ulimits": [{"name": "nofile", "soft": 100, "hard": 10}]},
+        {"cap_drop": ["CHOWN"]},
+        {"cap_drop": "ALL"},
+        {"cap_add": ["CHOWN"]},  # only given back to a container that drops them all
+        {"cap_drop": ["ALL"], "cap_add": ["SYS_ADMIN"]},
+        {"cap_drop": ["ALL"], "cap_add": ["CHOWN", "CHOWN"]},
+        {"security_opt": ["seccomp=unconfined"]},
+        {"security_opt": ["no-new-privileges:true", "apparmor=unconfined"]},
+        {"pids_limit": 0},
+        {"pids_limit": -1},
+        {"pids_limit": True},
     ],
 )
 def test_invalid_sdk_option_values_are_rejected(options):
@@ -676,6 +686,37 @@ def test_invalid_sdk_option_values_are_rejected(options):
     with pytest.raises(ValidationError):
         runtime(engine).create_container(replace(profile(), docker_options=options), "project", {})
     assert not any(name == "create_container" for name, _, _ in engine.calls)
+
+
+def test_a_container_can_ask_for_fewer_rights_never_for_more():
+    engine = Engine()
+    options = {
+        "cap_drop": ["ALL"],
+        "cap_add": ["CHOWN", "SETUID"],
+        "security_opt": ["no-new-privileges:true"],
+        "pids_limit": 16384,
+    }
+    runtime(engine).create_container(replace(profile(), docker_options=options), "project", {})
+    host = next(kwargs for method, _, kwargs in engine.calls if method == "create_host_config")
+    assert {name: host[name] for name in options} == options
+
+
+def test_the_free_gpu_check_reads_the_memory_in_use_and_touches_no_container():
+    engine, calls = Engine(), []
+
+    def probe(argv):
+        calls.append(argv)
+        return "0, GPU-123, 40000\n1, GPU-456, 15\n"
+
+    adapter = DockerRuntime(ENDPOINT, client=engine, gpu_probe=probe)
+    before = list(engine.calls)
+    adapter.check_gpus_free(("1",))
+    with pytest.raises(ConflictError) as error:
+        adapter.check_gpus_free(("0",))
+    assert error.value.code == "gpu_in_use"
+    adapter.check_gpus_free(())
+    assert len(calls) == 2
+    assert engine.calls == before
 
 
 def test_container_cleanup_uses_sdk_without_force_or_image_pruning():
@@ -859,3 +900,150 @@ def test_an_unreadable_login_file_and_a_lost_engine_are_reported():
 )
 def test_the_registry_of_an_image_is_resolved_as_docker_does(image, registry):
     assert image_registry(image) == registry
+
+
+# ---- an image by its tag or its digest, before a step needs it
+TAG = "registry.example.invalid/team/cv:2.1"
+REPOSITORY = TAG.rpartition(":")[0]
+OLD, NEW = ("sha256:" + digit * 64 for digit in "ab")
+
+
+class Registry(Engine):
+    """An engine with a registry. ``offers``: the digest that each name has there now. ``held``: the images
+    that the engine has, each by the names that lead to it. ``problem``: what a pull ends with."""
+
+    def __init__(self, offers=None, held=None, problem=None):
+        super().__init__()
+        self.offers, self.held, self.problem = offers or {}, held or {}, problem
+
+    def inspect_image(self, image):
+        self._call("inspect_image", image)
+        if image not in self.held:
+            raise FakeAPIError(404)
+        return self.held[image]
+
+    def pull(self, image, **options):
+        self._call("pull", image, **options)
+        if isinstance(self.problem, Exception):
+            raise self.problem
+        if self.problem is not None:
+            return iter(({"status": "Pulling fs layer"}, {"errorDetail": {"message": self.problem}}))
+        name, digest = image.partition("@")[0].rpartition(":")[0], self.offers[image]
+        self.held[image] = self.held[f"{name or image}@{digest}"] = held_as(f"{name or image}@{digest}")
+        return iter(({"status": "Pulling"}, {"status": f"Digest: {digest}"}, {"status": "Status: done"}))
+
+    def pulls(self):
+        return [args[0] for name, args, _ in self.calls if name == "pull"]
+
+
+def held_as(*digests, system="linux"):
+    return {"Id": IMAGE_ID, "Os": system, "RepoDigests": list(digests)}
+
+
+def refused_image(engine, image=TAG):
+    with pytest.raises((CapabilityError, ProviderError)) as raised:
+        runtime(engine).fetch_image(image)
+    return raised.value
+
+
+def test_a_tag_is_pulled_and_answered_with_its_digest():
+    engine = Registry({TAG: OLD})
+    assert runtime(engine).fetch_image(TAG) == f"{REPOSITORY}@{OLD}"
+    assert "reload_config" in [call[0] for call in engine.calls]  # a login made since then counts
+
+
+def test_a_tag_that_was_moved_gives_the_new_image():
+    engine = Registry({TAG: OLD})
+    adapter = runtime(engine)
+    adapter.fetch_image(TAG)
+    engine.offers[TAG] = NEW
+    assert adapter.fetch_image(TAG) == f"{REPOSITORY}@{NEW}"
+    assert engine.pulls() == [TAG, TAG]
+
+
+def test_a_name_without_a_tag_means_the_latest_and_never_every_tag():
+    engine = Registry({f"{REPOSITORY}:latest": OLD})
+    assert runtime(engine).fetch_image(REPOSITORY) == f"{REPOSITORY}@{OLD}"
+    assert engine.pulls() == [f"{REPOSITORY}:latest"]
+
+
+@pytest.mark.parametrize("name", [f"{REPOSITORY}@{OLD}", f"{TAG}@{OLD}"])
+def test_an_image_named_by_its_digest_is_pulled_only_when_it_is_missing(name):
+    pinned = f"{REPOSITORY}@{OLD}"
+    engine = Registry(held={pinned: held_as(pinned), name: held_as(pinned)})
+    assert runtime(engine).fetch_image(name) == pinned
+    assert engine.pulls() == []
+
+    class Pinned(Registry):
+        def pull(self, image, **options):
+            self._call("pull", image, **options)
+            self.held[image] = held_as(pinned)
+            return iter(({"status": f"Digest: {OLD}"},))
+
+    engine = Pinned()
+    assert runtime(engine).fetch_image(name) == pinned
+    assert engine.pulls() == [pinned]
+
+
+UNREACHABLE = [
+    _api_error(500, "dial tcp: lookup registry.example.invalid: no such host"),
+    OSError("socket closed"),
+]
+
+
+@pytest.mark.parametrize("problem", UNREACHABLE)
+def test_without_the_registry_the_image_that_the_tag_stood_for_last_is_used(caplog, problem):
+    pinned = f"{REPOSITORY}@{OLD}"
+    image = held_as("other.example/copy@" + NEW, pinned)
+    assert runtime(Registry(held={TAG: image, pinned: image}, problem=problem)).fetch_image(TAG) == pinned
+    assert "Using the one that this worker has: " + pinned in caplog.text
+
+
+@pytest.mark.parametrize("problem", UNREACHABLE)
+def test_without_the_registry_and_the_image_the_pull_can_be_tried_again(problem):
+    error = refused_image(Registry(problem=problem))
+    assert error.code in ("registry_unreachable", "image_pull_interrupted") and error.info.retryable
+
+
+@pytest.mark.parametrize(
+    "problem", [_api_error(404, "manifest unknown"), "manifest unknown", UNREACHABLE[0]], ids=str
+)
+def test_an_image_that_was_built_on_the_worker_has_to_be_pushed(problem):
+    error = refused_image(Registry(held={TAG: held_as()}, problem=problem))
+    assert error.code == "image_only_on_worker"
+    assert TAG in error.info.message and "Push it to a registry" in error.info.message
+
+
+def test_a_tag_that_the_registry_lost_is_an_error_even_if_the_worker_has_it():
+    """The tag stands for nothing now, so an old image would only hide that."""
+    image = held_as(f"{REPOSITORY}@{OLD}")
+    error = refused_image(Registry(held={TAG: image}, problem=_api_error(404, "manifest unknown")))
+    assert error.code == "image_not_in_registry"
+
+
+@pytest.mark.parametrize(
+    ("problem", "code"),
+    [
+        ("write /var/lib/docker/tmp/x: no space left on device", "worker_disk_full"),
+        ("unauthorized: authentication required", "registry_login_required"),
+        ("a layer is private-token-123", "image_pull_failed"),
+        (_api_error(403, "denied"), "registry_login_required"),
+    ],
+)
+def test_a_pull_that_fails_says_what_to_do_without_the_words_of_docker(problem, code):
+    error = refused_image(Registry(problem=problem))
+    assert error.code == code
+    assert "private-token-123" not in error.info.message
+
+
+def test_an_image_for_another_system_is_refused():
+    pinned = f"{REPOSITORY}@{OLD}"
+    engine = Registry(held={pinned: held_as(pinned, system="windows")})
+    assert refused_image(engine, pinned).code == "unsupported_image_os"
+
+
+def test_what_is_no_name_of_an_image_never_reaches_docker():
+    engine = Registry()
+    with pytest.raises(ValidationError):
+        runtime(engine).fetch_image("--all")
+    assert engine.pulls() == []

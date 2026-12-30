@@ -1,6 +1,0 @@
-{
-  "segment": "baseline",
-  "steps": [
-    {"id": "eval", "op": "evaluate", "in": {"checkpoint": "@start", "dataset": "role:proxy"}}
-  ]
-}

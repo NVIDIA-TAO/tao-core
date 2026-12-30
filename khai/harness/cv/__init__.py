@@ -1,21 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Host-side CV in khai.harness: what the CV agent's loop calls to plan and run each teacher (see
-``README.md``).
+"""Computer vision in khai.harness: everything about models and data that plans need on the gateway (see
+``README.md``). The plan layer and the engine (``khai.harness.workflow``) know nothing of it.
 
-* ``planner``     before a teacher runs, no Jobs: the loop's ``ModelCatalog``, ``InputDetermination``
-                  and ``ModelSelection`` (``model_catalog``, ``input_determination``,
-                  ``model_selection``)
-* ``runner``      one gear session (one gear's run of one teacher): staging, workflows, steps, decisions
-                  per gear, the engine, and every operation on data or a model as a Job
+* ``plan``        what the plan layer asks: requests, proposals, gears, results (``CvDomain``, ``CvPlans``)
+* ``pipelines``   the same for work that a site has added itself
+* ``planner``     which model a plan starts from, and with which inputs
 * ``registries``  task, model and workflow registries built from the khai.core CV catalog, and the CV
                   catalog view over them
-* ``context``     ``CvContext``: the site's bindings, registries and defaults, injected; no Job handle
-* the loop's CV parts: ``task`` (TaskSpec), ``gears`` and ``targets`` (PlanSpec revisions),
-                  ``catalog``, ``defaults``, ``recipes`` (gear stages), ``extract`` (values from a gear
-                  result), ``ports``
+* ``deft``, ``hpo``, ``model``  the steps of the Data Gear, the search and the Model Gear that run in the
+                  gateway
+* ``report``      the report, the delivery and the search over past plans
+* ``context``     ``CvContext``: the site's bindings, registries and defaults, injected
 
 Contracts, names and values come from ``khai.core.cv``. Nothing here imports the khai.op operation
-package (``khai.op``), numpy or torch: every operation runs as a Job in the
-khai.op operation container.
+package (``khai.op``), numpy or torch: every operation on data or a model runs as a Job in a container.
 """

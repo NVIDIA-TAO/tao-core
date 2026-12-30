@@ -1,0 +1,28 @@
+# The step card: what KHAI runs for a step that uses pose-predict.
+apiVersion: khai.skill/v1
+name: pose-predict
+version: 1.0.0
+description: Estimate the pose of every object in a list of RGB-D frames with FoundationPose.
+task:
+  type: docker
+  image: pytorch
+  command:
+    - khai-op
+    - infer
+    - --model=foundationpose
+    - --checkpoint=${inputs.checkpoint}
+    - --images=${inputs.images}
+    - --data=${inputs.frames}
+    - --config=${with.config}
+    - --output=${step.outputs}
+requirements: {gpu: 1, shm: 8g, network: none}
+inputs:
+  checkpoint: {format: foundationpose-heads}
+  images: {format: folder}
+  frames: {format: file}
+params:
+  config: {type: object, default: {}, description: "What differs from the model's own settings"}
+outputs:
+  poses: {format: pose-list, path: predictions.jsonl}
+timeout: 6h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

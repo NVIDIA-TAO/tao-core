@@ -102,6 +102,16 @@ def test_a_round_choice_names_its_steps_mine_or_generate_with_its_share():
             validate_json({"schema_version": 1, "routing": routing, "namespace": "r2"}, inputs)
 
 
+def test_a_chosen_cause_made_through_an_attribute_group_names_its_failure_type():
+    inputs = kind_schemas("generator")[0]
+    typed = {"cause": "RC-03", "name": "shoe color=black", "failures": 12, "cause_name": "Footwear mismatch"}
+    routing = {**ROUTING, "choice": {**ROUTING["choice"], "causes": [typed]}}
+    validate_json({"schema_version": 1, "routing": routing, "namespace": "r2"}, inputs)
+    with pytest.raises(ValueError):
+        routing = {**ROUTING, "choice": {**ROUTING["choice"], "causes": [{**typed, "cause_name": ""}]}}
+        validate_json({"schema_version": 1, "routing": routing, "namespace": "r2"}, inputs)
+
+
 def test_a_pack_manifest_names_its_tasks_and_has_no_legacy_task_profile(catalog_manifests):
     manifest = catalog_manifests["probe_model"]
     PackManifest.check(manifest)

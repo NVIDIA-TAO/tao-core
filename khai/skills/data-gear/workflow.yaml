@@ -1,0 +1,128 @@
+# The full DEFT loop as a KHAI workflow file. Copy it, set the four names under metadata, and take out the
+# steps that the plan does not need. SKILL.md, "In KHAI", says which ones.
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata:
+  name: deft-siglip2-pas      # any name
+  plan: plan-7f3a91           # the approved plan that this file belongs to
+  gear: data                  # the gear of the plan that it runs
+  skill: data-gear                 # the skill that it was made from
+
+steps:
+  # 1. Freeze the data, and prove that no two sets share an image.
+  - id: proxy
+    uses: data-gear/data/snapshot
+    inputs: {folder: "${plan.data.proxy}"}
+    with: {role: proxy}
+  - id: pool
+    uses: data-gear/data/snapshot
+    inputs: {folder: "${plan.data.mining_pool}"}
+    with: {role: mining_pool}
+  - id: benchmark
+    uses: data-gear/data/snapshot
+    inputs: {folder: "${plan.data.benchmark}"}
+    with: {role: benchmark}
+  - id: disjoint
+    uses: data-gear/data/check_disjoint
+    inputs:
+      proxy: ${steps.proxy.outputs.dataset}
+      mining_pool: ${steps.pool.outputs.dataset}
+      benchmark: ${steps.benchmark.outputs.dataset}
+
+  # 2. Score the start model. When it already reaches the target, no round starts.
+  - id: baseline
+    uses: data-gear/evaluate
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      dataset: ${steps.proxy.outputs.dataset}
+  - id: target
+    uses: data-gear/keep-best/check
+    inputs: {evaluation: "${steps.baseline.outputs.evaluation}"}
+
+  # 3. The rounds.
+  - id: rounds
+    loop:
+      max_rounds: ${plan.rounds}
+      vars:                   # what one round hands to the next
+        best:                 # the best model so far, with its score
+          start: ${steps.baseline.outputs.evaluation}
+          next: ${steps.keep.outputs.best}
+        rows:                 # every row that was mined or made so far
+          start: null
+          next: ${steps.collect.outputs.rows}
+        ledger:               # what the gap analysis remembers
+          start: null
+          next: ${steps.gap.outputs.ledger}
+      steps:
+        - id: gap             # where does the best model fail?
+          uses: data-gear/analyze
+          inputs:
+            evaluation: ${vars.best}
+            rows: ${vars.rows}
+            ledger: ${vars.ledger}
+        - id: route           # a fixed rule: mine, generate, or both
+          uses: data-gear/route
+          inputs: {gaps: "${steps.gap.outputs.gaps}"}
+        - id: review          # a small agent: how many rows to mine at most?
+          uses: data-gear/review
+          inputs:
+            gaps: ${steps.gap.outputs.gaps}
+            routing: ${steps.route.outputs.to_mine}
+            best: ${vars.best}
+        - id: mine            # skipped when route sends it nothing
+          uses: data-gear/mine
+          inputs:
+            best: ${vars.best}
+            proxy: ${steps.proxy.outputs.dataset}
+            pool: ${steps.pool.outputs.dataset}
+            gaps: ${steps.gap.outputs.gaps}
+            routing: ${steps.route.outputs.to_mine}
+            used: ${vars.rows}
+          with: {max_samples: "${steps.review.outputs.max_samples}"}
+        - id: generate        # skipped when route sends it nothing
+          uses: data-gear/generate
+          inputs: {routing: "${steps.route.outputs.to_generate}"}
+        - id: collect         # the rows of all rounds so far
+          uses: data-gear/train/accumulate
+          inputs:
+            pool: ${steps.pool.outputs.dataset}
+            before: ${vars.rows}
+            mined: ${steps.mine.outputs.selection}
+            generated: ${steps.generate.outputs.rows}
+        - id: train           # always from the start model
+          uses: data-gear/train/train
+          inputs:
+            checkpoint: ${plan.start_checkpoint}
+            validation: ${steps.proxy.outputs.dataset}
+            pool: ${steps.pool.outputs.dataset}
+            rows: ${steps.collect.outputs.rows}
+        - id: evaluate
+          uses: data-gear/evaluate
+          inputs:
+            checkpoint: ${steps.train.outputs.checkpoint}
+            dataset: ${steps.proxy.outputs.dataset}
+        - id: keep            # a fixed rule: keep the better model
+          uses: data-gear/keep-best/keep
+          inputs:
+            best: ${vars.best}
+            candidate: ${steps.evaluate.outputs.evaluation}
+
+# 4. The test set. KHAI runs this part once, after the last gear of the plan.
+final:
+  - id: best-on-benchmark
+    uses: data-gear/evaluate
+    inputs:
+      checkpoint: ${vars.best.checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+  - id: start-on-benchmark
+    uses: data-gear/evaluate
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      dataset: ${steps.benchmark.outputs.dataset}
+
+# 5. What this gear hands on: to the user, to the next gear, or to a later plan.
+deliver:
+  best: ${vars.best}
+  rows: ${vars.rows}
+  ledger: ${vars.ledger}
+  baseline: ${steps.baseline.outputs.evaluation}

@@ -1,19 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The stack plug-in registry on test doubles: ``plugins.installed`` fakes, KHAI_STACK selection,
-the no-plugin empty describe and built-in pack entries resolved through a plug-in's
-``packs_package`` — the real entry-point tables are the system tier's."""
+the no-plugin empty describe, the models that a plug-in brings and built-in pack entries resolved
+through a plug-in's ``packs_package`` — the real entry-point tables are the system tier's."""
 import importlib
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from khai.core.cv.config import ConfigSpec, load_model, model_ids, model_recipe
+from khai.core.cv.container import MANIFESTS
+from khai.core.cv.schema import PackManifest
 from khai.core.cv.vocab import Operation
 from khai.op import plugins
 from khai.op.container import describe, operations
-from khai.op.loader import layout_issues, load_entry, model_manifests
+from khai.op.loader import discover, layout_issues, load_entry, model_manifests, shared_sources
 from khai.op.plugins import StackPlugin
 
 
@@ -46,11 +50,57 @@ class PluginTests(unittest.TestCase):
                 self.assertEqual(document["operations"], {})
                 self.assertEqual(document["capabilities"]["stacks"], {})
                 self.assertEqual(document["capabilities"]["models"], [])
+                self.assertEqual(document["capabilities"][MANIFESTS], {})
                 self.assertEqual(operations(), {})
                 allowed = {operation for plugin in plugins.active() for operation in plugin.operations}
                 self.assertNotIn(Operation.ANALYZE, allowed)
             finally:
                 plugins.reset()
+
+
+class BroughtModelTests(unittest.TestCase):
+    """A plug-in brings the configurations of packs that khai.core does not know (``config``): they are
+    models of this image, and only as long as the plug-in is active."""
+
+    CONFIG = ConfigSpec(name="fake", models="fixture_models", enabled=("segformer", "oneformer"))
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.packs = Path(folder.name)
+        for name in ("segformer", "siglip2_pas"):  # it has no pack for the other model
+            (self.packs / name).mkdir()
+
+    def _plugin(self, **changes):
+        return StackPlugin(**{"name": "fake", "operations": frozenset(), "packs_root": self.packs,
+                              "register": lambda tables: None, "config": self.CONFIG, **changes})
+
+    def test_an_image_has_the_models_that_its_stack_brings(self):
+        with plugins.installed(self._plugin()):
+            self.assertEqual(sorted(discover()), ["segformer", "siglip2-pas"])
+            self.assertEqual(load_model("segformer", {"seed": 5})["seed"], 5)
+            self.assertIn("fixture_models", [path.name for path in shared_sources()])
+        self.assertEqual(model_ids(), ("siglip2-pas",))
+
+    def test_describe_says_what_each_model_of_the_image_is_like(self):
+        """A host plans with a model that it does not know from this alone."""
+        with plugins.installed(self._plugin()):
+            capabilities = json.loads(json.dumps(describe()))["capabilities"]
+            recipe = model_recipe("segformer")
+        self.assertEqual(capabilities["models"], ["segformer", "siglip2-pas"])
+        self.assertEqual(sorted(capabilities[MANIFESTS]), capabilities["models"])
+        manifest = PackManifest.check(capabilities[MANIFESTS]["segformer"], "manifest")
+        self.assertEqual(manifest["tasks"], ["segmentation.semantic.v1"])
+        self.assertEqual({name: manifest[name] for name in recipe}, json.loads(json.dumps(recipe)))
+
+    def test_a_stack_that_is_not_active_brings_no_model(self):
+        others = StackPlugin(name="other", operations=frozenset(), packs_root=None, register=lambda tables: None)
+        with plugins.installed(self._plugin()), plugins.installed(others):
+            with mock.patch.dict("os.environ", {plugins.KHAI_STACK_ENV: "other"}):
+                plugins.reset()
+                self.assertEqual((model_ids(), describe()["capabilities"]["models"]), (("siglip2-pas",), []))
+            plugins.reset()
+            self.assertIn("segformer", model_ids())
 
 
 class PackEntryTests(unittest.TestCase):

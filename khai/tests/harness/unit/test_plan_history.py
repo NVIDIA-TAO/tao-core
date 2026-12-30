@@ -1,19 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Past plans: the plan index (one row per plan, synced from the loop store and the plans' folders), the
-plan search (one read-only SQLite query over it), each plan's facts, and the ``plan_observations`` tool the
-Feedback agent compares plans with."""
+"""Past plans: the plan index (one row per plan, from a store of plans and the plans' folders), the plan
+search (one read-only SQLite query over it), each plan's facts, and the ``plan_observations`` tool the
+Feedback agent compares plans with. The plans are the sample of ``old_plans_support``; ``test_cv_past_plans``
+has the search on a whole gateway."""
 
 import asyncio
-import itertools
 import json
 import re
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
-import harness_support
 import pytest
-from harness_support import EXECUTOR, SCENARIO, Harness, judgment, task, write_site
+from old_plans_support import ANNAS, BENS, CARLS, OWNERS, History
 
 from khai.core.contracts.llm import (
     AgentModelConfig,
@@ -27,63 +28,47 @@ from khai.core.contracts.llm import (
 from khai.core.contracts.tools import ToolFailure
 from khai.core.errors import ProviderError, ValidationError
 from khai.harness.agents.agent_tasks import AgentTaskResult, AnsweredBy, LlmAgentTasks
+from khai.harness.agents.definitions import ExecutionLimits
 from khai.harness.agents.feedback_agent import FEEDBACK_DELEGATE_RULES, feedback_agent_definition
 from khai.harness.agents.instructions import INTAKE, PLAN_OBSERVER, agent_instructions
-from khai.harness.agents.khai_cv_tool import (
-    FEEDBACK_ROLE,
-    KhaiCvToolSettings,
-    khai_cv_bindings,
-    khai_cv_instructions,
-)
 from khai.harness.agents.plan_observations import (
     MISSING,
     PLAN_OBSERVATIONS_TOOL,
     PlanObservationsHandler,
-    fallback_observation,
     plan_observations_binding,
 )
-from khai.harness.cv.loop import plan_index, run_record
-from khai.harness.cv.loop.actions import run_action
-from khai.harness.cv.loop.plan_index import PlanDocuments, PlanIndex, index_path, plan_facts, run_query
-from khai.harness.cv.loop.store import LoopStore
-from khai.harness.tools.registry import ToolContext, ToolEffect
+from khai.harness.agents.plan_tools import past_plan_facts
+from khai.harness.cv.report import plan_index
+from khai.harness.cv.report import record as run_record
+from khai.harness.cv.report.plan_index import (
+    PastPlans,
+    PlanDocuments,
+    PlanIndex,
+    index_path,
+    plan_facts,
+    run_query,
+)
+from khai.harness.tools.registry import ToolContext
 
 SQL_TIME = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+ANNA = OWNERS[ANNAS]
 
 
-_KEYS = itertools.count(1)
-
-
-def _new(harness: Harness) -> str:
-    """A new plan of the harness's owner, created and started under keys of its own."""
-    number, value = next(_KEYS), task()
-    draft = harness.service.draft_task(value)
-    plan_id = harness.service.create_plan(f"create-{number}", value, draft["digest"])["plan_id"]
-    harness.service.start(f"start-{number}", plan_id, EXECUTOR)
-    return plan_id
-
-
-def _finished(harness: Harness, plan_id: str | None = None) -> str:
-    """A plan of the harness's owner (``plan_id``, else a new one) that ran its first stage and ended
-    ``exhausted``."""
-    plan_id = plan_id or _new(harness)
-    status = harness.reconcile_until_decision(plan_id)
-    decision = {"kind": "exhausted", "judgment": judgment(status), "reason": "done"}
-    harness.service.finish(f"finish-{plan_id}", plan_id, decision)
-    return plan_id
+@pytest.fixture
+def history(tmp_path):
+    """Two plans that have ended."""
+    return History(tmp_path, without=[CARLS])
 
 
 # --- the index and the search
 
 
-def test_each_plan_is_one_row_with_its_configuration_status_results_and_files(tmp_path):
-    harness = Harness(tmp_path)
-    plan_id = _finished(harness)
+def test_each_plan_is_one_row_with_its_configuration_status_results_and_files(history):
 
-    (row,) = harness.service.search_plans("SELECT * FROM plans")["rows"]
+    row = history.search.search(OWNERS[BENS], "SELECT * FROM plans ORDER BY plan_id")["rows"][1]
 
     assert set(row) == {column.name for column in plan_index.QUERY_COLUMNS}
-    assert (row["plan_id"], row["session_id"], row["this_conversation"]) == (plan_id, "local", 1)
+    assert (row["plan_id"], row["session_id"], row["this_conversation"]) == (BENS, OWNERS[BENS], 1)
     assert (row["status"], row["stop_case"], row["record_state"], row["revision"]) == (
         "exhausted",
         "teachers_tried",
@@ -108,76 +93,69 @@ def test_each_plan_is_one_row_with_its_configuration_status_results_and_files(tm
     assert row["kpi_value"] == card["targets"]["kpi"]["value"]
     assert row["gpu_hours_budget"] == 10 and row["max_runtime_s"] == 360000
     assert all(SQL_TIME.match(row[name]) for name in ("created_at", "started_at", "ended_at"))
-    folder = tmp_path / "work" / plan_id
+    folder = history.workspace / BENS
     assert (row["plan_dir"], row["plan_json"]) == (str(folder), str(folder / "plan.json"))
     assert row["report_json"] == str(folder / "delivery" / "report.json")
     assert row["gap_report"] is None  # the scripted gap report is not a local file
 
 
-def test_a_search_reads_json_columns_and_aggregates(tmp_path):
-    harness = Harness(tmp_path)
-    _finished(harness)
+def test_a_search_reads_json_columns_and_aggregates(history):
 
-    found = harness.service.search_plans(
+    found = history.search.search(
+        ANNA,
         "SELECT json_extract(mining, '$.params.top_k') AS top_k, COUNT(*) AS plans,"
-        " AVG(kpi_value) AS mean FROM plans WHERE status = 'exhausted' GROUP BY top_k;"
+        " AVG(kpi_value) AS mean FROM plans WHERE status = 'exhausted' GROUP BY top_k;",
     )
 
     assert found["columns"] == ["top_k", "plans", "mean"]
-    assert [(row["top_k"], row["plans"]) for row in found["rows"]] == [(5, 1)]
+    assert [(row["top_k"], row["plans"]) for row in found["rows"]] == [(5, 2)]
     assert (found["count"], found["truncated"]) == (1, False)
 
 
-def test_the_search_sees_every_conversations_plans_and_marks_this_ones(tmp_path):
-    harness = Harness(tmp_path)
-    mine = harness.create()
-    harness.reopen(harness.execution, owner="other")
-    theirs = harness.create()
-
-    found = harness.service.search_plans(
-        "SELECT plan_id, session_id, this_conversation FROM plans ORDER BY plan_id"
+def test_the_search_sees_every_conversations_plans_and_marks_this_ones(history):
+    found = history.search.search(
+        ANNA, "SELECT plan_id, session_id, this_conversation FROM plans ORDER BY plan_id"
     )
 
     assert found["rows"] == [
-        {"plan_id": mine, "session_id": "local", "this_conversation": 0},
-        {"plan_id": theirs, "session_id": "other", "this_conversation": 1},
+        {"plan_id": ANNAS, "session_id": ANNA, "this_conversation": 1},
+        {"plan_id": BENS, "session_id": OWNERS[BENS], "this_conversation": 0},
     ]
 
 
-def test_the_index_reads_again_only_the_plans_that_changed_and_is_rebuilt_at_another_version(tmp_path):
-    harness = Harness(tmp_path)
-    first = _new(harness)  # a plan older than the index
-    harness.reconcile_until_decision(first)
-    store, workspace, path = LoopStore(tmp_path / "loop.sqlite"), tmp_path / "work", tmp_path / "index.sqlite"
-
+def test_the_index_reads_again_only_the_plans_that_changed_and_is_rebuilt_at_another_version(history):
+    ended, path = history.plans.pop(BENS), history.index
+    first = history.plans[ANNAS]
+    history.plans[ANNAS] = replace(first, status="awaiting_decision", ended_at=None)
     with PlanIndex(path) as index:
-        assert (index.sync(store, workspace, 0.0), index.sync(store, workspace, 0.0)) == (1, 0)
-        assert [row["status"] for row in index.rows()] == ["awaiting_decision"]
-    _finished(harness, first)
-    second = _finished(harness)
+        synced = [index.sync(history, history.workspace, 0.0) for _ in range(2)]
+        assert (synced, [row["status"] for row in index.rows()]) == ([1, 0], ["awaiting_decision"])
+    history.plans |= {ANNAS: first, BENS: ended}
     with PlanIndex(path) as index:
-        assert index.sync(store, workspace, 0.0) == 2  # the first plan ended, the second is new
-        assert [row["plan_id"] for row in index.rows()] == [first, second]
+        assert index.sync(history, history.workspace, 0.0) == 2  # the first plan ended, the second is new
+        assert [row["plan_id"] for row in index.rows()] == [ANNAS, BENS]
     with sqlite3.connect(path) as connection:
         connection.execute("PRAGMA user_version = 99")  # an index another build wrote
     with PlanIndex(path) as index:
         assert index.rows() == []  # rebuilt: derived data is never migrated
-        assert index.sync(store, workspace, 0.0) == 2
+        assert index.sync(history, history.workspace, 0.0) == 2
         assert {row["status"] for row in index.rows()} == {"exhausted"}
+    del history.plans[ANNAS]
+    with PlanIndex(path) as index:
+        assert index.sync(history, history.workspace, 0.0) == 0
+        assert [row["plan_id"] for row in index.rows()] == [BENS]  # a plan that the store lost has no row
     assert index_path(Path("/state/loop.sqlite")) == Path("/state/loop.plan-index.sqlite")
 
 
-def test_each_row_keeps_the_plans_configuration_and_columns_generated_from_it(tmp_path):
-    harness = Harness(tmp_path)
-    plan_id = _finished(harness)
-
-    (row,) = harness.service.search_plans(
+def test_each_row_keeps_the_plans_configuration_and_columns_generated_from_it(history):
+    row = history.search.search(
+        ANNA,
         "SELECT plan_id, workflow_kind, mining_top_k, plan_config,"
-        " json_extract(plan_config, '$.methods.mining.name') AS mining FROM plans"
-    )["rows"]
+        " json_extract(plan_config, '$.methods.mining.name') AS mining FROM plans ORDER BY plan_id",
+    )["rows"][0]
 
     assert (row["plan_id"], row["workflow_kind"], row["mining_top_k"], row["mining"]) == (
-        plan_id,
+        ANNAS,
         "deft_loop",
         5,
         "knn_embedding",
@@ -185,11 +163,13 @@ def test_each_row_keeps_the_plans_configuration_and_columns_generated_from_it(tm
     config = json.loads(row["plan_config"])  # JSON text, whether the index keeps JSONB or text
     assert set(config) == {"summary", "methods", "config", "task"}
     assert config["methods"]["mining"]["params"]["top_k"] == 5
-    paths = harness.service.search_plans(
+    paths = history.search.search(
+        ANNA,
         "SELECT DISTINCT fullkey FROM plans, json_tree(plans.plan_config)"
-        " WHERE fullkey LIKE '$.methods.mining%'"
+        " WHERE fullkey LIKE '$.methods.mining%'",
     )["rows"]
-    assert {"fullkey": '$.methods.mining.params."top_k"'} in paths  # a path json_extract reads as given
+    # a path json_extract reads as given; SQLite 3.37 leaves the key unquoted
+    assert "$.methods.mining.params.top_k" in {path["fullkey"].replace('"', "") for path in paths}
 
 
 def _path_keys(path):
@@ -224,13 +204,14 @@ def _index_with(path, configs):
 def test_a_config_column_reads_each_layout_it_lists(tmp_path, column, path):
     """Rule for a configuration that moves: its column lists the new path first and keeps the old one,
     so plans of either layout fill it."""
-    value = "fp16" if column.type == "TEXT" else 3
+    values = {"TEXT": ("fp16", "fp16"), "JSON": ({"epochs": 3}, '{"epochs":3}')}
+    value, read = values.get(column.type, (3, 3))
     _index_with(tmp_path / "index.sqlite", {"plan-a": _nested(_path_keys(path), value), "plan-b": {}})
 
     with PlanIndex(tmp_path / "index.sqlite") as index:
         found = {row["plan_id"]: row[column.name] for row in index.rows()}
 
-    assert found == {"plan-a": value, "plan-b": None}
+    assert found == {"plan-a": read, "plan-b": None}
 
 
 def test_the_newest_layout_wins_when_a_plan_has_both():
@@ -242,22 +223,18 @@ def test_the_newest_layout_wins_when_a_plan_has_both():
         plan_index.Column("bad", "REAL", "a quote ends the SQL", ("$.a'b",))
 
 
-def test_a_new_config_column_fills_every_indexed_plan_without_reading_them_again(tmp_path, monkeypatch):
-    harness = Harness(tmp_path)
-    plan_id = _finished(harness)
-    store, workspace, path = LoopStore(tmp_path / "loop.sqlite"), tmp_path / "work", tmp_path / "index.sqlite"
+def test_a_new_config_column_fills_every_indexed_plan_without_reading_them_again(history, monkeypatch):
+    path = history.index
     with PlanIndex(path) as index:
-        assert index.sync(store, workspace, 1.0) == 1
+        assert index.sync(history, history.workspace, 1.0) == 2
     seed = plan_index.Column("mining_method_again", "TEXT", "x", ("$.methods.mining.name",))
     monkeypatch.setattr(plan_index, "CONFIG_COLUMNS", (*plan_index.CONFIG_COLUMNS, seed))
     monkeypatch.setattr(plan_index, "GENERATED_NAMES", (*plan_index.GENERATED_NAMES, seed.name))
 
     with PlanIndex(path) as index:  # adds the column: no version raised, no row rewritten
         assert sqlite3.connect(path).execute("PRAGMA user_version").fetchone()[0] == plan_index.SCHEMA_VERSION
-        (row,) = index.rows()
-        assert index.sync(store, workspace, 2.0) == 0
-
-    assert (row["plan_id"], row["mining_method_again"]) == (plan_id, "knn_embedding")
+        assert [row["mining_method_again"] for row in index.rows()] == ["knn_embedding"] * 2
+        assert index.sync(history, history.workspace, 2.0) == 0
 
 
 def test_a_changed_config_column_copies_the_rows_and_reads_no_plan_again(tmp_path, monkeypatch):
@@ -297,35 +274,9 @@ def test_the_configuration_is_copied_for_a_query_only_when_it_reads_it(sql, copi
     assert plan_index.names_config(sql) is copied
 
 
-def test_a_single_workflow_is_told_apart_from_a_deft_loop(tmp_path):
-    harness = Harness(tmp_path)
-    value = task(workflow={"intent": {"mine": True}}, kpi={"objectives": [{"metric": "miou"}]})
-    del value["deployment"]
-    plan_id = harness.create(value)
-
-    (row,) = harness.service.search_plans(f"SELECT workflow_kind FROM plans WHERE plan_id = '{plan_id}'")[
-        "rows"
-    ]
-
-    assert row == {"workflow_kind": "single_workflow"}
-    facts = plan_facts(
-        LoopStore(tmp_path / "loop.sqlite").plan(plan_id),
-        [],
-        plan_index.read_documents(tmp_path / "work" / plan_id),
-    )
-    assert facts["workflow"]["kind"] == "single_workflow"
-    assert "mine" in facts["workflow"]["steps"] and "train" not in facts["workflow"]["steps"]
-    assert facts["workflow"]["scope"].startswith("A single workflow, not a DEFT loop: it ran ")
-    assert fallback_observation(facts).startswith("A single workflow, not a DEFT loop")
-    assert "workflow.kind" in agent_instructions(PLAN_OBSERVER)
-
-
-def test_a_gateway_without_a_plan_index_cannot_search(tmp_path):
-    harness = Harness(tmp_path)
-    service = harness.reopen(harness.execution, plan_index=None)
-
+def test_a_gateway_without_a_plan_index_cannot_search(history):
     with pytest.raises(ValidationError) as refused:
-        service.search_plans("SELECT plan_id FROM plans")
+        PastPlans(history, history.workspace, None).search(ANNA, "SELECT plan_id FROM plans")
 
     assert refused.value.code == "plan_search_unavailable"
 
@@ -418,9 +369,10 @@ def test_a_query_reads_json_elements_and_paths():
     )
     listed = run_query(ROWS, "SELECT COUNT(*) AS n FROM plans, json_each(json_array(1, 2, 3))")
 
-    assert found["rows"] == [
-        {"plan_id": "plan-a", "fullkey": '$.params."top_k"'},
-        {"plan_id": "plan-b", "fullkey": '$.params."top_k"'},
+    # SQLite 3.37 leaves the key unquoted: $.params.top_k
+    assert [{**row, "fullkey": row["fullkey"].replace('"', "")} for row in found["rows"]] == [
+        {"plan_id": "plan-a", "fullkey": "$.params.top_k"},
+        {"plan_id": "plan-b", "fullkey": "$.params.top_k"},
     ]
     assert listed["rows"] == [{"n": 9}]
 
@@ -468,13 +420,10 @@ def test_a_query_returns_at_most_max_rows_and_a_bounded_size():
 # --- each plan's facts
 
 
-def test_a_plans_facts_come_from_its_record_run_record_and_model_card(tmp_path):
-    harness = Harness(tmp_path)
-    plan_id = _finished(harness)
+def test_a_plans_facts_come_from_its_record_run_record_and_model_card(history):
+    (entry,) = history.search.facts([ANNAS])["plans"]
 
-    (entry,) = harness.service.plan_facts([plan_id])["plans"]
-
-    assert (entry["plan_id"], entry["found"]) == (plan_id, True)
+    assert (entry["plan_id"], entry["found"]) == (ANNAS, True)
     facts = entry["facts"]
     assert (facts["status"], facts["teacher"], facts["workflow"]["id"]) == (
         "exhausted",
@@ -488,28 +437,20 @@ def test_a_plans_facts_come_from_its_record_run_record_and_model_card(tmp_path):
     assert len(json.dumps(facts)) < 10_000  # small enough to send one per model call
 
 
-def test_a_plan_whose_record_or_run_record_cannot_be_read_has_no_facts(tmp_path):
-    harness = Harness(tmp_path)
-    first, second, third = _finished(harness), _finished(harness), _finished(harness)
-    (tmp_path / "work" / first / "delivery" / "report.json").unlink()
-    (tmp_path / "work" / second / "plan.json").write_text("{not json")
+def test_a_plan_whose_record_or_run_record_cannot_be_read_has_no_facts(history):
+    def found(*plan_ids):
+        return [(one["plan_id"], one["found"]) for one in history.search.facts(list(plan_ids))["plans"]]
 
-    entries = harness.service.plan_facts([first, second, "plan-unknown", third])["plans"]
-
-    assert [(entry["plan_id"], entry["found"]) for entry in entries] == [
-        (first, False),
-        (second, False),
-        ("plan-unknown", False),
-        (third, True),
-    ]
+    assert found(ANNAS, "plan-unknown", BENS) == [(ANNAS, True), ("plan-unknown", False), (BENS, True)]
+    (history.workspace / ANNAS / "delivery" / "report.json").unlink()
+    (history.workspace / BENS / "plan.json").write_text("{not json")
+    assert found(ANNAS, BENS) == [(ANNAS, False), (BENS, False)]
     with pytest.raises(ValidationError):
-        harness.service.plan_facts([third, third])  # one plan once
+        history.search.facts([BENS, BENS])  # one plan once
 
 
-def test_an_approved_plans_facts_use_its_summary_and_mask_secrets(tmp_path):
-    harness = Harness(tmp_path)
-    plan_id = harness.create()
-    plan = LoopStore(tmp_path / "loop.sqlite").plan(plan_id)
+def test_an_approved_plans_facts_use_its_summary_and_mask_secrets(history):
+    plan = history.plans[ANNAS]
     summary = {
         "teacher": "siglip2-pas",
         "model_config": {"train.optim": {"vision_lr": 0.0001}},
@@ -526,7 +467,7 @@ def test_an_approved_plans_facts_use_its_summary_and_mask_secrets(tmp_path):
     }
     documents = PlanDocuments({}, {"approved": {"summary": summary}, "resolved": resolved}, {}, {})
 
-    facts = plan_facts(plan, [], documents)
+    facts = plan_facts(plan, documents)
     row = plan_index.index_row(facts, plan.owner)
 
     assert (facts["teacher"], facts["model_config"]) == ("siglip2-pas", summary["model_config"])
@@ -535,9 +476,8 @@ def test_an_approved_plans_facts_use_its_summary_and_mask_secrets(tmp_path):
     assert row["mining_method"] == "knn_embedding"  # not in the record: the request's
 
 
-def test_a_run_record_older_than_v0_3_gets_its_change_by_the_same_rule(tmp_path):
-    harness = Harness(tmp_path)
-    plan = LoopStore(tmp_path / "loop.sqlite").plan(harness.create())
+def test_a_run_record_older_than_v0_3_gets_its_change_by_the_same_rule(history):
+    plan = history.plans[ANNAS]
     header = {
         "schema_version": "khai.run-record.v0.1",
         "headline": {"metric": "miou", "start": 0.70, "end": 0.77},
@@ -550,47 +490,12 @@ def test_a_run_record_older_than_v0_3_gets_its_change_by_the_same_rule(tmp_path)
         {},
     )
 
-    assert plan_facts(plan, [], trained)["kpi"]["absolute_change"] == pytest.approx(0.07)
-    assert plan_facts(plan, [], trained)["kpi"]["relative_change"] == pytest.approx(0.10)
-    assert plan_facts(plan, [], nothing)["kpi"]["absolute_change"] is None
+    assert plan_facts(plan, trained)["kpi"]["absolute_change"] == pytest.approx(0.07)
+    assert plan_facts(plan, trained)["kpi"]["relative_change"] == pytest.approx(0.10)
+    assert plan_facts(plan, nothing)["kpi"]["absolute_change"] is None
 
 
 # --- the plan_observations tool
-
-
-@pytest.fixture
-def cv_config(tmp_path, monkeypatch):
-    """A khai-cv config over the scripted backend, its datasets in the site's data store."""
-    roles = harness_support.TASK["data"]
-    data = {role: harness_support.dataset_folder(tmp_path / "data", role) for role in roles}
-    monkeypatch.setitem(harness_support.TASK, "data", data)
-    write_site(tmp_path / "site.json")
-    (tmp_path / "scenario.json").write_text(json.dumps(SCENARIO))
-    path = tmp_path / "khai-cv.json"
-    path.write_text(
-        json.dumps(
-            {
-                "db": "state/loop.sqlite",
-                "workspace": "state/work",
-                "site": "site.json",
-                "execution": {"backend": "scripted", "scenario": "scenario.json", "state": "state/jobs"},
-            }
-        )
-    )
-    return path
-
-
-def _ran(config, owner="s1"):
-    """A plan of ``owner`` whose first stage ended: it has its plan.json and its running report.json."""
-    draft = run_action(config, owner, "task-draft", {"task": task()})
-    created = run_action(
-        config, owner, "plan-create", {"task": task(), "digest": draft["digest"], "idempotency_key": "c1"}
-    )
-    run_action(
-        config, owner, "start", {"plan_id": created["plan_id"], "executor": "e1", "idempotency_key": "s1"}
-    )
-    assert run_action(config, owner, "status", {"plan_id": created["plan_id"]})["next"] == "decide"
-    return created["plan_id"]
 
 
 class FakeLlm:
@@ -626,21 +531,24 @@ MODEL = AgentModelConfig(model=ModelRef(provider="fake", name="fake-model"), max
 USER = {"message_id": "request:r1", "text": "Compare the mAP of my plans of the last two days"}
 
 
-def _observe(config, llm, arguments, context=None):
-    binding = plan_observations_binding(
-        KhaiCvToolSettings(config_path=config), llm, MODEL, timeout_seconds=5.0
-    )
+def facts_of(history):
+    """How the tool reads the facts of the plans of ``history``."""
+    return past_plan_facts(SimpleNamespace(past_plans=history.search))
+
+
+def _observe(history, llm, arguments, context=None):
+    binding = plan_observations_binding(facts_of(history), 60.0, llm, MODEL, timeout_seconds=5.0)
     context = context or ToolContext(
         owner="s2", user_prompts=(USER,), handoff={"question": "Compare the mAP"}
     )
     return asyncio.run(binding.handler(arguments, context))
 
 
-def test_each_plan_gets_one_observation_in_order_from_the_model(cv_config):
-    plan_id = _ran(cv_config)
+def test_each_plan_gets_one_observation_in_order_from_the_model(history):
+    plan_id = ANNAS
     llm = FakeLlm(json.dumps({"observation": "It ran the DEFT loop.\n\nIts mIoU was 0.85.\n"}))
 
-    result = _observe(cv_config, llm, {"plan_ids": ["plan-unknown", plan_id], "focus": "the mIoU"})
+    result = _observe(history, llm, {"plan_ids": ["plan-unknown", plan_id], "focus": "the mIoU"})
 
     assert result == {
         "observations": [
@@ -666,15 +574,15 @@ def test_each_plan_gets_one_observation_in_order_from_the_model(cv_config):
         "Compare the mAP",
         "the mIoU",
     )
-    assert sent["request"]["plan"]["plan_id"] == plan_id  # another conversation's plan (s1's)
+    assert sent["request"]["plan"]["plan_id"] == plan_id  # another conversation's plan
     assert MISSING.format(plan_id="plan-x") == "The artifacts of plan plan-x cannot be found."
 
 
-def test_a_plan_the_model_does_not_observe_gets_an_observation_from_its_facts(cv_config):
-    plan_id = _ran(cv_config)
+def test_a_plan_the_model_does_not_observe_gets_an_observation_from_its_facts(history):
+    plan_id = ANNAS
     llm = FakeLlm(ProviderError("provider_unavailable", "down"))
 
-    (observation,) = _observe(cv_config, llm, {"plan_ids": [plan_id]})["observations"]
+    (observation,) = _observe(history, llm, {"plan_ids": [plan_id]})["observations"]
 
     assert observation["source"] == "facts"
     text = observation["observation"]
@@ -687,11 +595,12 @@ def test_a_plan_the_model_does_not_observe_gets_an_observation_from_its_facts(cv
     assert "the model did not write this observation" in observation["observation"]
 
 
-def test_observations_run_at_most_a_few_at_a_time(cv_config):
-    plan_ids = [_ran(cv_config, owner=f"s{number}") for number in range(1, 4)]
+def test_observations_run_at_most_a_few_at_a_time(tmp_path):
+    history, plan_ids = History(tmp_path), [ANNAS, BENS, CARLS]
     llm = FakeLlm(*(json.dumps({"observation": f"plan {n}"}) for n in range(3)), delay=0.05)
     tasks = LlmAgentTasks(llm, MODEL, "observe", 5.0)
-    handler = PlanObservationsHandler(KhaiCvToolSettings(config_path=cv_config), tasks, max_concurrent=2)
+    facts = facts_of(history)
+    handler = PlanObservationsHandler(facts, tasks, tool_timeout_seconds=60.0, max_concurrent=2)
 
     result = asyncio.run(handler({"plan_ids": plan_ids}, ToolContext(owner="s9")))
 
@@ -699,13 +608,13 @@ def test_observations_run_at_most_a_few_at_a_time(cv_config):
     assert llm.most == 2
 
 
-def test_a_list_of_plans_the_facts_refuse_is_a_tool_failure(cv_config):
-    failure = _observe(cv_config, FakeLlm(), {"plan_ids": ["plan-1", "plan-1"]})
+def test_a_list_of_plans_the_facts_refuse_is_a_tool_failure(history):
+    failure = _observe(history, FakeLlm(), {"plan_ids": ["plan-1", "plan-1"]})
 
     assert isinstance(failure, ToolFailure) and failure.details["error"]["code"] == "invalid_arguments"
 
 
-def test_each_observation_gets_its_share_of_the_tools_deadline(cv_config, monkeypatch):
+def test_each_observation_gets_its_share_of_the_tools_deadline(tmp_path, monkeypatch):
     seen = []
 
     async def answer(self, task):
@@ -713,11 +622,12 @@ def test_each_observation_gets_its_share_of_the_tools_deadline(cv_config, monkey
         return AgentTaskResult({"observation": "observed"}, AnsweredBy.AGENT)
 
     monkeypatch.setattr(LlmAgentTasks, "answer", answer)
-    plan_ids = [_ran(cv_config, owner=f"s{number}") for number in range(1, 4)]
-    settings = KhaiCvToolSettings(config_path=cv_config, tool_timeout_seconds=10.0)
-    handler = PlanObservationsHandler(
-        settings, LlmAgentTasks(FakeLlm(), MODEL, "observe", 120.0), max_concurrent=1
+    history, plan_ids = History(tmp_path), [ANNAS, BENS, CARLS]
+    facts, tasks = (
+        facts_of(history),
+        LlmAgentTasks(FakeLlm(), MODEL, "observe", 120.0),
     )
+    handler = PlanObservationsHandler(facts, tasks, tool_timeout_seconds=10.0, max_concurrent=1)
 
     asyncio.run(handler({"plan_ids": plan_ids}, ToolContext(owner="s9")))
 
@@ -728,25 +638,22 @@ def test_each_observation_gets_its_share_of_the_tools_deadline(cv_config, monkey
 
 
 def test_the_feedback_agent_searches_and_observes_past_plans():
-    definition = feedback_agent_definition(
-        MODEL, KhaiCvToolSettings(config_path=Path("/cv.json")).limits(8000, 1000, 60)
+    limits = ExecutionLimits(
+        max_model_turns=12,
+        max_tool_calls=32,
+        max_handoffs=2,
+        model_timeout_seconds=60,
+        tool_timeout_seconds=60,
+        invocation_timeout_seconds=600,
+        max_context_tokens=100_000,
+        context_reserve_tokens=1_000,
     )
-    tools = {tool.name for tool in definition.allowed_tools}
-    rules = khai_cv_instructions(FEEDBACK_ROLE)
+    definition = feedback_agent_definition(MODEL, limits)
+    tools, text = {tool.name for tool in definition.allowed_tools}, definition.instructions
 
     assert {"plan_search", PLAN_OBSERVATIONS_TOOL.name} <= tools
-    assert "## Past plans" in definition.instructions and "`plan_observations`" in definition.instructions
-    assert "- `kpi_value` (REAL):" in rules and "- `this_conversation` (INTEGER):" in rules
-    assert "datetime('now', '-2 days')" in rules
+    assert "## Past plans" in text and "`plan_observations`" in text
+    assert "- `kpi_value` (REAL):" in text and "- `this_conversation` (INTEGER):" in text
+    assert "datetime('now', '-2 days')" in text
     assert "past plans" in FEEDBACK_DELEGATE_RULES
     assert "When the user asks about past plans" in agent_instructions(INTAKE)
-
-
-def test_plan_search_is_a_read_only_tool_and_plan_facts_is_no_tool(tmp_path):
-    bindings = {
-        binding.definition.name: binding
-        for binding in khai_cv_bindings(KhaiCvToolSettings(config_path=tmp_path / "cv.json"))
-    }
-
-    assert bindings["plan_search"].effect is ToolEffect.READ_ONLY
-    assert "plan_facts" not in bindings

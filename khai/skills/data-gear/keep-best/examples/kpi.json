@@ -1,0 +1,10 @@
+{
+ "objectives": [
+  {
+   "task": "embedding.retrieval.v1",
+   "metric": "retrieval_map",
+   "direction": "maximize",
+   "target": 0.95
+  }
+ ]
+}

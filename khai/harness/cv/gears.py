@@ -4,7 +4,7 @@
 Model Gear.
 
 The CV agent proposes only what may change between revisions (a gears draft: the teacher, its
-Data Gear settings and its budget). The service compiles the full gears, copying the workflow,
+Data Gear settings and its budget). KHAI compiles the full gears, copying the workflow,
 datasets, KPI and deployment from the plan's TaskSpec (the CV request), so an agent cannot alter
 them. A teacher is a binding of the catalog (``CvContext.bindings``); it starts from the binding's checkpoint
 unless the draft names another artifact reference. Attempt 1's draft names the request's own checkpoint
@@ -135,6 +135,16 @@ class Teachers:
             config = merged(deepcopy(self._presets(key)[name]["config"]), config)
         if config:
             draft["data_gear"] = {CONFIG_FIELD: config}
+        return draft
+
+    def next_draft(self, key: str, task: Mapping[str, Any]) -> dict[str, Any]:
+        """The draft of a later teacher, which starts from its own checkpoint: with the settings of the preset
+        that the request names, when this teacher has it too, else of its own default one."""
+        presets, draft = self._presets(key), default_draft(key)
+        default = next((name for name, preset in presets.items() if preset.get("default")), None)
+        preset = presets.get(task.get("model", {}).get(PRESET_FIELD)) or presets.get(default)
+        if preset:
+            draft["data_gear"] = {CONFIG_FIELD: deepcopy(preset["config"])}
         return draft
 
     def preset(self, task: Mapping[str, Any]) -> str | None:

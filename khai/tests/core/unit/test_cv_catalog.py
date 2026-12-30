@@ -77,11 +77,11 @@ def test_every_task_profile_is_valid_and_filed_by_category(catalog_tasks):
 
 
 def test_the_retrieval_task_declares_the_attribute_gap_analysis_failures(catalog_tasks):
-    # The DEFT loop routes the task's failure kinds to mining; Astra reports attribute violations and
-    # deterministic_v2 attribute confusions.
+    # The DEFT loop routes the task's failure kinds to mining, and stops for a person at any other one. Astra
+    # reports attribute violations, deterministic_v2 attribute confusions and task_metrics weak groups.
     kinds = catalog_tasks["embedding/retrieval.yaml"].gap_analysis.failure_kinds
-    expected = {"retrieval.miss_at_1", "retrieval.low_ap", "attribute.violation", "attribute.confusion"}
-    assert set(kinds) == expected
+    from_task = {"retrieval.miss_at_1", "retrieval.low_ap"}
+    assert set(kinds) == from_task | {"attribute.violation", "attribute.confusion", "attribute.weak_group"}
 
 
 def test_steps_name_known_kinds_and_valid_option_schemas():
@@ -425,32 +425,21 @@ def test_request_blocks_roles_and_limits_are_enforced():
             normalize(request)
 
 
-def test_defaults_name_a_workflow_per_gear_and_split_budgets_per_gear():
+def test_defaults_name_a_workflow_per_gear():
     defaults = load()
     assert defaults["planner"]["workflows"] == {
         "data_gear": "deft_mining",
         "model_gear": "compress",
         "hpo_gear": "hpo",
     }
-    assert set(defaults["planner"]["deployment"]["budget_splits"]) == {
-        "data_gear",
-        "model_gear",
-        "hpo_gear",
-    }
     assert "workflow_stages" not in defaults["limits"]
     defaults["planner"]["selection"]["k"] = 99
     assert load()["planner"]["selection"]["k"] == 3
 
 
-def test_overrides_merge_by_key_and_replace_a_split_whole():
+def test_overrides_merge_by_key():
     tuned = load({"planner": {"selection": {"k": 5}}, "runner": {"operations": {"timeout_s": 3600}}})
     assert (tuned["planner"]["selection"]["k"], tuned["limits"]["candidates"]) == (5, 10)
-    split = {"search": 0.25, "distill": 0.75}
-    tuned = load({"planner": {"deployment": {"budget_splits": {"model_gear": split}}}})
-    assert tuned["planner"]["deployment"]["budget_splits"]["model_gear"] == split
-    assert tuned["planner"]["deployment"]["budget_splits"]["data_gear"] == {"teacher": 0.9, "reserve": 0.1}
-    rounded = {"teacher": 0.7, "search": 0.2, "reserve": 0.1}
-    load({"planner": {"deployment": {"budget_splits": {"data_gear": rounded}}}})
     assert load({"planner": {"selection": {"k": 10}}})["planner"]["selection"]["k"] == 10
 
 
@@ -458,12 +447,10 @@ def test_overrides_merge_by_key_and_replace_a_split_whole():
     "bad",
     [
         {"planner": {"selection": {"orientation": "speed"}}},
-        {"planner": {"deployment": {"budget_splits": {"data_gear": {"teacher": 0.5, "search": 0.499}}}}},
-        {"planner": {"deployment": {"budget_splits": {"stop": {"reserve": 1.0}}}}},
-        {"planner": {"deployment": {"budget_splits": {"deploy": {"reserve": 1.0}}}}},
         {"planner": {"workflows": {"model_gear": "deploy"}}},
         {"planner": {"selection": {"k": 11}}},
         {"limits": {"workflow_stages": 4}},
+        {"limits": {"event_page": 1000}},  # a setting of the runner of earlier versions
         {"unknown": {}},
     ],
 )

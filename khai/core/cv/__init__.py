@@ -22,7 +22,7 @@ have separate owners.
 
 Pydantic stays inside this package; the generic khai.core modules never import it. Every CV contract lives
 here, including those only khai.harness parts exchange (planning envelopes, the runner's workspace layout, the
-catalog query, the gear sessions); CV planning, the DEFT loop and scientific policies are implemented in
+catalog query); CV planning, the DEFT loop and scientific policies are implemented in
 khai.harness, and GPU operations in khai.op. JSON Schema files for non-Python readers: ``python -m
 khai.core.cv schemas --out DIR`` (generated; nothing is committed). Decisions: ``README.md``.
 """

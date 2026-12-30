@@ -18,7 +18,7 @@ from khai.core.errors import ProviderError, ValidationError
 from khai.harness.agents.cv_agent import DELEGATE_TOOL
 from khai.harness.agents.feedback_agent import FEEDBACK_AGENT, FEEDBACK_TOOL
 from khai.harness.agents.plan_observations import PLAN_OBSERVATIONS_TOOL
-from khai.harness.agents.khai_cv_tool import KhaiCvToolSettings
+from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.agents.retrieval import (
     KnowledgeRetrieval,
     RetrievalFailureMode,
@@ -36,7 +36,7 @@ from khai.apps.config.app import AppConfig
 from khai.apps.config.database import DatabaseConfig
 from khai.apps.config.knowledge import DEFAULT_MODEL_DIRECTORY, KnowledgeSettings
 from khai.apps.config.llm import LLMSettings
-from apps_support import ScriptedLLM, drain
+from apps_support import ScriptedLLM, drain, made_up_plans
 
 
 class Embeddings:
@@ -190,7 +190,8 @@ def test_intake_lists_the_catalog_with_its_tool_and_only_the_cv_agent_retrieves_
                 base_url="https://example.invalid/v1",
                 api_key_env_var="FAKE_KEY",
             ),
-            cv=KhaiCvToolSettings(config_path=Path("/configured/cv.json")),
+            cv=KhaiCvToolSettings(work_dir=Path("/work")),
+            plans=made_up_plans(),
             gateway=AgentRef(name="intake", version="1"),
             knowledge=catalog_policy("catalog-v1"),
             rag=documents,
@@ -221,7 +222,8 @@ def test_intake_hands_failures_to_the_feedback_agent_which_only_reads_the_eviden
                 base_url="https://example.invalid/v1",
                 api_key_env_var="FAKE_KEY",
             ),
-            cv=KhaiCvToolSettings(config_path=Path("/configured/cv.json")),
+            cv=KhaiCvToolSettings(work_dir=Path("/work")),
+            plans=made_up_plans(),
             gateway=AgentRef(name="intake", version="1"),
             knowledge=catalog_policy("catalog-v1"),
             rag=None,
@@ -638,7 +640,7 @@ def test_gateway_rag_and_worker_resources_close_together_even_on_failure(failure
 
 
 def test_factory_closes_rag_when_worker_composition_fails_before_chat(tmp_path):
-    # The worker listener is composed before the agents, whose khai-cv tools may run on its workers.
+    # The worker listener is composed before the agents, whose plans run on its workers.
     from khai.apps.config.worker_listener import WorkerListenerConfig
 
     async def exercise():

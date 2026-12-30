@@ -21,8 +21,7 @@ decision unanswered at its deadline stops the run with ``decision_unanswered``.
 | pareto_pick       | ``keep_pareto``                | which front member to keep (guards must hold)         |
 | student_shortfall | ``keep_pareto`` (nothing fits) | stop with the best, or propose a plan revision        |
 
-The models are the contract; the host runner's rules give each point's coded answer
-(``khai.harness.cv.runner.gears.<gear>.decisions``).
+The models are the contract; the steps of ``khai.harness.cv`` give each point's coded answer.
 """
 
 from typing import Literal, Optional

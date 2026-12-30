@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from khai.core.contracts.worker_channels import MAX_GPU_TEXT_CHARS, MAX_GPUS, GpuInfo
-from khai.core.errors import CapabilityError, KhaiError, ProviderError
+from khai.core.errors import CapabilityError, ConflictError, KhaiError, ProviderError
 
 _PROBE_TIMEOUT = 10
 _PROBE_BYTES = 65536
@@ -21,6 +21,11 @@ _VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){1,3}")
 
 # The GPUs a worker advertises when it registers: every field one GPU may leave unreported
 GPU_INVENTORY_QUERY = ("nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits")
+# The memory in use on each GPU: how a worker sees that a program it did not start runs there
+GPU_USE_QUERY = ("nvidia-smi", "--query-gpu=index,uuid,memory.used", "--format=csv,noheader,nounits")
+# An idle GPU keeps some memory for its driver, and a workstation's desktop a little more. A GPU with more
+# than this in use has a program on it.
+GPU_IN_USE_MIB = 2048
 # What nvidia-smi prints for a value a GPU does not report (an integrated GPU's memory; most fields of a
 # Jetson's partial nvidia-smi)
 _NOT_REPORTED = frozenset(
@@ -128,6 +133,33 @@ def require_gpu_prerequisites(
         )
 
 
+def require_free_gpus(
+    devices: tuple[str, ...], *, probe: Callable[[tuple[str, ...]], str] = run_gpu_probe
+) -> None:
+    """``gpu_in_use`` when a program holds memory on one of ``devices`` (indexes, UUIDs or ``all``), more
+    than ``GPU_IN_USE_MIB``. A GPU that reports no memory of its own counts as free: nothing can be told
+    about it."""
+    if not devices:
+        return
+    busy = {}
+    for line in probe(GPU_USE_QUERY).splitlines():
+        fields = [value.strip() for value in line.split(",")]
+        if len(fields) != 3:
+            raise ProviderError("gpu_inventory_invalid", "NVIDIA GPU inventory is invalid")
+        index, uuid, used = fields
+        if (devices == ("all",) or index in devices or uuid in devices) and used.isdigit():
+            if int(used) > GPU_IN_USE_MIB:
+                busy[index] = int(used)
+    if busy:
+        held = ", ".join(f"GPU {index} ({used / _MIB:.1f} GiB)" for index, used in busy.items())
+        raise ConflictError(
+            "gpu_in_use",
+            f"A program that KHAI did not start uses memory on {held}",
+            {"used_mib": busy},
+            retryable=True,
+        )
+
+
 def read_system_file(path: Path) -> str | None:
     """A small system file's text (``/proc``, ``/etc``), or None when it cannot be read."""
     try:
@@ -149,7 +181,8 @@ def gpu_inventory(
       Orin use the system's): its memory is the system memory (``MEMINFO``'s ``MemTotal``), marked
       ``shared_memory``.
     - A GPU nvidia-smi gives no name (a Jetson's partial nvidia-smi) is named after its board
-      (``BOARD_MODEL``), else ``NVIDIA GPU``.
+      (``BOARD_MODEL``), else ``NVIDIA GPU``. One that shares the system's memory has the name of its board
+      before its own (``NVIDIA Jetson AGX Orin Developer Kit, Orin (nvgpu)``): a step can ask for the board.
     - Where nvidia-smi is missing or cannot list a GPU (a Jetson before JetPack 6), a Jetson
       (``TEGRA_RELEASE``, or a ``Jetson`` board) lists its one integrated GPU: the board model and the
       system memory.
@@ -177,6 +210,9 @@ def gpu_inventory(
         if name.lower() in _NOT_REPORTED:
             name = _board_model(read) or "NVIDIA GPU"
         own = memory.isdigit()
+        board = None if own else _board_model(read)
+        if board and board.lower() not in name.lower():
+            name = f"{board}, {name}"
         try:
             gpus.append(
                 GpuInfo(

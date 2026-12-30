@@ -9,7 +9,7 @@ owner's plans (``PlanBackend.queue``), then:
 1. tells the user what they were not told yet, as an automatic chat turn on the chat thread
    (``[automatic]`` and the item's ``text``, which the backend writes, then its ``raw_error`` if it
    has one, which the gateway agent's later turns do not read: ``automatic_message``): for CV, that
-   a plan was submitted for execution, that a gear stage of a running plan ended, that a plan waits
+   a plan was submitted for execution, that a gear of a running plan ended, that a plan waits
    for the plan agent's decision longer than expected, that a plan ended (with the plan agent's last
    report, or the raw error of a plan that failed), and what the plan agent did about the user's plan
    command; a plan's end waits until

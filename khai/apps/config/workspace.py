@@ -41,15 +41,24 @@ RETIRED = {"KHAI_DEFT_ALLOW_HTTP", "KHAI_VLM_ALLOW_HTTP", "KHAI_NEMO_RELAY_BIN",
 # each model request's correlation headers for a tracing gateway, and KHAI_NEMO_RELAY* trace the
 # gateway in process with NeMo Relay (khai.apps.config.llm.LLMSettings, NemoRelaySettings). Relay reads
 # the trace backend's credential from AURA_OTLP_AUTHORIZATION; a .env file must not copy it into config.yaml.
+# The certificate of the worker channel (khai.apps.config.worker_listener): the empty values of the first
+# start, once saved, would win over the later ones, and the channel would stay plain text.
 ENVIRONMENT_ONLY = {
     "KHAI_LLM_ALLOW_HTTP", "KHAI_LLM_TRACE_HEADERS", "KHAI_NEMO_RELAY",
     "KHAI_NEMO_RELAY_OTLP_ENDPOINT", "KHAI_NEMO_RELAY_SERVICE_NAME", "AURA_OTLP_AUTHORIZATION",
+    "KHAI_WORKER_LISTENER_CERTIFICATE", "KHAI_WORKER_LISTENER_KEY",
 }
 RESTART = {
     "host": "systemctl --user restart khai-gateway.service",
     "docker": "./scripts/container.sh stop && ./scripts/container.sh start",
     "openshell": "./scripts/sandbox.sh stop && ./scripts/sandbox.sh start",
 }
+
+
+def workspace_directory(environment: Mapping[str, str]) -> Path:
+    """The gateway's working folder: ``KHAI_WORK_DIR``, else ``.khai/working_directory`` in the home folder."""
+    given = environment.get("KHAI_WORK_DIR")
+    return Path(given) if given else Path(environment.get("HOME", Path.home())) / ".khai" / "working_directory"
 
 
 def atomic_text(path, text):

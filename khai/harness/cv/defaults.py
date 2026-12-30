@@ -132,6 +132,15 @@ class SiteDefaults:
         _measured_kpi(task, context, applied)
         return Completion(task, applied)
 
+    def with_budget(self, task: dict[str, Any], context: CvContext) -> list[str]:
+        """Fill in what the ``budget`` of a request leaves out, whatever kind of work it asks for: one line
+        for each value (``Completion.applied``)."""
+        applied: list[str] = []
+        if budget := self.values.get("request", {}).get("budget"):
+            _fill(task, {"budget": budget}, "default", applied)
+        _fill(task, {"budget": context.defaults["planner"]["budget"]}, "planner.budget", applied)
+        return applied
+
 
 def _other_workflows(task: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
     """``defaults`` without the settings blocks of workflows other than the task's own."""

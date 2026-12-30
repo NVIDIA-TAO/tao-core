@@ -4,10 +4,9 @@
 """KHAI agents.
 
 ``intake`` (Intake), ``cv_agent`` (the CV agent and its ``cv_agent`` tool), ``plan_supervisor``
-(the plan supervisor), ``task_agent`` (the run the CV agent and the plan supervisor share) and
-``khai_cv_tool`` (the khai.cv actions as registry bindings, one per action, and each role's
-allowlist) define the KHAI agent roles. The tool registry, dispatcher and tool loop they run on
-are in ``khai.harness.tools``.
+(the plan supervisor) and ``task_agent`` (the run the CV agent and the plan supervisor share)
+define the KHAI agent roles. ``plan_tools`` has their tools for plans. The tool registry, dispatcher and
+tool loop they run on are in ``khai.harness.tools``.
 """
 
 from khai.harness.agents.definitions import AgentCatalog as AgentCatalog

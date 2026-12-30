@@ -1,0 +1,296 @@
+{
+ "causes": {
+  "RC-01": {
+   "attempts": [
+    {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.4,
+     "queries": 55,
+     "round": 1,
+     "verified": false,
+     "violation_rate": 0.4,
+     "violations": 22,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.3090909090909091,
+     "queries": 55,
+     "round": 2,
+     "verified": false,
+     "violation_rate": 0.3090909090909091,
+     "violations": 17,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    }
+   ],
+   "checked_in_latest": null,
+   "found_in": 1,
+   "last_seen": 2,
+   "name": "accessory=black bag",
+   "status": "open",
+   "suggestion": null,
+   "trend": {
+    "after": 0.3090909090909091,
+    "before": 0.4,
+    "change": -0.09090909090909094,
+    "relative_change": -0.22727272727272735
+   }
+  },
+  "RC-02": {
+   "attempts": [
+    {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.29411764705882354,
+     "queries": 34,
+     "round": 1,
+     "verified": false,
+     "violation_rate": 0.29411764705882354,
+     "violations": 10,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.29411764705882354,
+     "queries": 34,
+     "round": 2,
+     "verified": false,
+     "violation_rate": 0.29411764705882354,
+     "violations": 10,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    }
+   ],
+   "checked_in_latest": null,
+   "found_in": 1,
+   "last_seen": 2,
+   "name": "accessory=black glasses",
+   "status": "open",
+   "suggestion": null,
+   "trend": {
+    "after": 0.29411764705882354,
+    "before": 0.29411764705882354,
+    "change": 0.0,
+    "relative_change": 0.0
+   }
+  },
+  "RC-03": {
+   "attempts": [
+    {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.2893772893772894,
+     "queries": 273,
+     "round": 1,
+     "verified": false,
+     "violation_rate": 0.2893772893772894,
+     "violations": 79,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.2783882783882784,
+     "queries": 273,
+     "round": 2,
+     "verified": false,
+     "violation_rate": 0.2783882783882784,
+     "violations": 76,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    }
+   ],
+   "checked_in_latest": null,
+   "found_in": 1,
+   "last_seen": 2,
+   "name": "bottom color=blue",
+   "status": "open",
+   "suggestion": null,
+   "trend": {
+    "after": 0.2783882783882784,
+    "before": 0.2893772893772894,
+    "change": -0.010989010989011005,
+    "relative_change": -0.037974683544303854
+   }
+  },
+  "...": "39 more entries, 42 in all"
+ },
+ "latest_round": 2,
+ "model": "siglip2-pas",
+ "protocol": "khai-retrieval-cosine-map.v2",
+ "rounds": [
+  {
+   "evidence": {},
+   "failed_queries": 845,
+   "groups": {
+    "accessory=black bag": {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.4,
+     "queries": 55,
+     "round": 1,
+     "verified": false,
+     "violation_rate": 0.4,
+     "violations": 22,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    "accessory=black glasses": {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.29411764705882354,
+     "queries": 34,
+     "round": 1,
+     "verified": false,
+     "violation_rate": 0.29411764705882354,
+     "violations": 10,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    "bottom color=blue": {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.2893772893772894,
+     "queries": 273,
+     "round": 1,
+     "verified": false,
+     "violation_rate": 0.2893772893772894,
+     "violations": 79,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    "...": "33 more entries, 36 in all"
+   },
+   "pool_used": 0.0,
+   "queries": 1607,
+   "round": 1,
+   "suggestions": {
+    "accessory=black bag": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "accessory=black glasses": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "bottom color=blue": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "...": "33 more entries, 36 in all"
+   }
+  },
+  {
+   "evidence": {},
+   "failed_queries": 727,
+   "groups": {
+    "accessory=black bag": {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.3090909090909091,
+     "queries": 55,
+     "round": 2,
+     "verified": false,
+     "violation_rate": 0.3090909090909091,
+     "violations": 17,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    "accessory=black glasses": {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.29411764705882354,
+     "queries": 34,
+     "round": 2,
+     "verified": false,
+     "violation_rate": 0.29411764705882354,
+     "violations": 10,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    "bottom color=blue": {
+     "confirm_rate": 1.0,
+     "model_error_rate": 0.2783882783882784,
+     "queries": 273,
+     "round": 2,
+     "verified": false,
+     "violation_rate": 0.2783882783882784,
+     "violations": 76,
+     "vlm_confirmed": 0,
+     "vlm_decided": 0
+    },
+    "...": "34 more entries, 37 in all"
+   },
+   "pool_used": 0.2987959121724173,
+   "queries": 1607,
+   "round": 2,
+   "suggestions": {
+    "bottom color=orange": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "bottom color=purple": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "bottom type=leggings": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "shoe type=sandals": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "top outer color=beige": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "top outer color=green": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "top outer color=orange": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "top outer color=white": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "top outer type=cropped jacket": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "top outer type=robe": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    },
+    "top outer type=sweater": {
+     "action": "mine",
+     "reason": "first round: no trend yet",
+     "source": "first_round"
+    }
+   }
+  }
+ ],
+ "schema_version": "khai.root-cause-ledger.v1",
+ "summary": {
+  "fixed": 0,
+  "found": 42,
+  "generate": 0,
+  "mine": 11,
+  "open": 42,
+  "review": 0,
+  "unsuggested": 31
+ },
+ "task_profile": "embedding.retrieval.v1"
+}

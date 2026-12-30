@@ -175,8 +175,12 @@ def test_project_digest_is_canonical_and_preserves_startup_settings(spec):
     handle = project_handle(first)
     payload = first.to_dict()
     del payload["execution_budget_group"]  # Preserve pre-group request identities.
+    del payload["exclusive_gpus"]  # Left out while not asked for.
     del payload["container"]["data_dir_mount"]  # Left out while unset.
+    del payload["container"]["data_mounts"]  # Left out while empty.
+    del payload["container"]["data_scratch"]  # Left out while unset.
     del payload["container"]["credentials"]  # Left out while empty.
+    del payload["container"]["progress_file"], payload["container"]["cancel_file"]  # Left out while unset.
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     assert handle.request_digest == hashlib.sha256(encoded).hexdigest()
     assert handle.key == first.key
@@ -463,6 +467,15 @@ def test_budget_group_is_optional_immutable_and_shared_in_the_wire_contract(spec
     assert ProjectSpec.from_dict(grouped.to_dict()) == grouped
     assert project_handle(grouped) != project_handle(replace(grouped, execution_budget_group="revision-2"))
     assert project_handle(grouped) != project_handle(replace(grouped, execution_budget_seconds=7200))
+
+
+def test_being_alone_on_its_gpus_joins_a_projects_identity_only_when_asked_for(spec):
+    stored = spec.to_dict()
+    del stored["exclusive_gpus"]  # A record from before GPUs could be exclusive.
+    assert ProjectSpec.from_dict(stored) == spec
+    alone = replace(spec, exclusive_gpus=True)
+    assert ProjectSpec.from_dict(alone.to_dict()) == alone
+    assert project_handle(alone).request_digest != project_handle(spec).request_digest
 
 
 @pytest.mark.parametrize("group", ["", " ", "group\x00suffix", 1, True])

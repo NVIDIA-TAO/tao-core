@@ -5,8 +5,7 @@
 import pytest
 
 from khai.core.cv import vocab
-from khai.core.cv.runs import REPORTS
-from khai.core.cv.schema import DECISION_POINTS, SCHEMAS, canonical_role
+from khai.core.cv.schema import DECISION_POINTS, canonical_role
 from khai.core.cv.schema.events import EVENT_PAYLOADS
 from khai.core.cv.schema.methods import PARAMS
 from khai.core.cv.schema.packs import WORKER_OPTIONS, WorkerVerb, worker_command
@@ -17,7 +16,6 @@ def test_every_cause_event_and_state_is_mapped():
     assert set(vocab.EVENT_TYPE) == set(vocab.EngineEvent)
     assert set(EVENT_PAYLOADS) == set(vocab.EventType)
     assert set(DECISION_POINTS) == set(vocab.DecisionPoint)
-    assert set(REPORTS.values()) <= set(SCHEMAS)
     assert set(vocab.OPERATION_MODULE.values()) == set(vocab.Module)
     assert set(vocab.MODULE_GEAR) == set(vocab.Module)
     assert set(vocab.TASK_CATEGORY_TITLES) == set(vocab.TaskCategory)
@@ -67,7 +65,3 @@ def test_method_names_and_worker_verbs():
     assert {"run", "check", "describe"} <= set(WorkerVerb.values())
     with pytest.raises(ValueError):
         worker_command("python", WorkerVerb.RUN, pack="p")
-
-
-def test_only_catalog_search_is_not_experimental():
-    assert set(vocab.SearchMethod) - vocab.EXPERIMENTAL_SEARCH == {vocab.SearchMethod.CATALOG}

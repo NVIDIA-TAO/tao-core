@@ -28,7 +28,6 @@ from typing import Any
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
-from khai.core.cv.schema import WorkflowRef
 from khai.core.cv.validation import digest
 from khai.core.cv.vocab import ErrorCode, Part, WorkflowSource
 from khai.core.cv.workflows.definitions import (
@@ -44,6 +43,8 @@ from khai.harness.cv.errors import fail
 
 __all__ = [
     "CHECKPOINT",
+    "GENERATED_IMAGES",
+    "MAKE_IMAGES",
     "MINED_SELECTION",
     "PlanProfile",
     "Workflow",
@@ -53,7 +54,6 @@ __all__ = [
     "load_workflow",
     "options",
     "resolve",
-    "resolve_ref",
     "resolve_workflow",
     "step_gives",
     "step_needs",
@@ -85,8 +85,10 @@ def _expected(error: ValidationError) -> str:
 MINE_STEP = "mine"
 CHECK_STEP = "check"
 TRAIN_STEP = "train"
+MAKE_IMAGES = "make_images"
 CHECKPOINT = "checkpoint"  # a plan profile delivers it: the trained checkpoint
 MINED_SELECTION = "mined_selection"  # a plan profile delivers it: the pool samples a mining-only plan mined
+GENERATED_IMAGES = "generated_images"  # a plan profile delivers it: the images of a plan that only makes some
 
 
 @dataclass(frozen=True)
@@ -152,7 +154,7 @@ class Workflow:
         """The plan profile its steps give: a workflow that checks a deployment, or mines to train, is the
         DEFT loop (today's behaviour); one that keeps the better checkpoint is judged under the KPI; any
         other ends ``completed`` with what its steps made (its targets judged, the plan not ended by them):
-        a mining-only workflow delivers the samples it mined.
+        a mining-only workflow delivers the samples it mined, and one that makes images these images.
         """
         kinds = {step["step"] for step in self.steps()}
         loop = CHECK_STEP in kinds or {MINE_STEP, TRAIN_STEP} <= kinds
@@ -161,6 +163,7 @@ class Workflow:
             *((CHECKPOINT, "training_artifacts") if TRAIN_STEP in kinds else ()),
             *(("gap_report",) if "analyze" in kinds else ()),
             *((MINED_SELECTION,) if MINE_STEP in kinds and not loop else ()),
+            *((GENERATED_IMAGES,) if MAKE_IMAGES in kinds else ()),
         )
         return PlanProfile(
             # a target is what a judged plan stops at or keeps by; any other plan reports what it measured
@@ -373,46 +376,5 @@ def resolve_workflow(
         fail(
             ErrorCode.WORKFLOW_ID_TAKEN,
             f"Workflow id {workflow.id} is predefined; give your workflow another id",
-        )
-    return workflow
-
-
-def resolve_ref(
-    ref: Mapping[str, Any],
-    configs: Mapping[str, Any] | None = None,
-    workflows: WorkflowRegistry | None = None,
-    *,
-    defaults: Mapping[str, Any],
-) -> Workflow:
-    """The Workflow a WorkflowRef names, verified by checksum.
-
-    ``configs`` maps sha256 -> config for custom workflows (the plan's request). A
-    predefined workflow whose checksum differs from the pinned one is ``workflow_changed``: the runner's
-    files are not the ones planned. A custom workflow missing from ``configs`` is ``workflow_missing``;
-    one whose config does not match the reference is ``workflow_mismatch``.
-    """
-    WorkflowRef.check(ref, "workflow ref")
-    if ref["source"] == WorkflowSource.PREDEFINED:
-        workflow = (workflows or default_workflows()).get(ref["id"])
-        if (workflow.version, workflow.sha256) != (ref["version"], ref["sha256"]):
-            fail(
-                ErrorCode.WORKFLOW_CHANGED,
-                f"Predefined workflow {ref['id']} differs from the planned one",
-                remediation="Plan again with this release, or run the release the plan pins",
-            )
-        return workflow
-    config = (configs or {}).get(ref["sha256"])
-    if config is None:
-        fail(
-            ErrorCode.WORKFLOW_MISSING,
-            f"Custom workflow {ref['id']} "
-            f"({ref['sha256'][: defaults['display']['digest_chars']]}) is not in the plan",
-            remediation="The plan's request must carry every custom workflow its revisions run",
-        )
-    workflow = resolve_workflow(config, workflows)
-    if (workflow.id, workflow.version, workflow.sha256) != (ref["id"], ref["version"], ref["sha256"]):
-        fail(
-            ErrorCode.WORKFLOW_MISMATCH,
-            f"The plan's config for {ref['id']} does not match its reference",
         )
     return workflow

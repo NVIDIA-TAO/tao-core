@@ -1,0 +1,297 @@
+{
+ "model": "siglip2-pas",
+ "pack": "siglip2-pas",
+ "fingerprint": "f1a1c0ef1c7781307fdd18f1bdde214b96847d764baa5df991e34834923e9de1",
+ "profile": "embedding.retrieval.v1",
+ "data_format": "retrieval.identities",
+ "analyzer": "analyze.siglip2-pas.retrieval",
+ "failure_kinds": [
+  "retrieval.miss_at_1",
+  "retrieval.low_ap",
+  "attribute.violation",
+  "attribute.confusion"
+ ],
+ "metrics": [
+  "retrieval_map",
+  "recall_at_1",
+  "recall_at_5"
+ ],
+ "supports_epochs": true,
+ "kpi": {
+  "objectives": [
+   {
+    "task": "embedding.retrieval.v1",
+    "metric": "retrieval_map",
+    "direction": "maximize",
+    "target": 0.95
+   }
+  ]
+ },
+ "methods": {
+  "gap_analysis": "astra_attribute",
+  "mining": "knn_embedding",
+  "synthetic": "copy_paste"
+ },
+ "config": {
+  "dtype": "float32",
+  "task_options": {
+   "trace_depth": 5
+  },
+  "gap_options": {
+   "vocab_dir": "/khai/data/pas-v3.1-light/vocab"
+  },
+  "model_name": "siglip2-pas",
+  "encryption_key": null,
+  "results_dir": null,
+  "wandb": {
+   "enable": false,
+   "mode": "offline",
+   "project": "KHAI",
+   "entity": "",
+   "group": "",
+   "tags": [
+    "training",
+    "khai"
+   ],
+   "reinit": false,
+   "sync_tensorboard": false,
+   "save_code": false,
+   "name": "KHAI training experiment",
+   "run_id": ""
+  },
+  "schema_version": 2,
+  "device": "cuda",
+  "model": {
+   "variant": "siglip2-so400m-patch16-256",
+   "snapshot": "/khai/models/hf/google/siglip2-so400m-patch16-256/e8708ab72d125807e45b36fb7d4e0aacbb59f379",
+   "adaptor_name": null,
+   "freeze_vision_encoder": false,
+   "freeze_text_encoder": false,
+   "image_size": 256,
+   "text_max_length": 64,
+   "init_logit_scale": null,
+   "init_logit_bias": null,
+   "canonicalize_text": false,
+   "lora": {
+    "vision": {
+     "rank": 64,
+     "alpha": 128.0
+    },
+    "text": {
+     "rank": 64,
+     "alpha": 128.0
+    }
+   }
+  },
+  "dataset": {
+   "train": {
+    "datasets": [],
+    "batch_size": 64,
+    "num_workers": 16,
+    "dataset_type": "custom",
+    "wds": {
+     "root_dir": null,
+     "shard_list_file": null,
+     "samples_per_shard": 10000
+    },
+    "balance_query_types": false,
+    "unique_caption_per_batch": false,
+    "include_attribute_metadata": true
+   },
+   "val": {
+    "datasets": [],
+    "batch_size": 16,
+    "num_workers": 4,
+    "metadata_match_eval": true,
+    "metadata_match_mode": "scalar_plus_accessories"
+   },
+   "augmentation": {
+    "enabled": false,
+    "crop": true,
+    "scale": [
+     0.4,
+     1.0
+    ],
+    "color_jitter": [
+     0.8,
+     0.32,
+     0.32,
+     0.32,
+     0.08
+    ],
+    "horizontal_flip": 0.0,
+    "grayscale": 0.2
+   },
+   "pin_memory": true,
+   "seed": 42
+  },
+  "train": {
+   "num_gpus": 1,
+   "gpu_ids": [
+    0
+   ],
+   "num_nodes": 1,
+   "seed": 1234,
+   "cudnn": {
+    "benchmark": false,
+    "deterministic": true
+   },
+   "num_epochs": 5,
+   "checkpoint_interval": 1,
+   "checkpoint_interval_unit": "epoch",
+   "validation_interval": 1,
+   "log_every_n_steps": 50,
+   "resume_training_checkpoint_path": null,
+   "results_dir": null,
+   "checkpointer": {
+    "enable_topk": false,
+    "replace_periodic": false,
+    "monitor": null,
+    "mode": null,
+    "save_top_k": 1,
+    "filename": "model_best_{epoch:03d}",
+    "dirpath": null,
+    "auto_insert_metric_name": false
+   },
+   "optim": {
+    "optimizer_type": "adamw",
+    "vision_lr": 9.13971426614473e-06,
+    "text_lr": 2.9080338560326244e-05,
+    "logit_lr": null,
+    "weight_decay": 0.002249987748436666,
+    "betas": [
+     0.9,
+     0.95
+    ],
+    "eps": 1e-06,
+    "warmup_steps": 0,
+    "scheduler": "cosine",
+    "lr_pulse": null
+   },
+   "loss_type": "siglip",
+   "siglip_loss_dist_impl": "gather",
+   "siglip_loss_mask_mode": "attribute_plus_accessory_match_positive",
+   "compatible_positive_weight": 1.0,
+   "compatible_positive_normalization": "per_query",
+   "triplet_loss_weight": 0.0,
+   "triplet_margin": 0.2,
+   "pa_loss_weight": null,
+   "pa_margin": null,
+   "pa_inverse_temperature": null,
+   "pa_top_ratio": null,
+   "logit_scale_min": 0.0,
+   "logit_scale_max": 4.605170185988092,
+   "precision": "fp16",
+   "grad_clip_norm": 1.0,
+   "grad_checkpointing": false,
+   "distributed_strategy": "ddp",
+   "pretrained_model_path": null,
+   "val_check_interval": null,
+   "accumulation_steps": 8
+  },
+  "evaluate": {
+   "datasets": [],
+   "batch_size": 16,
+   "num_workers": 8,
+   "num_gpus": 1,
+   "gpu_ids": [
+    0
+   ],
+   "num_nodes": 1,
+   "checkpoint": null,
+   "trt_engine": null,
+   "results_dir": null,
+   "text_file": null,
+   "pas_ground_truth_mode": "paired_caption"
+  },
+  "inference": {
+   "datasets": [],
+   "batch_size": 16,
+   "num_workers": 8,
+   "num_gpus": 1,
+   "gpu_ids": [
+    0
+   ],
+   "num_nodes": 1,
+   "checkpoint": null,
+   "trt_engine": null,
+   "results_dir": null,
+   "text_file": null
+  },
+  "mining": {
+   "prompts": null
+  },
+  "peft": {
+   "enabled": true,
+   "method": "lora",
+   "train_logit_calibration": true,
+   "vision": {
+    "mode": "lora",
+    "enabled": null,
+    "target_modules": [
+     "q_proj",
+     "k_proj",
+     "v_proj",
+     "out_proj"
+    ],
+    "num_last_blocks": 24,
+    "rank": 64,
+    "alpha": 128,
+    "dropout": 0.10093809460006695
+   },
+   "text": {
+    "mode": "lora",
+    "enabled": null,
+    "target_modules": [
+     "q_proj",
+     "k_proj",
+     "v_proj",
+     "out_proj"
+    ],
+    "num_last_blocks": 24,
+    "rank": 64,
+    "alpha": 128,
+    "dropout": 0.009450008726896691
+   }
+  },
+  "regularization": {
+   "enabled": false,
+   "embedding_mse_weight": 0.05,
+   "cosine_weight": 0.05,
+   "similarity_weight": 0.1
+  },
+  "export": {
+   "results_dir": null,
+   "gpu_id": 0,
+   "checkpoint": null,
+   "onnx_file": null,
+   "on_cpu": false,
+   "input_channel": 3,
+   "input_width": 224,
+   "input_height": 224,
+   "opset_version": 17,
+   "batch_size": -1,
+   "verbose": false,
+   "export_format": "onnx",
+   "image_input": "float32",
+   "encoder_type": "combined"
+  },
+  "gen_trt_engine": {
+   "results_dir": null,
+   "gpu_id": 0,
+   "onnx_file": null,
+   "trt_engine": null,
+   "timing_cache": null,
+   "batch_size": -1,
+   "verbose": false,
+   "tensorrt": {
+    "workspace_size": 1024,
+    "min_batch_size": 1,
+    "opt_batch_size": 1,
+    "max_batch_size": 16,
+    "data_type": "fp32",
+    "layers_precision": []
+   }
+  }
+ }
+}

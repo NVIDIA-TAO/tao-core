@@ -96,6 +96,11 @@ class GatewayClient:
         """The live progress of the session's plans (``plans``), as the gateway's plan threads last saw it."""
         return self._request("GET", f"/v1/sessions/{_segment(session_id)}/progress")
 
+    def list_workers(self) -> dict[str, Any]:
+        """The GPU workers of the gateway (``workers``), those that it cannot use for their version included,
+        and the version that it needs (``service_version``)."""
+        return self._request("GET", "/v1/workers")
+
     def put_storage_endpoint(self, endpoint: dict[str, Any]) -> dict[str, Any]:
         """Add or replace one S3 endpoint's credentials on the gateway."""
         return self._request("PUT", "/v1/storage/endpoints", json=endpoint)

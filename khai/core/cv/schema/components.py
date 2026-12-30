@@ -226,12 +226,15 @@ class RoutingDecisionItem(Document):
 
 
 class ChosenCause(Document):
-    """A root cause a round generates for: its ledger id (``RC-nn``), its failure group (``attribute=value``)
-    and the group's failures in the round's report."""
+    """A root cause a round generates for: its ledger id (``RC-nn``), the failure group the generator makes
+    (``attribute=value``) and the cause's failures in the round's report. A cause named otherwise (a failure
+    type a VLM defined, ``gap_analysis.astra_discover``) is made through the attribute groups its failures
+    violate: one entry per such group the generator makes, ``cause_name`` naming the cause itself."""
 
     cause: Text
     name: Text
     failures: int = Field(ge=0)
+    cause_name: Optional[Text] = None
 
 
 class RoundChoice(Document):
@@ -327,7 +330,7 @@ _ONE_TRAINING_SOURCE = {
 class GenerateRequest(Versioned):
     """The ``generator`` request: the round's routing (its decisions for the generator name the failures to
     generate for, its ``choice`` their causes and the ledger they come from) and the ``namespace`` that keeps
-    the new rows' ids apart from every other round's (the segment's name)."""
+    the new rows' ids apart from every other round's (the round's name)."""
 
     routing: RoutingResult
     namespace: Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]{0,31}$")]

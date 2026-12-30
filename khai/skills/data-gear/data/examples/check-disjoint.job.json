@@ -1,0 +1,67 @@
+{
+ "operation": "check_disjoint",
+ "payload_type": "khai.cv.op.v1",
+ "payload": {
+  "checkpoint": "",
+  "config": {},
+  "contract_version": 1,
+  "model": "",
+  "op_key": "bd01a8f5f64952c92b434a3b5a8bc4edd0fcc674783b8d36303de6bcd9a1c91e",
+  "operation": "check_disjoint",
+  "options": {
+   "datasets": {
+    "benchmark": {
+     "schema": "khai.dataset.v1",
+     "sha256": "96d25764ad47e7f6f1c384e1e149ca44052a5cf55be735089bec7457a1abd1ba",
+     "uri": "file:///khai/jobs/jobs/data-benchmark/outputs/objects/96d25764ad47e7f6f1c384e1e149ca44052a5cf55be735089bec7457a1abd1ba"
+    },
+    "mining_pool": {
+     "schema": "khai.dataset.v1",
+     "sha256": "68e89d34717730fca3200d1152b3c1eedb39d423c90ff8aff8b5e3398b472e09",
+     "uri": "file:///khai/jobs/jobs/data-mining-pool/outputs/objects/68e89d34717730fca3200d1152b3c1eedb39d423c90ff8aff8b5e3398b472e09"
+    },
+    "proxy": {
+     "schema": "khai.dataset.v1",
+     "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+     "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3"
+    }
+   },
+   "format": "retrieval.identities"
+  },
+  "output": ".",
+  "pack": ""
+ },
+ "plan_id": "deft-82617f16",
+ "project_id": "r1",
+ "run_id": "manual",
+ "step_id": "check-disjoint",
+ "stage": "planning",
+ "idempotency_key": "bd01a8f5f64952c92b434a3b5a8bc4edd0fcc674783b8d36303de6bcd9a1c91e",
+ "inputs": [
+  {
+   "sha256": "2688ce6ad2fb80e983fea3f06f64010f0f64e8b9efe76d985053bd25c2256270",
+   "schema": "dataset-file"
+  },
+  {
+   "sha256": "68e89d34717730fca3200d1152b3c1eedb39d423c90ff8aff8b5e3398b472e09",
+   "schema": "khai.dataset.v1"
+  },
+  {
+   "sha256": "89cf6ce94c35d07f390fd65082e11743b2b2112618902b28188d24a193254d5b",
+   "schema": "dataset-file"
+  },
+  {
+   "sha256": "96d25764ad47e7f6f1c384e1e149ca44052a5cf55be735089bec7457a1abd1ba",
+   "schema": "khai.dataset.v1"
+  },
+  {
+   "sha256": "cd3970b8f5cc67f1bd3caf0fdc4e73334099e160b21000b76700915696052c9b",
+   "schema": "dataset-file"
+  },
+  {
+   "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+   "schema": "khai.dataset.v1"
+  }
+ ],
+ "output_namespace": "operations/bd01a8f5f64952c92b434a3b5a8bc4edd0fcc674783b8d36303de6bcd9a1c91e"
+}

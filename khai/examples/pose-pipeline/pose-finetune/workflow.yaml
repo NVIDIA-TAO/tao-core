@@ -1,0 +1,29 @@
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata: {name: pose-finetune, plan: plan-2b8c40, gear: pose-finetune, skill: pose-finetune}
+steps:
+  - id: train
+    uses: pose-train
+    inputs:
+      checkpoint: ${plan.start_checkpoint}
+      images: ${plan.data.images}
+      train_list: ${plan.data.train_list}
+    with:
+      epochs: ${plan.epochs}
+      config: {dataset: {split: "${plan.data.split}"}}
+  - id: predict
+    uses: pose-predict
+    inputs:
+      checkpoint: ${steps.train.outputs.model}
+      images: ${plan.data.images}
+      frames: ${plan.data.val_list}
+    with:
+      config: {dataset: {split: "${plan.data.split}"}}
+  - id: score
+    uses: pose-score
+    inputs:
+      poses: ${steps.predict.outputs.poses}
+      truth: ${plan.data.val_truth}
+deliver:
+  model: ${steps.train.outputs.model}
+  score: ${steps.score.outputs.metrics}

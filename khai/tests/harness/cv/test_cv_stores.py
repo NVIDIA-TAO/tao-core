@@ -14,14 +14,14 @@ from harness_support import dataset_folder
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import ValidationError
 from khai.harness.cv.context import CvContext
-from khai.harness.cv.loop.session import load_site
 from khai.harness.cv.planner.feasibility import (
-    _same_filesystem,
     dataset_folder_issues,
     dataset_issues,
     dataset_location_issues,
 )
 from khai.harness.cv.registries.workflows import resolve_workflow
+from khai.harness.cv.site import load_site
+from khai.harness.cv.site_files import same_filesystem
 from khai.harness.cv.stores import ContainerPaths, Stores
 
 ROOTS = load_cv_defaults()["packs"]["container"]["roots"]
@@ -52,8 +52,15 @@ def test_the_site_file_declares_its_stores(tmp_path):
         json.dumps({"bindings": [], "stores": {"data": local("d"), "models": local("m"), "sources": {}}})
     )
     assert load_site(site).stores == Stores(tmp_path / "d", tmp_path / "m", {})
-    site.write_text(json.dumps({"bindings": []}))
-    assert load_site(site).stores is None
+    site.write_text(json.dumps({"stores": {"data": local("d")}}))
+    assert load_site(site).stores == Stores(tmp_path / "d", tmp_path / "models", {})
+
+
+def test_a_site_that_names_no_stores_has_them_beside_its_site_file(tmp_path):
+    site, stores = tmp_path / "site.json", Stores(tmp_path / "data", tmp_path / "models", {})
+    assert load_site(site).stores == stores  # there is no file
+    site.write_text("{}")
+    assert load_site(site).stores == stores
 
 
 def test_the_retired_key_settings_load_only_when_they_name_the_gateways_variables(tmp_path):
@@ -118,7 +125,7 @@ def test_a_dataset_on_another_filesystem_is_copied_whole_and_paths_are_quoted(tm
     dataset.mkdir()
     store.mkdir()
     context = CvContext(bindings={}, stores=Stores(store, tmp_path / "m"))
-    with mock.patch("khai.harness.cv.planner.feasibility._same_filesystem", return_value=False):
+    with mock.patch("khai.harness.cv.site_files.same_filesystem", return_value=False):
         (issue,) = dataset_location_issues(context, {"proxy": str(dataset)})
     target = store / "my data"
     assert issue["commands"] == [f"cp -a '{dataset}' '{target}'", f"mv '{dataset}' '{target}'"]
@@ -204,9 +211,9 @@ def test_a_dataset_folder_the_gateway_cannot_read_is_reported_and_its_contents_l
 
 
 def test_the_same_filesystem_check_follows_the_nearest_existing_folder(tmp_path):
-    assert _same_filesystem(tmp_path / "missing" / "data", tmp_path)
+    assert same_filesystem(tmp_path / "missing" / "data", tmp_path)
     with mock.patch.object(Path, "stat", side_effect=OSError):  # nothing can be read
-        assert not _same_filesystem(tmp_path, tmp_path)
+        assert not same_filesystem(tmp_path, tmp_path)
 
 
 def test_store_paths_are_rewritten_to_the_container_roots_and_references_kept(tmp_path):

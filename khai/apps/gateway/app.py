@@ -12,11 +12,13 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from khai import __version__
 from khai.core.errors import CapabilityError, ErrorCategory, KhaiError
+from khai.core.worker_version import WORKER_SERVICE_VERSION
 from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatEvent, ChatService
 
 from khai.apps.config.storage import s3_config, s3_endpoint
 from khai.apps.gateway.service import API_VERSION, PLANS_NOT_IMPLEMENTED, SessionService, plan_progress
+from khai.apps.gateway.workers import worker_views
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -125,7 +127,7 @@ def create_app(
     startup, and closed when it stops. ``gpu_smoke`` runs GPU smoke tests on that listener's
     workers on request; an active run is cancelled when the app stops, before the listener closes.
     ``storage_endpoints`` holds the S3 credentials users manage through ``/v1/storage/endpoints``.
-    ``cv_compute`` (the gear sessions' compute backend) runs its calls on the app's event loop from
+    ``cv_compute`` (the compute over all workers) runs its calls on the app's event loop from
     when the app starts, before the plans start. ``health`` (the gateway's ``SystemHealth``) checks
     the machine from when the app starts until it stops.
     """
@@ -183,7 +185,7 @@ def create_app(
                 await worker_listener.start()
                 cleanup.push_async_callback(worker_listener.close)
                 _LOGGER.info(
-                    "Worker listener accepting any worker on %s:%s",
+                    "Worker listener on %s:%s",
                     worker_listener.bind_host,
                     worker_listener.bound_port,
                 )
@@ -364,6 +366,16 @@ def create_app(
     async def remove_storage_endpoint(endpoint_url: str = Query(...)) -> Response:
         require_endpoints().remove(endpoint_url)
         return Response(status_code=204)
+
+    @app.get("/v1/workers")
+    async def list_workers() -> Any:
+        if worker_listener is None:
+            raise CapabilityError(WORKER_LISTENER_DISABLED, "This gateway has no workers: its listener is disabled")
+        return {
+            "api_version": API_VERSION,
+            "service_version": WORKER_SERVICE_VERSION,
+            "workers": worker_views(worker_listener.workers(), worker_listener.outdated_workers()),
+        }
 
     @app.post("/v1/smoke-tests/gpu", response_class=StreamingResponse, responses=_SSE_RESPONSES)
     async def gpu_smoke_test(body: GpuSmokeBody) -> StreamingResponse:

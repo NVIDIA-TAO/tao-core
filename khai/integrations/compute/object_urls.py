@@ -3,11 +3,10 @@
 
 """Sign the presigned object URLs workers ask for while they run Jobs' transfers.
 
-The host signs a GET, PUT or LIST URL for any object a registered worker asks for, with the
-credentials of the endpoint the URL names (``s3://`` URLs use the default endpoint at the time
-of signing). It does not check the object against the Job's declared transfers: a worker may
-read, list and write anywhere the host's credentials reach. Storage credentials never leave
-the host; the worker gets only the short-lived URL.
+The host signs a GET, PUT or LIST URL with the credentials of the endpoint the URL names
+(``s3://`` URLs use the default endpoint at the time of signing). The signer signs any object: the
+listener asks it only for what a running Job of the worker names (``job_access``). Storage
+credentials never leave the host; the worker gets only the short-lived URL.
 """
 
 import asyncio

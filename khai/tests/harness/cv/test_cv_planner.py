@@ -9,14 +9,8 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from harness_cv_support import (
-    BINDING,
-    MODEL,
-    binding_config,
-    fake_mgd_datasets,
-    mgd_fixture,
-    pas_request,
-)
+from cv_plan_support import default_models
+from harness_support import checkpoint, dataset_folder
 
 from khai.core.cv.request import normalize
 from khai.core.cv.vocab import ErrorCode
@@ -27,28 +21,38 @@ from khai.harness.cv.planner.input_determination import RequestInputDeterminatio
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.planner.model_selection import TeacherSelection
 from khai.harness.cv.registries.bindings import BindingCatalog
-from khai.harness.cv.runner import default_models
 
 TASK = "segmentation.referring.v1"
+MODEL, BINDING = "mask-grounding-dino", "pas-cpu"
+
+
+def pas_request(root):
+    """The CV request as a user writes it: folders with prepared data and the referring task."""
+    return {
+        "schema_version": 1,
+        "workflow": "deft_mining",
+        "deft_mining": {"iterations": 3},
+        "methods": {"mining": {"name": "knn_embedding", "params": {"top_k": 4, "max_samples": 1}}},
+        "task": TASK,
+        "model": {"candidates": [MODEL]},
+        "data": {role: dataset_folder(root / "data", role) for role in ("proxy", "mining_pool", "benchmark")},
+        "kpi": {"objectives": [{"metric": "mean_expression_iou", "target": 0.99}]},
+        "budget": {"gpu_hours": 4, "wall_clock_s": 3600},
+    }
 
 
 class PortsCase(unittest.TestCase):
-    """The site's PAS binding (the fake MGD pack) with its starting checkpoint; the request names data
-    under root."""
+    """A site with one model that has a checkpoint to start from; the request names data under root."""
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         root = Path(self.temporary.name)
-        self.fixture, binding, inputs = mgd_fixture(root, datasets=fake_mgd_datasets)
-        config = binding_config(
-            binding, id=BINDING, name="PAS fixture", simulation=True, checkpoint=inputs["checkpoint"]
-        )
-        self.context = CvContext(BindingCatalog(default_models(), [config]))
-        self.partial = pas_request(root)["payload"]
+        binding = {"id": BINDING, "model": MODEL, "checkpoint": checkpoint("m")}
+        self.context = CvContext(BindingCatalog(default_models(), [binding]))
+        self.partial = pas_request(root)
         self.request = normalize(self.partial)
 
     def tearDown(self):
-        self.fixture.close()
         self.temporary.cleanup()
 
     def codes(self, issues):

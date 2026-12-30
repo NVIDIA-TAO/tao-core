@@ -34,9 +34,6 @@ from pydantic import Field, model_validator
 from khai.core.cv.document import Document
 
 SYSTEM_TASK = "system"
-# The sealed benchmark's payload field holding the winner's ``SYSTEM_TASK`` metrics, measured where it deploys
-# by its run: the sealed run scores the task, and its KPI's deployment guards read these.
-SEALED_SYSTEM_METRICS = "system_metrics"
 _OBJECTIVE_KEYS = ("task", "metric", "target", "direction")
 
 

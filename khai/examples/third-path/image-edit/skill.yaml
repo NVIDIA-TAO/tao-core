@@ -1,0 +1,34 @@
+# The step card: what KHAI runs for a step that uses image-edit. SKILL.md says when to use it, and where the
+# step goes in a workflow file.
+apiVersion: khai.skill/v1
+name: image-edit
+version: 1.0.0
+description: Make new training images for chosen groups of failures by editing images of the mining pool.
+task:
+  type: docker
+  image: image_edit  # a name under images: in the SKILL.md of the master skill data-gear
+  command:
+    - python3
+    - ${skill.dir}/scripts/edit.py
+    - --routing=${inputs.routing}
+    - --gaps=${inputs.gaps}
+    - --pool=${inputs.pool}
+    - --files=${step.inputs}
+    - --count=${with.count}
+    - --round=${loop.round}
+    - --out=${step.outputs}
+requirements: {gpu: 1, shm: 2g, network: none}
+inputs:
+  routing: {format: khai.routing}  # empty when route sends nothing here, so the step is skipped
+  gaps: {format: khai.gap-analysis}
+  pool: {format: khai.dataset.v1}
+params:
+  groups:  # KHAI gives them to route, which sends these groups here
+    type: array
+    description: The groups of failures that this step makes images for, such as "accessory=black hat"
+  count: {type: integer, min: 1, max: 500, default: 20, description: How many images to make for each group}
+outputs:
+  rows: {format: khai.generated-rows, path: rows.json}
+  report: {type: json, path: report.json}
+timeout: 6h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

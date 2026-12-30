@@ -1,15 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The configuration declarations: khai's built-in one (enabling siglip2-pas only), test-installed
-ones, enabled folders, duplicates and cache resets; no other repository's ``khai.config`` entry
-point is read."""
+"""The configuration declarations: khai's built-in one (enabling siglip2-pas only), those of an operation
+image, test-installed ones, enabled folders, duplicates and cache resets; no other repository's
+``khai.config`` entry point is read."""
 
 import importlib.metadata
 
 import pytest
 
 from khai.core.cv.catalog.reader import model_manifests
-from khai.core.cv.config import ConfigSpec, installed, load_model, model_ids, specs
+from khai.core.cv.config import ConfigSpec, installed, load_model, model_ids, spec, specs
 from khai.core.cv.config.models.siglip2.default_config import ExperimentConfig as SigLIP2Experiment
 from khai.core.cv.config.models.siglip2_pas.default_config import ExperimentConfig as PasExperiment
 from khai.core.cv.config.spec import BUILT_IN
@@ -68,6 +68,39 @@ def test_an_installed_khai_config_entry_point_is_not_read(tmp_path, monkeypatch)
         assert sorted(model_manifests()) == BUILT_IN_MODELS
     finally:
         specs.cache_clear()
+
+
+@pytest.fixture
+def image(monkeypatch):
+    """The declarations of an operation image, a list that a test fills (``spec.reset`` makes it count)."""
+    brought = []
+    monkeypatch.setattr(spec, "_SOURCES", [lambda: brought])
+    yield brought
+    monkeypatch.undo()
+    spec.reset()
+
+
+def test_the_models_that_an_image_brings_are_declared_beside_khais_own(image):
+    """``khai.op`` names them (``register_source``); they change when the active stacks do."""
+    assert model_ids() == ("siglip2-pas",)
+    image.append(ConfigSpec(name="image", models="test_models"))
+    spec.reset()
+    assert [one.name for one in specs()] == ["image", "khai"]
+    assert model_ids() == ("probe-model", "siglip2-pas")
+    assert model_manifests()["probe_model"]["defaults"]["seed"] == 9
+    image.clear()
+    spec.reset()
+    assert model_ids() == ("siglip2-pas",)
+
+
+def test_a_test_may_install_what_the_image_brings_too(image):
+    """The suites of a repository run without its image and with it. Another one of that name is refused."""
+    image.append(ConfigSpec(name="image", models="test_models"))
+    with installed(ConfigSpec(name="image", models="test_models")):
+        assert model_ids() == ("probe-model", "siglip2-pas")
+    with installed(ConfigSpec(name="image")):
+        with pytest.raises(ValueError, match="Duplicate configuration declaration 'image' from test_models"):
+            specs()
 
 
 def test_one_declaration_lists_its_models():

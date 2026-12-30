@@ -38,12 +38,12 @@ rule: workers dial in through a forward.
 | Host address | Into | For |
 | --- | --- | --- |
 | `127.0.0.1:KHAI_GATEWAY_PORT` (8650) | the gateway's REST service | The CLI, on loopback only. |
-| `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (`0.0.0.0:2333`) | the worker listener | Workers: one on this machine dials `127.0.0.1:2333`, one on another machine `<this machine's address>:2333`. Inside the sandbox the listener binds `0.0.0.0`, because the forward is its only way in. |
+| `KHAI_WORKER_LISTENER_ADDRESS:KHAI_WORKER_LISTENER_PORT` (`0.0.0.0:2333`) | the worker listener | Workers: one on this machine dials `127.0.0.1:2333`, one on another machine `<this machine's address>:2333`. Inside the sandbox the listener binds `0.0.0.0`, because the forward is its only way in. There is no login: every machine that reaches this port can register as a worker, so use it on a trusted network. The channel is plain text unless you set up an [encrypted channel](docs/integrations/compute.md#encrypted-channel). |
 
 ## Folders mounted from the host
 
-- **`KHAI_WORK_DIR`**, read-write at the same path: the site (`site.json`), the `data/` and `models/`
-  stores, the plan state (`state/`), the gear sessions (`gears/`) and the gateway's logs
+- **`KHAI_WORK_DIR`**, read-write at the same path: the optional `site.json`, the `data/` and `models/`
+  stores, the plans (`state/`), what their steps make (`gears/`) and the gateway's logs
   (`logs/gateway/`) ([working folder](Architecture.md#working-folder)). With a GPU worker on this machine it is the
   worker's `<KHAI_TARGET_ROOT>/data` folder, so the gateway and the worker share files directly.
 - **`KHAI_SANDBOX_MOUNTS`**, optional: more comma-separated absolute host folders, each at its own path
@@ -53,7 +53,7 @@ rule: workers dial in through a forward.
 Host folders need an OpenShell gateway that allows bind mounts: `allow_driver_config` and
 `enable_bind_mounts` in its config (`~/.config/openshell/gateway.toml`, named by
 `OPENSHELL_GATEWAY_CONFIG` in `~/.config/openshell/gateway.env`). Onboarding asks before writing that
-config, and only where none exists ([gear-session Jobs under OpenShell](Knowledge.md#gear-session-jobs-under-openshell)).
+config, and only where none exists ([steps under OpenShell](Knowledge.md#steps-under-openshell)).
 OpenShell calls this an unsafe operator override: every sandbox of that OpenShell gateway may then
 mount host folders.
 

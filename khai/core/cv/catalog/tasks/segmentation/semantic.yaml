@@ -44,11 +44,15 @@ options_schema:
   additionalProperties: false
   properties:
     class_ids:
+      description: The ids of the classes in the masks, in the order of the model's outputs.
       type: array
       items: {type: integer}
       minItems: 1
       uniqueItems: true
-    ignore_index: {type: integer, default: 255}
+    ignore_index:
+      description: The id of pixels without a class. They do not count.
+      type: integer
+      default: 255
 gap_analysis:
   failure_kinds: [semantic.low_iou, semantic.missed_class, semantic.class_confusion, semantic.spurious_class]
   version: 1.1.0

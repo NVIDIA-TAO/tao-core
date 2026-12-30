@@ -12,6 +12,8 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from workflow_app_support import write_site
+
 from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.bootstrap.profiles import credential_name
 from khai.apps.cli.configuration import configure, configure_effort, show_registry_status
@@ -103,9 +105,10 @@ def test_system_values_are_saved_in_the_form_the_launchers_read(tmp_path):
 
 
 def test_runtime_updates_and_plan_binding(tmp_path, monkeypatch):
+    write_site(tmp_path)
     store = WorkspaceConfig(tmp_path)
     base = {"KHAI_WORK_DIR": str(tmp_path), "KHAI_CV_KNOWLEDGE": "false",
-            "KHAI_WORKER_LISTENER_ENABLED": "false", "KHAI_PLAN_POLL_SECONDS": "0",
+            "KHAI_WORKER_LISTENER_ADDRESS": "127.0.0.1", "KHAI_WORKER_LISTENER_PORT": "0", "KHAI_PLAN_POLL_SECONDS": "0",
             "KHAI_DATABASE_PATH": str(tmp_path / "sessions.db"), "KHAI_TELEMETRY_ENABLED": "false"}
     env = {**base, **store.migrate(base, base)}
     live = GatewayConfiguration(store, env)
@@ -204,6 +207,7 @@ def test_runtime_updates_and_plan_binding(tmp_path, monkeypatch):
             assert store.read()["userconfig"]["KHAI_SDG_VERIFIER_MODEL"] == "pas-vlm"
             assert put("sdg", **{k: "" for k in sdg}).status_code == 200
             assert live.profiles.current[0].sdg is None and live.profiles.current[1].sdg_endpoint is None
+            assert verifier_ref not in os.environ and "verifier-key" not in live.profiles.file.read_text()
             assert put("hugging_face", api_key="hf-test").status_code == 200
             assert os.environ["HF_TOKEN"] == "hf-test"
             count = len(requests)

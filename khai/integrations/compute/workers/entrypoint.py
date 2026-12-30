@@ -13,7 +13,7 @@ import stat
 import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -29,6 +29,7 @@ from khai.core.contracts.compute_projects import (
     ProjectState,
     project_key,
 )
+from khai.core.contracts.images import MAX_IMAGE_ERROR_CHARS, ImageState, PullState, is_image
 from khai.core.contracts.jobs import (
     BindMount,
     ContainerSpec,
@@ -41,15 +42,19 @@ from khai.core.contracts.jobs import (
     JobSnapshot,
     JobSpec,
     JobState,
+    ObjectLinks,
     ObjectTransfer,
     job_handle,
 )
+from khai.core.contracts.sandboxes import CodeResult, CodeRun, FilePart
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.workers import (
     MAX_MOUNT_TOKEN_CHARS,
+    MAX_PROGRESS_CHARS,
     MAX_READINESS_ERROR_CHARS,
     MOUNT_CHECK_FILE,
     READINESS_GPU,
+    READINESS_GPU_FREE,
     READINESS_IMAGE,
 )
 from khai.core.errors import (
@@ -90,6 +95,7 @@ from khai.integrations.compute.workers.settings import (
 from khai.integrations.telemetry import resources as system_state
 
 if TYPE_CHECKING:
+    from khai.integrations.compute.workers.sandboxes import WorkerSandboxes
     from khai.integrations.compute.workers.transfers import WorkerTransfers
     from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring
 
@@ -102,8 +108,19 @@ STATE_FILE_MODE = 0o660
 _OPERATION_EXIT_POLL_SECONDS = 0.5
 _RESOURCE_HOOK_TIMEOUT_SECONDS = 10.0
 _RESOURCE_FINISH_RETRY_SECONDS = 1.0
+_PULL_ANSWER_SECONDS = 2.0  # how long a question about an image waits for a pull that ends soon
+_PULL_RESULT_SECONDS = 30.0  # how long the end of a pull is known to callers that ask again
+_MAX_IMAGE_PULLS = 8  # at the same time; Docker itself fetches three layers at once
 # Asks the host for the value of one credential of a Job (``WorkerConnection.resolve_credential``).
 CredentialResolver = Callable[[CredentialRequest], Awaitable[CredentialReply]]
+
+
+@dataclass
+class _ImagePull:
+    """A pull of an image. ``until``: when its result is forgotten; None while it runs."""
+
+    task: "asyncio.Task[ImageState]"
+    until: float | None = None
 
 
 def _shared_with_this_account(details: os.stat_result) -> bool:
@@ -130,14 +147,31 @@ OUTPUT_MASK = "[masked]"
 _TERMINAL_CODES = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]")
 
 
-def _forwarded(handle: JobHandle, stream: Iterable[bytes], secrets: Iterable[str]) -> Iterator[bytes]:
+def _masked(stream: Iterable[bytes], secrets: Iterable[str]) -> Iterator[bytes]:
+    """``stream`` with each of the ``secrets`` in it replaced by ``OUTPUT_MASK``. The end of a chunk that may
+    be the beginning of a secret waits for the next chunk."""
+    values = sorted({value.encode() for value in secrets if value}, key=len, reverse=True)
+    pending = b""
+    for chunk in stream:
+        text = pending + chunk
+        for value in values:
+            text = text.replace(value, OUTPUT_MASK.encode())
+        starts = (size for value in values for size in range(1, len(value)) if text.endswith(value[:size]))
+        shown = len(text) - max(starts, default=0)
+        pending = text[shown:]
+        if shown:
+            yield text[:shown]
+    if pending:
+        yield pending
+
+
+def _forwarded(handle: JobHandle, stream: Iterable[bytes]) -> Iterator[bytes]:
     """``stream``'s chunks, unchanged, each line of them written to ``JOB_OUTPUT`` on the way (see
-    ``ExecutionWorker``): ``Job <plan>/<project>/<run>/<job> output: <line>``, the ``secrets``
-    masked; the lines past ``MAX_OUTPUT_LINES_PER_MINUTE`` are counted and their number logged."""
+    ``ExecutionWorker``): ``Job <plan>/<project>/<run>/<job> output: <line>``; the lines past
+    ``MAX_OUTPUT_LINES_PER_MINUTE`` are counted and their number logged."""
     execution = handle.key.execution
     ids = (execution.plan_id, execution.project_id, execution.run_id, execution.job_id)
     name = "/".join(str(part or "-") for part in ids)
-    masks = sorted({value for value in secrets if value}, key=len, reverse=True)
     pending, window, sent, left_out = b"", time.monotonic(), 0, 0
 
     def report_left_out() -> None:
@@ -156,8 +190,6 @@ def _forwarded(handle: JobHandle, stream: Iterable[bytes], secrets: Iterable[str
         text = _TERMINAL_CODES.sub("", text).rstrip()
         if not text:
             return
-        for value in masks:
-            text = text.replace(value, OUTPUT_MASK)
         now = time.monotonic()
         if now - window >= 60:
             report_left_out()
@@ -253,6 +285,16 @@ def _mount_token(path: Path) -> str:
     return text
 
 
+def _may_share_a_gpu(first: tuple[str, ...], second: tuple[str, ...]) -> bool:
+    """Whether two requests for GPUs can name the same one. ``all`` is every GPU, and an index and a UUID
+    may be the same GPU, so only two lists of the same kind without a common entry are surely apart."""
+    if not first or not second:
+        return False
+    if ("all",) in (first, second) or set(first) & set(second):
+        return True
+    return any(a.isdigit() != b.isdigit() for a in first for b in second)
+
+
 def _engine_unavailable(error: KhaiError) -> bool:
     """Recognize engine uncertainty without hiding durable-state or validation faults."""
     return isinstance(error, ProviderError) and error.code in {
@@ -305,7 +347,8 @@ class ExecutionWorker:
 
     One Job executes at a time in a Project container. Closing an idle Project
     or cancelling the Project stops its container; a Job never restarts/stops
-    it. Job-only cancellation is explicitly unsupported. WorkerService exposes
+    it. Cancelling one Job only asks its operation to end, with the file that the
+    operation looks for (``ContainerSpec.cancel_file``). WorkerService exposes
     these methods through the configured local or remote worker channel.
 
     A Job runs up to three phases in order: its pre transfers, its container
@@ -315,7 +358,8 @@ class ExecutionWorker:
     active Job throughout and stops with the Project. Transfers are never resumed
     or started after a worker restart: a Job interrupted in a transfer phase, or
     whose container operation ends after a restart with post transfers pending,
-    becomes UNKNOWN.
+    becomes UNKNOWN. One without a container operation has FAILED instead: its
+    transfers can be made again, and its Project takes further Jobs.
 
     A container operation with credentials (``ContainerSpec.credentials``) gets their values from
     ``credentials``, which asks the host for each when the operation starts (bound to
@@ -324,12 +368,21 @@ class ExecutionWorker:
     unanswered one fails the Job before its operation starts. A worker without ``credentials``
     refuses such Jobs (``credentials_unsupported``).
 
-    A container operation's output (its stdout and stderr) is kept with its Job, bounded (``logs``),
-    and with ``forward_output`` also written to this service's log line by line (``JOB_OUTPUT``,
-    ``_forwarded``), so ``journalctl -u khai-worker`` shows it next to the Job's states: each line
-    after the Job's ids, as a terminal would show it (a line a progress bar redrew, its last state;
-    no colour codes), cut at ``MAX_OUTPUT_LINE_CHARS``, at most ``MAX_OUTPUT_LINES_PER_MINUTE`` a
-    minute per Job (the rest counted), and the operation's credential values masked.
+    A Project with ``exclusive_gpus`` is alone on its GPUs. It is refused while another active Project
+    of this worker may use one of them (``worker_gpu_busy``) or a program this worker did not start
+    holds memory there (``gpu_in_use``), and other Projects are refused those GPUs until it ends.
+
+    A Project can have a sandbox beside its container, in which ``sandboxes`` runs the scripts of an agent
+    with the image, the files and the GPUs of the container. That it may exist is saved before it is made,
+    and such a Project ends only when its sandbox is gone. A worker without ``sandboxes`` makes none
+    (``sandboxes_unsupported``).
+
+    A container operation's output (its stdout and stderr) is kept with its Job, bounded (``logs``) and
+    with the operation's credential values masked (``_masked``). With ``forward_output`` it is also
+    written to this service's log line by line (``JOB_OUTPUT``, ``_forwarded``), so ``journalctl -u
+    khai-worker`` shows it next to the Job's states: each line after the Job's ids, as a terminal would
+    show it (a line a progress bar redrew, its last state; no colour codes), cut at
+    ``MAX_OUTPUT_LINE_CHARS``, at most ``MAX_OUTPUT_LINES_PER_MINUTE`` a minute per Job (the rest counted).
     """
 
     def __init__(
@@ -350,6 +403,7 @@ class ExecutionWorker:
         credentials: CredentialResolver | None = None,
         forward_output: bool = True,
         finished_plan_retention_seconds: float = DEFAULT_FINISHED_PLAN_RETENTION_SECONDS,
+        sandboxes: "WorkerSandboxes | None" = None,
     ) -> None:
         if not isinstance(scope, AccessScope) or not isinstance(target_id, str) or not target_id.strip():
             raise ValidationError("invalid_worker_identity", "Worker scope and target are required")
@@ -436,6 +490,7 @@ class ExecutionWorker:
         self._pull_threads: dict[str, threading.Thread] = {}
         self._pull_io_lock = threading.Lock()
         self._live_pulls = 0
+        self._image_pulls: dict[str, _ImagePull] = {}  # by the name that was asked for
         self._close_runtime_after_pulls = False
         self._deferred_close_failed = False
         self.telemetry = telemetry
@@ -446,6 +501,8 @@ class ExecutionWorker:
         self.runtime = runtime
         self.launch_policy = launch_policy
         self.transfers = transfers
+        self.sandboxes = sandboxes
+        self._sandboxes_unknown: set[str] = set()  # Projects whose sandbox this worker cannot look for
         self.credentials = credentials
         self.max_active_projects = max_active_projects
         self.stop_timeout_seconds = stop_timeout_seconds
@@ -559,6 +616,8 @@ class ExecutionWorker:
             guard.close()
             raise ConflictError("worker_already_running", "Another service owns this worker state") from error
         self._guard = guard
+        if self.sandboxes is not None:
+            self.sandboxes.start()
         try:
             for project in await asyncio.to_thread(self.projects.entries):
                 self._scope(project.handle.key)
@@ -635,6 +694,8 @@ class ExecutionWorker:
             job_state(self.telemetry, entry.snapshot, entry.snapshot.state)
             if entry.start_requested and entry.snapshot.state.terminal and self.accounting is not None:
                 await self._observe_execution_timing(entry.handle)
+        if self.launch_policy.data_dir is not None:
+            self._delete_set_aside()  # what an earlier run of this service had no time to delete
         _LOGGER.info(
             "Worker state recovered: %d active Projects, %d unfinished Jobs",
             sum(not entry.snapshot.state.terminal for entry in projects),
@@ -661,6 +722,8 @@ class ExecutionWorker:
                     stop_reason="accounting_unavailable",
                     accounting_uncertain=True,
                 )
+        if any([not self._sandbox_gone(entry) for entry in entries]) and self.sandboxes is not None:
+            await self.sandboxes.settle()  # this service ends now, so no later look can go on
         for entry in entries:
             try:
                 if not entry.snapshot.state.terminal:
@@ -783,10 +846,12 @@ class ExecutionWorker:
         existing = await asyncio.to_thread(self.projects.lookup, spec.key)
         if existing is None:
             await self._require_budget(spec)
+            await asyncio.to_thread(self.launch_policy.make_folders, spec.container)
             await asyncio.to_thread(self.launch_policy.validate, spec.container)
             active = await asyncio.to_thread(self.projects.active_entries)
             if len(active) >= self.max_active_projects:
                 raise ConflictError("worker_project_capacity", "Close a Project before preparing another")
+            await asyncio.to_thread(self._require_gpus, spec)
         entry = await asyncio.to_thread(self.projects.reserve, spec)
         project_profile(self.telemetry, entry)
         project_state(self.telemetry, entry.snapshot, entry.snapshot.state)
@@ -857,7 +922,7 @@ class ExecutionWorker:
                     )
                     # The rejected create had no container effect; there is no
                     # cleanup left to keep this diagnostic membership active.
-                    await self._finish_resource_project(project_identity(entry.handle.key))
+                    await self._container_gone(entry)
                 elif error.code == "docker_configuration_warning":
                     await self._project_update(
                         entry.handle,
@@ -915,6 +980,25 @@ class ExecutionWorker:
         )
         return entry.handle
 
+    def _require_gpus(self, spec: ProjectSpec) -> None:
+        """Refuse ``spec`` its GPUs while a Project that is, or wants to be, alone on one of them is in
+        the way; one with ``exclusive_gpus`` also while a program outside KHAI uses them."""
+        wanted = spec.container.resources.gpu_devices
+        if not wanted:
+            return
+        for entry in self.projects.active_entries():
+            if entry.handle.key == spec.key:
+                continue
+            # A Project from before its settings were kept may use any GPU.
+            used = entry.spec.container.resources.gpu_devices if entry.spec else ("all",)
+            alone = spec.exclusive_gpus or (entry.spec is not None and entry.spec.exclusive_gpus)
+            if alone and _may_share_a_gpu(wanted, used):
+                raise ConflictError(
+                    "worker_gpu_busy", "Another Project of this worker uses one of these GPUs", retryable=True
+                )
+        if spec.exclusive_gpus:
+            self.runtime.check_gpus_free(wanted)
+
     async def lookup_project(self, key: ProjectKey) -> ProjectHandle | None:
         """Find the accepted Project handle for the configured worker scope."""
         self._scope(key)
@@ -953,9 +1037,12 @@ class ExecutionWorker:
 
     async def check_readiness(self, spec: ProjectSpec) -> tuple[dict[str, str], int]:
         """Whether this worker could run ``spec``'s container now, by readiness check
-        (``READINESS_CHECKS``): its Docker holds the container's pinned image, or can pull it with the
-        registry login this account has (``check_pull_access``), and the NVIDIA driver, the GPUs the
-        container asks for and the NVIDIA Container Toolkit are ready (``check_prerequisites``).
+        (``READINESS_CHECKS``): its Docker holds the container's pinned image or can pull it with the
+        registry login this account has (``check_pull_access``); the NVIDIA
+        driver, the GPUs the container asks for and the NVIDIA Container Toolkit are ready
+        (``check_prerequisites``).
+
+        For a Project with ``exclusive_gpus``, also whether nothing else uses those GPUs now.
 
         Returns each failed check's reason (its error code and message) and the bytes free on the disk
         holding this worker's state directory. Nothing is prepared, pulled or changed, and nothing is
@@ -964,10 +1051,13 @@ class ExecutionWorker:
         self._scope(spec.key)
         self._ready()
         container = spec.container
+
         checks = {
             READINESS_IMAGE: lambda: self.runtime.check_pull_access(container),
             READINESS_GPU: lambda: self.runtime.check_prerequisites(container.resources.gpu_devices),
         }
+        if spec.exclusive_gpus:
+            checks[READINESS_GPU_FREE] = lambda: self._require_gpus(spec)
         errors = {}
         for name, check in checks.items():
             try:
@@ -1006,20 +1096,27 @@ class ExecutionWorker:
         leave a daemon download finishing in Docker's cache, but never creates
         or starts a container. Live threads retain their capacity slot.
         """
+        done, thread = self._pull_in_thread(lambda: self.runtime.pull_image(spec.container))
+        self._pull_threads[handle.request_digest] = thread
+        await done
+
+    def _pull_in_thread(self, pull: Callable[[], _T]) -> tuple["asyncio.Future[_T]", threading.Thread]:
+        """Run ``pull`` in a thread of its own that nothing waits for at shutdown, and give its future. The
+        Docker client stays open until the last such thread has ended."""
         loop = asyncio.get_running_loop()
         done = loop.create_future()
 
-        def complete(error: Exception | None) -> None:
+        def complete(result: Any, error: Exception | None) -> None:
             if not done.done():
                 if error is None:
-                    done.set_result(None)
+                    done.set_result(result)
                 else:
                     done.set_exception(error)
 
-        def pull() -> None:
-            error = None
+        def run() -> None:
+            result = error = None
             try:
-                self.runtime.pull_image(spec.container)
+                result = pull()
             except Exception as failure:
                 error = failure
             finally:
@@ -1033,12 +1130,11 @@ class ExecutionWorker:
                         self._deferred_close_failed = True
                         _LOGGER.warning("Deferred Docker client cleanup failed")
             try:
-                loop.call_soon_threadsafe(complete, error)
+                loop.call_soon_threadsafe(complete, result, error)
             except RuntimeError:
                 pass  # Event loop is closed; only the image-cache operation remains.
 
-        thread = threading.Thread(target=pull, name="khai-image-pull", daemon=True)
-        self._pull_threads[handle.request_digest] = thread
+        thread = threading.Thread(target=run, name="khai-image-pull", daemon=True)
         with self._pull_io_lock:
             self._live_pulls += 1
         try:
@@ -1047,7 +1143,53 @@ class ExecutionWorker:
             with self._pull_io_lock:
                 self._live_pulls -= 1
             raise
-        await done
+        return done, thread
+
+    @_accepted
+    async def pull_image(self, image: str) -> ImageState:
+        """Get ``image`` (named by its tag or its digest) into this worker's Docker, before a step needs it.
+
+        It does not wait for the pull: call it again until the state is no longer ``pulling``. There is one
+        pull of an image at a time, however often it is asked for. How the last one ended is known for
+        ``_PULL_RESULT_SECONDS``, for callers that ask again; a later call pulls anew, so that a tag that
+        was moved in the registry counts. ``pinned`` names the image by its digest, for the containers.
+        """
+        if not is_image(image):
+            raise ValidationError("invalid_container_image", "This is no name of a container image")
+        self._ready()
+        now = time.monotonic()
+        self._image_pulls = {
+            name: one for name, one in self._image_pulls.items() if one.until is None or one.until > now
+        }
+        pull = self._image_pulls.get(image)
+        if pull is None:
+            if sum(one.until is None for one in self._image_pulls.values()) >= _MAX_IMAGE_PULLS:
+                raise ProviderError(
+                    "image_pull_busy", "This worker pulls as many images as it may at once", retryable=True
+                )
+            _LOGGER.info("Pulling the image %s", image)
+            pull = self._image_pulls[image] = _ImagePull(asyncio.create_task(self._fetch_image(image)))
+        # An image that is here already is ready at once; a real pull takes longer than any caller waits
+        await asyncio.wait((pull.task,), timeout=_PULL_ANSWER_SECONDS)
+        if not pull.task.done():
+            return ImageState(image=image, state=PullState.PULLING)
+        return pull.task.result()
+
+    async def _fetch_image(self, image: str) -> ImageState:
+        """Pull it, and say how that ended. It never fails itself."""
+        started = time.monotonic()
+        try:
+            done, _ = self._pull_in_thread(lambda: self.runtime.fetch_image(image))
+            state = ImageState(image=image, state=PullState.READY, pinned=await done)
+            took = time.monotonic() - started
+            _LOGGER.info("The image %s is ready after %.0f s: %s", image, took, state.pinned)
+        except Exception as error:
+            known = isinstance(error, KhaiError)
+            text = f"{error.info.message} ({error.code})" if known else "The pull failed, nobody knows why"
+            _LOGGER.warning("Cannot pull the image %s: %s", image, text, exc_info=None if known else error)
+            state = ImageState(image=image, state=PullState.FAILED, error=text[:MAX_IMAGE_ERROR_CHARS])
+        self._image_pulls[image].until = time.monotonic() + _PULL_RESULT_SECONDS
+        return state
 
     @observed("worker.image.prepare", component="execution_worker")
     async def _pull_and_prepare(self, spec: ProjectSpec, handle: ProjectHandle) -> None:
@@ -1063,6 +1205,8 @@ class ExecutionWorker:
                 try:
                     if pull_failure is not None:
                         raise pull_failure
+                    # A pull can take long enough for another program to take the GPUs.
+                    await asyncio.to_thread(self._require_gpus, spec)
                     await self._prepare_project(spec)
                 except Exception as failure:
                     current = await asyncio.to_thread(self.projects.load, handle)
@@ -1195,15 +1339,17 @@ class ExecutionWorker:
             )
 
     async def _cleanup_container(self, entry: ProjectEntry) -> None:
-        """Remove only this journal's stopped container, after preserving Job evidence."""
+        """Remove only this journal's stopped container, after preserving Job evidence. Its sandbox goes
+        first."""
         self._cleanup_pending[entry.handle.request_digest] = entry.handle
+        if not self._sandbox_gone(entry):
+            return  # the next safety pass goes on
         observation = await asyncio.to_thread(
             self.runtime.inspect_container,
             entry.snapshot.container_id or "khai-project-" + project_identity(entry.handle.key)[:40],
         )
         if observation is None:
-            self._cleanup_pending.pop(entry.handle.request_digest, None)
-            await self._finish_resource_project(project_identity(entry.handle.key))
+            await self._container_gone(entry)
             return
         self._owned(entry.handle, observation, entry.spec.container.image if entry.spec else None)
         if observation.running:
@@ -1213,16 +1359,48 @@ class ExecutionWorker:
             )
             observation = await asyncio.to_thread(self.runtime.inspect_container, observation.container_id)
             if observation is None:
-                self._cleanup_pending.pop(entry.handle.request_digest, None)
-                await self._finish_resource_project(project_identity(entry.handle.key))
+                await self._container_gone(entry)
                 return
             self._owned(entry.handle, observation, entry.spec.container.image if entry.spec else None)
             if observation.running:
                 raise ProviderError("project_cleanup_pending", "Owned stale container has not stopped")
         await self._capture_exit(entry, observation)
         await asyncio.to_thread(self.runtime.remove_container, observation.container_id)
+        await self._container_gone(entry)
+
+    async def _container_gone(self, entry: ProjectEntry) -> None:
+        """What waited until a Project has no container any more."""
         self._cleanup_pending.pop(entry.handle.request_digest, None)
+        if self.sandboxes is not None:
+            self.sandboxes.forget(entry.handle)
+        await asyncio.to_thread(self._discard_scratch, entry)
         await self._finish_resource_project(project_identity(entry.handle.key))
+
+    def _discard_scratch(self, entry: ProjectEntry) -> None:
+        """Delete the folder that belonged to the Project's container alone, unless another Project has it
+        by now. The deletion itself does not hold up the worker: it may take minutes."""
+        scratch = entry.spec.container.data_scratch if entry.spec else None
+        data_dir = self.launch_policy.data_dir
+        if scratch is None or data_dir is None or not (data_dir / scratch).exists():
+            return
+        if any(
+            other.handle.key != entry.handle.key
+            and other.spec is not None
+            and other.spec.container.data_scratch == scratch
+            for other in self.projects.active_entries()
+        ):
+            return
+        folder = self.launch_policy.set_aside(entry.spec.container)
+        if folder is not None:
+            self._delete_set_aside(folder)
+
+    def _delete_set_aside(self, folder: Path | None = None) -> None:
+        threading.Thread(
+            target=self.launch_policy.delete_set_aside,
+            args=(folder,),
+            name="khai-delete-folder",
+            daemon=True,
+        ).start()
 
     async def _project_jobs(self, key: ProjectKey) -> list[JobEntry]:
         """The Project's Jobs, read through the journal's ``project`` index."""
@@ -1263,7 +1441,7 @@ class ExecutionWorker:
             ProjectState.STOP_REQUESTED,
             error=_error(
                 "stop_confirmation_pending",
-                "Container stop still requires confirmation",
+                "The end of the container, or of its sandbox, still requires confirmation",
                 retryable=True,
                 details={"cause_code": cause},
             ),
@@ -1276,6 +1454,8 @@ class ExecutionWorker:
             return entry.snapshot
         kind = entry.stop_kind or kind
         await self._project_update(handle, ProjectState.STOP_REQUESTED, error=entry.snapshot.error)
+        if not self._sandbox_gone(entry):
+            return (await self._stop_pending(handle, "sandbox_still_open")).snapshot
         if self.telemetry is not None:
             self.telemetry.record(
                 "compute.project.submission_gate_closed",
@@ -1403,7 +1583,6 @@ class ExecutionWorker:
                     "project_stopping",
                     "execution_budget_exhausted",
                     "execution_budget_mismatch",
-                    "image_not_allowed",
                     "unsafe_mount_source",
                     "mount_source_not_allowed",
                     "unsupported_docker_option",
@@ -1493,12 +1672,16 @@ class ExecutionWorker:
             spec.container.image,
             spec.container.mounts,
             spec.container.data_dir_mount,
+            spec.container.data_mounts,
+            spec.container.data_scratch,
             spec.container.resources,
             spec.container.docker_options,
         ) != (
             profile.image,
             profile.mounts,
             profile.data_dir_mount,
+            profile.data_mounts,
+            profile.data_scratch,
             profile.resources,
             profile.docker_options,
         ):
@@ -1681,7 +1864,7 @@ class ExecutionWorker:
         Job itself (see ``_get_job``) unless post transfers follow it; otherwise the last
         transfer phase records the Job's success.
         """
-        if spec.pre_transfers and not await self._transfer(handle, owner, spec.pre_transfers):
+        if spec.pre_transfers and not await self._transfer(handle, owner, spec.pre_transfers, spec.links):
             return
         if spec.container is not None:
             await self._execute(handle, owner, spec.container)
@@ -1716,9 +1899,13 @@ class ExecutionWorker:
 
     @observed("worker.job.transfer", component="execution_worker")
     async def _transfer(
-        self, handle: JobHandle, owner: ProjectHandle, transfers: tuple[ObjectTransfer, ...]
+        self,
+        handle: JobHandle,
+        owner: ProjectHandle,
+        transfers: tuple[ObjectTransfer, ...],
+        links: ObjectLinks | None = None,
     ) -> bool:
-        """Run one transfer phase of a Job; whether every transfer of it succeeded.
+        """Run one transfer phase of a Job, its ``links`` last; whether every part of it succeeded.
 
         A failed transfer fails the Job. Cancellation (a Project stop or worker shutdown)
         propagates: the stop has recorded the outcome already, and one left unrecorded becomes
@@ -1728,7 +1915,7 @@ class ExecutionWorker:
             if not await _settle(self._begin_transfers(handle, owner)):
                 return False
             try:
-                artifacts = await self.transfers.run(handle, transfers)
+                artifacts = await self.transfers.run(handle, transfers, links)
             except KhaiError as error:
                 await _settle(self._transfers_failed(handle, owner, error.info))
                 return False
@@ -1790,10 +1977,11 @@ class ExecutionWorker:
     def _consume(
         self, handle: JobHandle, stream: Iterator[bytes], secrets: Mapping[str, str] | None = None
     ) -> None:
-        """Keep the operation's output with its Job, and with ``forward_output`` write it to this
-        service's log too, ``secrets``' values masked (``_forwarded``)."""
+        """Keep the operation's output with its Job, ``secrets``' values masked (``_masked``), and with
+        ``forward_output`` write it to this service's log too (``_forwarded``)."""
+        stream = _masked(stream, (secrets or {}).values())
         if self.forward_output:
-            stream = _forwarded(handle, stream, (secrets or {}).values())
+            stream = _forwarded(handle, stream)
         for chunk in stream:
             self.journal.append_logs(handle, chunk)
 
@@ -2209,9 +2397,12 @@ class ExecutionWorker:
         if entry.exec_id is None:
             if handle.request_digest in self._tasks:
                 return entry.snapshot
+            if entry.spec is not None and entry.spec.container is None:
+                cut_off = _error("job_transfer_uncertain", "The transfers were interrupted", retryable=True)
+                return (await self._job_update(handle, JobState.FAILED, error=cut_off)).snapshot
             interrupted = (
                 _error("job_transfer_uncertain", "Interrupted transfers are never resumed")
-                if entry.spec is not None and (entry.spec.pre_transfers or entry.spec.container is None)
+                if entry.spec is not None and entry.spec.pre_transfers
                 else _error("job_start_uncertain", "Interrupted Job admission requires Project cancellation")
             )
             return (await self._job_update(handle, JobState.UNKNOWN, error=interrupted)).snapshot
@@ -2288,20 +2479,122 @@ class ExecutionWorker:
             artifacts=entry.artifacts,
         )
 
+    @_accepted
+    @observed("worker.job.cancel", component="execution_worker")
     async def cancel(self, handle: JobHandle) -> JobSnapshot:
-        """Reject unsupported Job-only cancellation without stopping its Project."""
+        """Ask the Job's operation to end at its next safe point (``ContainerSpec.cancel_file``).
+
+        The snapshot confirms no end: the operation goes on until it sees the file. A Job whose container
+        names no such file is refused, without stopping its Project.
+        """
         self._scope(getattr(handle, "key", None))
         self._ready()
-        await asyncio.to_thread(self.journal.load, handle)
-        raise CapabilityError(
-            "job_cancel_unsupported", "Cancel the Project; job-only cancellation is unsupported"
-        )
+        async with self._lock:
+            self._ready()
+            entry = await asyncio.to_thread(self.journal.load, handle)
+            container = entry.spec.container if entry.spec is not None else None
+            if container is None or container.cancel_file is None:
+                raise CapabilityError(
+                    "job_cancel_unsupported",
+                    "The Job's operation cannot be asked to end; cancel the Project",
+                )
+            snapshot = await self._get_job(handle)
+            if snapshot.state.terminal:
+                return snapshot
+            # Saved first: from now on an exit code other than 0 means that the Job was cancelled.
+            await asyncio.to_thread(self.journal.request_cancel, handle)
+            await asyncio.to_thread(self.launch_policy.create_file, container, container.cancel_file)
+            asked = await self._job_update(
+                handle, snapshot.state, error=snapshot.error, cancel_requested=True
+            )
+            return asked.snapshot
 
     async def logs(self, handle: JobHandle, *, tail: int = 100, max_bytes: int = 65536) -> JobLogs:
         """Read bounded protected Job output from the worker journal."""
         self._scope(getattr(handle, "key", None))
         self._ready()
         return await asyncio.to_thread(self.journal.logs, handle, tail=tail, max_bytes=max_bytes)
+
+    async def progress(self, handle: JobHandle) -> str | None:
+        """The newest line that the Job's operation wrote about how far it is
+        (``ContainerSpec.progress_file``)."""
+        self._scope(getattr(handle, "key", None))
+        self._ready()
+        entry = await asyncio.to_thread(self.journal.load, handle)
+        container = entry.spec.container if entry.spec is not None else None
+        if container is None or container.progress_file is None:
+            return None
+        return await asyncio.to_thread(
+            self.launch_policy.last_line, container, container.progress_file, MAX_PROGRESS_CHARS
+        )
+
+    # ---- the scripts of an agent -------------------------------------------------------------------------
+    @_accepted
+    async def open_sandbox(self, handle: ProjectHandle) -> bool:
+        """Make the sandbox of a ready Project; whether it can be used. Ask again until it can."""
+        sandboxes = self._sandboxes(handle)
+        async with self._lock:
+            self._ready()
+            entry = await self._active_project(handle)
+            container = entry.spec.container
+            if not entry.sandbox_requested:
+                await self._require_fresh_contact()
+                await asyncio.to_thread(self.launch_policy.validate, container)
+                await asyncio.to_thread(
+                    self.projects.change, handle, lambda old: replace(old, sandbox_requested=True)
+                )
+            return sandboxes.open(handle, self.launch_policy.mounted(container))
+
+    async def run_code(self, handle: ProjectHandle, code: CodeRun) -> CodeResult:
+        """Start a script in the Project's sandbox, once for its id; what is known of it."""
+        sandboxes = self._sandboxes(handle)
+        await self._active_project(handle)
+        return sandboxes.run(handle, code)
+
+    async def get_code(self, handle: ProjectHandle, run_id: str) -> CodeResult:
+        """What is known of a script, or why it could not run."""
+        return self._sandboxes(handle).result(handle, run_id)
+
+    async def read_file(self, handle: ProjectHandle, part: FilePart) -> bytes:
+        """One part of a file, as a script in the Project's sandbox would read it."""
+        sandboxes = self._sandboxes(handle)
+        await self._active_project(handle)
+        return await sandboxes.read(handle, part)
+
+    def _sandboxes(self, handle: ProjectHandle) -> "WorkerSandboxes":
+        self._scope(getattr(handle, "key", None))
+        self._ready()
+        if self.sandboxes is None:
+            raise CapabilityError(
+                "sandboxes_unsupported", "This worker has no OpenShell for the scripts of agents"
+            )
+        return self.sandboxes
+
+    async def _active_project(self, handle: ProjectHandle) -> ProjectEntry:
+        """A Project whose container runs, and which nobody has asked to stop."""
+        entry = await asyncio.to_thread(self.projects.load, handle)
+        if entry.stop_kind or entry.snapshot.state.terminal:
+            raise ConflictError("project_stopping", "The Project has ended, or is being stopped")
+        if entry.snapshot.state not in (ProjectState.READY, ProjectState.RUNNING):
+            raise ConflictError("project_not_ready", "Project container is not running")
+        return entry
+
+    def _sandbox_gone(self, entry: ProjectEntry) -> bool:
+        """Whether nothing is left of the sandbox of a Project that ends. Asking begins its deletion. Only a
+        Project that asked for one ever waits here."""
+        if not entry.sandbox_requested:
+            return True
+        if self.sandboxes is not None:
+            return self.sandboxes.gone(entry.handle)
+        if entry.handle.request_digest not in self._sandboxes_unknown:
+            self._sandboxes_unknown.add(entry.handle.request_digest)
+            _LOGGER.warning(
+                "Project %s/%s had a sandbox, and this worker finds no OpenShell any more:"
+                " the sandbox may still be there",
+                entry.handle.key.plan_id,
+                entry.handle.key.project_id,
+            )
+        return True
 
     def _close_runtime(self) -> None:
         """Defer SDK close until image-only I/O stops using its client."""
@@ -2327,6 +2620,10 @@ class ExecutionWorker:
                 for task in preparing:
                     task.cancel()
                 await asyncio.gather(*preparing, return_exceptions=True)
+            pulls = tuple(one.task for one in self._image_pulls.values())
+            for task in pulls:  # Docker may go on with the download; nothing here waits for it
+                task.cancel()
+            await asyncio.gather(*pulls, return_exceptions=True)
             for digest, stream in tuple(self._streams.items()):
                 try:
                     for entry in await asyncio.to_thread(self.journal.entries):
@@ -2341,6 +2638,8 @@ class ExecutionWorker:
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
+            if self.sandboxes is not None:
+                await self.sandboxes.close()
             try:
                 await asyncio.to_thread(self._close_runtime)
             except Exception:

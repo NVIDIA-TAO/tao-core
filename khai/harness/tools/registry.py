@@ -51,8 +51,8 @@ class ToolContext:
     (``{"message_id", "text"}``; a sub-agent's run sees its turn's): a plan the turn creates keeps those
     since the conversation's plan before it in its record (``plan.json``), and a proposal or plan
     command the turn makes names the last, this turn's, as the request it came from. ``handoff`` is the
-    task a sub-agent's run was handed (its ``to_input()``: the CV agent's ``instruction`` and
-    ``intent``), None in the gateway agent's own turn.
+    task that an agent's run was handed (its ``to_input()``: the CV agent's ``instruction`` and
+    ``intent``, the plan supervisor's ``plan_id``), None in the gateway agent's own turn.
     """
 
     owner: str
@@ -85,7 +85,10 @@ class ToolHandler(Protocol):
 
 @dataclass(frozen=True, kw_only=True)
 class BoundTool:
-    """One immutable definition/implementation binding, with an optional stricter timeout."""
+    """One immutable definition/implementation binding, with an optional stricter timeout.
+
+    ``interrupted``: for a tool whose calls end with the gateway, the result of a call that was still
+    running when the gateway stopped (``ToolDispatcher.reconcile``)."""
 
     definition: ToolDefinition
     handler: ToolHandler
@@ -93,6 +96,7 @@ class BoundTool:
     effect: ToolEffect = ToolEffect.UNKNOWN
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
     implementation_version: str | None = None
+    interrupted: ToolFailure | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.definition, ToolDefinition):

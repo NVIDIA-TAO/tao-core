@@ -11,7 +11,7 @@ import pytest
 
 from khai.core.errors import ConflictError, NotFoundError
 from khai.harness.agents.plan_supervisor import PLAN_SUPERVISOR, PlanSupervisor
-from khai.harness.cv.loop.backend import CvPlanBackend
+from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.planning.manager import (
     RAW_ERROR_MAX_CHARS,
     PlanScheduler,
@@ -25,8 +25,32 @@ from khai.harness.projects.supervisor import PlanExecutor
 OWNER = "session-1"
 
 
-def _backend(tmp_path, actions):
-    return CvPlanBackend(tmp_path / "khai-cv.json", run=actions)
+class Backend:
+    """The plans of the two threads: what each call answers is in ``actions``, which also records it."""
+
+    def __init__(self, actions):
+        self.actions = actions
+
+    def queue(self):
+        return self.actions(None, "queue", {})
+
+    def status(self, owner, plan_id, lease=None):
+        return self.actions(owner, "status", {"plan_id": plan_id, **({"lease": lease} if lease else {})})
+
+    def runs(self, owner, plan_id, last):
+        found = self.actions(owner, "runs", {"plan_id": plan_id, "last": last})
+        return [one["report"] for one in found["runs"]]
+
+    def record_run(self, owner, plan_id, run):
+        return self.actions(owner, "record-run", {"plan_id": plan_id, "run": run})
+
+    def reported(self, owner, plan_id, event, ref=None):
+        return self.actions(
+            owner, "reported", {"plan_id": plan_id, "event": event, **({"ref": ref} if ref else {})}
+        )
+
+    def resume(self, owner, plan_id, idempotency_key):
+        return self.actions(owner, "resume", {"plan_id": plan_id, "idempotency_key": idempotency_key})
 
 
 class FakeRun:
@@ -48,12 +72,12 @@ class FakeSupervisor:
 
 
 class Actions:
-    """Canned khai.cv outputs per action; records every call."""
+    """What each call of the backend answers; records every call."""
 
     def __init__(self, outputs):
         self.outputs, self.calls = outputs, []
 
-    def __call__(self, config_path, owner, action, values):
+    def __call__(self, owner, action, values):
         self.calls.append((owner, action, dict(values)))
         output = self.outputs[action]
         if isinstance(output, Exception):
@@ -61,11 +85,11 @@ class Actions:
         return output
 
 
-def _executor(tmp_path, actions, supervisor=None, max_plans=1):
-    return PlanExecutor(_backend(tmp_path, actions), supervisor or FakeSupervisor(), 0.0, max_plans)
+def _executor(actions, supervisor=None, max_plans=1):
+    return PlanExecutor(Backend(actions), supervisor or FakeSupervisor(), 0.0, max_plans)
 
 
-def test_the_executor_asks_the_plan_supervisor_when_the_plan_waits_for_a_decision(tmp_path):
+def test_the_executor_asks_the_plan_supervisor_when_the_plan_waits_for_a_decision():
     actions = Actions(
         {
             "status": {"next": "decide", "commands": []},
@@ -74,7 +98,7 @@ def test_the_executor_asks_the_plan_supervisor_when_the_plan_waits_for_a_decisio
         }
     )
     supervisor = FakeSupervisor()
-    executor = _executor(tmp_path, actions, supervisor)
+    executor = _executor(actions, supervisor)
 
     ended = asyncio.run(executor.step({"plan_id": "plan-1", "owner": OWNER}))
 
@@ -89,20 +113,18 @@ def test_the_executor_asks_the_plan_supervisor_when_the_plan_waits_for_a_decisio
 
 
 @pytest.mark.parametrize("next_action", ["wait", "queued"])
-def test_the_executor_only_advances_a_plan_that_has_nothing_to_decide(tmp_path, next_action):
+def test_the_executor_only_advances_a_plan_that_has_nothing_to_decide(next_action):
     actions = Actions({"status": {"next": next_action, "commands": []}})
     supervisor = FakeSupervisor()
 
-    assert (
-        asyncio.run(_executor(tmp_path, actions, supervisor).step({"plan_id": "p", "owner": OWNER})) is False
-    )
+    assert asyncio.run(_executor(actions, supervisor).step({"plan_id": "p", "owner": OWNER})) is False
     assert supervisor.tasks == []
 
 
-def test_the_last_status_an_executing_plan_read_is_its_live_progress_until_it_ends(tmp_path):
+def test_the_last_status_an_executing_plan_read_is_its_live_progress_until_it_ends():
     running = {"plan_id": "p", "status": "running", "next": "wait", "commands": []}
     actions = Actions({"status": running})
-    executor = _executor(tmp_path, actions)
+    executor = _executor(actions)
     executor._executing["p"] = None  # as submit() records it
 
     asyncio.run(executor.step({"plan_id": "p", "owner": OWNER}))
@@ -115,11 +137,11 @@ def test_the_last_status_an_executing_plan_read_is_its_live_progress_until_it_en
     assert executor.live(OWNER) == []  # an ended plan has no live progress
 
 
-def test_the_scheduler_remembers_each_owners_queued_and_resuming_plans(tmp_path, chat_loop):
+def test_the_scheduler_remembers_each_owners_queued_and_resuming_plans(chat_loop):
     queued = [{"plan_id": "p1", "owner": OWNER}, {"plan_id": "p2", "owner": "other"}]
     resuming = [{"plan_id": "p3", "owner": OWNER, "resume_at": "2026-11-20T18:10:00Z", "due": False}]
     actions = Actions({"queue": {**_queue(queued), "resuming": resuming}})
-    scheduler = _scheduler(tmp_path, actions, FakeExecutor(slots=0), FakeHost(), chat_loop)
+    scheduler = _scheduler(actions, FakeExecutor(slots=0), FakeHost(), chat_loop)
 
     scheduler.step()
 
@@ -139,12 +161,12 @@ def test_the_scheduler_remembers_each_owners_queued_and_resuming_plans(tmp_path,
     }
 
 
-def test_the_execution_is_over_when_the_plan_ended_or_another_executor_drives_it(tmp_path):
-    executor = _executor(tmp_path, Actions({"status": {"next": "done", "commands": []}}))
+def test_the_execution_is_over_when_the_plan_ended_or_another_executor_drives_it():
+    executor = _executor(Actions({"status": {"next": "done", "commands": []}}))
     assert asyncio.run(executor.step({"plan_id": "p", "owner": OWNER})) is True
 
     leased = ConflictError("plan_leased", "leased")
-    executor = _executor(tmp_path, Actions({"status": leased}))
+    executor = _executor(Actions({"status": leased}))
     assert asyncio.run(executor.step({"plan_id": "p", "owner": OWNER})) is True
 
 
@@ -192,8 +214,8 @@ def chat_loop():
     thread.join(5)
 
 
-def _scheduler(tmp_path, actions, executor, host, chat_loop):
-    scheduler = PlanScheduler(_backend(tmp_path, actions), executor, 0.0)
+def _scheduler(actions, executor, host, chat_loop):
+    scheduler = PlanScheduler(Backend(actions), executor, 0.0)
     scheduler._host, scheduler._chat_loop = host, chat_loop  # what start() sets, without its thread
     return scheduler
 
@@ -207,44 +229,44 @@ def _queue(queued=(), executing=(), to_report=(), commands=()):
     }
 
 
-def test_the_scheduler_submits_one_plan_at_a_time_oldest_first(tmp_path, chat_loop):
+def test_the_scheduler_submits_one_plan_at_a_time_oldest_first(chat_loop):
     queued = [{"plan_id": "p1", "owner": OWNER}, {"plan_id": "p2", "owner": OWNER}]
     executor = FakeExecutor(slots=1)
-    scheduler = _scheduler(tmp_path, Actions({"queue": _queue(queued)}), executor, FakeHost(), chat_loop)
+    scheduler = _scheduler(Actions({"queue": _queue(queued)}), executor, FakeHost(), chat_loop)
 
     scheduler.step()
 
     assert [plan["plan_id"] for plan in executor.submitted] == ["p1"]
 
 
-def test_a_due_automatic_resume_is_made_once_per_failure_and_one_not_due_waits(tmp_path, chat_loop):
+def test_a_due_automatic_resume_is_made_once_per_failure_and_one_not_due_waits(chat_loop):
     resuming = [
         {"plan_id": "due", "owner": OWNER, "resume_at": "2026-11-20T18:10:00Z", "due": True},
         {"plan_id": "later", "owner": OWNER, "resume_at": "2026-11-20T18:20:00Z", "due": False},
     ]
-    actions = Actions({"queue": {**_queue(), "resuming": resuming}, "plan-resume": {"status": "running"}})
-    scheduler = _scheduler(tmp_path, actions, FakeExecutor(), FakeHost(), chat_loop)
+    actions = Actions({"queue": {**_queue(), "resuming": resuming}, "resume": {"status": "running"}})
+    scheduler = _scheduler(actions, FakeExecutor(), FakeHost(), chat_loop)
 
     scheduler.step()
 
-    resumes = [call for call in actions.calls if call[1] == "plan-resume"]
+    resumes = [call for call in actions.calls if call[1] == "resume"]
     assert resumes == [
         (
             OWNER,
-            "plan-resume",
-            {"plan_id": "due", "idempotency_key": "auto-resume-due-2026-11-20T18:10:00Z", "automatic": True},
+            "resume",
+            {"plan_id": "due", "idempotency_key": "auto-resume-due-2026-11-20T18:10:00Z"},
         )
     ]
     assert not scheduler._wake.empty()  # the resumed plan is submitted in the next round, at once
 
 
-def test_an_automatic_resume_the_plan_no_longer_waits_for_is_skipped(tmp_path, chat_loop):
+def test_an_automatic_resume_the_plan_no_longer_waits_for_is_skipped(chat_loop):
     resuming = [{"plan_id": "p1", "owner": OWNER, "resume_at": "2026-11-20T18:10:00Z", "due": True}]
     refused = ConflictError("plan_not_failed", "Plan p1 is stopped: only a failed plan resumes")
     queue = {**_queue([{"plan_id": "p2", "owner": OWNER}]), "resuming": resuming}
-    actions = Actions({"queue": queue, "plan-resume": refused})
+    actions = Actions({"queue": queue, "resume": refused})
     executor = FakeExecutor()
-    scheduler = _scheduler(tmp_path, actions, executor, FakeHost(), chat_loop)
+    scheduler = _scheduler(actions, executor, FakeHost(), chat_loop)
 
     scheduler.step()  # the refusal does not end the round
 
@@ -252,21 +274,21 @@ def test_an_automatic_resume_the_plan_no_longer_waits_for_is_skipped(tmp_path, c
     assert scheduler._wake.empty()
 
 
-def test_after_a_restart_unleased_executing_plans_come_first(tmp_path, chat_loop):
+def test_after_a_restart_unleased_executing_plans_come_first(chat_loop):
     executing = [
         {"plan_id": "running-elsewhere", "owner": OWNER, "status": "running", "leased": True},
         {"plan_id": "orphan", "owner": OWNER, "status": "running", "leased": False},
     ]
     executor = FakeExecutor(slots=2)
     queue = _queue([{"plan_id": "new", "owner": OWNER}], executing)
-    scheduler = _scheduler(tmp_path, Actions({"queue": queue}), executor, FakeHost(), chat_loop)
+    scheduler = _scheduler(Actions({"queue": queue}), executor, FakeHost(), chat_loop)
 
     scheduler.step()
 
     assert [plan["plan_id"] for plan in executor.submitted] == ["orphan", "new"]
 
 
-def test_the_user_is_told_once_and_a_busy_session_is_tried_again(tmp_path, chat_loop):
+def test_the_user_is_told_once_and_a_busy_session_is_tried_again(chat_loop):
     report = {
         "plan_id": "p1",
         "owner": OWNER,
@@ -276,11 +298,11 @@ def test_the_user_is_told_once_and_a_busy_session_is_tried_again(tmp_path, chat_
     }
     actions = Actions({"queue": _queue(to_report=[report]), "reported": {}})
     busy = FakeHost(busy=True)
-    _scheduler(tmp_path, actions, FakeExecutor(), busy, chat_loop).step()
+    _scheduler(actions, FakeExecutor(), busy, chat_loop).step()
     assert [call[1] for call in actions.calls] == ["queue"]
 
     free = FakeHost()
-    _scheduler(tmp_path, actions, FakeExecutor(), free, chat_loop).step()
+    _scheduler(actions, FakeExecutor(), free, chat_loop).step()
     ((session_id, text),) = free.turns
     assert session_id == OWNER
     assert text == "[automatic] Plan p1 has ended (candidate_found). Its report: deploy student-s"
@@ -290,7 +312,7 @@ def test_the_user_is_told_once_and_a_busy_session_is_tried_again(tmp_path, chat_
 RAW = "Worker gpu-1 failed the preflight check (1 check failed):\n- GPU: nvidia_toolkit_missing: Install it"
 
 
-def test_a_failed_plans_raw_error_follows_its_text_for_the_user(tmp_path, chat_loop):
+def test_a_failed_plans_raw_error_follows_its_text_for_the_user(chat_loop):
     failed = {
         "plan_id": "p1",
         "owner": OWNER,
@@ -301,7 +323,7 @@ def test_a_failed_plans_raw_error_follows_its_text_for_the_user(tmp_path, chat_l
     }
     host = FakeHost()
     actions = Actions({"queue": _queue(to_report=[failed]), "reported": {}})
-    _scheduler(tmp_path, actions, FakeExecutor(), host, chat_loop).step()
+    _scheduler(actions, FakeExecutor(), host, chat_loop).step()
     ((_, text),) = host.turns
     assert text == (
         f"[automatic] Plan p1 has failed: its worker did not pass the preflight check.\n\nRaw error:\n{RAW}"
@@ -327,30 +349,30 @@ def test_a_raw_error_too_long_for_a_chat_turn_is_cut():
     assert len(message) < RAW_ERROR_MAX_CHARS + 100
 
 
-def test_a_plan_end_is_told_only_after_the_executor_is_done_with_the_plan(tmp_path, chat_loop):
+def test_a_plan_end_is_told_only_after_the_executor_is_done_with_the_plan(chat_loop):
     ended = {"plan_id": "p1", "owner": OWNER, "event": "ended", "text": "Plan p1 has ended."}
     actions = Actions({"queue": _queue(to_report=[ended]), "reported": {}})
     executing = FakeExecutor(slots=2)
     executing.submitted.append({"plan_id": "p1", "owner": OWNER})
     host = FakeHost()
 
-    _scheduler(tmp_path, actions, executing, host, chat_loop).step()
+    _scheduler(actions, executing, host, chat_loop).step()
     assert host.turns == [] and [call[1] for call in actions.calls] == ["queue"]
 
-    _scheduler(tmp_path, actions, FakeExecutor(), host, chat_loop).step()
+    _scheduler(actions, FakeExecutor(), host, chat_loop).step()
     assert len(host.turns) == 1 and actions.calls[-1][1] == "reported"
 
 
 COMMAND = {"command_id": "command-1", "kind": "stop", "text": "stop it", "created_at": "t"}
 
 
-def test_a_pending_plan_command_wakes_the_plan_supervisor_before_any_decision(tmp_path):
+def test_a_pending_plan_command_wakes_the_plan_supervisor_before_any_decision():
     actions = Actions(
         {"status": {"next": "command", "commands": [COMMAND]}, "runs": {"runs": []}, "record-run": {}}
     )
     supervisor = FakeSupervisor()
 
-    ended = asyncio.run(_executor(tmp_path, actions, supervisor).step({"plan_id": "plan-1", "owner": OWNER}))
+    ended = asyncio.run(_executor(actions, supervisor).step({"plan_id": "plan-1", "owner": OWNER}))
 
     assert ended is False
     assert supervisor.inputs == [
@@ -374,14 +396,14 @@ class StatusSequence(Actions):
         super().__init__(outputs)
         self.statuses = list(statuses)
 
-    def __call__(self, config_path, owner, action, values):
+    def __call__(self, owner, action, values):
         if action == "status":
             self.calls.append((owner, action, dict(values)))
             return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
-        return super().__call__(config_path, owner, action, values)
+        return super().__call__(owner, action, values)
 
 
-def test_the_commands_are_read_again_after_each_one_is_handled(tmp_path):
+def test_the_commands_are_read_again_after_each_one_is_handled():
     second = {**COMMAND, "command_id": "command-2", "kind": "change", "text": "accuracy above 0.8"}
     actions = StatusSequence(
         [{"commands": [COMMAND, second]}, {"commands": []}],  # handling the first moved the second
@@ -389,11 +411,34 @@ def test_the_commands_are_read_again_after_each_one_is_handled(tmp_path):
     )
     supervisor = FakeSupervisor()
 
-    asyncio.run(
-        _executor(tmp_path, actions, supervisor)._handle_commands({"plan_id": "plan-1", "owner": OWNER})
-    )
+    asyncio.run(_executor(actions, supervisor)._handle_commands({"plan_id": "plan-1", "owner": OWNER}))
 
     assert [task["command"]["command_id"] for task in supervisor.inputs] == ["command-1"]
+
+
+def test_the_driver_of_the_plans_starts_before_the_two_threads_and_stops_after_them(chat_loop):
+    """The plans of a site have one. The threads may ask such plans for something at any time."""
+    order = []
+
+    class Part:
+        def __init__(self, name):
+            self.name = name
+
+        def start(self, *_):
+            order.append(f"{self.name} starts")
+
+        def stop(self, timeout):
+            assert timeout > 0
+            order.append(f"{self.name} stops")
+
+    backend = Backend(Actions({}))
+    runtime = PlanRuntime(backend, FakeSupervisor(), 0.0, 1, driver=Part("the driver"))
+    runtime.executor, runtime.scheduler = Part("a thread"), Part("a thread")
+    runtime.start(FakeHost(), chat_loop)
+    runtime.stop()
+
+    threads = [*["a thread starts"] * 2, *["a thread stops"] * 2]
+    assert order == ["the driver starts", *threads, "the driver stops"]
 
 
 class StuckHost:
@@ -417,14 +462,14 @@ def _handled_once(executor, plan):
         time.sleep(0.01)
 
 
-def test_plan_commands_whose_handling_failed_are_not_handed_again_at_once(tmp_path, chat_loop, monkeypatch):
+def test_plan_commands_whose_handling_failed_are_not_handed_again_at_once(chat_loop, monkeypatch):
     """The plan agent's run for a command was refused at once (07:52 on Dec 13 it was, twice a
     second for 20 minutes): the command is handed again only after ``COMMAND_RETRY_SECONDS``."""
     plan = {"plan_id": "plan-1", "owner": OWNER}
     actions = Actions({"status": {"commands": [COMMAND]}, "runs": {"runs": []}})
 
     host = StuckHost()
-    executor = _executor(tmp_path, actions)
+    executor = _executor(actions)
     executor.start(host, chat_loop)
     try:
         _handled_once(executor, plan)
@@ -435,7 +480,7 @@ def test_plan_commands_whose_handling_failed_are_not_handed_again_at_once(tmp_pa
 
     monkeypatch.setattr(plan_executor, "COMMAND_RETRY_SECONDS", 0.0)
     host = StuckHost()
-    executor = _executor(tmp_path, actions)
+    executor = _executor(actions)
     executor.start(host, chat_loop)
     try:
         _handled_once(executor, plan)
@@ -445,12 +490,10 @@ def test_plan_commands_whose_handling_failed_are_not_handed_again_at_once(tmp_pa
         executor.stop(5)
 
 
-def test_the_scheduler_has_plan_commands_of_plans_without_an_execution_handled(tmp_path, chat_loop):
+def test_the_scheduler_has_plan_commands_of_plans_without_an_execution_handled(chat_loop):
     waiting = {"plan_id": "p1", "owner": OWNER, "status": "queued"}
     executor = FakeExecutor()
-    scheduler = _scheduler(
-        tmp_path, Actions({"queue": _queue(commands=[waiting])}), executor, FakeHost(), chat_loop
-    )
+    scheduler = _scheduler(Actions({"queue": _queue(commands=[waiting])}), executor, FakeHost(), chat_loop)
 
     scheduler.step()
 
@@ -458,7 +501,7 @@ def test_the_scheduler_has_plan_commands_of_plans_without_an_execution_handled(t
     assert executor.submitted == []
 
 
-def test_the_user_is_told_what_the_plan_supervisor_did_about_a_plan_command(tmp_path, chat_loop):
+def test_the_user_is_told_what_the_plan_supervisor_did_about_a_plan_command(chat_loop):
     handled = {
         "plan_id": "p1",
         "owner": OWNER,
@@ -469,7 +512,7 @@ def test_the_user_is_told_what_the_plan_supervisor_did_about_a_plan_command(tmp_
     actions = Actions({"queue": _queue(to_report=[handled]), "reported": {}})
     host = FakeHost()
 
-    _scheduler(tmp_path, actions, FakeExecutor(), host, chat_loop).step()
+    _scheduler(actions, FakeExecutor(), host, chat_loop).step()
 
     ((_, text),) = host.turns
     assert text == "[automatic] The plan supervisor handled the user's command to change plan p1."
@@ -507,9 +550,7 @@ def test_each_queued_plan_gets_its_place_and_wait_in_the_order_plans_are_submitt
     assert waits(0, here=()) == [("q1", 1, 3, None), ("q2", 2, 3, None), ("q3", 3, 3, None)]
 
 
-def test_a_plan_whose_conversation_is_missing_is_logged_as_a_warning_without_a_traceback(
-    tmp_path, chat_loop, caplog
-):
+def test_a_plan_whose_conversation_is_missing_is_logged_as_a_warning_without_a_traceback(chat_loop, caplog):
     """A gateway with a new session store has no conversation for an older plan's owner."""
 
     class MissingSessionHost:
@@ -518,7 +559,7 @@ def test_a_plan_whose_conversation_is_missing_is_logged_as_a_warning_without_a_t
 
     plan = {"plan_id": "plan-1", "owner": OWNER}
     actions = Actions({"status": {"commands": [COMMAND]}, "runs": {"runs": []}})
-    executor = _executor(tmp_path, actions)
+    executor = _executor(actions)
     executor.start(MissingSessionHost(), chat_loop)
     try:
         with caplog.at_level("WARNING", logger=plan_executor._LOGGER.name):
