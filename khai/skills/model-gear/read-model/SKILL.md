@@ -24,7 +24,7 @@ The deploy image has neither the code nor `onnx`: do this step on the x86 machin
 
 ## Reading ONNX
 
-[scripts/onnx_block.py](scripts/onnx_block.py) runs in the PyTorch image (`khai-pytorch:ffs`, no GPU needed; 10 to 20
+[scripts/onnx_block.py](scripts/onnx_block.py) runs in the PyTorch image (`khai-pt`, no GPU needed; 10 to 20
 seconds). Copy it to `$WORK` first.
 
 1. **From the profile to the graph.** A layer's `nodes` in `profile.json` are ONNX node names. See what is around

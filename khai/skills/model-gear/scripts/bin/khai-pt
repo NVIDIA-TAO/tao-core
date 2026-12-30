@@ -6,6 +6,8 @@
 # /checkpoint/<file name> is $CHECKPOINT (a file or a folder), /data is $DATA, /pack is $PACK (a model definition).
 # Settings (environment): WORK, CHECKPOINT, DATA, PACK, GPU (a number, or none), KHAI_PYTORCH_IMAGE. No network inside.
 set -euo pipefail
+digest=sha256:68e909ba628be1d0ec50114d04e078b672bd604fac39ea54c9d1664924970e96  # as in the front matter of SKILL.md
+image=${KHAI_PYTORCH_IMAGE:-ghcr.io/nvidia-tao/khai-pytorch@$digest}
 : "${WORK:?set WORK to the run folder}"
 scripts=$(cd "$(dirname "$0")/.." && pwd)
 gpu=(--gpus "device=${GPU:-0}"); [ "${GPU:-0}" = none ] && gpu=()
@@ -21,4 +23,4 @@ mkdir -p "$WORK"
 program=$1; shift
 exec docker run --rm "${gpu[@]}" --network none --shm-size 8g --user "$(id -u):$(id -g)" -e HOME=/tmp -e USER=khai \
   -v "$WORK":/work -v "$scripts":/scripts:ro "${inputs[@]}" \
-  -w /work --entrypoint "$program" "${KHAI_PYTORCH_IMAGE:-khai-pytorch:ffs}" "$@"
+  -w /work --entrypoint "$program" "$image" "$@"

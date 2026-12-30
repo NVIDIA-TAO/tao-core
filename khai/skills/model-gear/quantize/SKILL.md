@@ -8,11 +8,12 @@ description: >-
 
 # model-gear/quantize: a precision for every layer
 
-**Container:** PyTorch image `khai-pytorch:ffs` (`khai-pt`), x86, with a GPU for INT8 and FP8. **Comes after:**
+**Container:** PyTorch image (`khai-pt`), x86, with a GPU for INT8 and FP8. **Comes after:**
 `model-gear/export`. **Feeds:** `model-gear/edit-graph`, `model-gear/compile`.
 
 8 bits can make convolutions and matrix products faster, and can cost accuracy. Which layers gain is for you to
-measure. FP16 alone needs neither a GPU nor samples. `khai-pytorch:dev` cannot calibrate.
+measure. FP16 alone needs neither a GPU nor samples. A `khai-pytorch` image without `int8` in its tag cannot
+calibrate.
 
 ```bash
 $PT khai-op quantize --exported export --samples data/calibration --params edits/<name>.json --output quantized_<name>
@@ -62,5 +63,5 @@ precisions are the params of the method `ptq` (the table above).
 
 | Failure | Cause |
 |---|---|
-| `not_available: ONNX Runtime cannot calibrate on cuda:0` | `khai-pytorch:dev`, `GPU=none`, or an ONNX Runtime for another CUDA. `--device cpu` is a slow way out |
-| `No module named 'onnx_graphsurgeon'` | The image is `khai-pytorch:dev`: use `khai-pytorch:ffs` |
+| `not_available: ONNX Runtime cannot calibrate on cuda:0` | An image without INT8 calibration, `GPU=none`, or an ONNX Runtime for another CUDA. `--device cpu` is a slow way out |
+| `No module named 'onnx_graphsurgeon'` | The image has no INT8 calibration: use the one of the [main page](../SKILL.md), section 2 |

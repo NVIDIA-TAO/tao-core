@@ -8,8 +8,8 @@ description: >-
   changed and what is fixed, and the loop for making a model faster. Its other skills teach TensorRT plugins, CUDA
   kernels, platforms, nsys and ncu. Load it first for any work on the speed of a model on a device.
 images:
-  pytorch: ghcr.io/nvidia-tao/khai-pytorch@sha256:1f1d345596033b3057e161adb74ae7d1e3eae5895d88f5494a1c1c5d92be5553
-  deploy: ghcr.io/nvidia-tao/khai-deploy@sha256:a5afc822b8662b64a299d3a12ae50bdf5fd6573c49727d273c9afa74dceb07a8
+  pytorch: ghcr.io/nvidia-tao/khai-pytorch@sha256:68e909ba628be1d0ec50114d04e078b672bd604fac39ea54c9d1664924970e96
+  deploy: ghcr.io/nvidia-tao/khai-deploy@sha256:4b5db637e3f6aa8bb16f6ed45a909b8bcc9f082e1b6e742841dc2307a86596f2
 gear: model
 asks:
   deployment:
@@ -141,9 +141,9 @@ from.
 | What | Where |
 |---|---|
 | x86 machine (this one) | Docker, NVIDIA GPUs |
-| PyTorch image, x86 | `khai-pytorch:ffs`, for every model. `khai-pytorch:dev` is not enough: it cannot calibrate INT8 |
+| PyTorch image, x86 | `ghcr.io/nvidia-tao/khai-pytorch:khai-20261230-int8`, for every model. It can calibrate INT8; the tags without `int8` cannot |
 | The device | As the user says, e.g. `ssh thor`. Its GPU, versions and limits: [platforms](platforms/SKILL.md) |
-| Deploy image, on the device | AGX Thor: `khai-deploy:dev-arm64`. For another board there is none yet: see that page, and tell the user |
+| Deploy image, on the device | AGX Thor: `ghcr.io/nvidia-tao/khai-deploy:khai-20261230-arm64`. For another board there is none yet: see that page, and tell the user |
 
 ```bash
 export SKILL=<the folder of this file>            # .../skills/model-gear
@@ -154,12 +154,15 @@ export DATA=<the user's dataset folder>           # /data in the container
 export DEVICE=<ssh name>; REMOTE=khai-runs/<name> # your work folder on the device, below its home folder
 MODEL=<id of khai-op list>; CKPT=/checkpoint/$(basename $CHECKPOINT)
 
-docker image inspect khai-pytorch:ffs --format '{{.Created}}'
-ssh $DEVICE docker image inspect khai-deploy:dev-arm64 --format '{{.Created}}'
+docker image inspect $(sed -n 's/^  pytorch: //p' $SKILL/SKILL.md) --format '{{.Created}}'
+ssh $DEVICE docker image inspect $(sed -n 's/^  deploy: //p' $SKILL/SKILL.md) --format '{{.Created}}'
 ```
 
-An image is missing: ask the user for it. In [scripts/bin](scripts/bin/), `khai-pt` and `khai-deploy` run a command in
-either image (read their headers). Edit scripts and CUDA sources are yours to write: `$WORK/edits/`, `$WORK/plugin/`.
+The front matter of this file has the exact addresses (`images`), and the two scripts below use the same ones. An
+image is missing: ask the user before you download it (`docker pull <address>`; about 9 GB for the PyTorch image, no
+login needed). To use another image, set `KHAI_PYTORCH_IMAGE` or `KHAI_DEPLOY_IMAGE`. In [scripts/bin](scripts/bin/),
+`khai-pt` and `khai-deploy` run a command in either image (read their headers). Edit scripts and CUDA sources are
+yours to write: `$WORK/edits/`, `$WORK/plugin/`.
 
 ## 3. Know the model
 
@@ -319,9 +322,8 @@ so the agent chooses them.
   `model-gear/compile` to the ops that run it.
 - **Where it runs.** `pytorch` steps on any worker with a GPU. `deploy` steps only on a worker with the GPU of the
   deployment.
-- **The images** in the front matter are KHAI's published ones, the same for all gears. They were built before these ops:
-  the cards run only when images with the ops are published and their addresses are written there. Until then use the
-  commands, with the local images of section 2.
+- **The images** in the front matter have these ops: `pytorch` is x86 with INT8 calibration, `deploy` is arm64 for AGX
+  Thor. KHAI wants the same addresses in all gears: change them together. An x86 worker cannot run this `deploy`.
 - **What no card does:** score the outputs of an engine (`model-gear/evaluate` says why), and write scripts and plugin
   sources.
 - Sections 1 and 4 to 6 count here too, above all what is fixed.

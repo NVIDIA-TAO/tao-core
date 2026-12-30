@@ -5,8 +5,10 @@
 # /work is $WORK (read and write; default: the folder above this script's). The two nvpmodel mounts let `measure` report
 # the power mode. Settings (environment): WORK, KHAI_DEPLOY_IMAGE.
 set -euo pipefail
+digest=sha256:4b5db637e3f6aa8bb16f6ed45a909b8bcc9f082e1b6e742841dc2307a86596f2  # as in the front matter of SKILL.md
+image=${KHAI_DEPLOY_IMAGE:-ghcr.io/nvidia-tao/khai-deploy@$digest}
 work=${WORK:-$(cd "$(dirname "$0")/.." && pwd)}
 program=$1; shift
 exec docker run --rm --runtime nvidia --gpus all --network none --shm-size 8g --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -v "$work":/work -v /var/lib/nvpmodel:/var/lib/nvpmodel:ro -v /etc/nvpmodel.conf:/etc/nvpmodel.conf:ro \
-  -w /work --entrypoint "$program" "${KHAI_DEPLOY_IMAGE:-khai-deploy:dev-arm64}" "$@"
+  -w /work --entrypoint "$program" "$image" "$@"

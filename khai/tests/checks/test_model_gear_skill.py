@@ -68,6 +68,15 @@ def test_every_link_leads_to_a_file_and_none_needs_the_internet():
             assert (page.parent / link).exists(), f"{page}: {link}"
 
 
+@pytest.mark.parametrize("image, script", [("pytorch", "khai-pt"), ("deploy", "khai-deploy")])
+def test_the_commands_run_in_the_images_of_the_front_matter(image, script):
+    repository, digest = _front_matter(SKILL / "SKILL.md")["images"][image].split("@")
+    text = (SKILL / "scripts" / "bin" / script).read_text()
+
+    assert re.findall(r"^digest=(\S+)", text, re.MULTILINE) == [digest]
+    assert f":-{repository}@$digest}}" in text
+
+
 @pytest.mark.parametrize("name", CARDS)
 def test_a_step_card_fits_the_operation_that_it_runs(name):
     card = CARDS[name]

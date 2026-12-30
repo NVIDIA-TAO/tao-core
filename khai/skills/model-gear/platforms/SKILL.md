@@ -23,7 +23,7 @@ cat /etc/nv_tegra_release; free -g; df -h ~        # on the device itself: L4T, 
 
 | | AGX Thor | Orin, JetPack 6 |
 |---|---|---|
-| Deploy image | `khai-deploy:dev-arm64`, from `nvcr.io/nvidia/tensorrt:26.03-py3` | **none yet**; to be built from `nvcr.io/nvidia/l4t-jetpack:r36.4.0` |
+| Deploy image | `ghcr.io/nvidia-tao/khai-deploy:khai-20261230-arm64`, from `nvcr.io/nvidia/tensorrt:26.03-py3` | **none yet**; to be built from `nvcr.io/nvidia/l4t-jetpack:r36.4.0` |
 | TensorRT | 10.16.0.72 | 10.3.0.30 |
 | nvcc | 13.2 | 12.6 |
 | CUDA of the driver | 13.0 (L4T R38.2.2) | 12.6 (L4T R36.4.x) |
