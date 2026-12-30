@@ -89,13 +89,16 @@ khai/skills/
 ├── run-code/             Script, workspace, approval and recovery guides
 ├── data-gear/
 │   ├── SKILL.md          Data preparation and DEFT
-│   ├── execution.yml     One reviewed job
+│   ├── execution.yml     Reviewed split and publication
+│   ├── dataset.py        Shared checks for the two preparation commands
+│   ├── inspect/          Identify format and candidate groups
+│   ├── convert/          Normalize image tables and reverse indexes
 │   ├── split/            SKILL.md, command.yml, protocol.md, split.py
 │   ├── workflow.yaml     Managed DEFT loop
 │   ├── workflows/        Partial DEFT workflows
 │   └── train/            Example plan step with skill.yaml
 ├── hpo-gear/             Hyperparameter search, including propose/
-├── model-catalog/        Multimodal, depth and pose guides
+├── model-catalog/        Retrieval, segmentation, stereo and pose guides
 ├── model-gear/
 │   ├── execution.yml     Six reviewed model jobs
 │   ├── build-candidate/  Driver command for a standalone candidate
@@ -112,6 +115,26 @@ The [standalone DEFT driver](../../khai/skills/data-gear/README.md) is for other
 harnesses. KHAI uses the plan engine for DEFT.
 
 ### Example of preparing an unsplit dataset
+
+```mermaid
+flowchart LR
+    A[Consented folder] --> B{Layout known?}
+    B -->|No| I[Inspect]
+    B -->|Yes| K{Native layout?}
+    I --> K
+    K -->|No| C[Convert and verify]
+    K -->|Yes| G[Confirm groups and labels]
+    C --> G
+    G --> S[Split on CPU]
+    S --> D[Gateway verifies and publishes paths]
+```
+
+Intake requests each operation through the same reviewed OpenShell execution
+path. Inspection and conversion can run independently. An unfamiliar schema
+can use a reviewed Python converter that emits the same KHAI rows. The split
+job works with sample metadata across tasks and needs no model-specific runtime.
+The gateway checks group isolation and any requested label coverage before
+publishing all three directories. Existing holdouts stay separate.
 
 > Split `/data/orchard` into 80% training, 10% validation and 10% test.
 > The subfolders are fruit classes. Use seed 42 and keep the originals unchanged.

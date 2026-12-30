@@ -20,8 +20,10 @@ The steps of a gear are skills in the folder of its master skill:
 khai/skills/
   data-gear/      # the DEFT loop: SKILL.md, workflow.yaml, gear.py
     analyze/  data/  evaluate/  generate/  groups/  keep-best/  mine/  review/  route/  train/
-    split/  data-aug/  data-gen/  # direct preparation guides
+    inspect/  convert/  split/    # direct preparation commands
+    data-aug/  data-gen/          # preparation guides
   model-catalog/  # guides by task and model
+    depth-estimation/  image-retrieval/  multimodal/  pose-estimation/  segmentation/
   hpo-gear/       # the search for better training settings
     propose/
   model-gear/     # small copies of the best model
@@ -41,6 +43,9 @@ guide under the parent. Read it by loading the parent first, then requesting a r
 file such as `split/SKILL.md`. A native plan step with `skill.yaml` keeps its own name and
 needs a separate grant. The parent can hold both a managed `workflow.yaml` and an
 [OpenShell sequence](skill-workflows.md) in `execution.yml`. These use separate compilers.
+An operation with `standalone: true` in its nested `command.yml` also has its own
+`run_skill_workflow` entry. It inherits the master skill's permissions. For example,
+load `data-gear`, read `inspect/SKILL.md`, then request workflow `data-gear/inspect`.
 
 The instructions follow the front matter. Any other files in the folder (references, scripts) are
 served one at a time. A file for agents (`.md`, `.yaml`, `.yml`) must be UTF-8 text of at most 32 KiB
@@ -79,6 +84,12 @@ no guides. The tool loop restores successful reads from the current invocation's
 
 Intake and the CV agent receive the site's master skills for planning. On a gateway with named
 targets, Intake also receives `model-catalog` and the appropriate execution guides.
+Load the [model catalog](../../khai/skills/model-catalog/SKILL.md) first, then a category
+and a model file under the same grant. For example, read `segmentation/SKILL.md` and
+`segmentation/oneformer/SKILL.md` with `name="model-catalog"`. These guides describe
+PyTorch packs. The `catalog` tool reports which models a site can use in a plan.
+Adding a guide registers no model or job.
+
 Only Intake can submit predefined commands with `run_skill_workflow` on registered targets.
 The supervisor writes [managed workflow files](workflow-plans.md) using its procedures
 (`PROCEDURES`) and the site's master and step skills (`Skills.of_gears()`).

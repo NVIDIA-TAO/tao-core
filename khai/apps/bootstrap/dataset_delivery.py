@@ -18,9 +18,11 @@ from khai.core.validation import digest
 from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.tools.registry import execution_owner
 from khai.harness.tools.skill_workflows import Delivery
-from khai.integrations.storage.dataset_splits import publish_split
+from khai.integrations.storage.dataset_splits import publish_split, split_group_fields
 from khai.integrations.storage.local_datasets import DirectoryRef
 from khai.integrations.storage.target_store import TargetStore
+
+_FIELD = {"type": "string", "pattern": r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z"}
 
 
 class DatasetDelivery:
@@ -34,7 +36,13 @@ class DatasetDelivery:
                 "items": {"type": "integer", "minimum": 1, "maximum": 1_000_000},
             },
             "seed": {"type": "integer", "minimum": 0, "maximum": 2**64 - 1},
-            "group_by": {"type": "string", "pattern": r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z"},
+            "group_by": {
+                "description": "Keep matching values together for each selected field, or parent directory.",
+                "oneOf": [_FIELD, {
+                    "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True, "items": _FIELD,
+                }],
+            },
+            "stratify_by": {**_FIELD, "description": "KHAI row field containing a list of label IDs."},
         },
     }
 
@@ -69,15 +77,18 @@ class DatasetDelivery:
         self, session: SessionKey, request: str, options: Mapping[str, Any], command: dict[str, Any],
     ) -> Delivery:
         """Review the exact settings and destination identity without sending host paths to the worker."""
+        stratify_by = options.get("stratify_by")
+        fields = split_group_fields(options.get("group_by"), stratify_by)
         store, name = await asyncio.to_thread(self._destination, session, request)
         kind = "local CV data store" if self.cv else "private gateway dataset store"
         identity = digest(store._asdict())
         ratios = tuple(map(int, options.get("ratios", (80, 10, 10))))
         seed = int(options.get("seed", 42))
-        group_by = options.get("group_by")
         arguments = ["--ratios", *map(str, ratios), "--seed", str(seed)]
-        if group_by:
-            arguments.extend(["--group-by", group_by])
+        for field in fields:
+            arguments.extend(["--group-by", field])
+        if stratify_by is not None:
+            arguments.extend(["--stratify-by", stratify_by])
         prefix = (
             f"# Approval includes creating {name}/ in the {kind} (store identity {identity}).\n"
             "# The gateway writes training/, proxy/ and benchmark/ from the approved source. No overwrite.\n"
@@ -90,7 +101,8 @@ class DatasetDelivery:
             cancelled = threading.Event()
             task = asyncio.create_task(asyncio.to_thread(
                 publish_split, self.artifacts, execution_owner(session), source, outputs["report"],
-                store, name, cancelled, ratios=ratios, seed=seed, group_by=group_by,
+                store, name, cancelled, ratios=ratios, seed=seed, group_by=fields or None,
+                stratify_by=stratify_by,
             ))
             try:
                 result = await asyncio.shield(task)

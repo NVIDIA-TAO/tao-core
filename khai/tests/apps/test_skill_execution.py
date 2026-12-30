@@ -229,6 +229,90 @@ def test_data_split_binds_a_consented_dataset_to_one_reviewed_cpu_job(flow, tmp_
     asyncio.run(run())
 
 
+def test_preparation_reuses_verified_artifacts_and_requires_independent_approvals(flow, tmp_path):
+    """Exercise standalone commands and the original publisher across fresh Intake turns."""
+    root = Path(__file__).resolve().parents[2] / "skills/data-gear"
+    table = tmp_path / "table"
+    table.mkdir()
+    entries = []
+    for i in range(30):
+        name = f"frame-{i}.ppm"
+        (table / name).write_bytes(b"P6\n1 1\n255\n" + i.to_bytes(3, "big"))
+        entries.append({"filename": name, "capture": i // 2, "batch": i // 3, "tags": [i % 2, "object"]})
+    (table / "metadata.json").write_text(json.dumps(entries))
+    work = tmp_path / "gateway"
+    work.mkdir(mode=0o700)
+    attachments = factory.HostSessionInputs(
+        sandbox=None, work=work, protected=(flow.site.root,), target_store=flow.ledger,
+    )
+
+    async def run():
+        with request_attachment(work, flow.session.session_id, table, "artifact") as (token, _):
+            dataset = await attachments.attach(flow.session, token)
+        original = current = dataset["artifact_id"]
+        approvals = set()
+        for operation, driver in (("inspect", "inspect_dataset"), ("convert", "convert"), ("split", "split")):
+            flow.turn()
+            request = {
+                "request_id": operation, "workflow": "data-gear" if operation == "split"
+                else f"data-gear/{operation}", "inputs": {"dataset": current},
+                "target": "compile", "environment": "tools",
+            }
+            assert not (await flow.call(**request)).ok
+            await flow.load("data-gear")
+            assert (await flow.call("skill_load", name="data-gear", file=f"{operation}/SKILL.md")).ok
+            if operation == "split":
+                for bad in (
+                    {"group_by": []}, {"group_by": ["batch", "batch"]}, {"stratify_by": "../tags"},
+                    {"group_by": ["capture", "batch"], "stratify_by": "batch"},
+                ):
+                    assert not (await flow.call(**request, options=bad)).ok
+                request["options"] = {"group_by": ["capture", "batch"], "stratify_by": "tags"}
+            else:
+                assert not (await flow.call(**request, options={"seed": 2})).ok
+            pending = await flow.call(**request)
+            assert pending.ok and pending.output["state"] == "awaiting_approval", pending.failure
+            approval = pending.output["approval_id"]
+            assert approval not in approvals
+            approvals.add(approval)
+            manifest = flow.ledger.inspect(approval)["manifest"]
+            assert manifest["inputs"][0]["sha256"] == current
+            assert manifest["worker_id"] == "build" and manifest["device"] is None
+            flow.driver = root / operation / f"{driver}.py"
+            if operation == "split":
+                assert current != original
+                assert '"--group-by", "capture", "--group-by", "batch"' in manifest["script"]
+                assert '"--stratify-by", "tags"' in manifest["script"]
+            else:
+                assert manifest["script"] == (root / "dataset.py").read_text() + "\n" + flow.driver.read_text()
+            assert not (await flow.call(request_id=operation, approval_id=approval)).ok
+            flow.ledger.decide(approval, True)
+            flow.turn()
+            done = await flow.call(request_id=operation, approval_id=approval)
+            assert done.ok and done.output["state"] == "succeeded", done
+            output = done.output["last_result"]["outputs"]
+            report = json.loads(flow.ledger.resolve(flow.owner, output["report"]).read_bytes())
+            status = (await flow.call(request_id=operation)).output
+            assert status["last_result"]["outputs"] == output and report["dataset_sha256"] == current
+            assert not (await flow.call(request_id=operation, approval_id=approval)).ok
+            if operation == "inspect":
+                assert report["next"] == "convert" and "split_paths" not in done.output
+                assert report["group_candidates"] == {"capture": 15, "batch": 10}
+                assert report["multilabel_candidates"] == ["tags"]
+            elif operation == "convert":
+                current = output["dataset"]
+                assert current == report["normalized_sha256"] and "split_paths" not in done.output
+            else:
+                assert status["coverage"] == done.output["coverage"] == {
+                    "all": 3, "train": 3, "val": 3, "test": 3, "labels": 3, "rare": 0,
+                }
+                assert report["groups"] == 5
+                assert all(Path(p, "annotations.jsonl").is_file() for p in status["split_paths"].values())
+        assert len(flow.jobs) == 3
+
+    asyncio.run(run())
+
+
 def test_failed_delivery_never_returns_paths_or_relaunches_worker(flow):
     async def run():
         await flow.load("data-gear")

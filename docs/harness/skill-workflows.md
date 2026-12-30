@@ -8,7 +8,7 @@ jobs with a durable checkpoint. A master skill explains when and why to use the 
 | Use case | Entry point | Execution |
 | --- | --- | --- |
 | Small scripts and experiments | [run-code](../../khai/skills/run-code/SKILL.md) | Use a granted CPU or GPU session, or review an exact named target job. |
-| Dataset preparation | [Split in data-gear](../../khai/skills/data-gear/split/SKILL.md) | Intake runs one reviewed OpenShell job. The gateway publishes training, validation and test folders and returns their paths. |
+| Dataset preparation | [Data Gear](../../khai/skills/data-gear/SKILL.md) | Inspect and convert when needed. A reviewed split publishes training, validation and test folders. |
 | Standalone deployment optimization | [model-gear](../../khai/skills/model-gear/SKILL.md) | Intake chooses individual jobs or uses the [six-step example](model-optimization.md#example-predefined-cpu-run). |
 | Predefined processing | [normalize-data](../../khai/examples/partner-skills/normalize-data/SKILL.md) | Intake runs two reviewed jobs using the partner's cards. |
 | Managed training | [DEFT in data-gear](../../khai/skills/data-gear/SKILL.md) | The plan supervisor uses the [Data Gear workflow](../../khai/skills/data-gear/workflow.yaml). The plan engine enforces approvals, budgets and KPI rules. |
@@ -68,6 +68,13 @@ timeout_seconds: 30
 - Each workflow has 1 to 16 ordered steps with unique IDs. A step uses the exact
   `master/operation` or top-level card name. All referenced skill roots must be
   authorized for Intake. Reusing one card in several workflows is supported.
+- A nested `command.yml` can opt into `standalone: true` under a master with
+  `execution.yml`. Request it by `master/operation` after loading the master. The
+  card supplies its own named inputs and outputs. Each request runs one job
+  with its own review and durable receipt. Delivery cards cannot opt in.
+- A Python task using `script_file` can also specify `prelude_file`, the basename
+  of a served Python file at the master root. The compiler joins the shared
+  code and operation source before fingerprinting and operator review.
 - Every input must connect to a declared workflow input or an earlier step's output
   using the entire reference string shown above. KHAI resolves artifact IDs from the
   session and successful publications. It never interpolates data into commands.
@@ -133,8 +140,15 @@ a separate direct command consumes the grant outside the chain and blocks progre
 
 ## Dataset split paths
 
+When the layout is uncertain, run [inspection](../../khai/skills/data-gear/inspect/SKILL.md)
+as `data-gear/inspect`. For image tables and grouped label indexes,
+[conversion](../../khai/skills/data-gear/convert/SKILL.md) runs as `data-gear/convert`.
+Each uses the same approved `dataset` input, a fresh request ID and a separate
+operator decision. Verify the input digest and conversion report. Use the
+converted artifact ID in `last_result.outputs.dataset` for the split.
+
 Start the built-in `data-gear` workflow with one `dataset` input from an approved
-directory attachment. Optional [split settings](../../khai/skills/data-gear/split/protocol.md)
+directory attachment or verified conversion. Optional [split settings](../../khai/skills/data-gear/split/protocol.md)
 belong in `options` on the initial call. The gateway includes the exact arguments,
 new directory name, store type and pinned store identity in the job under review.
 Only this installed workflow has a dataset publisher. A partner card cannot
@@ -142,7 +156,10 @@ request a host destination.
 
 The worker returns a private `split.json` with assignments and checksums. The
 [gateway publisher](../../khai/integrations/storage/dataset_splits.py) verifies it
-against the original session artifact. It builds the tree in a private staging
+against the reviewed split input. With `options.group_by`, matching values in
+any selected field keep samples together. With `options.stratify_by`, the
+gateway recomputes the reported label counts from the input before returning
+aggregate `coverage`. It builds the tree in a private staging
 directory, then installs it in one create-only rename. A failed or unconfirmed
 publication never reports usable paths.
 

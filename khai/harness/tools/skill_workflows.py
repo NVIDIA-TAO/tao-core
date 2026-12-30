@@ -193,7 +193,7 @@ def workflow_binding(
             elif state["state"] != "awaiting_approval" or state["approval_id"] != args["approval_id"]:
                 return _refuse("Expected the current step's approval_id. Check status before proceeding.")
         else:
-            if name not in context.loaded_skills:
+            if workflow.definition.metadata.name not in context.loaded_skills:
                 return _refuse("Read the workflow master with skill_load before starting.")
             state = {
                 **args, "version": 1, "revision": 0, "state": "ready", "completed": [],

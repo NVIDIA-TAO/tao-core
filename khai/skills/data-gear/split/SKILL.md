@@ -7,10 +7,16 @@ description: >-
 
 # Split a dataset
 
-Confirm the layout, ratios, seed, grouping and intended use with the user. Propose
+For unfamiliar layouts or uncertain group fields, read `inspect/SKILL.md` first.
+When conversion is necessary, follow `convert/SKILL.md`. Use its verified dataset
+artifact for this request and retain the original ID in the experiment record.
+
+Confirm the layout, ratios, seed, grouping, label balance and intended use with the user. Propose
 **80/10/10 by sample count, seed 42** unless the user specifies otherwise.
 Preserve official partitions and temporal holdouts. Clarify what makes a sample
-independent before splitting related frames, tiles or subjects.
+independent before splitting related frames, tiles or subjects. When several
+constraints apply, choose all of them. For a list of class or query IDs on each
+row, propose `stratify_by` and explain that groups take priority over label balance.
 
 Read `split/protocol.md` for supported layouts, limits and grouping rules. The
 operation accepts flat images, class folders, paired labels or masks, KHAI
@@ -49,6 +55,10 @@ Keep assignments private. There are no output archives to retrieve.
 On success, read the top-level fields in the workflow result or status. Report
 `data_root`, each absolute path from `split_paths`, its actual sample count from
 `counts`, and any `warnings`. Explain deviations from the requested ratios.
+If `coverage` is present, also report observed labels, counts by role, how many
+are present in all roles and how many have fewer than three independent groups.
+Mention empty labels from inspection separately. A query without positives cannot
+be scored in that role. Never relax grouping to increase coverage.
 
 | Result key | Folder | Intended use |
 | --- | --- | --- |

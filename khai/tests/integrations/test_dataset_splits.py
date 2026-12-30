@@ -44,11 +44,11 @@ def split(tmp_path):
     return _prepare(tmp_path, files)
 
 
-def _prepare(tmp_path, files):
+def _prepare(tmp_path, files, *args):
     source = tmp_path / "dataset.tar"
     _archive(source, files)
     subprocess.run(
-        [sys.executable, "-I", "-B", DRIVER, "--input", source, "--output", tmp_path / "worker"],
+        [sys.executable, "-I", "-B", DRIVER, "--input", source, "--output", tmp_path / "worker", *args],
         check=True, capture_output=True, timeout=10,
     )
     report = tmp_path / "worker/split.json"
@@ -70,6 +70,7 @@ def test_paths_are_ready_for_cv_and_keep_the_manifest_and_assets_together(split,
     root = tmp_path / "datasets/experiment"
     assert result["data_root"] == str(root)
     assert result["warnings"] == []
+    assert "coverage" not in result
     assert result["counts"] == {"train": 16, "val": 2, "test": 2}
     assert set(result["split_paths"]) == set(result["counts"])
     assert not list(root.rglob("*.tar"))
@@ -91,7 +92,11 @@ def test_paths_are_ready_for_cv_and_keep_the_manifest_and_assets_together(split,
     assert seen == {str(i) for i in range(20)}
 
 
-@pytest.mark.parametrize("options", [{"seed": 7}, {"group_by": "scene_id"}, {"ratios": (6, 2, 2)}])
+@pytest.mark.parametrize("options", [
+    {"seed": 7}, {"group_by": "scene_id"}, {"ratios": (6, 2, 2)}, {"stratify_by": "labels"},
+    {"group_by": []}, {"group_by": ["a", "a"]}, {"group_by": ["a", 3]},
+    {"group_by": ["a", "b"], "stratify_by": "a"}, {"stratify_by": "identity"},
+])
 def test_report_must_match_the_reviewed_split_settings(split, options):
     with pytest.raises(ValidationError):
         publish_split(**split, **options)
@@ -100,6 +105,174 @@ def test_report_must_match_the_reviewed_split_settings(split, options):
 
 def _replace(split, key, path):
     split[key] = split["artifacts"].publish("alice", {path.name: path})[0]["artifact_id"]
+
+
+@pytest.mark.parametrize("label_map", [
+    {"category": {"label": {"image_ids": ["0", "1"]}}},
+    {"metadata": [{" Split ": {"0.ppm": "train", "1.ppm": "test"}}]},
+    {"Folds": [["0.ppm"], ["1.ppm"]]},
+])
+def test_label_map_cannot_leak_memberships_across_folders(split, tmp_path, label_map):
+    source = tmp_path / "dataset.tar"
+    with tarfile.open(source, "r:") as archive:
+        files = {item.name: archive.extractfile(item).read() for item in archive}
+    files["label_map.json"] = json.dumps(label_map).encode()
+    _archive(source, files)
+    _replace(split, "dataset_id", source)
+    report = tmp_path / "worker/split.json"
+    data = json.loads(report.read_bytes())
+    data["dataset_sha256"] = split["dataset_id"]
+    report.write_text(json.dumps(data))
+    _replace(split, "report_id", report)
+    with pytest.raises(ValidationError):
+        publish_split(**split)
+    assert not list((tmp_path / "datasets").iterdir())
+
+
+@pytest.mark.parametrize("kind", ["folder", "row"])
+def test_publisher_rejects_preassigned_source_even_with_matching_report(split, tmp_path, kind):
+    """A fabricated report cannot repurpose an official holdout."""
+    source = tmp_path / "dataset.tar"
+    with tarfile.open(source, "r:") as archive:
+        files = {item.name: archive.extractfile(item).read() for item in archive}
+    path = tmp_path / "worker/split.json"
+    report = json.loads(path.read_bytes())
+    if kind == "folder":
+        with tarfile.open(source, "a") as archive:
+            directory_entry = tarfile.TarInfo("benchmark")
+            directory_entry.type = tarfile.DIRTYPE
+            archive.addfile(directory_entry)
+    else:
+        rows = {row["sample_id"]: row for row in map(json.loads, files["annotations.jsonl"].splitlines())}
+        rows["0"]["Fold"] = "test"
+        def encode(keys):
+            return b"".join(
+                json.dumps(rows[key], sort_keys=True, separators=(",", ":")).encode() + b"\n"
+                for key in sorted(keys)
+            )
+        files["annotations.jsonl"] = encode(rows)
+        _archive(source, files)
+        for role in report["counts"]:
+            keys = [r["id"] for r in report["assignments"] if r["role"] == role]
+            report["annotation_sha256"][role] = hashlib.sha256(encode(keys)).hexdigest()
+    _replace(split, "dataset_id", source)
+    report["dataset_sha256"] = split["dataset_id"]
+    path.write_text(json.dumps(report))
+    _replace(split, "report_id", path)
+    with pytest.raises(ValidationError):
+        publish_split(**split)
+    assert not list((tmp_path / "datasets").iterdir())
+
+
+@pytest.fixture
+def stratified(tmp_path):
+    files, rows = {}, []
+    for i in range(30):
+        files[f"images/{i}.ppm"] = b"P6\n1 1\n255\n" + i.to_bytes(3, "big")
+        # Each group has two independent constraints connecting its three rows.
+        labels = [] if i % 3 == 2 else ["common", 7, "7"]
+        if i < 3:
+            labels.append("rare")
+        rows.append({
+            "sample_id": i, "file_name": f"{i}.ppm", "scene_id": i, "topics": labels,
+            "site": i - int(i % 3 == 1), "capture": i - int(i % 3 == 2),
+        })
+    files["annotations.jsonl"] = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+    request = _prepare(
+        tmp_path, files, "--group-by", "site", "--group-by", "capture", "--stratify-by", "topics",
+    )
+    return {**request, "group_by": ["site", "capture"], "stratify_by": "topics"}
+
+
+def test_only_verified_aggregate_coverage_is_published(stratified):
+    result = publish_split(**stratified)
+    assert result["counts"] == {"train": 24, "val": 3, "test": 3}
+    assert result["warnings"] == [
+        "Some class labels are absent from one or more splits.",
+        "Some labels occur in fewer than three independent groups.",
+    ]
+    actual, groups = {}, {}
+    for role, folder in result["split_paths"].items():
+        labels = set()
+        for line in (Path(folder) / "annotations.jsonl").read_bytes().splitlines():
+            row = json.loads(line)
+            group = row["sample_id"] // 3
+            assert groups.setdefault(group, role) == role
+            labels.update(map(str, row["topics"]))
+        actual[role] = len(labels)
+    assert len(groups) == 10
+    assert result["coverage"] == {"labels": 3, "all": 2, "rare": 1, **actual}
+    assert "classes" not in result and "assignments" not in result
+
+
+def test_single_parent_group_preserves_each_directory_without_a_manifest(tmp_path):
+    files = {f"session{i // 3}/{i}.ppm": bytes([i]) for i in range(30)}
+    split = _prepare(tmp_path, files, "--group-by", "parent")
+    result = publish_split(**split, group_by="parent")
+    assigned = set()
+    for folder in result["split_paths"].values():
+        for session in Path(folder).iterdir():
+            assert session.name not in assigned and len(list(session.iterdir())) == 3
+            assigned.add(session.name)
+    assert len(assigned) == 10 and "coverage" not in result
+
+
+@pytest.mark.parametrize("attack", [
+    "omit-group", "extra-group", "duplicate-group", "unreviewed-group", "unreviewed-labels", "wrong-field",
+    "scalar-field", "wrong-count", "wrong-classes", "non-integer", "private-key", "no-coverage",
+    "hide-rare", "hide-missing", "merge-groups", "split-group",
+])
+def test_group_and_label_reports_are_bound_to_reviewed_fields_and_source(stratified, tmp_path, attack):
+    path = tmp_path / "worker/split.json"
+    data = json.loads(path.read_bytes())
+    if attack == "omit-group":
+        data["group_fields"].remove("capture")
+    elif attack == "extra-group":
+        data["group_fields"].append("sample_id")
+    elif attack == "duplicate-group":
+        data["group_fields"].append("site")
+    elif attack == "unreviewed-group":
+        stratified["group_by"] = "site"
+    elif attack == "unreviewed-labels":
+        stratified.pop("stratify_by")
+    elif attack == "wrong-field":
+        data["stratify_by"] = "other"
+    elif attack == "scalar-field":
+        data["stratify_by"] = stratified["stratify_by"] = "sample_id"
+    elif attack == "wrong-count":
+        data["coverage"]["train"] += 1
+    elif attack == "wrong-classes":
+        data["partitions"]["train"]["classes"]["7"] += 1
+    elif attack == "non-integer":
+        data["coverage"]["rare"] = True
+    elif attack == "private-key":
+        data["coverage"]["secret"] = "private"
+    elif attack == "no-coverage":
+        del data["coverage"]
+    elif attack == "hide-rare":
+        data["warnings"].pop()
+    elif attack == "hide-missing":
+        data["warnings"].pop(0)
+    elif attack == "merge-groups":
+        # Keep every label and role count intact while fabricating a link in the training set.
+        groups = sorted({r["group"] for r in data["assignments"] if r["role"] == "train"})
+        for row in data["assignments"]:
+            if row["group"] == groups[1]:
+                row["group"] = groups[0]
+            elif row["group"] > groups[1]:
+                row["group"] -= 1
+        data["groups"] -= 1
+        data["partitions"]["train"]["groups"] -= 1
+    elif attack == "split-group":
+        row = next(r for r in data["assignments"] if r["role"] == "train")
+        row["group"] = data["groups"]
+        data["groups"] += 1
+        data["partitions"]["train"]["groups"] += 1
+    path.write_text(json.dumps(data))
+    _replace(stratified, "report_id", path)
+    with pytest.raises(ValidationError):
+        publish_split(**stratified)
+    assert not list((tmp_path / "datasets").iterdir())
 
 
 @pytest.mark.parametrize("attack", [

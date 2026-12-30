@@ -2,17 +2,18 @@
 name: depth-estimation
 metadata: {khai-guide: true}
 description: >-
-  Use for depth estimation or stereo disparity requests, including FoundationStereo.
+  Route stereo disparity requests to Fast FoundationStereo or the
+  FoundationStereo placeholder.
 ---
 
-# Depth estimation
+# Stereo disparity
 
-For FoundationStereo, read `depth-estimation/foundation-stereo/SKILL.md`
-to check the status of the model guide.
+- For Fast FoundationStereo, FFS or `fast-foundation-stereo`, read
+  `depth-estimation/fast-foundation-stereo/SKILL.md`.
+- For FoundationStereo, read `depth-estimation/foundation-stereo/SKILL.md`.
+  This guide remains a placeholder.
 
-```json
-{"name":"model-catalog","file":"depth-estimation/foundation-stereo/SKILL.md"}
-```
-
-For a request without a model name, check `catalog` for a teacher matching
-the requested task. A placeholder supplies no training recipe.
+Keep the two models distinct. If the user names only a stereo checkpoint,
+confirm its family before selecting a recipe. For a single camera image,
+check `catalog` for a monocular task. For metric depth from disparity,
+confirm calibration, focal length in pixels and baseline units.

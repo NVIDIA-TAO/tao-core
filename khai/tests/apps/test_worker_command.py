@@ -6,6 +6,8 @@ have to be upgraded."""
 
 import io
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -55,8 +57,13 @@ def worker(worker_id, *names, **settings):
 
 def khai_worker_list(listener, *arguments):
     out, err = io.StringIO(), io.StringIO()
-    with serve(create_app(service=None, worker_listener=listener)) as port:
-        environment = {"KHAI_GATEWAY_PORT": str(port)}
+    # A running workspace can publish an address that overrides the test's loopback port.
+    with TemporaryDirectory() as home, serve(create_app(service=None, worker_listener=listener)) as port:
+        environment = {
+            "HOME": home,
+            "KHAI_ENV_FILE": str(Path(home) / "absent.env"),
+            "KHAI_GATEWAY_PORT": str(port),
+        }
         code = main(["worker", "list", *arguments], environment=environment, stdout=out, stderr=err)
     return code, out.getvalue(), err.getvalue()
 

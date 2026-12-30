@@ -43,9 +43,11 @@ def intake_execution(
     workflows = compile_workflows(skills) if named_targets else {}
     names = ()
     if named_targets:
-        # A workflow may reuse another skill's command card. The dispatcher checks every root.
+        # Standalone operations inherit the master's grants. They cannot make a
+        # delivery-only master visible on an unregistered target.
         roots = {
-            root for workflow in workflows.values() if predefined or not workflow.definition.delivery
+            root for name, workflow in workflows.items()
+            if "/" not in name and (predefined or not workflow.definition.delivery)
             for root in workflow.roots
         }
         names = (*sorted(roots), *REFERENCE_SKILLS)
@@ -140,9 +142,11 @@ def _guidance(
             )
     if predefined:
         instructions += (
-            "\nFor an unsplit dataset, load the preparation skill and run-code. Check ratios and samples "
-            "that must stay together. Use run_skill_workflow with the consented folder artifact (CLI a) "
-            "on a listed CPU target. Return the confirmed split_paths and counts after publication. "
+            "\nFor an unsplit dataset, load the preparation skill and run-code. Inspect uncertain formats "
+            "and convert unsupported annotations before splitting. Preserve held-out partitions. Confirm "
+            "grouping, ratios and label balance with the user. Use run_skill_workflow on a listed CPU target "
+            "with the consented folder artifact (CLI a) or verified conversion output. Return confirmed "
+            "split_paths, counts, coverage and warnings after publication. "
             "Use data_root for managed experiments only when managed_cv is true and the format matches."
         )
     instructions += (

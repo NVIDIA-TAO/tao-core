@@ -21,19 +21,58 @@ from khai.integrations.storage.local_datasets import DirectoryRef, _child, new_d
 from khai.integrations.storage.target_store import TargetStore
 
 _ROLES = {"train": "training", "val": "proxy", "test": "benchmark"}
+_MISSING = "Some class labels are absent from one or more splits."
+_RARE = "Some labels occur in fewer than three independent groups."
 _WARNINGS = (
     "Group boundaries changed the requested counts.",
-    "Some class labels are absent from one or more splits.",
+    _MISSING,
+    _RARE,
 )
 _LIMIT = 100_000
 _LABELS = "label_map.json"
+_ROLE_KEYS = {"split", "splits", "partition", "partitions", "subset", "subsets", "fold", "folds"}
 _GROUPS = {"identity", "subject_id", "patient_id", "scene_id", "sequence_id", "video_id", "group_id"}
+_FIELD = re.compile("[A-Za-z_][A-Za-z0-9_]{0,63}")
 _IMAGES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".ppm"}
+_PARTITIONS = {
+    "train", "training", "val", "valid", "validation", "test", "testing",
+    "proxy", "benchmark", "mining_pool", "calibration", "holdout",
+}
 
 
 def _check(ok: object) -> None:
     if not ok:
         raise ValidationError("invalid_dataset_split", "Invalid or overlapping dataset split records")
+
+
+def split_group_fields(group_by: str | list[str] | None, stratify_by: str | None) -> list[str]:
+    """Validate the same selected fields before operator review and at publication."""
+    fields = [group_by] if isinstance(group_by, str) else group_by
+    if fields is None:
+        fields = []
+    else:
+        _check(isinstance(fields, list) and 1 <= len(fields) <= 8)
+        _check(all(isinstance(f, str) and _FIELD.fullmatch(f) for f in fields))
+        _check(len(set(fields)) == len(fields))
+    if stratify_by is not None:
+        _check(isinstance(stratify_by, str) and _FIELD.fullmatch(stratify_by))
+        if stratify_by in fields or stratify_by in _GROUPS:
+            raise ValidationError("invalid_dataset_split", "Select a label list separate from group fields")
+    return fields.copy()
+
+
+def _check_fields(report: dict, requested: list[str], stratify_by: str | None) -> None:
+    """A worker may add automatic grouping constraints but cannot omit a reviewed field."""
+    fields = report["group_fields"]
+    _check(isinstance(fields, list) and len(fields) <= len(_GROUPS) + len(requested))
+    _check(all(isinstance(f, str) for f in fields) and len(fields) == len(set(fields)))
+    _check(set(requested) <= set(fields) <= _GROUPS.union(requested))
+    if report["manifest"] is None:
+        _check(set(fields) <= {"parent"})
+    if stratify_by is None:
+        _check("stratify_by" not in report and "coverage" not in report and _RARE not in report["warnings"])
+    else:
+        _check(report["stratify_by"] == stratify_by and report["manifest"] == "annotations.jsonl")
 
 
 class _Source(io.BufferedReader):
@@ -48,6 +87,15 @@ def _unique(pairs):
     result = dict(pairs)
     _check(len(result) == len(pairs))
     return result
+
+
+def _shared_map(pairs):
+    """Reject reverse membership lists before copying a label map across roles."""
+    value = _unique(pairs)
+    for key, child in value.items():
+        if isinstance(child, (dict, list)):
+            _check(key.strip().lower() not in _ROLE_KEYS | {"image_ids"})
+    return value
 
 
 def _cancelled(event: threading.Event) -> None:
@@ -76,12 +124,9 @@ def _index(report: dict, dataset_id: str):
     _check(isinstance(records, list) and 3 <= len(records) == report["samples"] <= _LIMIT)
     _check(isinstance(report["warnings"], list) and len(report["warnings"]) <= len(_WARNINGS))
     _check(all(w in _WARNINGS for w in report["warnings"]))
-    rows, groups, digests, roles, hashes = {}, {}, {}, {}, {}
+    _check(len(set(report["warnings"])) == len(report["warnings"]))
+    rows, groups, roles, hashes = {}, {}, {}, {}
     counts = Counter()
-    fields = report["group_fields"]
-    _check(isinstance(fields, list) and len(fields) <= len(_GROUPS) + 1)
-    _check(all(re.fullmatch("[A-Za-z_][A-Za-z0-9_]{0,63}", f) for f in fields))
-    parents = {}
     for row in records:
         key, role, group = row["id"], row["role"], row["group"]
         _check(isinstance(key, str) and key.strip() and key not in rows and role in _ROLES)
@@ -92,12 +137,9 @@ def _index(report: dict, dataset_id: str):
         _check(all(isinstance(v, list) for v in (images, companions, sha)) and 1 <= len(images) <= 2)
         if report["manifest"] is None:
             _pair(report["layout"], key, images, companions)
-        if "parent" in fields:
-            parent = Path(images[0]).parent
-            _check(parent.parts and parents.setdefault(parent, group) == group)
         for path, digest in zip(images, sha, strict=True):
             _check(Path(path).suffix.lower() in _IMAGES)
-            _check(re.fullmatch("[0-9a-f]{64}", digest) and digests.setdefault(digest, role) == role)
+            _check(re.fullmatch("[0-9a-f]{64}", digest))
             _check(hashes.setdefault(path, digest) == digest)
         for path in images + companions:
             _check(valid_path(path) and path not in (_LABELS, report["manifest"]))
@@ -124,6 +166,81 @@ def _rasters(value):
                 yield from _rasters(child)
 
 
+def _check_groups(report: dict, indexed: dict, rows: dict) -> None:
+    """Verify the exact connected components so invented group merges cannot alter rarity."""
+    parents = {key: key for key in rows}
+    first = {}
+
+    def root(key):
+        while parents[key] != key:
+            parents[key] = parents[parents[key]]
+            key = parents[key]
+        return key
+
+    def link(key, field, value):
+        other = first.setdefault((field, value), key)
+        _check(rows[key]["group"] == rows[other]["group"])
+        parents[root(key)] = root(other)
+
+    fields = set(report["group_fields"])
+    for key, assignment in rows.items():
+        for digest in assignment["sha256"]:
+            link(key, "image-bytes", digest)
+        for path in assignment["images"] + assignment["companions"]:
+            link(key, "shared-asset", path)
+        row = indexed.get(key, {})
+        _check(_GROUPS.intersection(row) <= fields)
+        for field in fields:
+            if field == "parent":
+                parent = Path(assignment["images"][0]).parent
+                _check(parent.parts)
+                link(key, field, parent)
+                continue
+            value = row[field]
+            _check(type(value) in (str, int) and 0 < len(str(value).strip()) <= 512)
+            if report["layout"] == "khai" and field == "group_id":
+                _check(str(value) == assignment["sha256"][0])
+            link(key, field, str(value))
+    _check(len({root(key) for key in rows}) == report["groups"])
+
+
+def _check_coverage(report: dict, indexed: dict, rows: dict) -> None:
+    """Recount sample-level labels from reviewed input bytes before exposing aggregate coverage."""
+    classes = {role: Counter() for role in _ROLES}
+    support: dict[str, set[int]] = {}
+    total = 0
+    for key, row in indexed.items():
+        values = row[report["stratify_by"]]
+        _check(isinstance(values, list))
+        total += len(values)
+        _check(total <= 2_000_000)
+        labels = set()
+        for value in values:
+            _check(type(value) in (int, str))
+            label = str(value)
+            _check(len(label) <= 512 and label.strip())
+            labels.add(label)
+            # Three independent groups suffice for this statistic. Bound the per-label memory.
+            groups = support.setdefault(label, set())
+            _check(len(support) <= _LIMIT)
+            if len(groups) < len(_ROLES):
+                groups.add(rows[key]["group"])
+        classes[rows[key]["role"]].update(labels)
+    _check(support)
+    for role, counts in classes.items():
+        reported = report["partitions"][role]["classes"]
+        _check(dict(counts) == reported and all(type(v) is int for v in reported.values()))
+    coverage = {
+        "labels": len(support),
+        "rare": sum(len(groups) < len(_ROLES) for groups in support.values()),
+        **{role: len(counts) for role, counts in classes.items()},
+        "all": len(set.intersection(*(set(counts) for counts in classes.values()))),
+    }
+    _check(report["coverage"] == coverage and all(type(v) is int for v in report["coverage"].values()))
+    _check((_MISSING in report["warnings"]) == (coverage["all"] < coverage["labels"]))
+    _check((_RARE in report["warnings"]) == (coverage["rare"] > 0))
+
+
 def _annotations(raw: bytes, report: dict, rows: dict):
     """Authenticate the worker's filtered manifests against the original annotations and assignments."""
     khai = report["manifest"] == "annotations.jsonl"
@@ -134,17 +251,11 @@ def _annotations(raw: bytes, report: dict, rows: dict):
         _check(report["layout"] == "coco")
         coco = json.loads(raw.decode(), object_pairs_hook=_unique)
         records = coco["images"]
-    indexed, groups = {}, {}
-    fields = set(report["group_fields"]) - {"parent"}
+    indexed = {}
     for row in records:
+        _check(not _ROLE_KEYS.intersection(k.strip().lower() for k in row))
         key = str(row.get("sample_id", row.get("image_id")) if khai else row["id"])
         images = rows[key]["images"]
-        # A forged group number cannot put one declared scene or subject in both train and test.
-        _check(_GROUPS.intersection(row) <= fields)
-        for field in fields:
-            value, group = row[field], rows[key]["group"]
-            _check(type(value) in (str, int) and 0 < len(str(value).strip()) <= 512)
-            _check(groups.setdefault((field, str(value)), group) == group)
         path = row["file_name"]
         if khai:
             expected = ["images/" + row[k] for k in ("file_name", "right_file_name") if k in row]
@@ -158,6 +269,9 @@ def _annotations(raw: bytes, report: dict, rows: dict):
         _check(key not in indexed)
         indexed[key] = row
     _check(rows.keys() == indexed.keys())
+    _check_groups(report, indexed, rows)
+    if "stratify_by" in report:
+        _check_coverage(report, indexed, rows)
     for role in _ROLES:
         selected = [indexed[k] for k in sorted(rows) if rows[k]["role"] == role]
         if khai:
@@ -201,11 +315,14 @@ def _populate(target, archive, report, dataset_id, cancelled):
         _check(report["annotation_sha256"].keys() == _ROLES.keys())
     else:
         _check(report["annotation_sha256"] == {})
+        _check_groups(report, {}, rows)
     names, size, directories = set(), 0, count()
     for member in archive:
         _cancelled(cancelled)
         name = member.name
         _check(valid_path(name) and name.count("/") <= 64 and name not in names and len(names) < _LIMIT)
+        folders = name.split("/") if member.isdir() else name.split("/")[:-1]
+        _check(not _PARTITIONS.intersection(part.lower() for part in folders))
         names.add(name)
         if member.isdir():
             _check(member.size == 0)
@@ -222,7 +339,7 @@ def _populate(target, archive, report, dataset_id, cancelled):
             elif name == _LABELS:
                 _check(member.size <= 4 * 1024**2)
                 data = reader.read()
-                _check(isinstance(json.loads(data.decode(), object_pairs_hook=_unique), (dict, list)))
+                _check(isinstance(json.loads(data.decode(), object_pairs_hook=_shared_map), (dict, list)))
                 for folder in _ROLES.values():
                     _write(target, f"{folder}/{name}", io.BytesIO(data), cancelled, directories)
             else:
@@ -237,7 +354,8 @@ def _populate(target, archive, report, dataset_id, cancelled):
 def publish_split(
     artifacts: TargetStore, owner: str, dataset_id: str, report_id: str,
     store: DirectoryRef, name: str, cancelled: threading.Event,
-    *, ratios: tuple[int, ...] = (80, 10, 10), seed: int = 42, group_by: str | None = None,
+    *, ratios: tuple[int, ...] = (80, 10, 10), seed: int = 42,
+    group_by: str | list[str] | None = None, stratify_by: str | None = None,
 ) -> dict:
     """Resolve only the session's verified input and report. Commit the three roles together."""
     _cancelled(cancelled)
@@ -248,7 +366,7 @@ def publish_split(
         _check(report_path.stat().st_size <= 128 * 1024**2)
         report = json.loads(report_path.read_bytes().decode(), object_pairs_hook=_unique)
         _check(report["ratios"] == list(ratios) and report["seed"] == seed)
-        _check(group_by is None or group_by in report["group_fields"])
+        _check_fields(report, split_group_fields(group_by, stratify_by), stratify_by)
         _cancelled(cancelled)
         source = artifacts.resolve(owner, dataset_id)
         _check(source.stat().st_size <= MAX_FILE_BYTES)
@@ -270,4 +388,5 @@ def publish_split(
         "split_paths": {role: str(root / folder) for role, folder in _ROLES.items()},
         "counts": counts,
         "warnings": report["warnings"],
+        **({"coverage": report["coverage"]} if stratify_by is not None else {}),
     }

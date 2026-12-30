@@ -1,7 +1,8 @@
 ---
 name: data-gear
 description: >-
-  Prepare train, validation and test splits for image datasets. Plan, run, resume or
+  Inspect and convert image datasets, identify independent samples, and prepare grouped
+  or multilabel train, validation and test splits. Plan, run, resume or
   explain DEFT rounds for improving a computer vision model using its failures.
   Use for snapshots, disjointness, evaluation, failure analysis, review, mining,
   synthetic data, training, checkpoint selection and stopping rules. Includes the
@@ -18,9 +19,21 @@ code: gear.py
 
 ## Prepare a dataset in Intake
 
-For an unsplit image folder, first ask for the intended use, layout, grouping, seed and
-ratios. Preserve official partitions and keep held-out data separate. Load the guide with
-`skill_load(name="data-gear", file="split/SKILL.md")` before sharing or running anything.
+Preserve official partitions and keep held-out data separate. Confirm the intended use
+and what counts as one independent sample. Load each guide with `skill_load` using
+`name="data-gear"` and its relative file before the corresponding operation.
+
+1. For unfamiliar data or uncertain grouping read `inspect/SKILL.md`. Run
+   `data-gear/inspect` on the consented folder. Discuss candidate grouping fields
+   and multilabel IDs with the user. Never infer identity from filenames alone.
+2. For non-native layouts read `convert/SKILL.md`. Run `data-gear/convert` for
+   supported tables and reverse indexes, or agree on a reviewed custom conversion.
+   Verify image counts, label associations, exceptions and the output artifact ID.
+3. For evaluation alone, keep the full benchmark intact and pass the verified
+   artifact to the evaluator. For a requested split, read `split/SKILL.md`. Confirm
+   grouping, ratios, seed and any label list to balance before starting `data-gear`.
+
+Each operation needs its own request ID and operator decision.
 
 When `run_skill_workflow` is available, use `execution.yml` for the reviewed OpenShell
 split. It only prepares the dataset. Return the published train, validation and test paths,

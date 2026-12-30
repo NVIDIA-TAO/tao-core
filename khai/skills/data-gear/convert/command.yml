@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: khai.skill/v1
+name: convert
+standalone: true
+task:
+  type: openshell
+  interpreter: python
+  prelude_file: dataset.py
+  script_file: convert.py
+timeout_seconds: 600
+inputs:
+  dataset: dataset.tar
+outputs:
+  dataset: normalized.tar
+  report: conversion.json

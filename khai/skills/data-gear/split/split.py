@@ -6,6 +6,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -33,6 +34,7 @@ PARTITIONS = {
     "calibration",
     "holdout",
 }
+ROLE_KEYS = {"split", "splits", "partition", "partitions", "subset", "subsets", "fold", "folds"}
 MAX_BYTES = 4 * 1024**3
 MAX_METADATA = 64 * 1024**2
 MAX_REPORT = 128 * 1024**2
@@ -242,12 +244,29 @@ def _coco(data: dict, names: set[str]) -> list[Sample]:
     return samples
 
 
+def _shared_map(value):
+    """Reject per-image membership lists in definitions copied into every role."""
+    if isinstance(value, list):
+        return all(map(_shared_map, value))
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if isinstance(child, (dict, list)) and key.strip().lower() in ROLE_KEYS | {"image_ids"}:
+                return False
+            if not _shared_map(child):
+                return False
+    return True
+
+
 def _samples(archive, entries):
     if "label_map.json" in entries:
         label_map = entries["label_map.json"]
         require(label_map.size <= 4 * 1024**2, "Label map exceeds 4 MiB.")
         with archive.extractfile(label_map) as stream:
-            require(isinstance(_decode(stream.read()), (list, dict)), "Invalid label map.")
+            definitions = _decode(stream.read())
+            require(
+                isinstance(definitions, (list, dict)) and _shared_map(definitions),
+                "Invalid label map. Keep image memberships in annotations.",
+            )
     names = set(entries) - {"label_map.json"}
     manifests = sorted(n for n in names if n.lower().endswith((".json", ".jsonl")))
     require(len(manifests) <= 1, "Ambiguous annotations or existing splits.")
@@ -282,10 +301,25 @@ def _samples(archive, entries):
     )
     for sample in samples:
         require(
-            not ({"split", "partition", "subset"} & (sample.row or {}).keys()),
+            not ROLE_KEYS.intersection(k.strip().lower() for k in (sample.row or {})),
             "Preassigned samples must keep their existing roles.",
         )
     return layout, sorted(samples, key=lambda s: s.key), manifest, coco
+
+
+def _group_fields(group_by: str | list[str] | None) -> list[str]:
+    """Normalize a single field or a bounded list of independent grouping constraints."""
+    if group_by is None:
+        return []
+    fields = [group_by] if isinstance(group_by, str) else group_by
+    require(
+        isinstance(fields, list)
+        and 1 <= len(fields) <= 8
+        and all(isinstance(f, str) and re.fullmatch("[A-Za-z_][A-Za-z0-9_]{0,63}", f) for f in fields)
+        and len(set(fields)) == len(fields),
+        "Specify one to eight distinct grouping fields.",
+    )
+    return fields
 
 
 def _cohorts(archive, entries, samples, group_by, layout):
@@ -293,8 +327,7 @@ def _cohorts(archive, entries, samples, group_by, layout):
     parents = list(range(len(samples)))
     seen, hashes = {}, {}
     fields = {field for field in GROUPS if any(field in (s.row or {}) for s in samples)}
-    if group_by:
-        fields.add(group_by)
+    fields.update(_group_fields(group_by))
     fields = sorted(fields)
 
     def find(i):
@@ -352,21 +385,72 @@ def _quotas(count, ratios):
     return sizes
 
 
-def _assign(groups, samples, ratios, seed):
+class _Strata:
+    """Per-group label histograms. One sample contributes at most once per label."""
+
+    def __init__(self, groups: list[list[Sample]], field: str) -> None:
+        self.counts = {}
+        self.totals = Counter()
+        self.support = Counter()
+        entries = 0
+        for group in groups:
+            counts = Counter()
+            for sample in group:
+                values = sample.row.get(field)
+                require(isinstance(values, list), "Every row needs a list in the stratification field.")
+                entries += len(values)
+                require(entries <= 2_000_000, "Too many stratification entries.")
+                labels = set()
+                for value in values:
+                    require(
+                        type(value) in (str, int) and str(value).strip() and len(str(value)) <= 512,
+                        "Invalid stratification label. Use string or integer IDs.",
+                    )
+                    label = str(value)
+                    if label not in labels:
+                        labels.add(label)
+                        self.totals[label] += 1
+                        require(len(self.totals) <= 100_000, "Too many distinct stratification labels.")
+                counts.update(sorted(labels))
+            self.counts[group[0].key] = counts
+            self.support.update(counts.keys())
+        require(self.support, "No labels found for stratification.")
+
+    def coverage(self, classes: list[Counter]) -> dict[str, int]:
+        """Summarize label coverage without exposing label names or sample IDs."""
+        return {
+            "labels": len(self.support),
+            "rare": sum(n < len(ROLES) for n in self.support.values()),
+            "all": len(set.intersection(*map(set, classes))),
+            **{role: len(c) for role, c in zip(ROLES, classes)},
+        }
+
+
+def _assign(groups, samples, ratios, seed, strata=None):
     """Keep groups whole. Prefer class balance within available global capacity."""
+    goals = _quotas(len(samples), ratios)
+    if strata:
+        # Process scarce labels first. Once even the smallest role expects two
+        # groups per label, prioritize large groups to avoid stranding capacity.
+        cutoff = (2 * len(samples) + min(goals) - 1) // min(goals)
+        left = strata.support.copy()
 
     def rank(group):
-        return hashlib.sha256(encode([seed, group[0].key])).digest()
+        tie = hashlib.sha256(encode([seed, group[0].key])).digest()
+        if strata:
+            labels = strata.counts[group[0].key]
+            rarest = min((left[k] for k in labels if left[k] >= 3), default=len(groups) + 1)
+            return min(rarest, cutoff), -len(group), rarest, -len(labels), tie
+        return -len(group), tie
 
-    ordered = sorted(groups, key=lambda g: (-len(g), rank(g)))
-    goals = _quotas(len(samples), ratios)
+    ordered = sorted(groups, key=rank)
     remaining = goals.copy()
     partitions = [[] for _ in ROLES]
     classes = [Counter() for _ in ROLES]
-    totals = Counter(s.label for s in samples if s.label is not None)
+    totals = strata.totals if strata else Counter(s.label for s in samples if s.label is not None)
     # With independent images, cover each sufficiently large class when capacity permits.
     singletons = len(groups) == len(samples)
-    if singletons and totals and min(goals) >= len(totals):
+    if not strata and singletons and totals and min(goals) >= len(totals):
         rest = []
         for group in ordered:
             label = group[0].label
@@ -380,16 +464,39 @@ def _assign(groups, samples, ratios, seed):
         ordered = rest
 
     for j, group in enumerate(ordered):
-        labels = Counter(s.label for s in group if s.label is not None)
+        if strata:
+            labels = strata.counts[group[0].key]
+            # A label is urgent when each remaining group must fill a different missing role.
+            urgent = [
+                k for k in labels if strata.support[k] >= 3 and left[k] <= sum(k not in c for c in classes)
+            ]
+            rare = [k for k in labels if strata.support[k] < 3]
+            left.subtract(labels.keys())
+        else:
+            labels = Counter(s.label for s in group if s.label is not None)
         empty = [i for i in range(3) if not partitions[i]]
         choices = empty if len(ordered) - j == len(empty) else range(3)
 
         def priority(i):
+            capacity = min(remaining[i] - len(group), 0)
+            if strata:
+                # Minimize the change in squared error divided by expected label
+                # count. Omit terms common to every candidate role.
+                cost = (
+                    math.fsum(n * (2 * classes[i][k] + n) / totals[k] for k, n in labels.items()) / goals[i]
+                )
+                return (
+                    capacity,
+                    sum(k not in classes[i] for k in urgent),
+                    sum(k not in classes[i] for k in rare),
+                    -cost,
+                    remaining[i],
+                )
             deficit = sum(
                 n * (goals[i] * totals[label] - classes[i][label] * len(samples))
                 for label, n in labels.items()
             )
-            return min(remaining[i] - len(group), 0), deficit, remaining[i]
+            return capacity, deficit, remaining[i]
 
         dest = max(choices, key=priority)
         partitions[dest].extend(group)
@@ -428,7 +535,7 @@ def _write_report(path: Path, report: dict) -> None:
         stream.write(b"\n")
 
 
-def _partition(source, report, ratios, seed, group_by):
+def _partition(source, report, ratios, seed, group_by, stratify_by=None):
     require(source.is_file() and source.stat().st_size <= MAX_BYTES, "Use a plain dataset tar up to 4 GiB.")
     with source.open("rb") as stream:
         source_hash = _hash(stream)
@@ -436,7 +543,16 @@ def _partition(source, report, ratios, seed, group_by):
         entries = _index(archive)
         layout, samples, manifest, coco = _samples(archive, entries)
         groups, hashes, fields = _cohorts(archive, entries, samples, group_by, layout)
-        goals, parts, classes = _assign(groups, samples, ratios, seed)
+        strata = None
+        if stratify_by is not None:
+            require(
+                layout == "khai"
+                and re.fullmatch("[A-Za-z_][A-Za-z0-9_]{0,63}", stratify_by)
+                and stratify_by not in fields,
+                "Stratification needs a separate KHAI annotation field.",
+            )
+            strata = _Strata(groups, stratify_by)
+        goals, parts, classes = _assign(groups, samples, ratios, seed, strata)
         cohort = {s.key: k for k, group in enumerate(groups) for s in group}
         records = []
         summaries = {}
@@ -480,6 +596,11 @@ def _partition(source, report, ratios, seed, group_by):
             "counts": dict(zip(ROLES, map(len, parts))),
             "warnings": warnings,
         }
+        if strata:
+            coverage = strata.coverage(classes)
+            summary.update(stratify_by=stratify_by, coverage=coverage)
+            if coverage["rare"]:
+                warnings.append("Some labels occur in fewer than three independent groups.")
         _write_report(
             report,
             {
@@ -501,20 +622,17 @@ def main() -> None:
     parser.add_argument("--ratios", type=int, nargs=3, default=[80, 10, 10], metavar=("TRAIN", "VAL", "TEST"))
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
-        "--group-by", help="Additional required metadata field, or parent for a folder per group"
+        "--group-by", action="append", help="Keep matching values together. Repeat for independent fields."
     )
+    parser.add_argument("--stratify-by", help="KHAI row field containing a list of labels to balance.")
     args = parser.parse_args()
     require(all(1 <= n <= 1_000_000 for n in args.ratios), "Specify three positive integer weights.")
     require(0 <= args.seed < 2**64, "Specify an unsigned 64-bit seed.")
-    require(
-        args.group_by is None or re.fullmatch("[A-Za-z_][A-Za-z0-9_]{0,63}", args.group_by),
-        "Invalid grouping field.",
-    )
     args.output.mkdir(exist_ok=True)
     destination = args.output / "split.json"
     with tempfile.TemporaryDirectory(dir=args.output) as folder:
         report = Path(folder) / destination.name
-        summary = _partition(args.input, report, args.ratios, args.seed, args.group_by)
+        summary = _partition(args.input, report, args.ratios, args.seed, args.group_by, args.stratify_by)
         require(not os.path.lexists(destination), "Refusing to overwrite results.")
         report.rename(destination)
     print(encode(summary).decode())

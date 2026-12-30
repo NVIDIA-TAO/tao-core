@@ -25,9 +25,14 @@ The procedure.
 khai/skills/
   data-gear/      # the DEFT loop: SKILL.md, workflow.yaml, gear.py
     analyze/  data/  evaluate/  generate/  groups/  keep-best/  mine/  review/  route/  train/
-    split/  data-aug/  data-gen/      # Intake guides
+    inspect/  convert/  split/        # Intake commands for dataset preparation
+    data-aug/  data-gen/              # Intake guides
   model-catalog/                      # model selection by task
-    depth-estimation/  multimodal/  pose-estimation/
+    depth-estimation/                 # fast-foundation-stereo, foundation-stereo (placeholder)
+    image-retrieval/                  # dinov3
+    multimodal/                       # siglip2, siglip2-pas
+    pose-estimation/                  # foundation-pose (pack ID foundationpose)
+    segmentation/                     # segformer, oneformer, mask-grounding-dino
   hpo-gear/       # the search for better training settings
     propose/
   model-gear/     # small copies of the best model

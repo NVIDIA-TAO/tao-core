@@ -44,6 +44,8 @@ class _Command(_Definition):
 class _Card(_Definition):
     apiVersion: Literal["khai.skill/v1"]
     name: Name
+    # Exposure is a catalog decision. Existing workflows hash only the command they run.
+    standalone: bool = Field(default=False, exclude=True)
     task: _Command
     inputs: dict[Name, str] = Field(max_length=MAX_FILES)
     outputs: dict[Name, str] = Field(max_length=MAX_FILES)
@@ -134,7 +136,7 @@ def _compile(name: str, definition: _Workflow, cards: Mapping[str, _Card]) -> Wo
 
 
 def _load_card(text: str, folder: str, files: Mapping[str, str]) -> _Card:
-    """Resolve a served sibling once, before command validation, fingerprinting and review."""
+    """Freeze served source before command validation, fingerprinting and review."""
     raw = yaml.load(text, Loader=SkillLoader)
     task = raw.get("task") if isinstance(raw, dict) else None
     if isinstance(task, dict) and "script_file" in task:
@@ -147,10 +149,28 @@ def _load_card(text: str, folder: str, files: Mapping[str, str]) -> _Card:
         ):
             raise ValueError("Expected a single sibling script matching the interpreter")
         path = f"{folder}/{name}" if folder else name
-        if path not in files:
-            raise ValueError("Missing script in the served skill files")
+        if not files.get(path, "").strip():
+            raise ValueError("Missing or empty script in the served skill files")
         task["script"] = files[path]
+        if "prelude_file" in task:
+            prelude = task.pop("prelude_file")
+            if (
+                interpreter != "python" or not valid_path(prelude) or "/" in prelude
+                or not prelude.endswith(".py") or prelude == path or not files.get(prelude, "").strip()
+            ):
+                raise ValueError("Expected Python source at the root of this skill")
+            task["script"] = files[prelude] + "\n" + task["script"]
     return _Card.model_validate(raw)
+
+
+def _standalone(master: str, key: str, card: _Card) -> Workflow:
+    """Expose one explicitly selected command with its own inputs and no host delivery."""
+    inputs = {name: f"${{inputs.{name}}}" for name in card.inputs}
+    definition = _Workflow(
+        apiVersion="khai.workflow/v1", kind="Workflow", metadata=_Metadata(name=master),
+        inputs=list(inputs), steps=[_Step(id=card.name, uses=key, inputs=inputs)],
+    )
+    return _compile(master, definition, {key: card})
 
 
 def compile_workflows(skills: Skills) -> dict[str, Workflow]:
@@ -176,6 +196,8 @@ def compile_workflows(skills: Skills) -> dict[str, Workflow]:
                 card = _load_card(text, folder, skill.files)
                 if card.name != (folder or name) or key in cards:
                     raise ValueError("Invalid or duplicate card name")
+                if "standalone" in card.model_fields_set and (not folder or filename != COMMAND_FILE):
+                    raise ValueError("Only a nested command.yml can declare a standalone operation")
                 cards[key] = card
             except (ValueError, RecursionError, yaml.YAMLError):
                 raise ValidationError("invalid_skill", f"Invalid OpenShell card {name}/{path}") from None
@@ -199,4 +221,12 @@ def compile_workflows(skills: Skills) -> dict[str, Workflow]:
                 workflows[name] = compiled
             except (ValueError, RecursionError, yaml.YAMLError):
                 raise ValidationError("invalid_skill", f"Invalid workflow {name}/{path}") from None
+    reserved = {key for flow in workflows.values() if flow.definition.delivery for key in flow.cards}
+    for key, card in cards.items():
+        if not card.standalone:
+            continue
+        master = key.split("/")[0]
+        if master not in workflows or "execution.yml" not in skills.skills[master].files or key in reserved:
+            raise ValidationError("invalid_skill", f"Invalid standalone operation {key}/{COMMAND_FILE}")
+        workflows[key] = _standalone(master, key, card)
     return workflows

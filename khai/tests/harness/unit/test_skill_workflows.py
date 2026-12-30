@@ -3,16 +3,25 @@
 
 """Compile real skill bundles without scheduling work or executing any partner code."""
 
+import asyncio
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
-from test_skills import write_skill
+from test_skills import load, write_skill
+from test_target_tools import SESSION
 
 from khai.core.contracts.targets import DEFAULT_TIMEOUT, MAX_FILES, MAX_TIMEOUT
+from khai.core.contracts.tools import ToolFailure
 from khai.core.errors import ValidationError
+from khai.core.validation import digest
 from khai.harness.skill_workflows import MAX_STEPS, compile_workflows
 from khai.harness.skills import load_skills
+from khai.harness.tools.registry import ToolContext
+from khai.harness.tools.sandbox import execution_bindings
 from khai.harness.tools.skill_workflows import workflow_binding
 from khai.harness.workflow.skills import SkillFolders
 
@@ -396,3 +405,133 @@ def test_builtin_delivery_cannot_silently_disappear_or_be_attached_to_another_wo
         workflow_binding(catalog, None, None, ())
     with pytest.raises(ValidationError, match="delivery"):
         workflow_binding(catalog, None, None, (), deliveries={"model-gear": object()})
+
+
+def test_only_explicitly_standalone_operations_are_advertised(tmp_path):
+    folder = install(tmp_path)
+    # Hash the original command shape, including its defaults, to protect existing checkpoints.
+    original = {**card(), "timeout_seconds": DEFAULT_TIMEOUT, "task": {**card()["task"], "script": None}}
+    expected = digest({"workflow": workflow(), "cards": {"pipeline/clean": original}})
+    write_skill(folder, "check", files={
+        "command.yml": yaml.safe_dump({**card("check"), "standalone": False}),
+    })
+    assert set(compile_workflows(load_skills(tmp_path))) == {"pipeline"}
+    operation = {**card("preview"), "standalone": True, "inputs": {"left": "a", "right": "b"}}
+    write_skill(folder, "preview", files={"command.yml": yaml.safe_dump(operation)})
+    for bundle in (load_skills(tmp_path), load_skills(names=(), extra=(tmp_path,))):
+        catalog = compile_workflows(bundle)
+        assert set(catalog) == {"pipeline", "pipeline/preview"}
+        assert catalog["pipeline"].fingerprint == expected
+        single = catalog["pipeline/preview"]
+        assert single.roots == {"pipeline"} and single.definition.metadata.name == "pipeline"
+        assert single.definition.delivery is None and single.definition.inputs == ["left", "right"]
+        only, = single.definition.steps
+        assert only.id == "preview" and only.uses == "pipeline/preview"
+        command = single.command({
+            "inputs": {"left": "a" * 64, "right": "b" * 64}, "completed": [],
+            "target": "cpu", "environment": "base",
+        })
+        assert command["inputs"] == {"a": "a" * 64, "b": "b" * 64}
+        assert command["artifacts"] == ["cleaned.txt"]
+
+
+@pytest.mark.parametrize("setting", [None, "true", 1, {}, []])
+def test_standalone_requires_an_explicit_boolean(tmp_path, setting):
+    install(tmp_path, operation={**card(), "standalone": setting})
+    assert "clean/command.yml" in invalid(tmp_path)
+
+
+def test_standalone_cannot_create_a_grant_or_use_legacy_plan_files(tmp_path):
+    operation = {**card(), "standalone": True}
+    folder = install(tmp_path, operation=operation)
+    (folder / "execution.yml").rename(folder / "workflow.yaml")
+    for bundle in (load_skills(tmp_path), load_skills(names=(), extra=(tmp_path,))):
+        with pytest.raises(ValidationError, match="standalone"):
+            compile_workflows(bundle)
+    (folder / "workflow.yaml").rename(folder / "execution.yml")
+    (folder / "clean/command.yml").rename(folder / "clean/skill.yaml")
+    with pytest.raises(ValidationError, match="clean/skill.yaml"):
+        compile_workflows(load_skills(names=(), extra=(tmp_path,)))
+    write_skill(tmp_path, "other", files={
+        "command.yml": yaml.safe_dump({**operation, "name": "other"}),
+    })
+    assert "other/command.yml" in invalid(tmp_path)
+
+
+def test_standalone_cannot_bypass_a_delivery_owned_by_another_workflow(tmp_path):
+    install(tmp_path, operation={**card(), "standalone": True})
+    spec = {**workflow(), "metadata": {"name": "publish"}, "delivery": "local"}
+    write_skill(tmp_path, "publish", files={"execution.yml": yaml.safe_dump(spec)})
+    with pytest.raises(ValidationError, match="standalone"):
+        compile_workflows(replace(load_skills(tmp_path), bundled=True))
+
+
+def test_standalone_review_requires_the_granted_loaded_master_and_exact_served_prelude(tmp_path):
+    task = {"type": "openshell", "interpreter": "python", "script_file": "run.py", "prelude_file": "lib.py"}
+    folder = install(tmp_path, operation={**card(), "standalone": True, "task": task})
+    (folder / "lib.py").write_text("value = 10")
+    (folder / "clean/lib.py").write_text("raise RuntimeError('wrong library')")
+    (folder / "clean/run.py").write_text("print(value)")
+    bundle = load_skills(tmp_path)
+    (folder / "lib.py").write_text("value = 20")
+    catalog = compile_workflows(bundle)
+    current = compile_workflows(load_skills(tmp_path))
+    for name in ("pipeline", "pipeline/clean"):
+        assert catalog[name].fingerprint != current[name].fingerprint
+
+    targets = SimpleNamespace(
+        registered=True, inventory_sha256="d" * 64, target_profiles={"cpu": ("base",)},
+        request=AsyncMock(return_value={"approval_id": "a" * 32, "manifest_sha256": "b" * 64}),
+    )
+    store = SimpleNamespace(get_workflow=AsyncMock(return_value=None), save_workflow=AsyncMock())
+    bindings = execution_bindings(None, targets=targets, provenance=store, managed=True)
+    run = workflow_binding(catalog, targets, store, bindings)
+    args = {
+        "workflow": "pipeline/clean", "request_id": "preview", "inputs": {"source": "f" * 64},
+        "target": "cpu", "environment": "base",
+    }
+    ctx = ToolContext(owner="agent", session=SESSION, allowed_skills=("pipeline",))
+    assert isinstance(asyncio.run(run.handler(args, ctx)), ToolFailure)
+    assert load(bundle, name="pipeline", turn=ctx).ok
+    ctx.allowed_skills = ("pipeline/clean",)
+    assert isinstance(asyncio.run(run.handler(args, ctx)), ToolFailure)
+    ctx.allowed_skills = ("pipeline",)
+    assert isinstance(asyncio.run(run.handler({**args, "inputs": {}}, ctx)), ToolFailure)
+    targets.request.assert_not_awaited()
+    store.save_workflow.assert_not_awaited()
+    result = asyncio.run(run.handler(args, ctx))
+    assert result["state"] == "awaiting_approval" and result["step"] == "clean"
+    targets.request.assert_awaited_once_with(ctx.execution_owner, "python", {
+        "script": "value = 10\nprint(value)", "target": "cpu", "environment": "base",
+        "timeout_seconds": DEFAULT_TIMEOUT, "inputs": {"data/source.txt": "f" * 64},
+        "artifacts": ["cleaned.txt"],
+    })
+
+
+@pytest.mark.parametrize("changes", [
+    {"prelude_file": name} for name in (None, 1, [], "", "../lib.py", "clean/lib.py", "lib.sh", "absent.py")
+] + [{"interpreter": "bash", "script_file": "run.sh"}, {"script": "pass"}, {"argv": ["python"]}])
+def test_prelude_requires_one_served_root_python_file_and_a_python_sibling(tmp_path, changes):
+    task = {
+        "type": "openshell", "interpreter": "python", "script_file": "run.py", "prelude_file": "lib.py",
+        **changes,
+    }
+    if "script" in changes or "argv" in changes:
+        del task["script_file"]
+    folder = install(tmp_path, operation={**card(), "task": task})
+    for path in ("lib.py", "lib.sh", "clean/lib.py", "clean/run.py", "clean/run.sh"):
+        (folder / path).write_text("pass")
+    assert "clean/command.yml" in invalid(tmp_path)
+
+
+@pytest.mark.parametrize(("library", "script", "serve"), [
+    ("", "pass", True), ("pass", "   ", True), ("x\0", "pass", True), ("private-value", "pass", False),
+])
+def test_invalid_or_hidden_source_cannot_be_masked_by_a_prelude(tmp_path, library, script, serve):
+    task = {"type": "openshell", "interpreter": "python", "script_file": "run.py", "prelude_file": "lib.py"}
+    allow = None if serve else "execution.yml clean/SKILL.md clean/command.yml clean/run.py"
+    folder = install(tmp_path, operation={**card(), "task": task}, allow=allow)
+    (folder / "lib.py").write_text(library)
+    (folder / "clean/run.py").write_text(script)
+    message = invalid(tmp_path)
+    assert "clean/command.yml" in message and "private-value" not in message

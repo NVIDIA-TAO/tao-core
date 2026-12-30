@@ -463,7 +463,7 @@ def test_operations_are_discovered_through_their_own_workflow_per_invocation(tmp
 
 @pytest.mark.parametrize(("master", "operations"), [
     ("run-code", "environments workspace execute approval processes artifacts compare recovery"),
-    ("data-gear", "split data-aug data-gen"),
+    ("data-gear", "inspect convert split data-aug data-gen"),
     ("model-gear", "inspect baseline profile build-candidate "
                    "optimize-kernel benchmark verify select-best"),
 ])
@@ -485,9 +485,15 @@ def test_intake_masters_advertise_each_operation_only_after_loading(master, oper
 
 
 @pytest.mark.parametrize("category,model", [
-    ("multimodal", "siglip2"),
+    ("depth-estimation", "fast-foundation-stereo"),
     ("depth-estimation", "foundation-stereo"),
+    ("image-retrieval", "dinov3"),
+    ("multimodal", "siglip2"),
+    ("multimodal", "siglip2-pas"),
     ("pose-estimation", "foundation-pose"),
+    ("segmentation", "mask-grounding-dino"),
+    ("segmentation", "oneformer"),
+    ("segmentation", "segformer"),
 ])
 def test_model_catalog_routes_through_task_categories(category, model):
     bundle = load_skills(names=("model-catalog",))
@@ -627,7 +633,7 @@ def test_native_gear_workflows_coexist_with_direct_commands_without_cross_grants
     assert not load(bundle, name="data-gear", file="train/skill.yaml", turn=turn).ok
     assert not load(bundle, name="data-gear/train", turn=turn).ok
     flows = compile_workflows(bundle)
-    assert set(flows) == {"data-gear", "model-gear"}
+    assert set(flows) == {"data-gear", "data-gear/inspect", "data-gear/convert", "model-gear"}
     assert [step.uses for step in flows["data-gear"].definition.steps] == ["data-gear/split"]
     assert flows["data-gear"].definition.delivery == "dataset_split"
     assert flows["model-gear"].definition.delivery is None

@@ -1,31 +1,40 @@
 ---
 name: model-catalog
 description: >-
-  Use when a user names a model or needs help choosing one for multimodal retrieval,
-  depth estimation or pose estimation. Look up the family guide and verify the
-  available training models against the site's catalog.
+  Choose or prepare a model for retrieval (SigLIP2, SigLIP2 PAS, DINOv3),
+  segmentation (SegFormer, OneFormer, Mask Grounding DINO), stereo disparity
+  (Fast FoundationStereo or FFS, FoundationStereo) or 6D object pose (FoundationPose).
+  Check input formats, weights and operations. Use the site's catalog for availability.
 ---
 
-# Find a model guide
+# Choose a model by the output the user needs
 
-Start with the user's task, model name and intended experiment. If the task is
-ambiguous, clarify the desired output before choosing a category.
+Start with the requested output and operation. Preserve a named model. If the user
+says “find the red car”, clarify whether they want ranked images or a mask in one image.
 
-1. Read the matching category with `skill_load`. Keep `name` set to
-   `model-catalog` and use paths relative to this master.
+| Desired output | Model family | Read first |
+| --- | --- | --- |
+| Ranked images from text or images, paired image and text embeddings | SigLIP2, SigLIP2 PAS | `multimodal/SKILL.md` |
+| Image-only fine-tuning or visual features for mining | DINOv3 | `image-retrieval/SKILL.md` |
+| Class per pixel | SegFormer, OneFormer | `segmentation/SKILL.md` |
+| Mask for a phrase, including no match | Mask Grounding DINO | `segmentation/SKILL.md` |
+| Disparity from a rectified stereo pair | Fast FoundationStereo (FFS), FoundationStereo (placeholder) | `depth-estimation/SKILL.md` |
+| CAD object pose or track from RGB-D | FoundationPose | `pose-estimation/SKILL.md` |
 
-   | User's task | Model guide | Category file |
-   | --- | --- | --- |
-   | Image and text retrieval | SigLIP2 | `multimodal/SKILL.md` |
-   | Depth or stereo disparity | FoundationStereo (placeholder) | `depth-estimation/SKILL.md` |
-   | Object pose estimation | FoundationPose (placeholder) | `pose-estimation/SKILL.md` |
-
-2. Follow the category to its model file. For example, start a retrieval lookup
-   with `{"name":"model-catalog","file":"multimodal/SKILL.md"}`.
-3. For site availability, call `catalog` and answer only from its `models`.
-   Report the exact matching ID, task profiles and relevant metrics. If the tool
-   is unavailable, say that site support is unverified.
-
-Use these guides for selection and preparation. They grant no execution rights.
-Intake routes managed training to `cv_agent`. For standalone optimization of a
-user-supplied model, follow `model-gear` when available.
+1. Call `skill_load` with `name="model-catalog"` and the category file. Follow
+   its link to the selected model using the same name and a path relative to this root.
+   For example, read `depth-estimation/SKILL.md`, then call
+   `{"name":"model-catalog","file":"depth-estimation/fast-foundation-stereo/SKILL.md"}`
+   for FFS.
+2. For site support, call `catalog`. Use its `models` for exact site IDs, task
+   profiles and metrics. Report matching `not_ready` entries with their reasons.
+   The model guides use pack IDs. A site may assign a different ID.
+   If `catalog` is unavailable, leave site availability unverified.
+3. Check the requested operation, data and weights against the guide. If a required
+   capability is missing, name the gap. Keep the user's model choice unless they
+   agree to an alternative.
+4. For a managed task supported at the site, pass the confirmed site ID, goal,
+   splits and checkpoint to `cv_agent`. A worker pack alone cannot establish
+   managed support. For standalone optimization of supplied artifacts, use
+   `model-gear` and `run-code` when available. These guides grant no access
+   or execution approval.

@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: khai.skill/v1
+name: inspect
+standalone: true
+task:
+  type: openshell
+  interpreter: python
+  prelude_file: dataset.py
+  script_file: inspect_dataset.py
+timeout_seconds: 600
+inputs:
+  dataset: dataset.tar
+outputs:
+  report: inspection.json

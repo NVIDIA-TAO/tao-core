@@ -1,26 +1,33 @@
 ---
 name: siglip2
 description: >-
-  Use for SigLIP2 retrieval experiments, selecting a site teacher and checking
-  identity-labelled data before a training or evaluation proposal.
+  Prepare standard SigLIP2 image and text embedding, retrieval, paired
+  fine-tuning or fixed-resolution export.
 ---
 
-# Prepare a SigLIP2 retrieval experiment
+# SigLIP2
 
-1. Resolve the user's model choice. For teacher availability, call `catalog`
-   and check `models` for the requested ID and `embedding.retrieval.v1`.
-   The repository's `siglip2-pas` configuration adds attribute and accessory
-   defaults to paired training. Treat `siglip2` and `siglip2-pas` as distinct
-   IDs. If the choice is unclear, confirm which listed teacher the user wants.
-2. For `retrieval.identities`, check for `annotations.jsonl` and
-   `images/<file_name>` under each dataset root. Each row needs a unique
-   `sample_id`, a relative `file_name` and an `identity`. Check that evaluation
-   queries have matching gallery examples under the chosen retrieval protocol.
-3. For raw data, use `data-gear` when available. Confirm the identity grouping
-   policy before splitting. For training use the prepared `training` and
-   `proxy` paths. A DEFT loop needs a separate `mining_pool`. Keep `benchmark`
-   sealed for final evaluation.
-4. Give the planner the confirmed teacher ID, dataset locations, goal and any
-   user-selected variant, checkpoint or preset. Use the site's reported metric
-   names. If the model, task or inputs do not match, explain the mismatch before
-   proposing a run.
+Use pack `siglip2` for general image and text retrieval. Confirm the exact
+teacher in `catalog`. The pack supports prediction, evaluation, training,
+analysis, embedding, mining, inference and export.
+
+- For inference, supply images and optionally independent text queries.
+  Expect embeddings and, with queries, cosine similarities.
+- For paired training, verify that each training image has an aligned
+  `caption` and any metadata required by the chosen loss. Identity labels
+  alone are insufficient. For supervised image-only retrieval, consider
+  `image-retrieval/dinov3/SKILL.md` with the user's agreement.
+- For evaluation, use the labelled query and gallery protocol in
+  `multimodal/SKILL.md`. Independent inference text files have no ground-truth
+  mapping. Keep the retrieval protocol and candidate gallery fixed when
+  comparing checkpoints.
+
+For a reverse index with multiple relevant images per caption, preserve every
+query-to-image link and the full gallery. If the paired evaluator cannot express
+the mapping, load `run-code` and use a reviewed adapter with the pack's
+`retrieval_metrics` scorer. Confirm the query weights and relevance rules.
+
+Check the resolved recipe before running. The bundled recipe assumes PAS
+relevance during evaluation and eight GPUs for training. Verify that those
+settings fit the task and available workers. For PAS-specific supervision,
+read `multimodal/siglip2-pas/SKILL.md`.
