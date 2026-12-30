@@ -1,0 +1,37 @@
+# Train, score, keep the better one, let an agent choose new class weights, and again. Then pack the best one.
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata: {name: defect-classifier, plan: plan-000000, gear: defect-classifier, skill: defect-classifier}
+steps:
+  - id: rounds
+    loop:
+      max_rounds: ${plan.rounds}
+      vars:                                              # what goes from round to round. Round 1 has none of it
+        weights: {start: null, next: "${steps.review.outputs.weights}"}
+        notes: {start: null, next: "${steps.review.outputs.notes}"}
+        best: {start: null, next: "${steps.keep.outputs.best}"}
+        history: {start: null, next: "${steps.keep.outputs.history}"}
+      steps:
+        - id: train
+          uses: defect-classifier/train
+          inputs: {rows: "${plan.data.train_rows}", weights: "${vars.weights}"}
+        - id: score
+          uses: defect-classifier/score
+          inputs: {model: "${steps.train.outputs.model}", rows: "${plan.data.test_rows}"}
+        - id: keep
+          uses: defect-classifier/keep                   # it can end the loop
+          inputs:
+            model: ${steps.train.outputs.model}
+            metrics: ${steps.score.outputs.metrics}
+            best: ${vars.best}
+            history: ${vars.history}
+          with: {target: "${plan.target}"}
+        - id: review
+          uses: defect-classifier/review                 # an agent
+          inputs: {metrics: "${steps.score.outputs.metrics}", history: "${steps.keep.outputs.history}", notes: "${vars.notes}"}
+  - id: pack
+    uses: defect-classifier/pack
+    inputs: {model: "${vars.best}"}                      # after the loop: the last value
+deliver:
+  package: ${steps.pack.outputs.package}
+  history: ${vars.history}

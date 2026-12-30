@@ -1,0 +1,11 @@
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata: {name: clean-list, plan: plan-000000, gear: clean-list, skill: clean-list}
+steps:
+  - id: clean
+    uses: clean-list/clean
+    inputs: {rows: "${plan.rows}"}
+    with: {least_score: "${plan.least_score}"}
+deliver:
+  list: ${steps.clean.outputs.list}
+  counts: ${steps.clean.outputs.counts}

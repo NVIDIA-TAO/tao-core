@@ -1,0 +1,18 @@
+apiVersion: khai.skill/v1
+name: clean
+version: 1.0.0
+description: Take the entries with a low score out of a list, and count what is left.
+task:
+  type: docker
+  image: python
+  command: [bash, "${skill.dir}/scripts/run.sh", "${inputs.rows}", "${with.least_score}", "${step.outputs}"]
+requirements: {gpu: 0, network: none}
+inputs:
+  rows: {format: file}
+params:
+  least_score: {type: number, min: 0, max: 1, default: 0.5, description: "Entries below this score go out"}
+outputs:
+  list: {format: clean-list.rows, path: list.csv}
+  counts: {type: json, path: counts.json}
+timeout: 10m
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

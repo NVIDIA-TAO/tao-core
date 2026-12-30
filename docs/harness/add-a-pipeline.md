@@ -20,6 +20,9 @@ not run in real containers yet.
 | One more part of a plan, after the DEFT loop | [A gear of your own](add-a-gear.md) |
 | Other work: a model that cannot mine, or other steps in another order | A pipeline |
 
+Does the work already run on your machine, as agent skills, scripts or `docker run` commands? Then a coding agent can convert it
+for you, with the skill in [`agent-skills/khai-workflow-converter/`](../../agent-skills/khai-workflow-converter/README.md).
+
 A pipeline is made of skills. Each step is one skill, with a step card and a program. One more skill puts them together, the
 **master skill**: it says what the work is for, in which images it runs and what the user is asked, and how the steps are
 connected. KHAI's own [`data-gear`](../../khai/skills/data-gear/SKILL.md) is a master skill too.

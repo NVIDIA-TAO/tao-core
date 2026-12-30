@@ -1,0 +1,17 @@
+apiVersion: khai.skill/v1
+name: review
+version: 1.0.0
+description: Choose the class weights for the next training from the classes that were missed.
+task:
+  type: agent
+  tools: [read_input, submit_result]           # it runs no scripts, so it needs no sandbox
+  limits: {model_turns: 8, tool_calls: 16, seconds: 300}
+inputs:
+  metrics: {type: json}
+  history: {type: json}
+  notes: {type: array, required: in_loop}      # its memory: what it wrote in the round before
+outputs:
+  weights: {type: object, description: "The weight of every class for the next training, from 0.5 to 4"}
+  notes: {type: array, description: "Your notes for the next round, one text for each line. At most 20 lines"}
+  note: {type: string, description: "What you changed and why, in one or two sentences. The user reads it"}
+retry: {max_attempts: 2, on: [rate_limited, agent_failed]}

@@ -1,0 +1,20 @@
+apiVersion: khai.skill/v1
+name: choose
+version: 1.0.0
+description: Decide by the score which of two ways the workflow goes on.
+task:
+  type: docker
+  image: vision
+  command: [python3, "${skill.dir}/scripts/choose.py", --model, "${inputs.model}", --metrics, "${inputs.metrics}",
+            --at-least, "${with.at_least}", --out, "${step.outputs}"]
+requirements: {gpu: 0, network: none}
+inputs:
+  model: {format: my-lab.model}
+  metrics: {type: json}
+params:
+  at_least: {type: number, min: 0, max: 1, default: 0.9, description: "From this accuracy on, the first way is taken"}
+outputs:                                       # the program writes only one of the two
+  to_a: {format: my-lab.model, path: to_a.pt, required: false}
+  to_b: {format: my-lab.model, path: to_b.pt, required: false}
+timeout: 10m
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

@@ -37,7 +37,8 @@ gateway image rebuild. They are public on the GitHub Container Registry, so the 
 without a registry login. Each step of a plan runs in a container of its own, and its step card
 (`khai/skills/*/*/skill.yaml`) says in which image. The images run `khai-op`, the CV operation
 package (`khai/op/`, moving to the TAO repositories). You can
-[add images of your own](docs/harness/add-your-own.md).
+[add images of your own](docs/harness/add-your-own.md). A coding agent can convert skills and scripts that already work on your
+machine: give it the skill in [agent-skills/khai-workflow-converter/](agent-skills/khai-workflow-converter/README.md).
 
 ## Onboarding
 
