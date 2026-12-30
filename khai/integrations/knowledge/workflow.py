@@ -25,7 +25,7 @@ from khai.core.errors import ValidationError
 from khai.core.telemetry import TelemetryRecorder, observe
 from khai.integrations.knowledge.chunking import ChunkingConfig, chunk_source
 from khai.integrations.knowledge.embeddings import fingerprint
-from khai.integrations.knowledge.sources import SourceInput, parse_source
+from khai.integrations.knowledge.sources import PROVENANCE_KEYS, RECORD_KEYS, SourceInput, parse_source
 
 if TYPE_CHECKING:
     from khai.integrations.knowledge.store import SQLiteRAGStore
@@ -121,7 +121,8 @@ def prepare_snapshot(
         pipeline = fingerprint(
             {
                 "workflow": "document-rag-v1",
-                "chunker": "characters-model-fit-v1",
+                "chunker": "markdown-sections-model-fit-v2",
+                "embedded_text": "heading-breadcrumb-v1",
                 "chunking": asdict(chunking),
                 "parsers": sorted(set(source.parser for source in parsed)),
                 "embedding_space": embedding_space.to_dict(),
@@ -133,7 +134,9 @@ def prepare_snapshot(
                 source_id=source.source.source_id,
                 source_version=source.source.source_version,
                 source_sha256=source.source.sha256,
+                **{key: source.metadata[key] for key in PROVENANCE_KEYS if key in source.metadata},
             )
+            filters = {key: source.metadata[key] for key in RECORD_KEYS if key in source.metadata}
             with observe(
                 telemetry, "knowledge.chunk", component="chunker", category="rag"
             ) as chunked_observation:
@@ -165,6 +168,7 @@ def prepare_snapshot(
                             provenance=provenance,
                             approved_by=approved_by,
                             citation=chunk.citation,
+                            **filters,
                         )
                     )
                 chunked_observation.measurements["chunk_count"] = len(records) - records_before

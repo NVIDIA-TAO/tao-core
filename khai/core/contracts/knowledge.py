@@ -3,6 +3,7 @@
 
 """Prepared curated knowledge and bounded scoped retrieval, separate from session memory."""
 
+import math
 from dataclasses import dataclass, field
 
 from khai.core.contracts._wire import WireRecord
@@ -86,10 +87,19 @@ class KnowledgeQuery(WireRecord):
     model: str | None = None
     stage: str | None = None
     limit: int = DEFAULT_RETRIEVAL_LIMIT
+    # A caller's floor on semantic closeness: with it, the query finds nothing unless at least one
+    # passage's cosine similarity reaches it (keyword-only matches are then not evidence).
+    min_similarity: float | None = None
 
     def _validate(self) -> None:
         require_non_empty("text", self.text)
         require_retrieval_limit(self.limit)
+        if self.min_similarity is not None and (
+            type(self.min_similarity) not in (int, float)
+            or not math.isfinite(self.min_similarity)
+            or not -1 <= self.min_similarity <= 1
+        ):
+            raise ValidationError("invalid_similarity_floor", "Similarity floor must be between -1 and 1")
         if not self.collections:
             raise ValidationError("missing_knowledge_collection", "Knowledge queries must name a collection")
         for name in ("collections", "snapshots", "source_versions"):

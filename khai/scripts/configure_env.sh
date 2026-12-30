@@ -160,6 +160,47 @@ ask_work_dir() {
   done
 }
 
+# knowledge_default KEY VALUE: VALUE, unless .env already sets KEY.
+knowledge_default() {
+  [ -n "${CURRENT[$1]:-}" ] || ANSWERS[$1]=$2
+}
+
+# The knowledge base needs no answers: the collections and their similarity floors are the shipped pack's,
+# and the database and embedding model are where this deployment keeps them. A host gateway keeps both in
+# the working folder (onboarding downloads the model there); OpenShell and Docker use the model bundled
+# in the image, and Docker keeps the database in its state volume (scripts/container.sh).
+knowledge_settings() {
+  local mode=$1 work=${ANSWERS[KHAI_WORK_DIR]} model current key
+  [ -f "$KNOWLEDGE_PACK_ENV" ] || return 0
+  # Settings written for another embedding model (an earlier release's all-MiniLM-L6-v2) cannot read the pack.
+  model=$(pack_value MODEL_ID)
+  current=${CURRENT[KHAI_RAG_MODEL_DIRECTORY]:-}
+  if [ -n "$current" ] && [ "${current%/}" != "${current%/*}/${model##*/}" ]; then
+    info "Replacing the knowledge base settings for $current with the shipped knowledge pack's ($model)."
+    for key in KHAI_RAG_MODEL_DIRECTORY KHAI_RAG_EMBEDDING_MODEL KHAI_RAG_MAX_INPUT_TOKENS KHAI_RAG_COLLECTIONS \
+      KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY; do
+      unset "CURRENT[$key]"
+    done
+  fi
+  knowledge_default KHAI_RAG_ENABLED true
+  knowledge_default KHAI_RAG_COLLECTIONS "$(pack_value COLLECTIONS)"
+  knowledge_default KHAI_KNOWLEDGE_TOOL_MIN_SIMILARITY "$(pack_value TOOL_MIN_SIMILARITY)"
+  case "$mode" in
+    host)
+      knowledge_default KHAI_RAG_DATABASE_PATH "$work/knowledge/knowledge.db"
+      knowledge_default KHAI_RAG_MODEL_DIRECTORY "$(host_knowledge_model_dir "$work")"
+      ;;
+    openshell)
+      knowledge_default KHAI_RAG_DATABASE_PATH "$work/knowledge/knowledge.db"
+      knowledge_default KHAI_RAG_MODEL_DIRECTORY "$IMAGE_KNOWLEDGE_MODEL_DIR"
+      ;;
+    docker)
+      knowledge_default KHAI_RAG_DATABASE_PATH /var/lib/khai/knowledge.db
+      knowledge_default KHAI_RAG_MODEL_DIRECTORY "$IMAGE_KNOWLEDGE_MODEL_DIR"
+      ;;
+  esac
+}
+
 ask_sandbox_settings() {
   ask_setting KHAI_SANDBOX_NAME "OpenShell sandbox name (KHAI_SANDBOX_NAME)"
   ask_setting KHAI_SANDBOX_POLICY_FILE "OpenShell policy file (KHAI_SANDBOX_POLICY_FILE)"
@@ -258,6 +299,7 @@ main() {
   if [ "$1" = openshell ]; then
     ask_sandbox_settings
   fi
+  knowledge_settings "$1"
   ANSWERS[KHAI_MODEL_CREDENTIALS_FILE]=
   stage_model_credentials ANSWERS
   if [ -f "${ANSWERS[KHAI_WORK_DIR]}/config.yaml" ]; then

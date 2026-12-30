@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Embedded FTS5 and sqlite-vec cosine search with deterministic rank fusion."""
+"""Embedded FTS5 and sqlite-vec cosine search with deterministic, weighted rank fusion."""
 
 import hashlib
 import importlib
@@ -48,12 +48,16 @@ def decode_vector(blob: bytes, dimensions: int) -> tuple[float, ...]:
     return values
 
 
+MAX_QUERY_TERMS = 128
+
+
 def _terms(text: str) -> str | None:
-    """Make a bounded OR query of literal terms; input cannot inject FTS operators."""
+    """Make a bounded OR query of literal terms; input cannot inject FTS operators.
+
+    A longer query (a whole paragraph) keeps its first MAX_QUERY_TERMS distinct terms rather than failing.
+    """
     tokens = tuple(dict.fromkeys(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold())))
-    if len(tokens) > 128:
-        raise CapabilityError("knowledge_query_limit", "Query contains too many search terms")
-    return " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens) or None
+    return " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens[:MAX_QUERY_TERMS]) or None
 
 
 class SQLiteHybridIndex:
@@ -141,8 +145,14 @@ class SQLiteHybridIndex:
         candidate_limit: int,
         minimum_cosine: float,
         limit: int,
+        require_dense: bool = False,
+        lexical_weight: float = 1.0,
     ) -> tuple[int, ...]:
-        """Rank eligible records only; refuse oversize inputs before this bounded operation."""
+        """Rank eligible records only; refuse oversize inputs before this bounded operation.
+
+        Each record scores 1/(60 + its dense rank) + lexical_weight/(60 + its keyword rank). A weight of 0
+        ranks by vector similarity alone and skips the keyword search; 1 is plain reciprocal rank fusion.
+        """
         with observe(
             self._telemetry,
             "knowledge.index_search",
@@ -153,7 +163,7 @@ class SQLiteHybridIndex:
             observation.measurements.update(
                 eligible_records=len(rows), candidate_limit=candidate_limit, requested_count=limit
             )
-            terms = _terms(text)
+            terms = _terms(text) if lexical_weight else None
             keys = {row["id"]: row["ref"] for row in rows}
             lexical_positions = {}
             if terms is not None:
@@ -172,8 +182,10 @@ class SQLiteHybridIndex:
             lexical = sorted(
                 lexical_positions, key=lambda identifier: (lexical_positions[identifier], keys[identifier])
             )[:candidate_limit]
-            for row in rows:
-                decode_vector(row["vector"], len(vector))
+            # Publication decoded and checked every stored vector; per query only the size is compared, in
+            # SQLite, so the vectors themselves are never copied into Python.
+            if any(row["vector_bytes"] != 4 * len(vector) for row in rows):
+                raise ValidationError("embedding_dimension_mismatch", "Stored index dimensions differ")
             # Scalar sqlite-vec search applies every SQL scope/version/metadata filter
             # before ordering and limiting. No global KNN followed by post-filtering.
             found = connection.execute(
@@ -183,8 +195,14 @@ class SQLiteHybridIndex:
                 (vector_blob(vector), *parameters, 1.0 - minimum_cosine, candidate_limit),
             ).fetchall()
             dense = [row[0] for row in found]
+            if require_dense:
+                # The caller's similarity floor: a keyword match counts only when its passage also reaches it.
+                if not dense:
+                    return ()
+                close = set(dense)
+                lexical = [identifier for identifier in lexical if identifier in close]
             fused: dict[int, float] = {}
-            for ranking in (lexical, dense):
+            for ranking, weight in ((lexical, lexical_weight), (dense, 1.0)):
                 for position, identifier in enumerate(ranking, 1):
-                    fused[identifier] = fused.get(identifier, 0.0) + 1.0 / (60 + position)
+                    fused[identifier] = fused.get(identifier, 0.0) + weight / (60 + position)
             return tuple(sorted(fused, key=lambda identifier: (-fused[identifier], keys[identifier]))[:limit])

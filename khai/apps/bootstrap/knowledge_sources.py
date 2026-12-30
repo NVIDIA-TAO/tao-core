@@ -163,3 +163,39 @@ async def read_storage_sources(
         return tuple(sources)
     finally:
         await controller.close()
+
+
+def shipped_documents() -> tuple:
+    """KHAI's knowledge cards: the hand-written Markdown this release ships (``khai.core.cv.knowledge.written_docs``),
+    in source id order."""
+    from khai.core.cv.knowledge import written_docs
+
+    try:
+        docs = written_docs()
+    except ValueError as error:
+        raise ValidationError("invalid_knowledge_source", str(error)) from None
+    return tuple(sorted(docs, key=lambda doc: doc.source_id))
+
+
+def shipped_sources(collection: str) -> tuple["SourceInput", ...]:
+    """The shipped cards of one collection as build sources: source id ``khai:<card>``, version the card's
+    digest (an unchanged card keeps its records). ``no_shipped_knowledge`` when the collection has none."""
+    import hashlib
+
+    from khai.integrations.knowledge.sources import SourceInput
+
+    documents = [doc for doc in shipped_documents() if doc.collection == collection]
+    if not documents:
+        raise CapabilityError(
+            "no_shipped_knowledge", f"KHAI ships no knowledge for the collection {collection}"
+        )
+    validate_source_count(len(documents))
+    return tuple(
+        SourceInput(
+            source_id=doc.source_id,
+            source_version=hashlib.sha256(doc.markdown.encode()).hexdigest()[:16],
+            name=Path(doc.name).name,
+            data=doc.markdown.encode(),
+        )
+        for doc in documents
+    )
