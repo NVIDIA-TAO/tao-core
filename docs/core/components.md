@@ -74,8 +74,8 @@ Additional implemented modules:
   Host discovery/loading belongs in khai.harness; standalone workers read the data in khai.cv.
   `embedding/retrieval.yaml` lists `attribute.violation` among its failure kinds: the
   `gap_analysis.astra_attribute` method reports it (so does `gap_analysis.astra_discover`, one failure group per
-  failure type its VLM defines, named by the type), and `attribute.confusion` (the
-  `gap_analysis.deterministic_v2` method's); the DEFT loop routes the task's kinds to mining.
+  failure type its VLM defines, named by the type), `attribute.confusion` (the
+  `gap_analysis.deterministic_v2` method's) and `attribute.weak_group` (the `gap_analysis.task_metrics` method's); the DEFT loop routes the task's kinds to mining.
 - `cv/schema/components.py` analysis (data gear): `AnalysisRequest` (the task profile, the per-sample
   records with their measurements, the model's `gap_options` and the proxy `AnalysisContext`) and
   `GapAnalysis`, the analyzer's ranked failures. `AnalysisContext.snapshot` (optional) is the proxy set's

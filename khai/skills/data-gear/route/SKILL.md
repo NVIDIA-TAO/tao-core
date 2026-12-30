@@ -74,7 +74,7 @@ mine runs only on the decisions for `mine.<model>`, and generate only on those f
 | Status | deft.py prints | Meaning |
 |---|---|---|
 | `no_action` | `STOP this round: no_proxy_failures` | The kept checkpoint has no failure group left to fix. End the loop |
-| `needs_review` | `STOP this round: routing_requires_review` | A failure kind has no rule. On PAS this means the analysis used `task_metrics` (kind `attribute.weak_group`). Use `astra_attribute`, or ask a person |
+| `needs_review` | `STOP this round: routing_requires_review` | A failure kind has no rule. The rules are the kinds in the task profile (`failure_kinds`). Ask a person. With deft.py, an image built before 2026-12-30 does not know the kind `attribute.weak_group`, which `task_metrics` reports on PAS |
 
 ## Run it
 

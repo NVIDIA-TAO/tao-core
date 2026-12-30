@@ -77,11 +77,11 @@ def test_every_task_profile_is_valid_and_filed_by_category(catalog_tasks):
 
 
 def test_the_retrieval_task_declares_the_attribute_gap_analysis_failures(catalog_tasks):
-    # The DEFT loop routes the task's failure kinds to mining; Astra reports attribute violations and
-    # deterministic_v2 attribute confusions.
+    # The DEFT loop routes the task's failure kinds to mining, and stops for a person at any other one. Astra
+    # reports attribute violations, deterministic_v2 attribute confusions and task_metrics weak groups.
     kinds = catalog_tasks["embedding/retrieval.yaml"].gap_analysis.failure_kinds
-    expected = {"retrieval.miss_at_1", "retrieval.low_ap", "attribute.violation", "attribute.confusion"}
-    assert set(kinds) == expected
+    from_task = {"retrieval.miss_at_1", "retrieval.low_ap"}
+    assert set(kinds) == from_task | {"attribute.violation", "attribute.confusion", "attribute.weak_group"}
 
 
 def test_steps_name_known_kinds_and_valid_option_schemas():

@@ -7,6 +7,7 @@ import json
 import pytest
 from skill_support import skill_code
 
+from khai.core.cv.catalog.reader import task_profile
 from khai.core.cv.vocab import ArtifactSchema
 from khai.core.errors import ValidationError
 from khai.harness.cv.formats import EVALUATION, ROUTING, ROWS, json_formats
@@ -249,6 +250,16 @@ def test_a_failure_of_an_unknown_kind_goes_to_a_person(rules):
     assert given["status"] == "needs_review"
     given = routed(rules, report(("?", 1, "nobody.knows")))
     assert (given["status"], given["to_mine"], given["to_generate"]) == ("needs_review", None, None)
+
+
+def test_the_weak_groups_of_task_metrics_on_pas_go_to_mining(rules):
+    """This method has no kind of the task's own analyzer and writes no ledger. A plan that used it stopped in
+    its first round, before any training."""
+    kinds = task_profile("embedding", "retrieval").gap_analysis.failure_kinds
+    weak = ("CUHK_PEDES / hard / shoe terms", 4, "attribute.weak_group")
+    given = routed(rules, report(weak), kinds=list(kinds))
+    assert (given["status"], given["to_generate"]) == ("proposed", None)
+    assert sent(given["to_mine"]) == {"F-1": "mine.a-model"}
 
 
 def test_a_plan_about_one_kind_of_failure_leaves_the_others_out(rules):

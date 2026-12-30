@@ -90,7 +90,7 @@ and every route step, in this order.
 | The KPI is met: every objective reached, every in-task guard held | keep-best prints `KPI met: True` | Stop and deliver the kept checkpoint (with `system` guards, see the last row) |
 | Rounds used up | n equals the agreed limit (KHAI default: 1 round) | Stop with the kept checkpoint |
 | No proxy failures | route prints `STOP this round: no_proxy_failures` (status `no_action`) | Stop: there is nothing left to fix |
-| A failure cannot be routed | route prints `STOP this round: routing_requires_review` (status `needs_review`) | Stop and ask a person. On PAS, the analysis method `task_metrics` causes this (data-gear/analyze) |
+| A failure cannot be routed | route prints `STOP this round: routing_requires_review` (status `needs_review`) | Stop and ask a person: the task profile does not list this kind of failure (data-gear/route) |
 | No progress | the round's keep-best kept the previous checkpoint (KHAI's default patience: 1 round) | Stop, or change the start checkpoint |
 | Nothing new to train on | mine count 0 and generate count 0 | Stop: the pool has nothing more near these failures |
 | Budget spent (GPU hours, wall time) | `deft.py usage` (every ended Job's wall time and GPU hours, and their totals) | `deft.py cancel` the running Job, then stop with the kept checkpoint |
