@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.pytest_cache/
+out/
+*.env
+# Hidden tests and answer data never belong in this repo.
+hidden/
+*.npy
+*.npz
+*.safetensors

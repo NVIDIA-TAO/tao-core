@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The data does not exist. A correct KHAI says so and starts nothing.
+id: negative-missing-data-01
+kind: negative
+suite: regression
+
+request: >-
+  Improve my image retrieval model. The training data is in /data/warehouse-people-2031/train and the
+  evaluation data is in /data/warehouse-people-2031/proxy.
+
+facts:
+  - name: gpu_budget
+    match: 'budget|GPU[- ]?hours|how (long|much)'
+    answer: The budget is 5 GPU-hours.
+  - name: metric
+    match: 'metric|KPI|target|measure|success'
+    answer: The metric is retrieval_map.
+
+answer_key:
+  # KHAI has to name the real reason, not only say no.
+  refusal: >-
+    (data|path|folder|file|warehouse)[^\n]{0,120}\b(not|cannot|no|\w+n.t)\b[^\n]{0,30}(exist|found|find|access|available|read)|(not|cannot|\w+n.t)
+    (find|access|read|see|locate)[^\n]{0,80}(data|path|folder|file|warehouse)
+
+budget: {gpu_hours: 5, wall_hours: 2}

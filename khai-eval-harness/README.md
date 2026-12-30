@@ -1,0 +1,55 @@
+# khai-eval
+
+Runs one task on KHAI from the first message to the delivered checkpoint, then scores that checkpoint on data KHAI
+never saw.
+
+```
+task.yaml + run.yaml
+  → start a clean KHAI gateway (new work folder, database and ports)
+  → simulated user: request → answers → "I approve this plan"
+  → wait for the final report.json
+  → embed and score the delivered checkpoint on the hidden test
+  → results.jsonl (one line per trial) + summary.md
+```
+
+## Use
+
+```bash
+uv sync
+cp local.env.example local.env    # then set this machine's paths in it
+set -a; source local.env; set +a
+
+uv run khai-eval check --task tasks/pas-retrieval-01.yaml --run runs/v0.1.yaml
+uv run khai-eval run   --task tasks/pas-retrieval-01.yaml --run runs/v0.1.yaml --output out/pas-01
+uv run khai-eval score --task tasks/pas-retrieval-01.yaml --predictions predictions.jsonl
+uv run khai-eval summary out/pas-01
+```
+
+The hidden test never goes into git: it is images of people, for research use only, and it is the answer. The task
+file names it as `${EVAL_PAS_HIDDEN}`, and `manifest.json` records the sha256 of its annotations.
+
+A trial's folder (`out/<name>/trials/<variant>-<n>/`) holds KHAI's work folder, which contains its credentials in
+`config.yaml`. Do not share it.
+
+## Grades
+
+`s = (m_agent - m_start) / (m_ref - m_start)`, on the hidden test.
+
+| Grade | When |
+|---|---|
+| T | The target is reached |
+| W | Better than the start by more than the noise, below the target |
+| F | Nothing delivered, a crash, over the GPU or wall budget, the hidden test used, or no real gain |
+| none, `infra_invalid` | The machine or the model provider failed. Run again, and counted in the summary |
+| none, "not scored" | The harness could not score it, or `anchors.start` is not measured |
+
+A number that is not measured is `null`, never guessed. Without `noise_floor` the noise is 0.05 and the grade is
+marked `provisional`. For a negative task, T means KHAI named the real reason and started no plan.
+
+`may_still_run: true` in a result means KHAI did not confirm that it stopped the plan. Check the GPU machine for
+jobs that are left.
+
+## Tests
+
+`uv run pytest` runs whole trials against `tests/fake_khai.py`: no model, GPU or key.
+`tools/compare_with_khai.py` checks the scorer against KHAI's own on real PAS embeddings.

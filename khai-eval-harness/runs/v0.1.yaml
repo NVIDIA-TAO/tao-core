@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# KHAI v0.1 as released, three trials per task.
+khai:
+  label: khai_v0.1.0
+  checkout: ${EVAL_KHAI_CHECKOUT}
+  command: ["${EVAL_KHAI_CHECKOUT}/.venv/bin/python", -m, khai.apps.cli.main, gateway, serve]
+  adapter: v01
+  # The credentials file: passed to KHAI by path, never read or recorded by the harness.
+  env_file: ${EVAL_KHAI_ENV_FILE}
+
+trials: 3
+variants:
+  - name: full
+
+# Runs in the gear image's environment. Not tried on a GPU yet (milestone M4).
+grader:
+  embed: [khai-op, inference, --model, siglip2-pas, --checkpoint, "{checkpoint}", --data, "{data}",
+          --images, "{images}", --output, "{output}"]
+  timeout_hours: 6

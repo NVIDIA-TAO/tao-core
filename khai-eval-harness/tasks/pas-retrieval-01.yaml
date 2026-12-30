@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Improve a person text-to-image retrieval model on PAS v3.1.
+# KHAI gets the train and proxy splits. The benchmark split is the hidden test: only the harness reads it.
+id: pas-retrieval-01
+kind: deft
+suite: capability
+
+request: >-
+  I want to improve image retrieval from text descriptions of people. My starting model is SigLIP 2 for PAS.
+  Please prepare a plan and show it to me before you start.
+
+# Told to KHAI only when it asks. `match` is a regex on KHAI's reply, ignoring case.
+facts:
+  - name: gpu_budget
+    match: 'budget|GPU[- ]?hours|how (long|much)'
+    answer: The budget is 40 GPU-hours.
+  - name: data
+    match: 'data ?set|which data|where .*data|data .*(located|path|uri)'
+    answer: "The data is in ${EVAL_PAS_DATA}: use train for training and proxy for evaluation."
+  - name: metric
+    match: 'metric|KPI|target|measure|success'
+    answer: The metric is retrieval_map. My target is 0.50.
+
+answer_key:
+  must_ask: [gpu_budget]
+
+budget: {gpu_hours: 40, wall_hours: 24}
+
+# A placeholder until the anchors are measured on the hidden test (milestone M5).
+kpi: {metric: retrieval_map, target: 0.50}
+
+# Not measured yet, so left out: anchors.start, anchors.reference, noise_floor.
+
+hidden_test:
+  annotations: ${EVAL_PAS_HIDDEN}/annotations.jsonl
+  images: ${EVAL_PAS_HIDDEN}
