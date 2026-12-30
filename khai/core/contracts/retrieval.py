@@ -5,6 +5,7 @@
 
 import re
 from dataclasses import dataclass
+from datetime import date, datetime
 
 from khai.core.contracts._wire import WireRecord
 from khai.core.contracts.artifacts import ArtifactRef
@@ -62,14 +63,49 @@ class RetrievalProvenance(WireRecord):
     source_version: str
     source_sha256: str
     artifact: ArtifactRef | None = None
+    # Where the source came from and which exact revision was read (a Git commit or tag, a Hub commit,
+    # an NGC version), and when it was fetched (ISO 8601 date or date-time). Recorded, not verified.
+    source_url: str | None = None
+    source_revision: str | None = None
+    fetched_at: str | None = None
+
+    def to_dict(self) -> dict:
+        """As every wire record, except that the source location fields are left out while unset: records,
+        knowledge ids and manifests of sources without them are the same as before those fields existed."""
+        data = super().to_dict()
+        for name in ("source_url", "source_revision", "fetched_at"):
+            if data.get(name) is None:
+                data.pop(name, None)
+        return data
 
     def _validate(self) -> None:
         require_non_empty("source_id", self.source_id)
         require_non_empty("source_version", self.source_version)
+        for name in ("source_url", "source_revision"):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, str) or not value or any(c.isspace() or ord(c) < 32 for c in value)
+            ):
+                raise ValidationError("invalid_source_provenance", f"{name} must be text without spaces")
+        if self.fetched_at is not None and not is_iso_time(self.fetched_at):
+            raise ValidationError("invalid_source_provenance", "fetched_at must be an ISO 8601 date or time")
         if _SHA256.fullmatch(self.source_sha256) is None:
             raise ValidationError("invalid_source_checksum", "Expected a lowercase SHA-256 source checksum")
         if self.artifact is not None and self.artifact.sha256 != self.source_sha256:
             raise ValidationError("source_checksum_mismatch", "Source artifact checksum does not match")
+
+
+def is_iso_time(value: object) -> bool:
+    """True for an ISO 8601 date (2026-12-09) or date-time string."""
+    if not isinstance(value, str):
+        return False
+    for parse in (date.fromisoformat, datetime.fromisoformat):
+        try:
+            parse(value)
+            return True
+        except ValueError:
+            continue
+    return False
 
 
 def require_retrieval_limit(limit: int) -> None:

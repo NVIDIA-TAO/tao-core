@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from khai.core.contracts.scope import AccessScope
+from khai.core.cv.knowledge import COLLECTIONS as SHIPPED_COLLECTIONS
 from khai.core.telemetry import TelemetryRecorder
 from khai.harness.agents.retrieval import (
     KnowledgeRetrieval,
@@ -19,7 +20,6 @@ from khai.apps.config.knowledge import KnowledgeSettings
 
 if TYPE_CHECKING:
     from khai.integrations.knowledge.store import SQLiteRAGStore
-
 
 @dataclass(frozen=True)
 class KnowledgeResources:
@@ -68,6 +68,10 @@ async def open_knowledge(
                 document_prefix=settings.document_prefix,
                 query_prefix=settings.query_prefix,
                 max_input_chars=settings.max_input_chars,
+                timeout_seconds=settings.timeout_seconds,
+                document_input_type=settings.document_input_type,
+                query_input_type=settings.query_input_type,
+                truncate=settings.truncate,
             ),
             telemetry=telemetry,
         )
@@ -77,9 +81,12 @@ async def open_knowledge(
             scope=scope,
             embedding_space=embedder.space,
             min_cosine_similarity=settings.min_cosine_similarity,
+            lexical_weight=settings.fusion_lexical_weight,
+            max_passages_per_source=settings.max_passages_per_source,
         ),
         embedder,
-        telemetry=telemetry,    )
+        telemetry=telemetry,
+    )
     return KnowledgeResources(store=store, embedder=embedder)
 
 
@@ -88,12 +95,17 @@ def agent_knowledge_policy(
     catalog: RetrievalPolicy | None,
     task_field: str,
 ) -> RetrievalPolicy | None:
-    """Keep static catalog selection independent of question/intent document relevance."""
+    """Keep static catalog selection independent of question/intent document relevance. The agent's context
+    gets passages from every configured collection except KHAI's shipped ones (``khai-gpu``), which the
+    agents read only through their search tool."""
     if settings is None:
+        return catalog
+    collections = tuple(name for name in settings.collections if name not in SHIPPED_COLLECTIONS)
+    if not collections:
         return catalog
     documents = KnowledgeRetrieval(
         query=RetrievalQuery(task_field=task_field),
-        collections=settings.collections,
+        collections=collections,
         snapshots=settings.snapshots,
         limit=settings.limit,
         failure_mode=RetrievalFailureMode(settings.failure_mode),

@@ -1,0 +1,43 @@
+{
+  "format": 1,
+  "khai_version": "0.1.0.dev5",
+  "build_id": "202612300642",
+  "database": "knowledge.db",
+  "database_sha256": "45629dd77b4d78ce3bbc0e008c1f0195c7dc2920429dab5bf91bd16d03cb4719",
+  "model": {
+    "id": "ibm-granite/granite-embedding-english-r2",
+    "revision": "47ea694b257b703fee9253d75c2b1f2985180498",
+    "license": "Apache-2.0"
+  },
+  "embedding_space": {
+    "configuration_sha256": "99c82db8e4aea1a86e67426f05a3c01e7e0f33ccedf9753b8bd431874b3a380a",
+    "dimensions": 768,
+    "model": "ibm-granite/granite-embedding-english-r2",
+    "provider": "sentence-transformers-cpu",
+    "revision": "6e8433f1a0a3532f6c2f580515dd455e89b28210ee31eff255af6a14a18d68a0",
+    "schema_version": 1
+  },
+  "retrieval": {
+    "mode": "hybrid",
+    "lexical_weight": 0.1,
+    "tool_min_similarity": "0.82"
+  },
+  "collections": [
+    {
+      "name": "khai-gpu",
+      "snapshot": "khai-0.1.0.dev5.b202612300642",
+      "records": 247,
+      "source": "khai (this release's Markdown cards)",
+      "license": "Apache-2.0"
+    }
+  ],
+  "evaluation": {
+    "khai-gpu": {
+      "case_count": 24,
+      "mean_recall_at_k": 0.975,
+      "mrr_at_k": 1.0,
+      "no_answer_accuracy": 1.0,
+      "latency_p50_seconds": 0.1398
+    }
+  }
+}

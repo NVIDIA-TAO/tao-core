@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from khai.core.contracts.agents import AgentRef
 from khai.core.contracts.llm import AgentModelConfig, ModelCapabilities, ModelRef
 from khai.core.contracts.scope import AccessScope
+from khai.core.cv.knowledge import GPU_COLLECTION
 from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
@@ -75,9 +76,9 @@ from khai.apps.bootstrap.knowledge import (
     open_knowledge,
 )
 from khai.apps.bootstrap.llm import resolve_llm_settings, vlm_check
-from khai.apps.config.app import AppConfig
+from khai.apps.config.app import DEFAULT_WORKSPACE_ID, DUMMY_USER_ID, AppConfig
 from khai.apps.config.cv import PlanRuntimeSettings
-from khai.apps.config.knowledge import KnowledgeSettings
+from khai.apps.config.knowledge import KnowledgeSettings, tool_floors
 from khai.apps.config.llm import LLMSettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.config.workspace import RESTART
@@ -222,6 +223,8 @@ class ApplicationFactory:
         try:
             if config.knowledge is not None:
                 resources = await open_knowledge(config.knowledge, config.scope, telemetry=recorder)
+                await _install_knowledge_pack(resources.store, config.knowledge)
+                await _warn_unpublished(resources.store.collections, config.scope, config.knowledge.collections)
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
             execution = _gear_execution(config.cv) if config.worker_listener is not None else None
@@ -325,6 +328,8 @@ class ApplicationFactory:
                         knowledge=catalog, rag=config.knowledge, telemetry=recorder,
                         restart_command=RESTART[live.mode] if live else "", sandbox=sandbox, relay=relay,
                         plans=cv_plans, supervised=lambda: cv_now().plans_enabled,
+                        scope=config.scope,
+                        record_request=resources.store.record_request if resources is not None else None,
                     ), retrieval)
 
                 agents = await asyncio.to_thread(build, llm, cv)
@@ -673,6 +678,8 @@ class _AgentSettings:
     restart_command: str = ""
     rag: KnowledgeSettings | None = None
     telemetry: TelemetryRecorder | None = None
+    scope: AccessScope = AccessScope(user_id=DUMMY_USER_ID, workspace_id=DEFAULT_WORKSPACE_ID)
+    record_request: Any = None  # the RAG store's knowledge update requests (gpu_kernel_search not found)
     sandbox: "GatewaySandbox | None" = None
     plans: CvPlans | None = None
     supervised: Callable[[], bool] = lambda: True
@@ -708,6 +715,67 @@ def _harness_endpoint(llm: LLMSettings, relay: "NemoRelay | None") -> tuple[str,
 def _model_catalog(plans: CvPlans) -> CvModelCatalog:
     """The models that plans can use now."""
     return CvModelCatalog(plans.requests().context)
+
+
+def _gpu_kernel_search(settings: "_AgentSettings", retrieval: RetrievalPorts, registry: Any) -> tuple:
+    """Register gpu_kernel_search when the knowledge base holds KHAI's GPU collection; return its tool ref for
+    every agent (none without it)."""
+    from khai.harness.tools.gpu_kernel_search import GPU_KERNEL_SEARCH_TOOL, gpu_kernel_search_binding
+
+    rag = settings.rag
+    if rag is None or GPU_COLLECTION not in rag.collections or retrieval.knowledge is None:
+        return ()
+    registry.register(
+        gpu_kernel_search_binding(
+            retrieval.knowledge,
+            settings.scope,
+            GPU_COLLECTION,
+            floor=tool_floors(rag)[GPU_COLLECTION],
+            record_request=settings.record_request,
+        )
+    )
+    return (GPU_KERNEL_SEARCH_TOOL,)
+
+
+async def _install_knowledge_pack(store: Any, settings: KnowledgeSettings) -> list[str]:
+    """Install the shipped knowledge pack's snapshots of the configured collections (a no-op once they are
+    current). A pack that cannot be installed (another embedding model, a damaged file) is logged and the
+    gateway starts without it."""
+    from khai.integrations.knowledge.pack import KnowledgePack, install_pack
+
+    if settings.pack_directory is None:
+        return []
+    try:
+        pack = KnowledgePack.load(settings.pack_directory)
+        if pack is None:
+            _LOGGER.warning("KHAI_RAG_PACK_DIRECTORY %s holds no knowledge pack (pack.json)", settings.pack_directory)
+            return []
+        return list((await install_pack(store, pack, settings.collections)).installed)
+    except KhaiError as error:
+        _LOGGER.warning(
+            "The knowledge pack in %s was not installed: %s: %s",
+            settings.pack_directory, error.info.code, error.info.message,
+        )
+        return []
+
+
+async def _warn_unpublished(collections: Any, scope: AccessScope, names: tuple[str, ...]) -> list[str]:
+    """Log each configured collection with no published snapshot (a misspelt name in KHAI_RAG_COLLECTIONS
+    or one not built yet): a search finds nothing there. Returns those names."""
+    from khai.core.contracts.knowledge_collections import CollectionKey
+
+    empty = [
+        name
+        for name in names
+        if (await collections.get_head(CollectionKey(scope=scope, collection=name))).current_snapshot is None
+    ]
+    if empty:
+        _LOGGER.warning(
+            "Knowledge collections with no published snapshot (a search finds nothing there; check "
+            "KHAI_RAG_COLLECTIONS or build them with khai knowledge refresh): %s",
+            ", ".join(empty),
+        )
+    return empty
 
 
 async def _catalog_knowledge(
@@ -810,6 +878,11 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             definition = replace(definition, compaction=policy)
         return _Agents(intake=intake_agent(definition))
     internal = cv.limits(*context)
+    gpu_search = _gpu_kernel_search(settings, retrieval, registry)  # every agent's, with KHAI's GPU knowledge
+
+    def with_gpu_search(definition: AgentDefinition) -> AgentDefinition:
+        return replace(definition, allowed_tools=(*definition.allowed_tools, *gpu_search))
+
     # khai/skills/: an invalid one stops start-up. The plan supervisor can load all of them. Intake and the
     # CV agent load the master skills, which say what KHAI can do and what to ask the user
     questions = {name: pipeline.asks for name, pipeline in plans.pipelines.items()}
@@ -844,7 +917,9 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     cv_definition = for_planning.add_to(cv_definition, readable)
     gateway_definition = for_planning.add_to(gateway_definition, readable)
     feedback = feedback_agent_definition(agent_model, internal)
-    definitions = AgentCatalog(definitions=(cv_definition, feedback, gateway_definition))
+    definitions = AgentCatalog(
+        definitions=tuple(with_gpu_search(item) for item in (cv_definition, feedback, gateway_definition))
+    )
     if policy is not None:
         definitions = AgentCatalog(
             definitions=tuple(replace(item, compaction=policy) for item in definitions.definitions)
@@ -875,7 +950,9 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         trace_headers=llm.trace_headers,  # KHAI_LLM_TRACE_HEADERS only: KHAI_NEMO_RELAY routes the harness
     )
     plan_provider = OpenAICompatibleProvider(plan_config, telemetry=settings.telemetry)
-    definition = plan_supervisor_definition(plan_model, internal, skills, sandbox=settings.sandbox is not None)
+    definition = with_gpu_search(
+        plan_supervisor_definition(plan_model, internal, skills, sandbox=settings.sandbox is not None)
+    )
     if policy is not None:
         definition = replace(definition, compaction=policy)
     supervisor = PlanSupervisor(definition, plan_provider, builder)

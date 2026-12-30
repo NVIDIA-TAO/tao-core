@@ -378,8 +378,10 @@ def test_new_ports_are_passive_async_structural_protocols():
 
         async def retire(self, key, *, operation_id, expected_generation): ...
 
+        async def restore(self, key, *, operation_id, expected_generation): ...
+
     assert isinstance(Provider(), EmbeddingPort)
     assert isinstance(Provider(), KnowledgeCollectionPort)
     assert iscoroutinefunction(EmbeddingPort.embed)
-    for name in ("begin", "get_snapshot", "get_head", "publish", "retire"):
+    for name in ("begin", "get_snapshot", "get_head", "publish", "retire", "restore"):
         assert iscoroutinefunction(getattr(KnowledgeCollectionPort, name))

@@ -1,0 +1,146 @@
+# The shipped knowledge evaluation set: questions on KHAI's collection (khai-gpu) and the sources that answer
+# them (khai knowledge evaluate). An empty expected_sources marks a question the knowledge base must not answer.
+schema_version: 1
+questions:
+- id: g001
+  kind: method
+  question: 'My kernel is slow: should I profile it with Nsight Systems or Nsight Compute first?'
+  collections: &id002
+  - khai-gpu
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-optimization-workflow
+- id: g002
+  kind: method
+  question: How do I tell whether a CUDA kernel is memory-bound or compute-bound?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-optimization-workflow
+- id: g003
+  kind: method
+  question: Why does strided global memory access make a CUDA kernel slow, and how do I make loads coalesced?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-global-memory
+- id: g004
+  kind: method
+  question: How do I load float4 vectors from global memory, and what alignment do they need?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-global-memory
+- id: g005
+  kind: method
+  question: How do I avoid shared memory bank conflicts in a tiled matrix multiply?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-shared-memory
+- id: g006
+  kind: method
+  question: How do I copy a tile from global to shared memory asynchronously with memcpy_async or TMA?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-shared-memory
+- id: g007
+  kind: method
+  question: How do I choose the block size and check occupancy of a CUDA kernel?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-execution-and-occupancy
+- id: g008
+  kind: method
+  question: How do I write a fast sum reduction with warp shuffles?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-warp-primitives
+- id: g009
+  kind: method
+  question: How do I overlap host-to-device copies with kernel execution using streams?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-streams-and-graphs
+- id: g010
+  kind: method
+  question: When should I use CUDA Graphs to cut kernel launch overhead?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-streams-and-graphs
+- id: g011
+  kind: method
+  question: How do I use Tensor Cores from CUDA C++ with WMMA, and when should I use cuBLAS or CUTLASS instead?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-tensor-cores-and-precision
+- id: g012
+  kind: method
+  question: How do I check a CUDA kernel for race conditions and out-of-bounds accesses before merging?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/gpu-kernels/cuda-correctness
+- id: g013
+  kind: deploy
+  question: How do I build a TensorRT engine from an ONNX model with trtexec?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/tensorrt/tensorrt-build
+- id: g014
+  kind: deploy
+  question: How do I quantize a model to INT8 for TensorRT with explicit Q/DQ nodes?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/tensorrt/tensorrt-precision
+- id: g015
+  kind: deploy
+  question: Why does trtexec --fp16 fail with TensorRT 11?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/tensorrt/tensorrt-precision
+  - khai:gpu/tensorrt/tensorrt-build
+- id: g016
+  kind: deploy
+  question: How do I set min, opt and max shapes for an engine with a dynamic batch size?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/tensorrt/tensorrt-dynamic-shapes
+- id: g017
+  kind: deploy
+  question: How do I find which layers take the most time in a TensorRT engine?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/tensorrt/tensorrt-tuning-and-profiling
+- id: g018
+  kind: deploy
+  question: 'The ONNX parser says an operator is unsupported: how do I add a TensorRT plugin?'
+  collections: *id002
+  expected_sources:
+  - khai:gpu/tensorrt/tensorrt-plugins
+- id: g019
+  kind: deploy
+  question: Can a TensorRT engine built on one GPU or TensorRT version run on another?
+  collections: *id002
+  expected_sources:
+  - khai:gpu/tensorrt/tensorrt-portability
+- id: g020
+  kind: deploy
+  question: 'The FP16 engine''s outputs differ from ONNX Runtime: how do I find the layer that loses accuracy?'
+  collections: *id002
+  expected_sources:
+  - khai:gpu/tensorrt/tensorrt-debugging
+- id: g021
+  kind: unanswerable
+  question: What does an NVIDIA H100 cost?
+  collections: *id002
+  expected_sources: []
+- id: g022
+  kind: unanswerable
+  question: How do I write a Metal compute shader on macOS?
+  collections: *id002
+  expected_sources: []
+- id: g023
+  kind: unanswerable
+  question: How do I bake sourdough bread?
+  collections: *id002
+  expected_sources: []
+- id: g024
+  kind: unanswerable
+  question: Who won the football world cup in 2022?
+  collections: *id002
+  expected_sources: []
