@@ -30,6 +30,7 @@ khai/skills/
   model-gear/     # small copies of the best model
     compile/  export/  ladder/  measure/  quantize/
   next-gear/  plan-command/  run-code/  workflow-yaml/    # procedures of the agents, for no gear alone
+  gpu-kernels/  model-catalog/  run-report/  workflow/    # reference pages: no agent is given them yet
 ```
 
 The steps of a gear are skills in the folder of its master skill. The name of such a skill has both folders, and that is
@@ -91,3 +92,10 @@ connects them. `../examples/pose-pipeline/` is the example for that, and `../../
 | `workflow-yaml` | The workflow file of a gear: write, check, start and repair it |
 | `plan-command` | A change that the user wants |
 | `run-code` | Code in the sandbox, when the gateway has one |
+
+## Reference pages
+
+`gpu-kernels` (writing and optimizing CUDA kernels), `model-catalog` (KHAI's models by family), `run-report` and
+`workflow` hold reference pages, as do the folders of the gears' steps that have no step card yet (such as
+`data-gear/split/`, `model-gear/inspect/`; `model-gear/compile/tensorrt-*.md` are TensorRT guides). The gateway
+loads them, but no agent is given these skills yet (`PROCEDURES` and `Skills.of_gears()` decide that).

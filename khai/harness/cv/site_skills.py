@@ -56,11 +56,15 @@ _OF_KHAI = frozenset(
 # Every skill that KHAI brings along: also the gears themselves, and those that only explain something
 KHAIS_SKILLS = _OF_KHAI | {
     "data-gear",
+    "gpu-kernels",
     "hpo-gear",
+    "model-catalog",
     "model-gear",
     "next-gear",
     "plan-command",
     "run-code",
+    "run-report",
+    "workflow",
     "workflow-yaml",
 }
 

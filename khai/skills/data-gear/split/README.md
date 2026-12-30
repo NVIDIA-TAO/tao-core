@@ -59,7 +59,7 @@ each row needs `sample_id`, `file_name` and `identity`, and may give `role` (`qu
    of the proxy distribution helps little, and one without the failing attribute values cannot fix them.
 5. Seal the benchmark. Keep it out of every tuning decision, including your own inspection of failures.
 6. Remove exact and near duplicates across roles (same file, re-encoded file, consecutive frames).
-7. Check the folders with [`scripts/check_dataset_layout.py`](../scripts/README.md) before the request.
+7. Check the folders with [`../scripts/check_dataset_layout.py`](../scripts/README.md) before the request.
 
 ## Settings that change it
 

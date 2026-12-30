@@ -64,7 +64,7 @@ and `accessory_vocab.json` (`vocab_dir` in `segment_session.py`, `check_vocab` i
 ## What to check
 
 - The first segment's digest is not `segment_failed ... no step ran`. If it is, the error names the role.
-- Before the request: run [`scripts/check_dataset_layout.py`](../scripts/README.md) on the role folders.
+- Before the request: run [`../scripts/check_dataset_layout.py`](../scripts/README.md) on the role folders.
   It checks the layout, unique ids and overlap between roles; it does not replace `check_disjoint`.
 - The proxy folder has its `vocab/` sibling when the plan uses Astra or `deterministic_v2`.
 
