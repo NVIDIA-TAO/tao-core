@@ -20,7 +20,7 @@ from khai.core.workflow.names import RunState
 from khai.harness.cv.report.rounds import RunRounds
 
 SMALL = ("proxy", "mining_pool")  # the data of a plan without a test set
-MINING_LOOP = ("deft", "benchmark", "generate", "review")  # its workflow file
+MINING_LOOP = ("data-gear", "benchmark", "generate", "review")  # its workflow file
 
 
 def rounds_of(site, run):
@@ -30,7 +30,7 @@ def rounds_of(site, run):
 def test_each_round_of_the_loop_with_what_it_found_did_and_brought(cv_site):
     site = cv_site()
     plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"epochs": 3})
-    run = site.drive(plan, workflow_file("deft", "review"))
+    run = site.drive(plan, workflow_file("data-gear", "review"))
     first, second = rounds_of(site, run)
     assert (first["iteration"], second["iteration"]) == (1, 2)
 
@@ -106,7 +106,7 @@ def test_a_round_that_found_no_failure_says_that_it_has_looked(cv_site):
 def test_an_analysis_after_a_training_explains_nothing_of_it(cv_site):
     site = cv_site()
     document = workflow_file("train-only")
-    looks = {"id": "gap", "uses": "deft-analyze", "inputs": {"evaluation": "${steps.keep.outputs.best}"}}
+    looks = {"id": "gap", "uses": "data-gear/analyze", "inputs": {"evaluation": "${steps.keep.outputs.best}"}}
     document["steps"].append(looks)
     run = site.drive(site.plan(roles=("proxy", "training", "benchmark")), document)
     assert run.state is RunState.ENDED
@@ -230,7 +230,7 @@ def test_the_methods_that_a_run_has_used(cv_site):
     """A plan may have a method for synthetic data that no round needed. Then nothing went to its servers."""
     site = cv_site()
     plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"rounds": 1})
-    run = site.drive(plan, workflow_file("deft", "review"))
+    run = site.drive(plan, workflow_file("data-gear", "review"))
     used = RunRounds(site.store, site.objects).methods(run)
     assert {module: one["name"] for module, one in used.items()} == {
         "gap_analysis": "astra_attribute",

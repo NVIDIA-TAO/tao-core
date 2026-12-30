@@ -164,7 +164,7 @@ def test_a_new_plan_keeps_what_the_user_has_agreed_to(cv_gateway):
     fails_once(gateway, "rounds.train.r1")
     first = gateway.start()
     gateway.finish(first)
-    smaller = {"deft-train/train": {"hyperparameters": {"dataset.train.batch_size": 16}}}
+    smaller = {"data-gear/train/train": {"hyperparameters": {"dataset.train.batch_size": 16}}}
     gateway.service.ask(ANNA, gateway.key(), first, "May I take 16 images at a time?", smaller)
     gateway.service.answer(ANNA, gateway.key(), first, "yes", agreed=True)
     gateway.run(first, document=gateway.written(first))
@@ -174,7 +174,8 @@ def test_a_new_plan_keeps_what_the_user_has_agreed_to(cv_gateway):
     draft = gateway.service.draft(ANNA, ONE_MORE, first)
     assert draft["summary"]["agreed_settings"] == smaller
     assert proposal_notices(draft)["proposal_continues"].splitlines()[-1] == (
-        "- It keeps the settings that you agreed to there: dataset.train.batch_size 16 (deft-train/train)."
+        "- It keeps the settings that you agreed to there: dataset.train.batch_size 16"
+        " (data-gear/train/train)."
     )
     second = gateway.start(continues=first, **ONE_MORE)
     view = gateway.finish(second)

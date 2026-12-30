@@ -15,11 +15,11 @@ from khai.harness.cv.rules import ACCUMULATE, CHECK_TARGET, KEEP_BEST, ROUTE
 from khai.harness.workflow.steps.code import RuleCall
 
 RULES = {
-    ROUTE: skill_code("deft-route", "route.py:route"),
-    ACCUMULATE: skill_code("deft-train", "accumulate.py:accumulate"),
-    CHECK_TARGET: skill_code("deft-keep-best", "keep_best.py:check_target"),
-    KEEP_BEST: skill_code("deft-keep-best", "keep_best.py:keep_best"),
-    "deft-groups": skill_code("deft-groups", "groups.py:to_generate"),
+    ROUTE: skill_code("data-gear/route", "route.py:route"),
+    ACCUMULATE: skill_code("data-gear/train", "accumulate.py:accumulate"),
+    CHECK_TARGET: skill_code("data-gear/keep-best", "keep_best.py:check_target"),
+    KEEP_BEST: skill_code("data-gear/keep-best", "keep_best.py:keep_best"),
+    "data-gear/groups": skill_code("data-gear/groups", "groups.py:to_generate"),
 }
 HATS, BAGS = "accessory=black hat", "accessory=black bag"
 KIND = "attribute.violation"
@@ -226,7 +226,7 @@ def test_only_failures_on_the_proxy_set_steer_the_training(rules):
 
 def test_groups_that_the_user_has_named_go_to_generation(rules):
     asked = {"groups": [HATS, BAGS, HATS], "task": "retrieval"}
-    given = rules.run("deft-groups", {}, request=asked)["to_generate"]
+    given = rules.run("data-gear/groups", {}, request=asked)["to_generate"]
     rules.formats[ROUTING](given)
     assert [(one["cause"], one["name"]) for one in given["choice"]["causes"]] == [
         ("G-01", HATS),

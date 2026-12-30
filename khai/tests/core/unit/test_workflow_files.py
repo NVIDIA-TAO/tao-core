@@ -13,15 +13,19 @@ from khai.core.workflow.names import StepType
 FILE = {
     "apiVersion": "khai.workflow/v1",
     "kind": "Workflow",
-    "metadata": {"name": "deft", "plan": "plan-1", "gear": "data", "skill": "deft"},
+    "metadata": {"name": "deft", "plan": "plan-1", "gear": "data", "skill": "data-gear"},
     "steps": [
         {
             "id": "proxy",
-            "uses": "deft-data/snapshot",
+            "uses": "data-gear/data/snapshot",
             "inputs": {"folder": "${plan.data.proxy}"},
             "with": {"role": "proxy"},
         },
-        {"id": "baseline", "uses": "deft-evaluate", "inputs": {"dataset": "${steps.proxy.outputs.dataset}"}},
+        {
+            "id": "baseline",
+            "uses": "data-gear/evaluate",
+            "inputs": {"dataset": "${steps.proxy.outputs.dataset}"},
+        },
         {
             "id": "rounds",
             "loop": {
@@ -33,13 +37,19 @@ FILE = {
                     }
                 },
                 "steps": [
-                    {"id": "gap", "uses": "deft-analyze", "inputs": {"evaluation": "${vars.best}"}},
-                    {"id": "keep", "uses": "deft-keep-best/keep", "inputs": {"best": "${vars.best}"}},
+                    {"id": "gap", "uses": "data-gear/analyze", "inputs": {"evaluation": "${vars.best}"}},
+                    {"id": "keep", "uses": "data-gear/keep-best/keep", "inputs": {"best": "${vars.best}"}},
                 ],
             },
         },
     ],
-    "final": [{"id": "score", "uses": "deft-evaluate", "inputs": {"checkpoint": "${vars.best.checkpoint}"}}],
+    "final": [
+        {
+            "id": "score",
+            "uses": "data-gear/evaluate",
+            "inputs": {"checkpoint": "${vars.best.checkpoint}"},
+        }
+    ],
     "deliver": {"best": "${vars.best}"},
 }
 

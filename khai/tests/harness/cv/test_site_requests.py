@@ -75,7 +75,7 @@ def test_an_agent_can_write_either_kind_of_request(site, kind):
 def test_khais_own_gears_have_no_place_for_single_steps(site):
     with pytest.raises(ValidationError) as refused:
         site.plans.requests().draft(
-            {**requested(site, "gears"), "place": {"deft-train/train": {"worker": "w1"}}}
+            {**requested(site, "gears"), "place": {"data-gear/train/train": {"worker": "w1"}}}
         )
     assert any("place" in issue for issue in refused.value.detail["issues"])
 

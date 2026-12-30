@@ -15,7 +15,7 @@
 #                 "selection?" = only when data is selection
 #
 # These files describe a request's workflow when it is planned. What a step runs is in its step card
-# (khai/skills/*/skill.yaml).
+# (khai/skills/*/*/skill.yaml).
 
 check_pool:
   kind: checker

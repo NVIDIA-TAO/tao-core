@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""``failures.py`` of the skill deft-review: it counts the failures of a round for the agent that decides how
-many rows the round may mine. It is run here as the agent runs it, on files with the fields of the real
+"""``failures.py`` of the skill data-gear/review: it counts the failures of a round for the agent that decides
+how many rows the round may mine. It is run here as the agent runs it, on files with the fields of the real
 ones."""
 
 import hashlib
@@ -16,7 +16,7 @@ import pytest
 
 from khai.harness.workflow.documents import read_yaml
 
-SKILL = Path(__file__).resolve().parents[2] / "skills" / "deft-review"
+SKILL = Path(__file__).resolve().parents[2] / "skills" / "data-gear/review"
 SCRIPT = SKILL / "scripts" / "failures.py"
 
 

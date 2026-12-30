@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The review of a round in a whole CV plan (the skill ``deft-review``): which plans have one, what its agent
-works with, and what becomes of its answer.
+"""The review of a round in a whole CV plan (the skill ``data-gear/review``): which plans have one, what its
+agent works with, and what becomes of its answer.
 
 The agents are real ones whose model follows a script, and what they run is run on this machine
 (``agent_support``). A round without a limit mines 3 rows here, and with the smallest limit that a review can
@@ -117,7 +117,7 @@ def test_an_agent_limits_how_many_rows_a_round_mines(reviewing):
     folder = Folder(gateway, plan_id)
     assert f"- r1: at most 500 rows. {said['note']}" in folder.report
     [*_, sent] = folder.read("report.json")["constraints"]["data_sent_off_site"]
-    assert sent["method"] == "deft-review"
+    assert sent["method"] == "data-gear/review"
     # whoever compares plans later reads it too
     [past] = gateway.plans.past_plans.facts([plan_id])["plans"]
     assert past["facts"]["results"]["rounds"][0]["review"] == said
@@ -180,8 +180,9 @@ def test_no_agent_has_a_say_when_the_user_has_decided(reviewing, rows):
     assert limits(gateway, plan_id) is None
     assert left_out(gateway, plan_id)
     # a file that has one all the same is not accepted
-    problems = gateway.compile(plan_id, document=workflow_file("deft", "benchmark", "generate"))["problems"]
-    assert "the approved plan does not allow deft-review" in json.dumps(problems)
+    document = workflow_file("data-gear", "benchmark", "generate")
+    problems = gateway.compile(plan_id, document=document)["problems"]
+    assert "the approved plan does not allow data-gear/review" in json.dumps(problems)
     found = gateway.finish(plan_id)["delivery"]
     assert (mined(gateway, plan_id), models.asked) == ((rows, rows or 3), [])
     assert reviews_in(found) == []
@@ -192,7 +193,7 @@ def test_a_number_that_the_user_agrees_to_later_ends_the_reviews(reviewing):
     gateway = reviewing(models)
     plan_id = gateway.start(**ONE_ROUND)
     gateway.service.ask(
-        ANNA, gateway.key(), plan_id, "May a round mine 5 rows?", {"deft-mine": {"max_samples": 5}}
+        ANNA, gateway.key(), plan_id, "May a round mine 5 rows?", {"data-gear/mine": {"max_samples": 5}}
     )
     gateway.service.answer(ANNA, gateway.key(), plan_id, "yes", agreed=True)
     assert left_out(gateway, plan_id)

@@ -12,7 +12,7 @@ has to look after there.
 import json
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from difflib import get_close_matches
 from functools import cached_property
 from pathlib import Path
@@ -23,7 +23,7 @@ from khai.core.errors import ValidationError
 from khai.core.workflow.cards import GATEWAY_SANDBOX, GPU_SANDBOX, GPUS_OF_PLAN, StepCard
 from khai.core.workflow.files import file_problems
 from khai.core.workflow.masters import MasterSkill
-from khai.core.workflow.names import CARDS_FILE, READY_FILE, StepType
+from khai.core.workflow.names import CARDS_FILE, READY_FILE, StepType, skill_names
 from khai.core.workflow.references import FILE_SOURCES, reference_problems, references
 from khai.harness.cv.findings import (
     ERROR,
@@ -45,7 +45,7 @@ from khai.harness.cv.plan.spec import PLAN_VALUES
 from khai.harness.cv.rules import RULES
 from khai.harness.cv.site import CvConfig
 from khai.harness.cv.site_skills import KHAIS_SKILLS, SiteSkills, gear_problems
-from khai.harness.skills import SKILL_FILE, SKILLS_ROOT, Skill, load_skill
+from khai.harness.skills import SKILL_FILE, SKILLS_ROOT, Skill, load_skill, skill_folders, skill_place
 from khai.harness.workflow.compile import Offer
 from khai.harness.workflow.documents import read_yaml
 from khai.harness.workflow.skill_code import SkillCode
@@ -81,11 +81,14 @@ def check_skills(config: CvConfig, folder: Path | None = None, root: Path = SKIL
 
 
 def _skills_in(folder: Path) -> list[Path]:
-    """The skill in ``folder`` itself, or each folder in it: a gateway takes every one of them for a skill."""
+    """The skill in ``folder`` itself with those inside it, or each folder in it: a gateway takes every one of
+    them for a skill."""
     if not folder.is_dir():
         raise ValidationError("no_skill", f"There is no folder {folder}")
     if _is_skill(folder):
-        return [folder]
+        every, name = skill_place(folder)
+        found = skill_folders(every).items()
+        return [path for one, path in found if one == name or one.startswith(f"{name}/")]
     inside = list(SkillFolders(folder).folders().values())
     if not any(map(_is_skill, inside)):
         raise ValidationError(
@@ -103,14 +106,15 @@ class _Check:
 
     def __init__(self, folder: Path, site: SiteSkills, config: CvConfig) -> None:
         self.folder, self.site, self.config = folder, site, config
-        self.is_loaded = folder.parent == site.root.resolve()
-        self.is_khais = self.is_loaded and folder.name in KHAIS_SKILLS
-        every = {**_beside(folder), **site.folders.folders()}
+        self.root, self.name = skill_place(folder)  # the folder with this skill and those beside it
+        self.is_loaded = self.root == site.root.resolve()
+        self.is_khais = self.is_loaded and self.name in KHAIS_SKILLS
+        every = {**_beside(self.root), **site.folders.folders()}
         self.others = {name: path for name, path in every.items() if path.resolve() != folder}
 
     def lines(self) -> Iterator[Finding]:
         """Everything that there is to say, file by file."""
-        name = self.folder.name
+        name = self.name
         text, cards = f"{name}/{SKILL_FILE}", f"{name}/{CARDS_FILE}"
         if name in self.others:
             yield Finding(ERROR, name, f"{self.others[name]} has this name already. Choose another one")
@@ -148,7 +152,7 @@ class _Check:
 
     def _code_problem(self, skill: str, function: str) -> str | None:
         """Why KHAI cannot call a function of a skill: of one beside this skill, or else of the site."""
-        beside = SkillFolders(self.folder.parent)
+        beside = SkillFolders(self.root)
         folders = beside if skill in beside.folders() else self.site.folders
         return SkillCode(folders).problem(skill, function)
 
@@ -184,7 +188,7 @@ class _Check:
             coming = {} if self.is_loaded else dict.fromkeys(self._new_images([card]), "")
             images = {**self.site.images, **coming, **images}
         offer = self._offer({card.uses: card}, images)
-        [row] = ExtraSteps([self.folder.name], lambda: offer).catalog()
+        [row] = ExtraSteps([self.name], lambda: offer).catalog()
         return row
 
     @cached_property
@@ -197,7 +201,7 @@ class _Check:
     def _gear_skills(self) -> list[MasterSkill]:
         """The master skills of the gears that the site has, without this skill."""
         found = self.site.folders.masters().values()
-        return [one for one in found if one.gear is not None and one.name != self.folder.name]
+        return [one for one in found if one.gear is not None and one.name != self.name]
 
     @property
     def _gears(self) -> set[str]:
@@ -249,9 +253,10 @@ class _Check:
     # ---- a pipeline ----------------------------------------------------------------------------------------
     def _pipeline(self, master: MasterSkill) -> Iterator[Finding]:
         """Whether plans can use this pipeline."""
-        name, cards = self.folder.name, self._other_cards
+        name, cards = self.name, self._other_cards
         pipeline = pipeline_in(self.folder, master, cards, self._gears)
-        if wrong := [skill for skill in _skills_of(pipeline) if self._has_wrong_cards(skill)]:
+        used = _skills_of(pipeline, self.others)
+        if wrong := [skill for skill in used if self._has_wrong_cards(skill)]:
             text = f"it uses {listed(wrong)}, whose {CARDS_FILE} is wrong. Repair that first"
             yield Finding(ERROR, name, text)
             return
@@ -266,7 +271,7 @@ class _Check:
     def _gear(self, master: MasterSkill, own: tuple[StepCard, ...]) -> Iterator[Finding]:
         """Whether a plan can have this gear next to those of the site. ``own``: its step cards."""
         cards = {**self._other_cards, **{card.uses: card for card in own}}
-        name, folders = self.folder.name, SkillFolders(self.folder.parent)
+        name, folders = self.name, SkillFolders(self.root)
         found = [] if self.is_loaded else list(gear_problems([*self._gear_skills, master]))
         if master.gear in self._gears:
             found.append(f"another skill has the gear {master.gear} already. Choose another name")
@@ -286,17 +291,17 @@ class _Check:
     # ---- the place of the skill ----------------------------------------------------------------------------
     def _place(self, master: MasterSkill | None, own: Iterable[StepCard]) -> Finding:
         """Whether the gateway loads the skill, and what there is to do before a plan can use it."""
-        name, root = self.folder.name, self.site.root
+        name, root = self.name, self.site.root
         todo = []
         if not self.is_loaded:
             beside = []
             if master and is_pipeline(master):
-                skills = _skills_of(pipeline_in(self.folder, master, self._other_cards, self._gears))
-                beside = [
-                    one for one in skills if one in self.others and self._is_in(one, self.folder.parent)
-                ]
+                pipeline = pipeline_in(self.folder, master, self._other_cards, self._gears)
+                skills = _skills_of(pipeline, self.others)
+                beside = [one for one in skills if one in self.others and self._is_beside(one)]
             together = f", together with {listed(beside)}" if beside else ""
-            todo.append(f"the gateway does not load this skill yet. Copy its folder to {root}{together}")
+            place = (root / name).parent
+            todo.append(f"the gateway does not load this skill yet. Copy its folder to {place}{together}")
         pipelines, _ = self._pipelines_of({**self._other_cards, **{card.uses: card for card in own}})
         asked = [card for card in own if not any(card.uses in one.uses for one in pipelines)]
         if images := self._new_images(asked):
@@ -306,8 +311,8 @@ class _Check:
             return Finding(NOTE, name, f"{'. '.join(todo)}. Then check it again")
         return Finding(OK, name, "the gateway loads this skill when it starts")
 
-    def _is_in(self, skill: str, folder: Path) -> bool:
-        return self.others[skill].parent.resolve() == folder
+    def _is_beside(self, skill: str) -> bool:
+        return skill_place(self.others[skill].resolve())[0] == self.root
 
     def _new_images(self, own: Iterable[StepCard]) -> list[str]:
         """The images of the cards that the gears of the site do not have."""
@@ -315,9 +320,9 @@ class _Check:
 
 
 # ---- helpers -----------------------------------------------------------------------------------------------
-def _beside(folder: Path) -> dict[str, Path]:
-    """The other skills in the same folder. An admin copies them together with this one."""
-    folders = SkillFolders(folder.parent).folders()
+def _beside(root: Path) -> dict[str, Path]:
+    """The skills in the same folder. An admin copies them together with this one."""
+    folders = SkillFolders(root).folders()
     files = (SKILL_FILE, CARDS_FILE)
     return {
         name: path for name, path in folders.items() if any(os.access(path / one, os.R_OK) for one in files)
@@ -386,9 +391,10 @@ def _questions(asks: Mapping[str, Mapping[str, Any]]) -> str:
     return f"The user {', and '.join(said) or 'is asked nothing'}"
 
 
-def _skills_of(pipeline: Pipeline) -> list[str]:
-    """The skills that the steps of the pipeline are from."""
-    return list(dict.fromkeys(uses.partition("/")[0] for uses in _named(pipeline)))
+def _skills_of(pipeline: Pipeline, known: Collection[str]) -> list[str]:
+    """The skills that the steps of the pipeline are from. ``known``: the names of the other skills."""
+    names = (skill_names(uses) for uses in _named(pipeline))
+    return list(dict.fromkeys(next((one for one in each if one in known), each[-1]) for each in names))
 
 
 def _named(pipeline: Pipeline) -> Iterator[str]:

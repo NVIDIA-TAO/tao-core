@@ -84,7 +84,7 @@ def may(desk, proposed, *runs, lock=None, **plan):
 def test_after_a_loop_a_plan_has_a_review_only_when_the_loop_had_one(desk, without, answer):
     """With other rows in its rounds it could use nothing of the earlier plan. What counts is what has run:
     the approved plan may have had a review, and no place for its scripts later."""
-    lock = cv_plan().compile(workflow_file("deft", "generate", *without)).document
+    lock = cv_plan().compile(workflow_file("data-gear", "generate", *without)).document
     assert may(desk, draft(desk), ran(), lock=lock) is answer
 
 
@@ -94,8 +94,8 @@ def test_after_a_plan_that_has_run_no_round_its_limits_count(desk):
 
 
 def test_a_number_that_the_user_has_agreed_to_stays_in_the_next_plan(desk):
-    assert not may(desk, draft(desk), settings={"deft-mine": {"max_samples": 4000}})
-    assert may(desk, draft(desk), settings={"deft-mine": {"top_k": 10}})
+    assert not may(desk, draft(desk), settings={"data-gear/mine": {"max_samples": 4000}})
+    assert may(desk, draft(desk), settings={"data-gear/mine": {"top_k": 10}})
 
 
 def test_after_work_without_rounds_a_loop_can_have_a_review(desk):

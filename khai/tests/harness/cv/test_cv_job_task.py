@@ -42,7 +42,7 @@ VISION = "vision_model"
 
 def loop():
     """The whole loop for a plan that cannot generate, and whose rounds have no review."""
-    return workflow_file("deft", "generate", "review")
+    return workflow_file("data-gear", "generate", "review")
 
 
 class Site:
@@ -246,7 +246,7 @@ def test_the_model_runs_on_the_gpus_of_the_step_with_its_runtime_settings(tmp_pa
 def test_a_training_setting_that_the_user_has_agreed_to_is_in_the_configuration_of_the_job(tmp_path):
     """In its request the training program takes only what a search may change, and refuses a batch size."""
     changes = {"train.optim.vision_lr": 0.0001, "dataset.train.batch_size": 16}
-    site = Site(tmp_path, settings={"deft-train/train": {"hyperparameters": changes}})
+    site = Site(tmp_path, settings={"data-gear/train/train": {"hyperparameters": changes}})
     payload = site.job(site.training())["payload"]
     assert "hyperparameters" not in payload["options"]["request"]
     config, others = payload["config"], site.job(site.scoring())["payload"]["config"]

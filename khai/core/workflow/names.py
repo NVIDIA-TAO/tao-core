@@ -19,7 +19,8 @@ WORKFLOW_KIND = "Workflow"
 SKILL_NAME = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 STEP_NAME = r"[a-z][a-z0-9_-]{0,47}"  # a step's id, a loop's id and the name of one step of a card
 VALUE_NAME = r"[A-Za-z_][A-Za-z0-9_-]{0,63}"  # an input, a setting, an output or a value a loop carries
-CARD_NAME = rf"{SKILL_NAME}(?:/{STEP_NAME})?"  # what ``uses:`` names: ``deft-mine``, ``deft-train/train``
+# What ``uses:`` names, by its folders: ``data-gear/mine``, ``data-gear/train/train``, ``label-check``
+CARD_NAME = rf"{SKILL_NAME}(?:/{SKILL_NAME})?(?:/{STEP_NAME})?"
 IMAGE_NAME = r"[a-z][a-z0-9_]{0,63}"  # an image of the site, as a step card names it: ``pytorch``
 
 _SKILL_NAME = re.compile(SKILL_NAME)
@@ -28,6 +29,13 @@ _SKILL_NAME = re.compile(SKILL_NAME)
 def is_skill_name(value: object) -> bool:
     """Whether ``value`` can be a skill's name: lowercase letters and digits, joined by hyphens."""
     return isinstance(value, str) and _SKILL_NAME.fullmatch(value) is not None
+
+
+def skill_names(uses: str) -> tuple[str, ...]:
+    """The skills that a step card with the name ``uses`` can be from, the longest name first: a folder in a
+    folder is a skill, and what comes after it is one of its steps. Only the folders say which one it is."""
+    parts = uses.split("/")
+    return tuple("/".join(parts[:end]) for end in range(len(parts), 0, -1))
 
 
 class _Name(str, Enum):
@@ -203,4 +211,5 @@ __all__ = [
     "WORKFLOW_KIND",
     "WORKFLOW_VERSION",
     "is_skill_name",
+    "skill_names",
 ]

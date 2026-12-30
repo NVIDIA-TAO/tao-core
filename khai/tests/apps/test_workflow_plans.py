@@ -289,7 +289,7 @@ def test_a_site_still_shows_the_plans_that_an_earlier_version_ran(work):
 
 def test_a_site_adds_a_step_of_its_own(work):
     """The admin copies the example into the folder with the skills, and writes its image in the front matter
-    of ``deft``. The CV agent finds it in the catalog, and the plan supervisor reads in its skill where it
+    of ``data-gear``. The CV agent finds it in the catalog, and the plan supervisor reads in its skill where it
     goes."""
     skills = with_own(work / "skills", [EXAMPLES], images={"label_check": IMAGE})
     pool = work / "data" / "mining_pool" / worker_image.MANIFEST
@@ -342,7 +342,7 @@ def test_a_site_adds_a_pipeline_of_its_own(work):
 
 
 def test_a_site_adds_a_model_of_its_own(work):
-    """The admin names the model and its image in the front matter of ``deft``. The gateway asks the image by
+    """The admin names the model and its image in the front matter of ``data-gear``. The gateway asks the image by
     itself, and from then on the user can have plans with the model."""
     model, image = "our-retrieval", f"registry.example/large@sha256:{'b' * 64}"
     skills = with_own(work / "skills", images={"ours": image}, models={model: "ours"})

@@ -17,7 +17,8 @@ from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.cv.registries.workflows import resolve_workflow
 
 problems, ready_file, allowed_skills = (
-    KHAIS_CODE.get("deft", f"ready_files.py:{name}") for name in ("problems", "ready_file", "allowed_skills")
+    KHAIS_CODE.get("data-gear", f"ready_files.py:{name}")
+    for name in ("problems", "ready_file", "allowed_skills")
 )
 TRAINS = ("proxy", "training")
 TEST = ("benchmark", "best-on-benchmark", "start-on-benchmark")
@@ -134,7 +135,7 @@ def test_a_file_that_is_changed_as_khai_says_is_a_right_one(desk, name, test_set
         narrows=narrows,
         skills=allowed_skills(work, **may),
     )
-    compiled = plan.compile(follow({"skill": "deft", **choice}))
+    compiled = plan.compile(follow({"skill": "data-gear", **choice}))
     assert ("best" in compiled.document["deliver"]) == work.trains
 
 
@@ -249,13 +250,13 @@ def test_a_gear_may_only_use_the_skills_of_its_work(desk):
     loop, score = desk.work(**WORK["loop"]), desk.work(**WORK["score"])
     all_of_it = {"test_set": True, "generates": True, "reviews": True}
     everything = allowed_skills(loop, **all_of_it)
-    assert everything - allowed_skills(loop, **{**all_of_it, "generates": False}) == {"deft-generate"}
-    assert everything - allowed_skills(loop, **{**all_of_it, "reviews": False}) == {"deft-review"}
-    assert allowed_skills(score, **all_of_it) == {"deft-data", "deft-evaluate"}
+    assert everything - allowed_skills(loop, **{**all_of_it, "generates": False}) == {"data-gear/generate"}
+    assert everything - allowed_skills(loop, **{**all_of_it, "reviews": False}) == {"data-gear/review"}
+    assert allowed_skills(score, **all_of_it) == {"data-gear/data", "data-gear/evaluate"}
     train, rest = desk.work(**WORK["train"]), {"generates": False, "reviews": False}
     # a plan that scores nothing itself still scores the test set
-    assert "deft-evaluate" in allowed_skills(train, test_set=True, **rest)
-    assert "deft-evaluate" not in allowed_skills(train, test_set=False, **rest)
+    assert "data-gear/evaluate" in allowed_skills(train, test_set=True, **rest)
+    assert "data-gear/evaluate" not in allowed_skills(train, test_set=False, **rest)
 
 
 MINES = ({"step": "analyze", "id": "gap"}, {"step": "route"}, {"step": "mine", "id": "select"})

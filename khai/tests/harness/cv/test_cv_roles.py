@@ -32,7 +32,7 @@ def data(id):
 
 def loop():
     """The whole loop for a plan that cannot generate."""
-    return workflow_file("deft", "generate")
+    return workflow_file("data-gear", "generate")
 
 
 def changed(id, part="inputs", **lines):
@@ -142,7 +142,7 @@ def test_the_test_set_and_its_scores_are_never_handed_on():
 @pytest.mark.parametrize("score", ["baseline", "best-on-benchmark"])
 def test_the_final_block_only_scores(score):
     reads = {"evaluation": f"${{steps.{score}.outputs.evaluation}}"}
-    document = with_step("final", id="why", uses="deft-analyze", inputs=reads)
+    document = with_step("final", id="why", uses="data-gear/analyze", inputs=reads)
     assert cv_plan().problems(document) == ['why: only a score of the test set can be under "final:"']
 
 
@@ -176,16 +176,17 @@ def test_khai_itself_gives_the_test_set_to_the_mining():
     assert cv_plan().problems(changed("mine", held_out=data("proxy"))) == [
         'rounds.mine: KHAI itself connects the input "held_out". Leave the line out'
     ]
-    none = cv_plan(roles=("proxy", "mining_pool")).compile(workflow_file("deft", "generate", "benchmark"))
+    document = workflow_file("data-gear", "generate", "benchmark")
+    none = cv_plan(roles=("proxy", "mining_pool")).compile(document)
     assert "held_out" not in inner(none.document, "mine")["inputs"]
 
 
 @pytest.mark.parametrize("heldout", [None, ["${inputs.proxy}"]])
 def test_a_mining_card_must_leave_out_what_looks_like_a_test_image(heldout):
-    request = {**CARDS["deft-mine"].body["task"]["job"]["request"], "heldout": heldout}
+    request = {**CARDS["data-gear/mine"].body["task"]["job"]["request"], "heldout": heldout}
     request = {name: value for name, value in request.items() if value is not None}
-    plan = cv_plan(offer={"cards": card("deft-mine", request)})
-    assert plan.problems(loop()) == ["rounds.mine: the card deft-mine must take the test set as heldout"]
+    plan = cv_plan(offer={"cards": card("data-gear/mine", request)})
+    assert plan.problems(loop()) == ["rounds.mine: the card data-gear/mine must take the test set as heldout"]
 
 
 # ---- the check that no two data sets share an image --------------------------------------------------------
@@ -211,15 +212,15 @@ def test_the_check_gets_each_data_set_under_its_own_role():
 
 def test_nothing_is_mined_or_trained_before_the_check():
     assert cv_plan().problems(without("disjoint")) == [
-        "rounds.mine: a step that uses deft-data/check_disjoint must come before it",
-        "rounds.train: a step that uses deft-data/check_disjoint must come before it",
+        "rounds.mine: a step that uses data-gear/data/check_disjoint must come before it",
+        "rounds.train: a step that uses data-gear/data/check_disjoint must come before it",
     ]
     compiled = cv_plan().compile(loop()).document
     rounds = next(step for step in compiled["steps"] if step["id"] == "rounds")
     assert "disjoint" in rounds["needs"]
 
 
-@pytest.mark.parametrize("uses, step", [("deft-mine", "mine"), ("deft-train/train", "train")])
+@pytest.mark.parametrize("uses, step", [("data-gear/mine", "mine"), ("data-gear/train/train", "train")])
 def test_a_card_that_mines_or_trains_must_ask_for_the_check(uses, step):
     plan = cv_plan(offer={"cards": card(uses, after=[])})
     assert plan.problems(loop()) == [
@@ -271,7 +272,7 @@ def test_every_role_has_a_name_in_the_messages():
     plan = cv_plan(roles=("proxy", "mining_pool", "benchmark", "calibration"))
     document = changed("evaluate", dataset=data("few"))
     few = {"folder": "${plan.data.calibration}"}
-    document["steps"].insert(0, {"id": "few", "uses": "deft-data/snapshot", "inputs": few})
+    document["steps"].insert(0, {"id": "few", "uses": "data-gear/data/snapshot", "inputs": few})
     found = plan.problems(document)
     wanted = f"rounds.evaluate.dataset: takes the proxy set, but {data('few')} is the calibration set"
     assert wanted in found
@@ -286,7 +287,7 @@ def test_a_folder_is_frozen_under_its_own_role():
 
 def test_a_folder_is_frozen_once():
     """Two snapshots of one folder could differ, when a file in it changes between them."""
-    again = {"id": "again", "uses": "deft-data/snapshot", "inputs": {"folder": "${plan.data.proxy}"}}
+    again = {"id": "again", "uses": "data-gear/data/snapshot", "inputs": {"folder": "${plan.data.proxy}"}}
     document = loop()
     document["steps"].insert(1, {**again, "with": {"role": "proxy"}})
     assert cv_plan().problems(document) == [

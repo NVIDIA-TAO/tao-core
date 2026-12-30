@@ -29,7 +29,8 @@ from khai.harness.workflow.plans.domain import PlanFacts
 from khai.harness.workflow.store import WorkflowStore
 
 START = "start_checkpoint"
-TRAINING_STEPS = ("deft-train/train", "deft-train/train_on_set")  # the step cards that train a model
+# The step cards that train a model
+TRAINING_STEPS = ("data-gear/train/train", "data-gear/train/train_on_set")
 
 
 def bind_model(context: CvContext, host: HostBinding, changes: Mapping[str, Any], gpus: int) -> ModelBinding:

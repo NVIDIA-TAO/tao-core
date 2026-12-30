@@ -167,7 +167,7 @@ def test_the_tools_are_enough_for_a_plan_from_the_request_to_the_result(cv_gatew
     gateway.backend.start(ANNA, plan_id, "executor-1")
     gateway.carry_on(plan_id)
     status = talk.supervisor(plan_id, "status")
-    assert (status["next"], status["next_gears"][0]["skill"]) == ("decide", "deft")
+    assert (status["next"], status["next_gears"][0]["skill"]) == ("decide", "data-gear")
     file = gateway.file(plan_id)
     checked = talk.supervisor(plan_id, "workflow_compile", gear="data", workflow=file)
     started = talk.supervisor(plan_id, "workflow_run", version=checked["version"])

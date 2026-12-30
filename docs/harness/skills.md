@@ -14,6 +14,24 @@ copied into the gateway image) whose `SKILL.md` starts with YAML front matter:
 - `description`: what the skill is for and when to load it, 1 to 1,024 characters. The agent
   decides from this line alone.
 
+The steps of a gear are skills in the folder of its master skill:
+
+```text
+khai/skills/
+  data-gear/      # the DEFT loop: SKILL.md, workflow.yaml, gear.py
+    analyze/  data/  evaluate/  generate/  groups/  keep-best/  mine/  review/  route/  train/
+  hpo-gear/       # the search for better training settings
+    propose/
+  model-gear/     # small copies of the best model
+    compile/  export/  ladder/  measure/  quantize/
+  next-gear/  plan-command/  run-code/  workflow-yaml/    # procedures of the agents, for no gear alone
+```
+
+Such a skill has the names of both folders, `data-gear/mine`, and its front matter says `mine`. Its files are its own: a
+change in `mine/` changes neither the files nor the fingerprint of `data-gear`. There are no skills further inside, and no
+master skill inside another skill. `skill_folders(root)` finds them all, and `SkillFolders.skill_of(uses)` says which skill a
+step card is from.
+
 The instructions follow the front matter. Any other files in the folder (references, scripts) are
 served one at a time. A file for agents (`.md`, `.yaml`, `.yml`) must be UTF-8 text of at most 32 KiB
 (`MAX_FILE_BYTES`). A program may be larger, or no text at all: then no agent sees it, only the step
@@ -23,7 +41,7 @@ that runs it. Hidden files and `__pycache__` are skipped.
   folder that is not a valid skill raises `invalid_skill`, so the gateway does not start.
 - **A skill of your own is one more folder there.** KHAI trusts everything in `khai/skills`. How to write
   such a skill: [a step](add-your-own.md), [a gear](add-a-gear.md) or [a pipeline](add-a-pipeline.md).
-- **A master skill** (`Skills.masters()`) puts the steps of other skills together, such as `deft`. Its front
+- **A master skill** (`Skills.masters()`) puts the steps of other skills together, such as `data-gear`. Its front
   matter says more ([the files](workflow-engine.md#the-three-files)): `images`, `models`, `asks`, `steps`.
 - `Skills.add_to(definition, names)` appends the index of the agent's own skills (`names`) to its
   instructions and adds the `skill_load` tool; a name the bundle lacks raises `invalid_skill`. The
@@ -55,7 +73,7 @@ every wake-up. It writes [workflow](workflow-plans.md) files, and has these skil
 | `next-gear` | a plan has just started or a gear has ended: which gear runs next, or whether the plan ends here |
 | `workflow-yaml` | before it writes a workflow file or repairs one: the format, the values of the plan, the answers of the compile step, and what to do about each kind of failure |
 | `plan-command` | the user wants a change: `replan` |
-| `deft`, `hpo`, `model-gear`, and `deft-data`, `deft-mine`, `model-quantize`… | it writes the file of a gear: the skill that `next_gears` in the status names, and the skills of the steps in its ready file |
+| `data-gear`, `hpo-gear`, `model-gear`, and `data-gear/data`, `data-gear/mine`, `model-gear/quantize`… | it writes the file of a gear: the skill that `next_gears` in the status names, and the skills of the steps in its ready file |
 | a step skill that you have added, such as `label-check` | the plan has a step of it: a sentence of `change` in the status says so |
 
 `Skills.of_gears()` finds the skills of the last two rows by themselves: each one with step cards (`skill.yaml`)
@@ -69,22 +87,19 @@ standard library, bash tools, no network, the datasets read-only, a working fold
 its limits and how to work in it. A long script result is summarized like any other long result
 (below), so the skill tells the agent to keep long output in a file and print only what it needs.
 
-The bundle also holds the DEFT skill set: `deft` and its op skills `deft-data`, `deft-evaluate`,
-`deft-analyze`, `deft-route`, `deft-review`, `deft-mine`, `deft-generate`, `deft-groups`, `deft-train` and `deft-keep-best`.
-It has two uses:
+The bundle also holds the DEFT skill set: `data-gear` and the op skills in its folder. It has two uses:
 
-- **In KHAI**, the `skill.yaml` of an op skill is its step card for the workflow engine, and `deft` has
+- **In KHAI**, the `skill.yaml` of an op skill is its step card for the workflow engine, and `data-gear` has
   ready workflow files ([computer-vision steps](cv-workflow-steps.md)). The part "In KHAI" of each
   `SKILL.md` says how to use them.
 - **Outside the gateway**, other agent harnesses (Claude Code, Codex) run the DEFT loop with
-  `deft/scripts/deft.py` (`khai/skills/deft/README.md`).
+  `data-gear/scripts/deft.py` (`khai/skills/data-gear/README.md`).
 
-`deft-review` is the one skill whose step is done by an agent of its own. Its whole `SKILL.md` is what that agent
+`data-gear/review` is the one skill whose step is done by an agent of its own. Its whole `SKILL.md` is what that agent
 follows ([agent steps](agent-steps.md)). The plan supervisor reads it too, to write the step into a file.
 
-Two more gears have a skill set of their own, for KHAI alone: `hpo` with `hpo-propose` (a search for better training
-settings), and `model-gear` with `model-ladder`, `model-quantize`, `model-export`, `model-compile` and `model-measure`
-(small copies of the best model). `khai/tests/checks/test_gear_skills.py` checks that they match their step cards and ready
+Two more gears have a skill set of their own, for KHAI alone: `hpo-gear` with one op skill (a search for better
+training settings), and `model-gear` with five (small copies of the best model). `khai/tests/checks/test_gear_skills.py` checks that they match their step cards and ready
 files.
 
 The plan supervisor has all of them in its index. `khai/tests/checks/test_deft_skills.py` checks that

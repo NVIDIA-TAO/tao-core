@@ -25,13 +25,13 @@ CLASSES = "scoring/segmentation.semantic.v1/class_ids"
 SEARCHED = "a search can try out {}"
 # What the steps run for the model of KHAI, and what they need
 OF_KHAI = [
-    (OK, "deft-evaluate", "evaluate.{model} in {image}"),
-    (OK, "deft-analyze", "analyze.{model}.retrieval in the image data_services"),
-    (NOTE, "deft-analyze", CALLS.format("vision_model")),
-    (OK, "deft-mine", "mine.{model} in {image}"),
-    (OK, "deft-generate", "generate.synthetic in the image pytorch"),
-    (NOTE, "deft-generate", CALLS.format("image_generator, image_checker, vision_model")),
-    (OK, "deft-train/train", "train.{model} in {image}"),
+    (OK, "data-gear/evaluate", "evaluate.{model} in {image}"),
+    (OK, "data-gear/analyze", "analyze.{model}.retrieval in the image data_services"),
+    (NOTE, "data-gear/analyze", CALLS.format("vision_model")),
+    (OK, "data-gear/mine", "mine.{model} in {image}"),
+    (OK, "data-gear/generate", "generate.synthetic in the image pytorch"),
+    (NOTE, "data-gear/generate", CALLS.format("image_generator, image_checker, vision_model")),
+    (OK, "data-gear/train/train", "train.{model} in {image}"),
 ]
 
 
@@ -77,7 +77,7 @@ def test_a_model_of_khai(tmp_path):
             (level, uses, text.format(model=MODEL, image="the image pytorch"))
             for level, uses, text in OF_KHAI
         ),
-        (OK, "hpo", SEARCHED.format(", ".join(f"train.optim.{name}" for name in settings))),
+        (OK, "hpo-gear", SEARCHED.format(", ".join(f"train.optim.{name}" for name in settings))),
         (OK, "model-gear", "KHAI can make copies of it: fp16, int8"),
     ]
 
@@ -93,17 +93,17 @@ def test_a_model_that_only_a_file_describes(tmp_path, described):
             SEGMENTER,
             "it reads semantic.class-mask data, and its score is miou. Its training can use several GPUs",
         ),
-        (OK, "deft-evaluate", f"evaluate.{SEGMENTER} in the image of models.json"),
-        (OK, "deft-analyze", f"analyze.{SEGMENTER}.semantic in the image data_services"),
-        (OK, "deft-mine", f"mine.{SEGMENTER} in the image of models.json"),
-        (OK, "deft-train/train", f"train.{SEGMENTER} in the image of models.json"),
+        (OK, "data-gear/evaluate", f"evaluate.{SEGMENTER} in the image of models.json"),
+        (OK, "data-gear/analyze", f"analyze.{SEGMENTER}.semantic in the image data_services"),
+        (OK, "data-gear/mine", f"mine.{SEGMENTER} in the image of models.json"),
+        (OK, "data-gear/train/train", f"train.{SEGMENTER} in the image of models.json"),
         (
             NOTE,
-            "deft-generate",
+            "data-gear/generate",
             f"not in the workflow: neither the request nor the model {SEGMENTER} names a synthetic method, so"
             " every round mines the data pool",
         ),
-        (NOTE, "hpo", "not for this model: it has no setting for a search"),
+        (NOTE, "hpo-gear", "not for this model: it has no setting for a search"),
         (NOTE, "model-gear", f"not for this model: KHAI cannot export the model {SEGMENTER}"),
         (NOTE, "a request", "has to name the file of a start model: the model brings none"),
         (
@@ -114,9 +114,9 @@ def test_a_model_that_only_a_file_describes(tmp_path, described):
         ),
         (
             NOTE,
-            "deft/SKILL.md",
+            "data-gear/SKILL.md",
             "the gateway does not take this model from the image of models.json yet. Write in the front"
-            f" matter of {SKILLS_ROOT / 'deft' / 'SKILL.md'}: {write}. Then start it again",
+            f" matter of {SKILLS_ROOT / 'data-gear' / 'SKILL.md'}: {write}. Then start it again",
         ),
     ]
 
@@ -156,7 +156,7 @@ def test_a_model_of_a_gateway_that_runs(cv_gateway):
         (level, uses, text.format(model=RETRIEVAL, image=f"the image {NAME}"))
         for level, uses, text in OF_KHAI
     ]
-    assert found[-1] == (OK, "deft/SKILL.md", f"the gateway takes this model from the image {NAME}")
+    assert found[-1] == (OK, "data-gear/SKILL.md", f"the gateway takes this model from the image {NAME}")
     after = files_of(config)
     assert after.keys() == before.keys()
     changed = {path.name for path in after if after[path] != before[path]}
@@ -241,7 +241,7 @@ def test_a_file_that_nobody_can_read(tmp_path):
 # ---- the check itself --------------------------------------------------------------------------------------
 def test_it_says_what_the_compile_step_and_the_preparation_say(tmp_path, monkeypatch):
     root = with_own(tmp_path / "skills")
-    file = root / "deft" / "workflow.yaml"
+    file = root / "data-gear" / "workflow.yaml"
     file.write_text(file.read_text().replace("used: ${vars.rows}", "used_up: ${vars.rows}"))
     found = check_model(site_config(tmp_path), MODEL, root=root)
     assert any("used_up" in text for text in lines(found, ERROR))
@@ -258,7 +258,8 @@ def test_a_model_that_the_site_takes_from_an_image_of_khai(tmp_path, described):
     """The file describes a newer image."""
     file, root = described(renamed(RETRIEVAL)), with_ours(tmp_path, "pytorch")
     found = check_model(site_config(tmp_path), RETRIEVAL, file, root)
-    assert lines(found)[-1] == (OK, "deft/SKILL.md", "the gateway takes this model from the image pytorch")
+    text = "the gateway takes this model from the image pytorch"
+    assert lines(found)[-1] == (OK, "data-gear/SKILL.md", text)
 
 
 def test_it_leaves_nothing_behind(tmp_path, monkeypatch, described):

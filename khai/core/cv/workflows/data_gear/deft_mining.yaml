@@ -1,7 +1,7 @@
 # DEFT on its built path: the data-gear loop with mining as the fix its ``round`` below runs. It is ``deft`` without
 # the augmentation, auto-labelling and verification steps, whose components are not built yet (a plan naming them
 # fails to compile). The planner's default data-gear workflow until they are (``planner.workflows.data_gear``). The
-# workflow file of a plan (khai/skills/deft/workflow.yaml) also has a generate step: a round also generates
+# workflow file of a plan (khai/skills/data-gear/workflow.yaml) also has a generate step: a round also generates
 # synthetic images, for the failure groups the gap analysis advises, when the plan's synthetic method has its
 # text-to-image model and verifier (/model sdg).
 id: deft_mining

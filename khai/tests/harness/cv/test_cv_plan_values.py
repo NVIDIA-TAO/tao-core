@@ -18,11 +18,11 @@ from khai.harness.workflow.compile import ApprovedStep
 
 LR, SCHEDULER, EPOCHS = "train.optim.vision_lr", "train.optim.scheduler", "train.num_epochs"
 BATCH = "dataset.train.batch_size"
-TRAIN = "deft-train/train"
+TRAIN = "data-gear/train/train"
 HANDED = {"best": "khai.evaluation", "rows": "khai.training-rows"}
 
 
-SEARCH_SKILLS = KHAIS_CODE.get("hpo", "gear.py:SKILLS")
+SEARCH_SKILLS = KHAIS_CODE.get("hpo-gear", "gear.py:SKILLS")
 MODEL_SKILLS = KHAIS_CODE.get("model-gear", "gear.py:SKILLS")
 
 
@@ -146,12 +146,12 @@ def test_what_the_user_agreed_to_later_comes_on_top_for_such_a_step(desk):
     desk.own_skills(CHECK)
     agreed = {
         "label-check": {"words": "hats", "runtime": {"env": {"A": "1"}}},
-        "deft-mine": {"max_samples": 9},
+        "data-gear/mine": {"max_samples": 9},
     }
     given, model = values(desk, settings=agreed, **OWN)
     assert allowed(desk, given, "data", model)[0].settings == {
         "label-check": {"min_score": 0.25, "words": "hats", "runtime": {"env": {"A": "1"}}},
-        "deft-mine": {"max_samples": 9},
+        "data-gear/mine": {"max_samples": 9},
     }
     agreed["label-check"] = {"min_score": 0.5}
     given, model = values(desk, settings=agreed, **OWN)
@@ -180,10 +180,11 @@ def test_a_search_reads_only_the_gear_with_the_best_model(desk):
 
 
 def test_what_the_user_agreed_to_later_holds_for_every_trial(desk):
-    agreed = {TRAIN: {"hyperparameters": {BATCH: 16, LR: 1e-5}}, "deft-evaluate": {"runtime": 1}}
+    agreed = {TRAIN: {"hyperparameters": {BATCH: 16, LR: 1e-5}}, "data-gear/evaluate": {"runtime": 1}}
     approved, kit = search(desk, settings=agreed)
     assert kit.training[TRAIN] == {BATCH: 16, LR: 1e-5}
-    assert approved.settings == {"deft-evaluate": {"runtime": 1}}  # there it would be all that a trial gets
+    # there it would be all that a trial gets
+    assert approved.settings == {"data-gear/evaluate": {"runtime": 1}}
     searched = approved.values["search"]["space"]["params"]
     assert LR not in searched and SCHEDULER in searched
 
@@ -251,5 +252,5 @@ def test_the_methods_of_the_request_hold_for_the_copies(desk):
 
 
 def test_what_the_user_agreed_to_later_holds_for_the_copies(desk):
-    agreed = {"model-compile": {"runtime": 1}}
+    agreed = {"model-gear/compile": {"runtime": 1}}
     assert copies(desk, settings=agreed)[0].settings == agreed

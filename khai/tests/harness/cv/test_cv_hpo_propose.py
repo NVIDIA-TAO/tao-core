@@ -13,8 +13,8 @@ from khai.core.cv.defaults import load
 from khai.harness.cv.registries.models import ModelRegistry, catalog_specs
 from khai.harness.workflow.steps.code import RuleCall
 
-grid = skill_code("hpo-propose", "sampler.py:grid")
-propose = skill_code("hpo-propose", "propose.py:propose")
+grid = skill_code("hpo-gear/propose", "sampler.py:grid")
+propose = skill_code("hpo-gear/propose", "propose.py:propose")
 
 MODEL = "siglip2-pas"
 SCHEDULER, WARMUP = "train.optim.scheduler", "train.optim.warmup_steps"

@@ -231,7 +231,7 @@ A request's `gears` (optional) says what the plan may do after its Data Gear, by
 form. What can be said about a gear is in the folder of its skill, so the planner checks it. A site can have
 [gears of its own](../harness/add-a-gear.md). Those of KHAI have these settings, and each one is optional:
 
-- `hpo` (`khai/skills/hpo/gear.py`): the search for better training settings, with `trials` (at most `MAX_TRIALS`, 50), `method`, `seed`,
+- `hpo` (`khai/skills/hpo-gear/gear.py`): the search for better training settings, with `trials` (at most `MAX_TRIALS`, 50), `method`, `seed`,
   `default_first`, `space` (a `HyperparameterSpace`), `gpus_per_trial` and `epochs`. `null` counts as not asked for.
   What a request leaves out comes from the defaults' `planner.gears.hpo` (`trials` 8, `method` `random`, `seed` 0,
   `default_first` true), which also has the limits of every search space: `grid_points` (3), how many values a grid takes

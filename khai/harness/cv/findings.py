@@ -10,7 +10,7 @@ from pathlib import Path
 from khai.harness.skills import SKILL_FILE
 
 OK, NOTE, ERROR = "ok", "note", "error"
-SKILL = "deft"  # the master skill where an admin names more images and models for KHAI's gears
+SKILL = "data-gear"  # the master skill where an admin names more images and models for KHAI's gears
 
 
 @dataclass(frozen=True)

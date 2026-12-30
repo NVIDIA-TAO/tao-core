@@ -38,8 +38,8 @@ METRIC = "retrieval_map"
 SKILLS = SkillFolders(SKILLS_ROOT)
 CARDS = SKILLS.cards()
 DEFT_SKILLS = frozenset(card.skill for card in CARDS.values())
-# The ready files: ``deft``, ``hpo`` and ``model-gear`` are the ones at the top of these skills
-FILES = {skill: SKILLS_ROOT / skill / "workflow.yaml" for skill in ("deft", "hpo", "model-gear")}
+# The ready files: ``data-gear``, ``hpo-gear`` and ``model-gear`` are the ones at the top of these skills
+FILES = {skill: SKILLS_ROOT / skill / "workflow.yaml" for skill in ("data-gear", "hpo-gear", "model-gear")}
 FILES |= {path.stem: path for skill in FILES for path in SKILLS_ROOT.glob(f"{skill}/workflows/*.yaml")}
 SITE_CONFIG = Path(__file__).resolve().parents[2] / "apps" / "config" / "khai-cv.json"
 IMAGES = {name: url for master in SKILLS.masters().values() for name, url in master.images.items()}
@@ -236,10 +236,10 @@ def at_most(metric: str, limit: float) -> dict[str, Any]:
     return {"task": SYSTEM_TASK, "metric": metric, "max": limit}
 
 
-def workflow_file(name: str = "deft", *without: str) -> dict[str, Any]:
-    """A workflow file that KHAI ships (``FILES``; ``deft`` is the whole loop), to be changed. ``without``:
-    the steps that a plan has no use for, such as ``benchmark`` for a plan without a test set; the lines that
-    read them go as well."""
+def workflow_file(name: str = "data-gear", *without: str) -> dict[str, Any]:
+    """A workflow file that KHAI ships (``FILES``; ``data-gear`` is the whole loop), to be changed.
+    ``without``: the steps that a plan has no use for, such as ``benchmark`` for a plan without a test set;
+    the lines that read them go as well."""
     path = FILES[name]
     document = read_yaml(path.read_text(), path.name)
     if "benchmark" in without:

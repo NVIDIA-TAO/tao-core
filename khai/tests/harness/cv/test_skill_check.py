@@ -38,7 +38,7 @@ def mine(tmp_path):
 def check(folder, name=None, *, is_loaded=True, images=("label_check",), models=None):
     """What there is to say on a site of its own in ``folder``: of the skill or the folder ``name``, or of
     every skill that KHAI does not bring along. ``is_loaded``: the skills of ``mine`` were copied to KHAI's
-    own. ``images``: the names that an admin has added to the front matter of ``deft``."""
+    own. ``images``: the names that an admin has added to the front matter of ``data-gear``."""
     own = [folder / "my-skills"] if is_loaded and (folder / "my-skills").is_dir() else []
     root = with_own(folder / "skills", own, dict.fromkeys(images, IMAGE), models)
     return check_skills(site_config(folder), name, root)
@@ -58,8 +58,8 @@ def refused(make):
 
 
 def test_a_rule_that_khai_does_not_know(tmp_path):
-    folder = tmp_path / "changed" / "deft-route"
-    shutil.copytree(SKILLS_ROOT / "deft-route", folder)
+    folder = tmp_path / "changed" / "data-gear/route"
+    shutil.copytree(SKILLS_ROOT / "data-gear/route", folder)
     card = folder / "skill.yaml"
     card.write_text(card.read_text().replace("rule: deft.route", "rule: deft.rout"))
     assert (
@@ -83,15 +83,20 @@ def test_every_skill_of_khai_passes(tmp_path):
     found = check_skills(site_config(tmp_path), SKILLS_ROOT)
     assert lines(found, ERROR) == []
     assert {(one.about, one.text.partition(",")[0]) for one in found if one.level == NOTE} == {
-        ("deft-analyze", "it calls vision_model"),
-        ("deft-generate", "it calls image_checker"),
-        ("deft-review", "its agent runs scripts"),
+        ("data-gear/analyze", "it calls vision_model"),
+        ("data-gear/generate", "it calls image_checker"),
+        ("data-gear/review", "its agent runs scripts"),
     }
-    assert {one.about for one in found} >= {"deft/SKILL.md", "deft-mine", "deft-review", "model-ladder/pick"}
+    assert {one.about for one in found} >= {
+        "data-gear/SKILL.md",
+        "data-gear/mine",
+        "data-gear/review",
+        "model-gear/ladder/pick",
+    }
     texts = {one.about: one.text for one in found if one.level == OK}
-    assert texts["deft-route"] == "calls scripts/route.py:route inside KHAI (no GPU)"
-    assert texts["deft-review"] == "an agent does it (no GPU)"
-    assert texts["deft-train/train"].endswith("hyperparameters null; as many GPUs as the plan gets)")
+    assert texts["data-gear/route"] == "calls scripts/route.py:route inside KHAI (no GPU)"
+    assert texts["data-gear/review"] == "an agent does it (no GPU)"
+    assert texts["data-gear/train/train"].endswith("hyperparameters null; as many GPUs as the plan gets)")
     assert LOADED not in texts.values()
 
 
@@ -108,8 +113,9 @@ def test_a_gear_says_what_it_runs_and_asks(tmp_path, polish):
     assert what == (
         OK,
         "polish",
-        "the gear polish, for after the DEFT loop. It runs deft-data/snapshot, deft-data/check_disjoint,"
-        " deft-train/train, deft-evaluate and deft-keep-best/keep. The user can give extra_epochs",
+        "the gear polish, for after the DEFT loop. It runs data-gear/data/snapshot,"
+        " data-gear/data/check_disjoint, data-gear/train/train, data-gear/evaluate and"
+        " data-gear/keep-best/keep. The user can give extra_epochs",
     )
     assert place[0] == NOTE and "the gateway does not load this skill yet" in place[2]
 
@@ -123,7 +129,12 @@ def test_a_gear_says_what_it_runs_and_asks(tmp_path, polish):
             "gear: hpo",
             "another skill has the gear hpo already. Choose another name",
         ),
-        ("workflow.yaml", "uses: deft-evaluate", "uses: deft-evalu", "KHAI has no step card deft-evalu"),
+        (
+            "workflow.yaml",
+            "uses: data-gear/evaluate",
+            "uses: data-gear/evalu",
+            "KHAI has no step card data-gear/evalu",
+        ),
         ("SKILL.md", "gear: polish", "gear: polish\ncode: gear.py", "gear.py"),
     ],
 )
@@ -194,7 +205,8 @@ def test_it_says_what_there_is_to_do_before_the_gateway_loads_it(tmp_path, mine)
         (NOTE, "label-check", f"{copy}. Then check it again"),
     ]
     write = (
-        f"Write in the front matter of {root / 'deft' / 'SKILL.md'}: images: {{label_check: <its address>}}"
+        f"Write in the front matter of {root / 'data-gear' / 'SKILL.md'}:"
+        " images: {label_check: <its address>}"
     )
     assert lines(check(tmp_path, folder, is_loaded=False, images=()))[1:] == [
         (OK, "label-check", RUNS),
@@ -252,17 +264,40 @@ def test_a_skill_without_instructions_is_refused(tmp_path, mine):
 
 
 def test_a_name_that_khai_uses_is_refused(tmp_path, mine):
-    folder = mine().rename(tmp_path / "my-skills" / "deft-mine")
+    folder = mine().rename(tmp_path / "my-skills" / "run-code")
     for file in ("SKILL.md", "skill.yaml"):
         (folder / file).write_text(
-            (folder / file).read_text().replace("name: label-check", "name: deft-mine")
+            (folder / file).read_text().replace("name: label-check", "name: run-code")
         )
     found = check(tmp_path, folder, is_loaded=False)
     assert lines(found)[0] == (
         ERROR,
-        "deft-mine",
-        f"{tmp_path / 'skills' / 'deft-mine'} has this name already. Choose another one",
+        "run-code",
+        f"{tmp_path / 'skills' / 'run-code'} has this name already. Choose another one",
     )
+
+
+def test_a_step_that_somebody_has_put_into_a_gear(tmp_path, mine):
+    """Its name has both folders, and it is no skill of KHAI, though the gear is."""
+    folder = mine()
+    root = with_own(tmp_path / "skills", images={"label_check": IMAGE})
+    inside = shutil.copytree(folder, root / "data-gear" / folder.name)
+    found = check_skills(site_config(tmp_path), None, root)
+    assert lines(found, ERROR) == []
+    assert (OK, "data-gear/label-check", LOADED) in lines(found)
+    assert {one.about.partition("/skill")[0] for one in found} <= {
+        "data-gear/label-check",
+        "data-gear/label-check/SKILL.md",
+    }
+    assert check_skills(site_config(tmp_path), inside, root) == found
+    (tmp_path / "new" / "data-gear").mkdir(parents=True)
+    shutil.copy(root / "data-gear" / "SKILL.md", tmp_path / "new" / "data-gear")
+    new = shutil.copytree(folder, tmp_path / "new" / "data-gear" / "caption-check")
+    for file in ("SKILL.md", "skill.yaml"):
+        (new / file).write_text((new / file).read_text().replace("label-check", "caption-check"))
+    place = check_skills(site_config(tmp_path), new, root)[-1]
+    assert place.about == "data-gear/caption-check"
+    assert f"Copy its folder to {root / 'data-gear'}. " in place.text
 
 
 # ---- what only shows when a user asks for the step ---------------------------------------------------------
@@ -297,8 +332,8 @@ def test_an_image_that_the_site_does_not_have(tmp_path, mine):
             " Do you mean khai.selection?",
         ),
         (
-            ("retry:", "after: [deft-mined]\nretry:"),
-            "it comes after deft-mined, but there is no such step. Do you mean deft-mine?",
+            ("retry:", "after: [data-gear/mined]\nretry:"),
+            "it comes after data-gear/mined, but there is no such step. Do you mean data-gear/mine?",
         ),
         (
             ("default: 0.25", "default: '${plan.modle}'"),

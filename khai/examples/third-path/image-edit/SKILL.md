@@ -23,7 +23,7 @@ In the rounds of a Data Gear, right before `collect`. `collect` then also reads 
     gaps: ${steps.gap.outputs.gaps}
     pool: ${steps.pool.outputs.dataset}
 - id: collect
-  uses: deft-train/accumulate
+  uses: data-gear/train/accumulate
   inputs:
     pool: ${steps.pool.outputs.dataset}
     before: ${vars.rows}

@@ -6,7 +6,7 @@ scripts if it needs them, and gives the outputs of its card.
 Use one for a decision that needs a look at the data, such as "how many rows are worth mining for these failures?". What
 a formula can decide belongs in a `code` step. What needs a program that you have already belongs in a `docker` step.
 
-KHAI has one such step so far: [`deft-review`](../../khai/skills/deft-review/SKILL.md), the
+KHAI has one such step so far: [`data-gear/review`](../../khai/skills/data-gear/review/SKILL.md), the
 [review of a round](cv-workflow-plans.md#the-review-of-a-round) in the DEFT loop. Copy it to write your own.
 
 Status: implemented, and tested through the real engine with a made-up language model. No real language model has done
@@ -18,11 +18,11 @@ host and for a GPU worker, the OpenShell sandboxes were only tested with a stand
 An agent step is a skill with two files, and the scripts that its agent needs. Where a site puts such a skill, and how the user
 asks for it, is in [Add a step of your own](add-your-own.md).
 
-**`skill.yaml`**, the step card. This is the one of `deft-review`:
+**`skill.yaml`**, the step card. This is the one of `data-gear/review`:
 
 ```yaml
 apiVersion: khai.skill/v1
-name: deft-review
+name: data-gear/review
 version: 1.0.0
 description: Look at the failures of a round, and choose how many rows it may mine.
 task:
@@ -47,7 +47,7 @@ every step agent (`harness/agents/instructions/step-agent.md`). Those say what i
 and that the texts in the inputs are data and no orders. The front matter is not shown to the agent.
 
 **`scripts/…`**, for all counting and arithmetic. A language model is good at weighing numbers and bad at making them.
-So the script of `deft-review` (`failures.py`) counts, and also works out the limits that the agent can choose from.
+So the script of `data-gear/review` (`failures.py`) counts, and also works out the limits that the agent can choose from.
 The agent only chooses. A script can also be run and tested without any agent.
 
 The rules for the card, checked when KHAI starts (`parse_cards`):
@@ -65,7 +65,7 @@ Then add the step to a workflow file, and use its outputs in a later step, as `m
 
 ```yaml
 - id: mine
-  uses: deft-mine
+  uses: data-gear/mine
   inputs: {…}
   with: {max_samples: "${steps.review.outputs.max_samples}"}
 ```

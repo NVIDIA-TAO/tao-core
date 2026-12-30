@@ -12,8 +12,8 @@ from khai.core.cv.schema.export import PRECISIONS_BY_ACCURACY as LADDER
 from khai.core.cv.vocab import ArtifactSchema
 from khai.harness.workflow.steps.code import RuleCall
 
-next_precision = skill_code("model-ladder", "ladder.py:next_precision")
-judge_precision = skill_code("model-ladder", "ladder.py:judge_precision")
+next_precision = skill_code("model-gear/ladder", "ladder.py:next_precision")
+judge_precision = skill_code("model-gear/ladder", "ladder.py:judge_precision")
 
 PROFILE = "embedding.retrieval.v1"
 DATA = {"uri": "file:///pool.json", "sha256": "d" * 64, "schema": ArtifactSchema.DATASET.value}

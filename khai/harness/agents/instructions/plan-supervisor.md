@@ -67,7 +67,7 @@ You are woken with a JSON task:
 
    | The situation | Load |
    | --- | --- |
-   | The newest entry of `gears` has the state `attention`: a step has failed | `workflow-yaml` and the skill of the failed step (`deft-train` for a step that uses `deft-train/train`) |
+   | The newest entry of `gears` has the state `attention`: a step has failed | `workflow-yaml` and the skill of the failed step (`data-gear/train` for a step that uses `data-gear/train/train`) |
    | No gear has run yet, or the newest one has ended | `next-gear`, `workflow-yaml` and the `skill` of the gear in `next_gears` |
 
    A `question` with an `answer` means that the user has answered you. With `agreed: true`, what you asked for is

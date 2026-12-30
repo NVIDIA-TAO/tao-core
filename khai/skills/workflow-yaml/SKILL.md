@@ -24,7 +24,7 @@ go to "Write a file from step cards". When a step has failed, go to "When a step
    | Field | What it means |
    |---|---|
    | `gear` | The name of the gear, such as `data`, `data-2` or `hpo`, or of a pipeline that this site has added |
-   | `skill`, `start_from` | The skill with the ready files, and the one to copy: `deft`, `workflow.yaml`. Empty: there is none. Go to "Write a file from step cards" |
+   | `skill`, `start_from` | The skill with the ready files, and the one to copy: `data-gear`, `workflow.yaml`. Empty: there is none. Go to "Write a file from step cards" |
    | `leave_out` | The steps that this plan has no use for |
    | `change` | What else is different in this plan, one sentence for each change |
    | `earlier_file` | Only when an earlier plan has run this gear in the same way: which plan, and which version of its file. Go to "Start from the file of an earlier plan" |
@@ -82,7 +82,7 @@ without it is refused. A sentence in `change` names the step, and says what it i
             selection: ${steps.mine.outputs.selection}
             pool: ${steps.pool.outputs.dataset}
         - id: collect
-          uses: deft-train/accumulate
+          uses: data-gear/train/accumulate
           inputs:
             pool: ${steps.pool.outputs.dataset}
             before: ${vars.rows}
@@ -145,14 +145,14 @@ What holds for such a file:
 - **A setting is an answer of the user or the default of the card.** Write `${plan.<name>}`, or leave the line out.
   KHAI refuses a number of your own. When the result needs another value, `ask_user`.
 - **A loop only when `change` allows one**, with `max_rounds: ${plan.rounds}`. What a round hands to the next one
-  goes through `vars`. The ready file of `deft` is an example (`skill_load` with its `name` and `file`).
+  goes through `vars`. The ready file of `data-gear` is an example (`skill_load` with its `name` and `file`).
 - **No `final`.** Put every step under `steps`.
 - **Never name a worker or a GPU.** The step card says what a step needs, and KHAI finds the worker.
 
 ## The images
 
-A step card has only the short name of its image, such as `image: pytorch`. The skill that you start from (`deft`,
-`hpo`, `model-gear` or the pipeline) has the full address of each one, and `skill_load` shows them as `images`. Copy
+A step card has only the short name of its image, such as `image: pytorch`. The skill that you start from (`data-gear`,
+`hpo-gear`, `model-gear` or the pipeline) has the full address of each one, and `skill_load` shows them as `images`. Copy
 them into the file:
 
 ```yaml
@@ -200,7 +200,7 @@ The reason of the plan then says `a step of the gear … has failed`. Everything
 result, and nothing else runs until you decide.
 
 1. **Find out why.** `failures` in the gear's entry of the status has the step, the round, the `cause` and the
-   message. Read `step_logs` for that step and round, and the skill of the step, such as `deft-train`.
+   message. Read `step_logs` for that step and round, and the skill of the step, such as `data-gear/train`.
 2. **Choose one of these:**
 
    | Do this | When |
@@ -237,7 +237,7 @@ yes adds to the plan, by step card:
 
 ```json
 {"question": "Training ran out of GPU memory with 32 images at a time. May I use 16? It can change the result.",
- "settings": {"deft-train/train": {"hyperparameters": {"dataset.train.batch_size": 16}}}}
+ "settings": {"data-gear/train/train": {"hyperparameters": {"dataset.train.batch_size": 16}}}}
 ```
 
 The plan then waits. When the user agrees, the setting is part of the plan, and KHAI fills it in: check the

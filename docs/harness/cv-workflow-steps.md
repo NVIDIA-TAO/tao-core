@@ -13,13 +13,13 @@ No real language model has done the review of a round. How plans use the files i
 
 | Where | What |
 | --- | --- |
-| `skill.yaml` in `khai/skills/deft-*/`, `hpo-propose/` and `model-*/` | The step cards |
-| `workflow.yaml` and `workflows/` in `khai/skills/deft/`, `hpo/` and `model-gear/` | Ready workflow files, to be copied |
+| `skill.yaml` in `khai/skills/data-gear/*/`, `hpo-gear/propose/` and `model-gear/*/` | The step cards |
+| `workflow.yaml` and `workflows/` in `khai/skills/data-gear/`, `hpo-gear/` and `model-gear/` | Ready workflow files, to be copied |
 | `harness/cv/kit.py` (`CvKit`) | What KHAI adds to a file when it is compiled, and what it refuses |
 | `harness/cv/handed_on.py` | What a file has to hand on (`deliver:`) |
 | `harness/cv/roles.py` | Which data each step may read |
 | `harness/cv/jobs.py` (`JobTask`) | `job:` on a card: writes `job.json`, reads the Job's answer |
-| `scripts/` in `khai/skills/deft-route/`, `deft-train/`, `deft-keep-best/`, `hpo-propose/` and `model-ladder/` | The fixed rules of the steps, one file each: which way a failure goes, the rows of all rounds, the better model, the settings of a trial, the next precision and the copy that is taken. The step card names the function (`function: scripts/keep_best.py:keep_best`) |
+| `scripts/` in `khai/skills/data-gear/route/`, `data-gear/train/`, `data-gear/keep-best/`, `hpo-gear/propose/` and `model-gear/ladder/` | The fixed rules of the steps, one file each: which way a failure goes, the rows of all rounds, the better model, the settings of a trial, the next precision and the copy that is taken. The step card names the function (`function: scripts/keep_best.py:keep_best`) |
 | `harness/cv/rules.py` | The names by which KHAI knows these rules (`rule:` on a card), whatever skill they come from |
 | `harness/cv/calibration.py`, `core/cv/comparison.py` | The data that an INT8 copy needs; which of two scores is better, and whether a target is met |
 | `harness/cv/formats.py`, `contracts.py` | What is inside the values that steps hand on; the request and the answer of each Job |
@@ -29,31 +29,31 @@ No real language model has done the review of a round. How plans use the files i
 
 | Card | What it does | It can stop the loop with |
 | --- | --- | --- |
-| `deft-data/snapshot` | Freezes the folder of one role | |
-| `deft-data/check_disjoint` | Proves that no two data sets share an image | |
-| `deft-evaluate` | Scores a model on the proxy set, under `final:` on the test set | |
-| `deft-analyze` | Finds where the model fails | |
-| `deft-route` | Sends each failure to mining, to generation, or to [a step of the site](add-your-own.md#a-third-path-new-data-with-your-own-method) (a fixed rule) | `no_failures`, `needs_review` |
-| `deft-review` | Says how many rows the round may mine at most ([an agent](agent-steps.md) looks at the failures) | |
-| `deft-mine` | Picks rows of the mining pool that look like the failures | |
-| `deft-generate` | Makes new images | |
-| `deft-groups` | Hands the groups that the user has named to `deft-generate` (a fixed rule). Only for a plan that only makes images | |
-| `deft-train/accumulate` | Adds the rows of this round to those of all rounds before (a fixed rule) | `no_data_left` |
-| `deft-train/train` | Trains on these rows, always from the start model | |
-| `deft-train/train_on_set` | Trains on a training set that the user has | |
-| `deft-keep-best/check` | Does the start model reach the target already? (a fixed rule) | `target_met` |
-| `deft-keep-best/keep` | Keeps the better model (a fixed rule) | `target_met`, `no_gain` |
-| `hpo-propose` | Gives the training settings of one trial (a fixed rule) | `no_settings_left` |
-| `model-ladder/pick` | Gives the precision of the next small copy (a fixed rule) | |
-| `model-quantize` | Makes a copy of a model at that precision, FP16 or INT8 | |
-| `model-export` | Writes a model as ONNX graphs | |
-| `model-compile` | Builds a TensorRT engine from each graph, on the type of GPU that the model will run on | |
-| `model-measure` | Measures how fast the engines are and how much memory they take, on the same type of GPU | |
-| `model-ladder/judge` | Takes the copy, goes on to the next precision, or stops (a fixed rule) | `target_met`, `no_fit` |
+| `data-gear/data/snapshot` | Freezes the folder of one role | |
+| `data-gear/data/check_disjoint` | Proves that no two data sets share an image | |
+| `data-gear/evaluate` | Scores a model on the proxy set, under `final:` on the test set | |
+| `data-gear/analyze` | Finds where the model fails | |
+| `data-gear/route` | Sends each failure to mining, to generation, or to [a step of the site](add-your-own.md#a-third-path-new-data-with-your-own-method) (a fixed rule) | `no_failures`, `needs_review` |
+| `data-gear/review` | Says how many rows the round may mine at most ([an agent](agent-steps.md) looks at the failures) | |
+| `data-gear/mine` | Picks rows of the mining pool that look like the failures | |
+| `data-gear/generate` | Makes new images | |
+| `data-gear/groups` | Hands the groups that the user has named to `data-gear/generate` (a fixed rule). Only for a plan that only makes images | |
+| `data-gear/train/accumulate` | Adds the rows of this round to those of all rounds before (a fixed rule) | `no_data_left` |
+| `data-gear/train/train` | Trains on these rows, always from the start model | |
+| `data-gear/train/train_on_set` | Trains on a training set that the user has | |
+| `data-gear/keep-best/check` | Does the start model reach the target already? (a fixed rule) | `target_met` |
+| `data-gear/keep-best/keep` | Keeps the better model (a fixed rule) | `target_met`, `no_gain` |
+| `hpo-gear/propose` | Gives the training settings of one trial (a fixed rule) | `no_settings_left` |
+| `model-gear/ladder/pick` | Gives the precision of the next small copy (a fixed rule) | |
+| `model-gear/quantize` | Makes a copy of a model at that precision, FP16 or INT8 | |
+| `model-gear/export` | Writes a model as ONNX graphs | |
+| `model-gear/compile` | Builds a TensorRT engine from each graph, on the type of GPU that the model will run on | |
+| `model-gear/measure` | Measures how fast the engines are and how much memory they take, on the same type of GPU | |
+| `model-gear/ladder/judge` | Takes the copy, goes on to the next precision, or stops (a fixed rule) | `target_met`, `no_fit` |
 
 ## The ready files
 
-Of the skill `deft`, for the Data Gear:
+Of the skill `data-gear`, for the Data Gear:
 
 | File | For a plan that | Steps to take out |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ Of the skill `deft`, for the Data Gear:
 | `workflows/train-only.yaml` | trains on a training set of the user | `benchmark` and `final:` when it has no test set |
 | `workflows/generate-only.yaml` | only makes synthetic images of groups that the user has named | |
 
-Of the skill `hpo`, for a search after the Data Gear. In both, `benchmark` and `final:` go when the plan has no test set:
+Of the skill `hpo-gear`, for a search after the Data Gear. In both, `benchmark` and `final:` go when the plan has no test set:
 
 | File | For a plan whose Data Gear | What it goes on from |
 | --- | --- | --- |
@@ -193,4 +193,4 @@ wrote them.
 - `test_cv_kit.py`, `test_cv_roles.py`, `test_cv_job_task.py`, `test_deft_steps.py`, `test_cv_hpo_space.py`,
   `test_cv_hpo_propose.py`, `test_cv_formats.py`: every rule on this page.
 - `tests/checks/test_deft_skills.py`, `test_gear_skills.py`: the skills say the same as the step cards and the files.
-  `test_deft_review_script.py`: the script with which the agent of `deft-review` counts.
+  `test_deft_review_script.py`: the script with which the agent of `data-gear/review` counts.

@@ -22,7 +22,7 @@ SKILL = """---
 name: {name}
 description: Work on the best model once more.
 gear: {gear}
-steps: [deft-evaluate]
+steps: [data-gear/evaluate]
 {more}---
 """
 OWN = "from khai.harness.cv.plan import gear as general\n"
@@ -66,8 +66,8 @@ def refused(*roots):
 def test_khai_finds_its_gears_in_the_folders_of_their_skills():
     gears = gears_of(SKILLS_ROOT).at(GearSite(None, None))
     assert [(gear.name, gear.skill.name) for gear in gears] == [
-        ("data", "deft"),
-        ("hpo", "hpo"),
+        ("data", "data-gear"),
+        ("hpo", "hpo-gear"),
         ("model", "model-gear"),
     ]
     assert gears.first.name == "data" and [gear.name for gear in gears.extra] == ["hpo", "model"]
@@ -84,7 +84,7 @@ def test_a_new_folder_is_a_new_gear(skills):
 def test_two_skills_cannot_have_the_same_gear(skills):
     skills.add("tuning", "hpo")
     assert refused(SKILLS_ROOT, skills.folder) == (
-        "The skills hpo and tuning both have the gear hpo. A plan needs one of them"
+        "The skills hpo-gear and tuning both have the gear hpo. A plan needs one of them"
     )
 
 
@@ -251,7 +251,7 @@ def test_its_file_may_use_its_own_step_cards_and_the_answers(relabel):
     assert gear.own.rounds is None and gear.reads(work) == frozenset()
     [(name, file)] = gear.files(work).items()
     assert (name, file["schema"], file["name"]) == ("data.labels", "file", "labels.json")
-    assert gear.owns("relabel") and not gear.owns("deft-evaluate")
+    assert gear.owns("relabel") and not gear.owns("data-gear/evaluate")
 
 
 def test_a_file_that_has_changed_since_the_approval_is_refused(relabel, tmp_path):

@@ -144,7 +144,7 @@ outputs: {note: {type: string, path: note.json}}
 NO_SUCH_STEP = ": this site has no such step of its own. It has advice, label-check"
 NOT_THIS = {
     "a step that nobody has": ({"uses": "words"}, NO_SUCH_STEP),
-    "a step of KHAI": ({"uses": "deft-mine"}, NO_SUCH_STEP),
+    "a step of KHAI": ({"uses": "data-gear/mine"}, NO_SUCH_STEP),
     "a setting that it does not have": (
         {"settings": {"score": 1}},
         "/score: the step has no such setting. It has min_score, words",
@@ -270,13 +270,14 @@ def test_a_model_and_a_folder_can_come_from_the_plan_itself(desk):
 
 def test_a_step_that_comes_after_another_one_needs_that_one(desk):
     changes = [
-        ("inputs:", "after: [deft-mine]\ninputs:"),
+        ("inputs:", "after: [data-gear/mine]\ninputs:"),
         ("khai.selection}, pool", "khai.evaluation}, pool"),
     ]
     site = with_card(desk, *changes)
     assert shown(site.draft(extra_steps=[ASK]))
     assert site.refused(extra_steps=[ASK], **SCORE) == [
-        "extra_steps/label-check: it comes after a step that uses deft-mine, but this work has no such step"
+        "extra_steps/label-check: it comes after a step that uses data-gear/mine, but this work has no such"
+        " step"
     ]
 
 

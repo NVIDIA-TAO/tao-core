@@ -30,7 +30,9 @@ The step cards and the rules of computer vision have [a page of their own](cv-wo
 - A **reference** such as `${steps.train.outputs.model}` is a path of plain names. There are no formulas.
   `core/workflow/references.py` lists where a reference can point, and fills it.
 - Each reader lists every problem of a file at once, with the names of the steps.
-- A skill with a `workflow.yaml` is a **master skill**: it puts the steps of other skills together, such as `deft`. The front matter
+- A step is named by the folder of its skill: `uses: label-check`. A skill in the folder of a gear has both names, such as
+  `data-gear/mine`. When a card has several steps, the step comes last: `data-gear/train/train`.
+- A skill with a `workflow.yaml` is a **master skill**: it puts the steps of other skills together, such as `data-gear`. The front matter
   of its `SKILL.md` has what KHAI's code needs to know: the addresses of the images (`images:`), the models in them (`models:`),
   what the user is asked (`asks:`), the step cards for a skill without a ready file (`steps:`), and whether it is a gear (`gear:`,
   `code:`). `parse_master` (`core/workflow/masters.py`) reads it, and `SkillFolders.masters()` finds all of a site.

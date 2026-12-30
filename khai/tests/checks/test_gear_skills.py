@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from khai.core.workflow.names import Reason
+from khai.harness.skills import skill_files
 from khai.harness.workflow.documents import read_yaml
 from khai.harness.workflow.skills import SkillFolders
 
@@ -16,7 +17,7 @@ SKILLS = Path(__file__).resolve().parents[2] / "skills"
 CARDS = SkillFolders(SKILLS).cards()
 # The skill of each gear, with the reasons on its step cards that never end its loop: in a search, a trial
 # that brings no better model says nothing about the next one
-GEARS = {"deft": set(), "hpo": {"no_gain"}, "model-gear": set()}
+GEARS = {"data-gear": set(), "hpo-gear": {"no_gain"}, "model-gear": set()}
 OF_ENGINE = {Reason.MAX_ROUNDS.value, Reason.BUDGET.value, Reason.WALL_CLOCK.value}
 
 
@@ -38,7 +39,7 @@ def test_every_skill_with_a_ready_file_is_the_skill_of_a_gear():
 
 @pytest.mark.parametrize("skill", GEARS)
 def test_the_skill_of_a_gear_lists_every_ready_file(skill):
-    files = {path.relative_to(SKILLS / skill).as_posix() for path in (SKILLS / skill).rglob("*.yaml")}
+    files = {name for name in skill_files(SKILLS / skill) if name.endswith(".yaml")}
     assert set(re.findall(r"`(workflow\.yaml|workflows/[\w-]+\.yaml)`", _for_supervisor(skill))) == files
 
 

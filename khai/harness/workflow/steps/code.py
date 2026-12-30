@@ -52,7 +52,8 @@ def skill_rules(code: SkillCode) -> FindRule:
     compiled with."""
 
     def find(step: LockedStep) -> Rule:
-        return code.function(step.uses.partition("/")[0], step.task["function"], step.skill["fingerprint"])
+        skill = code.folders.skill_of(step.uses)
+        return code.function(skill, step.task["function"], step.skill["fingerprint"])
 
     return find
 

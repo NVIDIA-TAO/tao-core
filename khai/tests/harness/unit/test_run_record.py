@@ -529,7 +529,7 @@ def test_the_report_says_how_many_rows_an_agent_let_each_round_mine_and_why():
     assert "An agent looked at the failures" in lines[at - 2]
     assert [one["method"] for one in record["constraints"]["data_sent_off_site"]] == [
         "gap_analysis.astra_attribute",
-        "deft-review",
+        "data-gear/review",
     ]
 
 
@@ -1040,9 +1040,9 @@ def test_a_search_is_only_suggested_when_the_rounds_have_done_their_work(stop, a
 
 
 def test_the_report_names_what_the_user_has_agreed_to_on_the_way():
-    agreed = {"deft-train/train": {"dataset.train.batch_size": 16}, "deft-generate": {"count": 40}}
+    agreed = {"data-gear/train/train": {"dataset.train.batch_size": 16}, "data-gear/generate": {"count": 40}}
     record = build(_searched(*TRIALS, agreed=agreed), run_record.FINAL)
-    line = "dataset.train.batch_size 16 (deft-train/train); count 40 (deft-generate)"
+    line = "dataset.train.batch_size 16 (data-gear/train/train); count 40 (data-gear/generate)"
     assert f"- **Changed on the way, as you agreed:** {line}" in render(record).splitlines()
     assert "as you agreed" not in render(build(_searched(*TRIALS), run_record.FINAL))
 

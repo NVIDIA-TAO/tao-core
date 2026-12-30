@@ -127,10 +127,10 @@ def test_a_file_can_say_the_precision_itself():
 
 
 def test_a_card_must_say_which_values_choose_the_method():
-    offer = card("model-quantize", params={"precision": {"type": "string"}})
+    offer = card("model-gear/quantize", params={"precision": {"type": "string"}})
     assert copy_plan(offer=offer).problems(ladder()) == [
-        "ladder.quantize: the card model-quantize must list the values of precision (enum:): they say which"
-        " method runs"
+        "ladder.quantize: the card model-gear/quantize must list the values of precision (enum:): they say"
+        " which method runs"
     ]
 
 
@@ -225,7 +225,7 @@ def test_a_set_of_its_own_for_the_calibration():
 def test_a_copy_is_made_only_after_the_data_sets_were_compared():
     document = ladder("disjoint")
     [problem] = copy_plan().problems(document)
-    assert "deft-data/check_disjoint" in problem
+    assert "data-gear/data/check_disjoint" in problem
 
 
 # ---- where the engine is built and measured ----------------------------------------------------------------

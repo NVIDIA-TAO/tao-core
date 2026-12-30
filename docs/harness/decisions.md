@@ -411,13 +411,13 @@ files, actions and settings that it names may not exist any more.
   answered yet: requests and proposals wait, and a plan that runs goes on with the last description that KHAI has.
 - **A pipeline has no card of its own.** What the user is asked follows from the workflow file and the step cards: the file gives
   `${plan.epochs}` to a setting, and the card has the rule of that setting. A second list of the questions and of the steps could
-  only differ from these. So a pipeline is a master skill like `deft`, the agents read its `SKILL.md`, and code finds the
+  only differ from these. So a pipeline is a master skill like `data-gear`, the agents read its `SKILL.md`, and code finds the
   questions and checks the answers.
 - **A site can add whole pipelines, and the user approves the workflow file itself** ([how](add-a-pipeline.md)). For the DEFT
   loop, the plan supervisor writes the workflow file, and code checks it against the approved request. KHAI does not know
   what the steps of a pipeline mean, so it has no rules to check such a file with. So the file is fixed: it comes from the
   site, and the approval covers all of it. For the same reason KHAI does not judge the result of a pipeline. The skill asks
-  plain questions, and `deft` keeps its own form of request, because its rules (which methods fit which model, which targets
+  plain questions, and `data-gear` keeps its own form of request, because its rules (which methods fit which model, which targets
   need which gear) cannot be said as a list of questions.
 - **Agents compute with scripts, in a sandbox.** Intake, the CV agent and the plan supervisor can
   run a bash or Python script they write (`exec_bash`, `exec_python`) when one answers better than

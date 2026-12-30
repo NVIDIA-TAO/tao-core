@@ -6,7 +6,7 @@ version: 1.0.0
 description: Remove mined rows whose caption does not fit the image.
 task:
   type: docker
-  image: label_check  # a name under images: in the SKILL.md of the master skill deft
+  image: label_check  # a name under images: in the SKILL.md of the master skill data-gear
   command:
     - python3
     - ${skill.dir}/scripts/check.py

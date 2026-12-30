@@ -22,7 +22,7 @@ not run in real containers yet.
 
 A pipeline is made of skills. Each step is one skill, with a step card and a program. One more skill puts them together, the
 **master skill**: it says what the work is for, in which images it runs and what the user is asked, and how the steps are
-connected. KHAI's own [`deft`](../../khai/skills/deft/SKILL.md) is a master skill too.
+connected. KHAI's own [`data-gear`](../../khai/skills/data-gear/SKILL.md) is a master skill too.
 
 Three things to know first:
 
@@ -103,7 +103,7 @@ Good to know for a pipeline:
   can tell from the ending what it is.
 - **A setting that is a mapping** (`type: object`) reaches the program as the path of a JSON file.
 - **Files that are no output are gone** when the step ends, such as a checkpoint to go on from.
-- **A step has a `command`, or an agent does it** ([agent steps](agent-steps.md)). KHAI's own steps, such as `deft-train`,
+- **A step has a `command`, or an agent does it** ([agent steps](agent-steps.md)). KHAI's own steps, such as `data-gear/train`,
   cannot be part of a pipeline: they need a model and methods that only KHAI's own plans have.
 
 ## 3. Name the images, and say what the user is asked
@@ -209,7 +209,7 @@ deliver:                                              # what the user gets
 - **`deliver`**: each line is one reference. A file goes into the folder with the results. Of a table of numbers, the user
   also reads the numbers in the chat.
 - **A step cannot take a folder as a setting**, only as an input, because a container has no other folder of the user.
-- **A loop is possible** (`loop:`, as in the [file of the DEFT loop](../../khai/skills/deft/workflow.yaml)), also with a
+- **A loop is possible** (`loop:`, as in the [file of the DEFT loop](../../khai/skills/data-gear/workflow.yaml)), also with a
   number of rounds that the user gives: `max_rounds: ${plan.rounds}`. A value that goes from round to round (`vars`) begins
   empty, or with the result of a step before the loop. It cannot begin with an answer of the user.
 - **`final` is only for KHAI's own gears.** Put every step under `steps`.

@@ -228,7 +228,7 @@ The component maps go further: [apps](docs/apps/components.md), [harness](docs/h
 
 Checked on OpenShell 0.1.6 (Docker driver, Linux) with an image built for uid 1001: the gateway ran as uid 1001 and, inside the sandbox, read and opened for writing every file of a dataset and a model copied in with `cp -a` (13,751 files `0644`, one `0600`), created and removed a file in each of their 12,922 folders and edited a `0644` file in place; the account read and appended to the `0600` record the gateway wrote with `atomic_json`, and owns the gateway's database of the plans and its log. The state volume handover of `scripts/container.sh run` was run on a throwaway volume; the plain Docker gateway was not run with this change.
 
-The khai-cv config is built in: [`khai/apps/config/khai-cv.json`](khai/apps/config/khai-cv.json). It names no image: the master skills do, in the front matter of their `SKILL.md` ([`khai/skills/deft/SKILL.md`](khai/skills/deft/SKILL.md)), so a new image is a commit and a gateway image rebuild. Its paths are relative to the working folder:
+The khai-cv config is built in: [`khai/apps/config/khai-cv.json`](khai/apps/config/khai-cv.json). It names no image: the master skills do, in the front matter of their `SKILL.md` ([`khai/skills/data-gear/SKILL.md`](khai/skills/data-gear/SKILL.md)), so a new image is a commit and a gateway image rebuild. Its paths are relative to the working folder:
 
 | Path | Holds |
 | --- | --- |

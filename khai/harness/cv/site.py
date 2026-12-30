@@ -244,9 +244,9 @@ _SKILL = "khai/skills/<skill>/SKILL.md"
 _MOVED = {  # what a site file had in earlier versions, and where it goes now
     "skills": "KHAI loads every skill in khai/skills. Copy the folders of your skills there",
     "images": "The master skill that uses an image has its address now, in the front matter of its SKILL.md."
-    f" Write there ({_SKILL}): images: {{<name>: <address>}}. For the gears of KHAI that is skills/deft",
+    f" Write there ({_SKILL}): images: {{<name>: <address>}}. For the gears of KHAI that is skills/data-gear",
     "models": "The master skill has them now, beside its images. Write in the front matter of"
-    " khai/skills/deft/SKILL.md: models: {<model>: <name of its image>}",
+    " khai/skills/data-gear/SKILL.md: models: {<model>: <name of its image>}",
 }
 
 

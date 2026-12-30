@@ -98,12 +98,15 @@ def test_the_files_of_a_skill_and_their_fingerprint(tmp_path):
 
 
 def test_the_names_of_the_skills_of_several_folders(tmp_path):
-    skill(tmp_path / "khai", "deft-mine")
+    skill(tmp_path / "khai", "data-gear")
+    skill(tmp_path / "khai", "data-gear/mine")
+    (tmp_path / "khai" / "data-gear" / "scripts").mkdir()  # no skill
     skill(tmp_path / "site", "label-check")
     (tmp_path / "site" / "README.md").write_text("what these are")
     (tmp_path / "site" / ".git").mkdir()
     assert SkillFolders(tmp_path / "khai", tmp_path / "site").folders() == {
-        "deft-mine": tmp_path / "khai" / "deft-mine",
+        "data-gear": tmp_path / "khai" / "data-gear",
+        "data-gear/mine": tmp_path / "khai" / "data-gear" / "mine",
         "label-check": tmp_path / "site" / "label-check",
     }
 

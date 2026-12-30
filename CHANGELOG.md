@@ -27,9 +27,12 @@ changed, and no new plan can go on from them. A plan that had not ended is shown
 
 **Images, skills and pipelines are in `khai/skills` only:**
 
-- The master skills (`deft`, `hpo`, `model-gear` and your own) name the images with their address, in the front matter of their
+- The master skills (`data-gear`, `hpo-gear`, `model-gear` and your own) name the images with their address, in the front matter of their
   `SKILL.md`. A tag such as `:v1.0` is enough. KHAI lets the workers pull the images before the first step of a gear, and keeps the
   digest for the whole gear ([how](docs/harness/workflow-engine.md#the-images-of-a-run)).
+- The steps of a gear are in the folder of its master skill, and a workflow file names them by both folders: `deft` is now
+  `data-gear`, `deft-mine` is `data-gear/mine`, `model-export` is `model-gear/export`, `hpo` is `hpo-gear` and `hpo-propose` is
+  `hpo-gear/propose` ([where a skill is](khai/skills/README.md#where-a-skill-is)). Change these names in your own workflow files.
 - The user sees the images in the proposal of a plan.
 - There is no pipeline card (`kind: Pipeline`) any more. A pipeline is a master skill: a `SKILL.md` with a `workflow.yaml`, or with
   `steps:`. KHAI finds the questions for the user in the step cards, so only the others stand under `asks`
@@ -41,7 +44,7 @@ changed, and no new plan can go on from them. A plan that had not ended is shown
 **What to do with your own skills, images and models:**
 
 1. Copy the folders of your skills into `khai/skills`.
-2. Write the addresses of their images under `images:` in the front matter of `khai/skills/deft/SKILL.md`, and your models under
+2. Write the addresses of their images under `images:` in the front matter of `khai/skills/data-gear/SKILL.md`, and your models under
    `models:`. A pipeline names its images in its own `SKILL.md`.
 3. For a pipeline: move `asks` from its `skill.yaml` into the front matter of its `SKILL.md`. Without a `workflow.yaml`, also move
    `uses` there, as `steps`. Then delete this `skill.yaml`.

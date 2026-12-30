@@ -101,8 +101,8 @@ none of the workflows above does, call `catalog` and look in `planning.pipelines
 `description` fits. Then load its skill with `skill_load`: it explains the work, and how to help the user with
 the answers. When none fits, say so.
 
-The Skills list at the end has a **master skill** for everything that KHAI can do here: `deft` for the DEFT loop,
-`hpo` for the search, `model-gear` for the small copies, and one for each pipeline. Load one when the user wants to
+The Skills list at the end has a **master skill** for everything that KHAI can do here: `data-gear` for the DEFT loop,
+`hpo-gear` for the search, `model-gear` for the small copies, and one for each pipeline. Load one when the user wants to
 know how that work goes, or when you do not know what to ask. What must be asked is in the `catalog`, and KHAI
 checks every answer before the proposal, so never add a question of your own as if KHAI needed the answer.
 

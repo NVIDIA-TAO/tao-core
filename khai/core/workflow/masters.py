@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Master skills: a skill that puts the steps of other skills together, such as ``deft``.
+"""Master skills: a skill that puts the steps of other skills together, such as ``data-gear``.
 
 Its ``SKILL.md`` tells the agents what the work is for, what to ask the user and which steps there are, and
 ``workflow.yaml`` beside it is the ready workflow file. What KHAI's code needs to know is in the front matter

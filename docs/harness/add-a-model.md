@@ -54,16 +54,16 @@ khai workflow check --model segformer --description models.json
 
 ```text
 ok     segformer         it reads semantic.class-mask data, and its score is miou. Each step runs on one GPU
-ok     deft-evaluate     evaluate.segformer in the image of models.json
-ok     deft-analyze      analyze.segformer.semantic in the image data_services
-ok     deft-mine         mine.segformer in the image of models.json
-ok     deft-train/train  train.segformer in the image of models.json
-note   deft-generate     not in the workflow: neither the request nor the model segformer names a synthetic method, so every round mines the data pool
+ok     data-gear/evaluate     evaluate.segformer in the image of models.json
+ok     data-gear/analyze      analyze.segformer.semantic in the image data_services
+ok     data-gear/mine         mine.segformer in the image of models.json
+ok     data-gear/train/train  train.segformer in the image of models.json
+note   data-gear/generate     not in the workflow: neither the request nor the model segformer names a synthetic method, so every round mines the data pool
 ok     hpo               a search can try out train.lr, train.weight_decay, train.decoder_lr_multiplier
 note   model-gear        not for this model: KHAI cannot export the model segformer
 note   a request         has to name the file of a start model: the model brings none
 note   a request         has to give scoring/segmentation.semantic.v1/class_ids: The ids of the classes in the masks, in the order of the model's outputs.
-note   deft/SKILL.md     the gateway does not take this model from the image of models.json yet. Write in the front matter of …/khai/skills/deft/SKILL.md: images: {<a name>: <its address>}, models: {segformer: <that name>}. Then start it again
+note   data-gear/SKILL.md     the gateway does not take this model from the image of models.json yet. Write in the front matter of …/khai/skills/data-gear/SKILL.md: images: {<a name>: <its address>}, models: {segformer: <that name>}. Then start it again
 ```
 
 - `ok`: this part works with the model, and with which program.
@@ -77,7 +77,7 @@ runs.
 ## 3. Name the image and the model
 
 1. **Push the image** to a registry that the workers can reach.
-2. **Name the image and the model** in the front matter of `khai/skills/deft/SKILL.md`, beside KHAI's own images:
+2. **Name the image and the model** in the front matter of `khai/skills/data-gear/SKILL.md`, beside KHAI's own images:
 
    ```yaml
    images:
@@ -121,12 +121,12 @@ Two things are in this request because the check has asked for them: the start m
 the model (`num_classes`, `img_size`, the backbone) have to fit the start model. For a public SegFormer release, the script
 `khai_pytorch.ops.models.segformer.scripts.setup` writes the file of the start model and the settings that fit it.
 
-Everything else is as for a model of KHAI: the same workflow file, the same steps, the same limits. The steps `deft-evaluate`,
-`deft-mine` and `deft-train` run in the image of the model, and all others in KHAI's own images.
+Everything else is as for a model of KHAI: the same workflow file, the same steps, the same limits. The steps `data-gear/evaluate`,
+`data-gear/mine` and `data-gear/train` run in the image of the model, and all others in KHAI's own images.
 
 ## What holds for such a model
 
-- **A new version of the image**: write its address into the front matter of `deft`, and start the gateway again. KHAI asks the
+- **A new version of the image**: write its address into the front matter of `data-gear`, and start the gateway again. KHAI asks the
   new image. A gear that is running keeps the image that it began with, and the next gear of that plan takes the new one. Finished
   steps of the old image are not used again in the new one.
 - **A new plan waits for the new image.** Until it has answered, KHAI refuses requests for its models, and it does not approve

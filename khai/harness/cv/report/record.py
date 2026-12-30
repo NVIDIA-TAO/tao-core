@@ -226,7 +226,7 @@ VOCABULARY = {
     "data pool for the failed samples of every other group, so it may do both (``actions``). Its share is "
     "the generated groups' part of the open failures. The groups that the plan gives to a step of the "
     "site's own skills are not part of this split: they always go there",
-    "review": "what an agent (the skill deft-review) said before a round mined, after a look at its "
+    "review": "what an agent (the skill data-gear/review) said before a round mined, after a look at its "
     "failures: the most pool rows that the round may take (max_samples; none: no limit), and why, in its own "
     "words (note). The plan that the user approved says that an agent may do this. None for a round without "
     "such an agent",

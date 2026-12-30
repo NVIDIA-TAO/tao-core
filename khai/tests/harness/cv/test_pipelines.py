@@ -47,7 +47,7 @@ def test_a_pipeline_needs_a_workflow_file(signs):
         (WORKFLOW.replace("    uses: sign-read\n", ""), 'workflow.yaml: read: "uses" is missing'),
         (WORKFLOW.replace("gear: sign-reader", "gear: data"), "workflow.yaml: metadata: gear must be sign-r"),
         (
-            WORKFLOW.replace("skill: sign-reader", "skill: deft"),
+            WORKFLOW.replace("skill: sign-reader", "skill: data-gear"),
             "workflow.yaml: metadata: skill must be sign",
         ),
     ],

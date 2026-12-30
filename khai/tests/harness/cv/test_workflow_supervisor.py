@@ -258,7 +258,7 @@ def test_the_supervisor_lets_a_step_run_again(cv_gateway):
         status = yield from call("status", plan_id=plan_id)
         [failure] = status["gears"][-1]["failures"]
         assert (failure["step"], failure["cause"]) == ("baseline", "program_error")
-        yield from call("skill_load", names=["workflow-yaml", "deft-evaluate"])
+        yield from call("skill_load", names=["workflow-yaml", "data-gear/evaluate"])
         logs = yield from call("step_logs", plan_id=plan_id, step=failure["step"])
         assert lost["message"] in logs["error"]["message"]
         yield from call("workflow_run", plan_id=plan_id, idempotency_key="again-1")
@@ -295,6 +295,8 @@ def test_the_supervisor_makes_the_change_that_the_user_wants(cv_gateway):
 
 def test_the_skills_for_one_decision_fit_into_one_answer():
     loaded = asyncio.run(
-        SKILLS.binding().handler({"names": [*PROCEDURES, "deft", "deft-train"]}, ToolContext(owner=ANNA))
+        SKILLS.binding().handler(
+            {"names": [*PROCEDURES, "data-gear", "data-gear/train"]}, ToolContext(owner=ANNA)
+        )
     )
     assert len(loaded["skills"]) == 5

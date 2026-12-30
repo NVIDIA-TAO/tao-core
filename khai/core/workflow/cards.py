@@ -289,8 +289,9 @@ def plan_values_of_command(card: StepCard) -> tuple[Reference, ...]:
 
 
 def parse_cards(document: Any, name: str) -> tuple[StepCard, ...]:
-    """The cards of the skill ``name`` from its ``skill.yaml`` (already read as YAML). ``ValidationError``
-    (``invalid_step_card``) lists every problem at once."""
+    """The cards of the skill ``name`` from its ``skill.yaml`` (already read as YAML). A skill inside a master
+    skill has the names of both folders, such as ``data-gear/mine``, and its card has the last one.
+    ``ValidationError`` (``invalid_step_card``) lists every problem at once."""
     found = _document_problems(document, name)
     if not found:
         for step, body in _bodies(document).items():
@@ -321,8 +322,9 @@ def _document_problems(document: Any, name: str) -> list[str]:
     if document.get("apiVersion") != CARD_VERSION:
         return [f"apiVersion must be {CARD_VERSION}: this KHAI reads no other version"]
     found = problems(document, _STEPS if "steps" in document else _ONE_STEP)
-    if not found and document["name"] != name:
-        found.append(f"name must be the skill's folder name, {name}")
+    folder = name.rpartition("/")[2]
+    if not found and document["name"] != folder:
+        found.append(f"name must be the skill's folder name, {folder}")
     return found
 
 

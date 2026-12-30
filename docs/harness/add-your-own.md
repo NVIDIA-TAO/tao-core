@@ -140,10 +140,10 @@ It starts with the name and one sentence about the skill, at most 1,024 characte
 ## 5. Say where the image is
 
 The step card has only a short name, such as `label_check`. The address stands in the **master skill** that uses the step. A
-master skill puts steps together. The one of the DEFT loop is [`deft`](../../khai/skills/deft/SKILL.md).
+master skill puts steps together. The one of the DEFT loop is [`data-gear`](../../khai/skills/data-gear/SKILL.md).
 
 1. **Push the image** to a registry that the workers can reach.
-2. **Write its address** into the front matter of `khai/skills/deft/SKILL.md`, beside KHAI's own images:
+2. **Write its address** into the front matter of `khai/skills/data-gear/SKILL.md`, beside KHAI's own images:
 
    ```yaml
    images:
@@ -223,7 +223,7 @@ shows only when the step runs.
 You can use it from step 3 on, also for a folder that is still somewhere else. It then says what is missing:
 
 ```text
-note   label-check           the gateway does not load this skill yet. Copy its folder to …/khai/skills. Write in the front matter of …/khai/skills/deft/SKILL.md: images: {label_check: <its address>}. Then check it again
+note   label-check           the gateway does not load this skill yet. Copy its folder to …/khai/skills. Write in the front matter of …/khai/skills/data-gear/SKILL.md: images: {label_check: <its address>}. Then check it again
 ```
 
 It also works on a machine without a gateway. `khai workflow check` with no folder checks every skill in `khai/skills` that KHAI
@@ -331,7 +331,7 @@ is lost. The plan supervisor reads the log of the program, and asks the user whe
 
 1. Look at `log.txt` in the folder of the step:
    `<KHAI_WORK_DIR>/state/work/<plan>/<number>-<gear>/steps/<step>/r<round>/`.
-2. Repair the program, or build a new image and write its address into the front matter of `deft`.
+2. Repair the program, or build a new image and write its address into the front matter of `data-gear`.
 3. Check it again (step 6), and start the gateway again.
 4. Say in the chat that it is repaired. The plan supervisor compiles the file again, and the plan goes on with this step.
 

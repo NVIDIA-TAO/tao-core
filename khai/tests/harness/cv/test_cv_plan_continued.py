@@ -322,9 +322,9 @@ def test_another_number_of_gpus_makes_the_finished_steps_useless(desk):
 # ---- what the user has agreed to ---------------------------------------------------------------------------
 BATCH = {"dataset.train.batch_size": 16}
 AGREED = {
-    "deft-train/train": {"epochs": 2, "hyperparameters": BATCH},
-    "deft-mine": {"max_samples": 500},
-    "model-quantize": {"calibration_samples": 100},
+    "data-gear/train/train": {"epochs": 2, "hyperparameters": BATCH},
+    "data-gear/mine": {"max_samples": 500},
+    "model-gear/quantize": {"calibration_samples": 100},
 }
 TRAINING, MINING, COPYING = AGREED
 

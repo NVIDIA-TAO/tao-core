@@ -19,7 +19,7 @@ containers on a GPU, up to its report. No search has run with a real model, and 
 | `plan/changes.py` | A request with the user's change in it, and whether the user has to approve it again |
 | `plan/continued.py` (`Continuation`) | A new plan that goes on from an ended one: how far that one has come, and whether the new one gets further |
 | `plan/spec.py` (`PlannedWork`) | What a request asks for: its steps, rounds, targets and limits |
-| `plan/gear.py` (`Gear`, `Gears`, `GearSkills`) | What KHAI has to know about a gear: its questions, when it may run, its file, its part of the report. The general rules are here. What is special about a gear is in the folder of its skill: `khai/skills/deft/gear.py`, `hpo/gear.py` and `model-gear/gear.py` |
+| `plan/gear.py` (`Gear`, `Gears`, `GearSkills`) | What KHAI has to know about a gear: its questions, when it may run, its file, its part of the report. The general rules are here. What is special about a gear is in the folder of its skill: `khai/skills/data-gear/gear.py`, `hpo-gear/gear.py` and `model-gear/gear.py` |
 | `plan/gear_work.py` (`GearWork`) | For a gear without Python code: what its workflow file and its step cards say about its questions, its steps and its files |
 | `plan/extra_steps.py` (`ExtraSteps`) | The block `extra_steps` of a request: [steps of the site's own skills](#steps-of-the-sites-own-skills) |
 | `cv/pipelines/` (`PipelineRequests`, `PipelineDomain`) | [Pipelines of the site](#pipelines-of-the-site): plans for work that KHAI's own gears cannot do |
@@ -117,7 +117,7 @@ each time it starts a script.
 
 ## The models of a site
 
-KHAI's host code knows only its own models. Every other model comes in an image. The front matter of the master skill `deft` names
+KHAI's host code knows only its own models. Every other model comes in an image. The front matter of the master skill `data-gear` names
 both (`models`, `images`; [how to add one](add-a-model.md)). What such a model is like only its image knows, so KHAI asks it
 (`cv/site_models.py`).
 
@@ -138,7 +138,7 @@ both (`models`, `images`; [how to add one](add-a-model.md)). What such a model i
   next gear runs in the new one, with the new description as soon as that image has answered. When the new image does not have
   the model any more, the plan waits. When the master skill does not name the model any more, its next gear is refused
   (`unknown_model`), and the plan can still be read.
-- **Only the steps with programs of the model run in its image** (`deft-evaluate`, `deft-mine`, `deft-train`, and the steps that
+- **Only the steps with programs of the model run in its image** (`data-gear/evaluate`, `data-gear/mine`, `data-gear/train`, and the steps that
   make and export a smaller copy). `CvKit` puts it into the compiled file.
 
 ## From a request to a plan
@@ -339,7 +339,7 @@ is described above.
 A round of the DEFT loop mines the rows that look most like its failures, 25 for each failed query by default. With a large
 pool this can be many rows that hardly help. So an agent may look at the failures first, and limit how many rows the round
 takes. This is the step `review` of the loop, an [agent step](agent-steps.md) with the skill
-[`deft-review`](../../khai/skills/deft-review/SKILL.md). It gives one number and says why. Nothing else is its to decide.
+[`data-gear/review`](../../khai/skills/data-gear/review/SKILL.md). It gives one number and says why. Nothing else is its to decide.
 
 **The user knows before the approval that an agent decides this.** The limits of the plan say so, with the lowest and the
 highest number (`execution_constraints.rounds.mined_rows`), and only then the loop has the step:
@@ -446,7 +446,7 @@ GPU-hours.
   the first good one. For the better model, a new Model Gear is on offer.
 - **When a copy meets everything**, nothing is on offer any more.
 
-| The request | Ready file of the skill `deft` |
+| The request | Ready file of the skill `data-gear` |
 | --- | --- |
 | mines and trains (the DEFT loop) | `workflow.yaml` |
 | trains on the user's own training set | `workflows/train-only.yaml` |
@@ -455,7 +455,7 @@ GPU-hours.
 | only scores the model | `workflows/score-only.yaml` |
 | only makes synthetic images | `workflows/generate-only.yaml` |
 
-| The Data Gear before the search | Ready file of the skill `hpo` |
+| The Data Gear before the search | Ready file of the skill `hpo-gear` |
 | --- | --- |
 | was a DEFT loop | `workflow.yaml` |
 | trained on the user's own training set | `workflows/training-set.yaml` |

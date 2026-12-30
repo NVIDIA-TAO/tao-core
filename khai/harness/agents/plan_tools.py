@@ -645,7 +645,7 @@ def _supervisor_tools() -> tuple[PlanTool, ...]:
                 "settings": {
                     **settings,
                     "description": "The settings that a yes adds to the plan, by step card, such as"
-                    ' {"deft-mine": {"top_k": 50}}',
+                    ' {"data-gear/mine": {"top_k": 50}}',
                 },
             },
             optional=("settings",),

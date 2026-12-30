@@ -40,12 +40,16 @@ asks:                   # what the user is asked. Leave out what a step card say
 
 ```yaml
 - id: train
-  uses: deft-train/train
+  uses: data-gear/train/train
   inputs:
     checkpoint: ${gears.data.best.checkpoint}
     rows: ${gears.data.rows}
   with: {epochs: "${plan.extra_epochs}"}
 ```
+
+**Steps of its own** can go into the folder of the gear, as in KHAI's own gears: `khai/skills/polish/sharpen/` with a
+`SKILL.md` and a `skill.yaml`, both with `name: sharpen`. The workflow file then says `uses: polish/sharpen`. How to write
+one: [a step of your own](add-your-own.md).
 
 Check it first: `khai workflow check <folder>` says what the gear runs, what the user can give, and what is wrong. Then copy the
 folder to `khai/skills/polish` and start the gateway again. Then the user can ask for it, and the request says:
@@ -102,8 +106,8 @@ class Gear(general.Gear):
 | What the user hears after a round and at the end | `round_text`, `ended_text` |
 | Its part of the report | `section`, `next_step` |
 
-The gears of KHAI are made in the same way: [`deft/gear.py`](../../khai/skills/deft/gear.py),
-[`hpo/gear.py`](../../khai/skills/hpo/gear.py) and [`model-gear/gear.py`](../../khai/skills/model-gear/gear.py). The base class
+The gears of KHAI are made in the same way: [`data-gear/gear.py`](../../khai/skills/data-gear/gear.py),
+[`hpo-gear/gear.py`](../../khai/skills/hpo-gear/gear.py) and [`model-gear/gear.py`](../../khai/skills/model-gear/gear.py). The base class
 with all methods is `harness/cv/plan/gear.py`.
 
 ## What a gear cannot change

@@ -89,7 +89,7 @@ def test_a_search_meets_the_target_that_more_data_has_missed(cv_gateway):
         "the gear data has ended (max_rounds). What runs next?",
     )
     [choice] = first["next_gears"]
-    assert (choice["gear"], choice["skill"], choice["start_from"]) == ("hpo", "hpo", "workflow.yaml")
+    assert (choice["gear"], choice["skill"], choice["start_from"]) == ("hpo", "hpo-gear", "workflow.yaml")
     assert choice["why"].startswith("the target is missed, and with other training settings")
     assert first["plan_values"]["hpo"]["trials"] == 4
     assert list(first["plan_values"]["hpo"]["search"]["space"]["params"]) == [SCHEDULER]
@@ -252,7 +252,7 @@ def test_a_search_goes_on_with_a_smaller_batch_when_the_user_agrees(cv_gateway):
     assert view["status"] == "awaiting_decision"
     assert "trials.train in round 2: the loss is not a number" in view["reason"]
 
-    smaller = {"deft-train/train": {"hyperparameters": {"dataset.train.batch_size": 16}}}
+    smaller = {"data-gear/train/train": {"hyperparameters": {"dataset.train.batch_size": 16}}}
     gateway.service.ask(ANNA, gateway.key(), plan_id, "May I take 16 images at a time?", smaller)
     gateway.service.answer(ANNA, gateway.key(), plan_id, "yes", agreed=True)
     gateway.run(plan_id, "hpo", document=gateway.written(plan_id))
@@ -266,7 +266,7 @@ def test_a_search_goes_on_with_a_smaller_batch_when_the_user_agrees(cv_gateway):
         assert payload["config"]["dataset"]["train"]["batch_size"] == 16
         tried = payload["options"]["request"]["hyperparameters"]
         assert tried == found["trials"][number - 1]["settings"] and list(tried) == [SCHEDULER]
-    agreed = "- **Changed on the way, as you agreed:** dataset.train.batch_size 16 (deft-train/train)"
+    agreed = "- **Changed on the way, as you agreed:** dataset.train.batch_size 16 (data-gear/train/train)"
     assert agreed in folder.report
 
 

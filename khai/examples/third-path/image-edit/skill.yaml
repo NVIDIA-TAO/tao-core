@@ -6,7 +6,7 @@ version: 1.0.0
 description: Make new training images for chosen groups of failures by editing images of the mining pool.
 task:
   type: docker
-  image: image_edit  # a name under images: in the SKILL.md of the master skill deft
+  image: image_edit  # a name under images: in the SKILL.md of the master skill data-gear
   command:
     - python3
     - ${skill.dir}/scripts/edit.py

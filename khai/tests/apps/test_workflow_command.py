@@ -95,7 +95,7 @@ def test_it_needs_no_site(tmp_path):
     code, out, err = check(str(EXAMPLES / "label-check"), work=tmp_path / "none")
     assert (code, err) == (0, "")
     assert f"the gateway does not load this skill yet. Copy its folder to {SKILLS_ROOT}. " in out
-    assert f"{SKILLS_ROOT / 'deft' / 'SKILL.md'}: images: {{label_check: <its address>}}. " in out
+    assert f"{SKILLS_ROOT / 'data-gear' / 'SKILL.md'}: images: {{label_check: <its address>}}. " in out
     assert not (tmp_path / "none").exists()
 
 
@@ -132,8 +132,8 @@ def test_it_checks_a_model_of_the_site(work, skills):
     code, out, err = check("--model", "siglip2-pas", work=work)
     assert (code, err) == (0, "")
     first, second, *_ = out.splitlines()
-    assert first.startswith("ok     siglip2-pas       it reads retrieval.identities data, and its score is ")
-    assert second == "ok     deft-evaluate     evaluate.siglip2-pas in the image pytorch"
+    assert first.startswith("ok     siglip2-pas            it reads retrieval.identities data, and its score is ")
+    assert second == "ok     data-gear/evaluate     evaluate.siglip2-pas in the image pytorch"
     assert "label-check" not in out  # that is a skill, and the question is about a model
     assert sorted(work.rglob("*")) == before
 
@@ -142,8 +142,8 @@ def test_it_checks_a_model_that_a_file_describes(tmp_path, described):
     """A developer can do it on a machine that has no gateway."""
     code, out, err = check("--model", "our-model", "--description", str(described), work=tmp_path / "none")
     assert (code, err) == (0, "")
-    assert "\nok     deft-mine         mine.our-model in the image of models.json\n" in out
-    assert f"{SKILLS_ROOT / 'deft' / 'SKILL.md'}: " in out
+    assert "\nok     data-gear/mine         mine.our-model in the image of models.json\n" in out
+    assert f"{SKILLS_ROOT / 'data-gear' / 'SKILL.md'}: " in out
     assert not (tmp_path / "none").exists()
 
 

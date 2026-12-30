@@ -8,6 +8,10 @@ A skill is a folder ``khai/skills/<name>/`` whose ``SKILL.md`` starts with YAML 
 its instructions. Any other files in the folder (references, scripts) are served on request. A site
 adds a skill of its own as one more folder there.
 
+A skill can also be in the folder of a master skill, as the steps of a gear are. Its name is then that of both
+folders: ``khai/skills/data-gear/mine/`` is the skill ``data-gear/mine``, and its front matter says ``mine``.
+Its files are its own, and not those of the master skill. There are no skills further inside.
+
 A master skill puts the steps of other skills together: it has a ``workflow.yaml``, or it says more in its
 front matter (``khai.core.workflow.masters``). ``skill_load`` gives that with its instructions. Every agent
 that plans can load the master skills; ``Skills.only`` gives it a bundle without the others.
@@ -23,6 +27,7 @@ the fingerprint of every agent that loads it.
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -214,9 +219,55 @@ def load_skills(root: Path = SKILLS_ROOT) -> Skills:
     if not root.is_dir():
         raise ValidationError("invalid_skill", "The skills folder does not exist", {"path": str(root)})
     digest = hashlib.sha256()
-    folders = sorted(path for path in root.iterdir() if path.is_dir() and not _ignored(path.name))
-    skills = {folder.name: _load_skill(folder, digest) for folder in folders}
+    skills = {name: _load_skill(folder, digest) for name, folder in skill_folders(root).items()}
     return Skills(skills=MappingProxyType(skills), digest=digest.hexdigest())
+
+
+def skill_folders(root: Path) -> dict[str, Path]:
+    """The folder of every skill under ``root`` by the skill's name: each folder there, and each skill in
+    one of them right after it."""
+    return {
+        name: folder
+        for outer in _folders_in(root)
+        for name, folder in [
+            (outer.name, outer),
+            *((f"{outer.name}/{one.name}", one) for one in _inside(outer)),
+        ]
+    }
+
+
+def skill_place(folder: Path) -> tuple[Path, str]:
+    """Where the skill in ``folder`` belongs: the folder with all skills, and the skill's name there."""
+    outer = folder.parent
+    if _is_skill(outer) and _is_skill(folder):
+        return outer.parent, f"{outer.name}/{folder.name}"
+    return outer, folder.name
+
+
+def skill_files(folder: Path) -> dict[str, Path]:
+    """The files of the skill in ``folder`` by their path in it, without those of the skills inside it."""
+    inside = [] if _is_skill(folder.parent) else _inside(folder)
+    found = {path.relative_to(folder): path for path in sorted(folder.rglob("*")) if path.is_file()}
+    return {
+        relative.as_posix(): path
+        for relative, path in found.items()
+        if not any(map(_ignored, relative.parts)) and not any(one in path.parents for one in inside)
+    }
+
+
+def _inside(folder: Path) -> list[Path]:
+    """The folders of the skills inside this one; none when nobody may look into it."""
+    is_open = os.access(folder, os.R_OK | os.X_OK)
+    return [one for one in _folders_in(folder) if _is_skill(one)] if is_open else []
+
+
+def _folders_in(folder: Path) -> list[Path]:
+    return sorted(path for path in folder.iterdir() if path.is_dir() and not _ignored(path.name))
+
+
+def _is_skill(folder: Path) -> bool:
+    """Whether the folder holds a skill, though perhaps a wrong one."""
+    return any(os.path.isfile(folder / name) for name in (SKILL_FILE, CARDS_FILE))
 
 
 def load_skill(folder: Path) -> Skill:
@@ -239,18 +290,16 @@ def front_matter(folder: Path) -> Mapping[str, Any]:
 
 def _load_skill(folder: Path, digest: Any) -> Skill:
     files: dict[str, str] = {}
-    for path in sorted(folder.rglob("*")):
-        relative = path.relative_to(folder)
-        if not path.is_file() or any(_ignored(part) for part in relative.parts):
-            continue
+    _, whole_name = skill_place(folder)
+    for relative, path in skill_files(folder).items():
         data = path.read_bytes()
-        digest.update(f"{folder.name}/{relative.as_posix()}\0".encode())
+        digest.update(f"{whole_name}/{relative}\0".encode())
         digest.update(hashlib.sha256(data).digest())
         text, wrong = _readable(data)
         if text is not None:
-            files[relative.as_posix()] = text
+            files[relative] = text
         elif path.suffix in FOR_AGENTS:
-            raise _invalid(folder, f"{relative.as_posix()} is {wrong}")
+            raise _invalid(folder, f"{relative} is {wrong}")
     text = files.pop(SKILL_FILE, None)
     if text is None:
         raise _invalid(folder, f"it has no {SKILL_FILE}")
@@ -263,7 +312,7 @@ def _load_skill(folder: Path, digest: Any) -> Skill:
     if not instructions.strip():
         raise _invalid(folder, "its instructions are empty")
     return Skill(
-        name=name,
+        name=whole_name,
         description=" ".join(description.split()),
         instructions=instructions.strip("\n") + "\n",
         files=MappingProxyType(files),
@@ -318,7 +367,7 @@ def _ignored(name: str) -> bool:
 
 
 def _invalid(folder: Path, reason: str) -> ValidationError:
-    message = f"The skill {folder.name!r} is invalid: {reason}"
+    message = f"The skill {skill_place(folder)[1]!r} is invalid: {reason}"
     return ValidationError("invalid_skill", message, {"path": str(folder)})
 
 

@@ -131,7 +131,7 @@ class PlanBudget(Document):
 
 class HpoPlan(Document):
     """The ``planner.gears.hpo`` section: the search for better training settings of a plan whose request asks
-    for one and does not say these values (the questions of the skill ``hpo``). ``grid_points``: how many
+    for one and does not say these values (the questions of the skill ``hpo-gear``). ``grid_points``: how many
     values a grid has for each range. ``sample_attempts``: how many draws in a row may be nothing new."""
 
     trials: int = Field(8, ge=1, le=MAX_TRIALS)

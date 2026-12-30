@@ -90,6 +90,24 @@ def test_loads_each_skill_with_its_index_entry_instructions_and_files(tmp_path):
     assert len(skills.digest) == 64
 
 
+def test_a_skill_in_the_folder_of_another_has_both_names_and_its_own_files(tmp_path):
+    outer = write_skill(tmp_path, "data-gear", files={"scripts/run.py": "print(1)"})
+    write_skill(outer, "mine", "Use it to mine.", files={"skill.yaml": "name: mine\n"})
+    write_skill(outer / "mine", "deeper")  # no skill of its own: a file of ``mine``
+
+    skills = load_skills(tmp_path)
+
+    assert list(skills.skills) == ["data-gear", "data-gear/mine"]
+    assert skills.skills["data-gear/mine"].name == "data-gear/mine"
+    assert dict(skills.skills["data-gear"].files) == {"scripts/run.py": "print(1)"}
+    assert set(skills.skills["data-gear/mine"].files) == {"skill.yaml", "deeper/SKILL.md"}
+    assert "- `data-gear/mine`: Use it to mine." in skills.index(["data-gear/mine"])
+    assert load(skills, name="data-gear/mine").to_dict()["output"]["skill"] == "data-gear/mine"
+    write_skill(outer, "train", front="name: data-gear/train\ndescription: Use it to train.\n")
+    with pytest.raises(ValidationError, match="'data-gear/train' is invalid: its name must be the folder's"):
+        load_skills(tmp_path)
+
+
 def test_the_index_lists_the_named_skills_names_and_descriptions_but_no_instructions(tmp_path):
     write_skill(tmp_path, "mining", "Use it to mine.", "SECRET PROCEDURE")
     write_skill(tmp_path, "export", "Use it to export.")

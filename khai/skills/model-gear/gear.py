@@ -8,7 +8,7 @@ where the model runs, such as how fast it is: without an engine for that GPU nob
 cannot make the copies here, such a plan goes without them, and the proposal says why. ``model: null`` in the
 block ``gears`` says that the user does not want the gear.
 
-A copy is made for each precision, the most accurate one first (the skill ``model-ladder``).
+A copy is made for each precision, the most accurate one first (the skill ``model-gear/ladder``).
 ``khai.harness.cv.plan.gear`` explains each method."""
 
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -50,13 +50,13 @@ GPU_GONE = "gpu_type_unavailable"  # why a proposal cannot be approved any more
 # The skills whose steps its workflow file may use
 SKILLS = frozenset(
     {
-        "deft-data",
-        "deft-evaluate",
-        "model-ladder",
-        "model-quantize",
-        "model-export",
-        "model-compile",
-        "model-measure",
+        "data-gear/data",
+        "data-gear/evaluate",
+        "model-gear/ladder",
+        "model-gear/quantize",
+        "model-gear/export",
+        "model-gear/compile",
+        "model-gear/measure",
     }
 )
 _QUANTIZE, _METHOD = Module.QUANTIZE.value, "ptq_{}"  # the method that makes a copy at a precision
@@ -285,11 +285,11 @@ class Gear(general.Gear):
 
     def owns(self, card: str) -> bool:
         """The steps that make a copy and its engine."""
-        return card.startswith("model-")
+        return card.startswith("model-gear/")
 
     def needs(self, run: RunRecord, old: PlannedWork, new: PlannedWork, store: WorkflowStore) -> list[str]:
         """The new plan goes through its precisions until a copy meets every target, or until one is not
-        accurate enough (the skill ``model-ladder``)."""
+        accurate enough (the skill ``model-gear/ladder``)."""
         tried, taken = {one["precision"]: one for one in tried_copies(run)}, None
         for precision in new.extra_gears[self.name][PRECISIONS]:
             if precision not in tried:

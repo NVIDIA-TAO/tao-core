@@ -293,7 +293,7 @@ class _Try:
         cut_short = left < limits["seconds"]
         if cut_short:
             limits["seconds"] = left
-        skill = call.step.uses.partition("/")[0]
+        skill = self.site.skills.skill_of(call.step.uses)
         agent = StepAgent(model, skill, instructions, tools.bindings(), limits)
         try:
             await agent.run(task, ToolContext(owner=self.name, checkpoint=self.record.save))
@@ -318,7 +318,7 @@ class _Try:
         call, site, step = self.call, self.site, self.call.step
         files = StepFiles(self.name, PurePosixPath(site.way.jobs), site.folders, site.closed())
         given = given_inputs(call, site.exchange, files)
-        skill = step.uses.partition("/")[0]
+        skill = site.skills.skill_of(step.uses)
         own = site.skills.files(step.skill, skill)
         if SKILL_FILE not in own:
             raise StepFailed(Cause.BAD_REQUEST, f"The skill {skill} has no {SKILL_FILE} for its agent")

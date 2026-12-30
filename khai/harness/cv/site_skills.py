@@ -12,8 +12,8 @@ address of that image in the front matter of its ``SKILL.md`` (``khai.core.workf
     models: {segformer: my_pytorch}
 
 A pipeline has its own images. The gears of a plan share theirs, because one step card can be part of several
-gears: ``deft-train`` trains in the Data Gear and in a search. So their master skills have to agree on the
-address of each name, and on the image of each model. The models come out of these images
+gears: ``data-gear/train`` trains in the Data Gear and in a search. So their master skills have to agree on
+the address of each name, and on the image of each model. The models come out of these images
 (``cv/site_models.py``).
 
 Everything is read when the gateway starts.
@@ -35,28 +35,28 @@ from khai.harness.workflow.skills import SkillFolders
 # The skills with the steps of KHAI's own gears. A plan has them when its work needs them, so no user asks
 _OF_KHAI = frozenset(
     {
-        "deft-analyze",
-        "deft-data",
-        "deft-evaluate",
-        "deft-generate",
-        "deft-groups",
-        "deft-keep-best",
-        "deft-mine",
-        "deft-route",
-        "deft-train",
+        "data-gear/analyze",
+        "data-gear/data",
+        "data-gear/evaluate",
+        "data-gear/generate",
+        "data-gear/groups",
+        "data-gear/keep-best",
+        "data-gear/mine",
+        "data-gear/route",
+        "data-gear/train",
         REVIEW_SKILL,
-        "hpo-propose",
-        "model-compile",
-        "model-export",
-        "model-ladder",
-        "model-measure",
-        "model-quantize",
+        "hpo-gear/propose",
+        "model-gear/compile",
+        "model-gear/export",
+        "model-gear/ladder",
+        "model-gear/measure",
+        "model-gear/quantize",
     }
 )
 # Every skill that KHAI brings along: also the gears themselves, and those that only explain something
 KHAIS_SKILLS = _OF_KHAI | {
-    "deft",
-    "hpo",
+    "data-gear",
+    "hpo-gear",
     "model-gear",
     "next-gear",
     "plan-command",

@@ -211,8 +211,8 @@ def test_a_plan_that_goes_on_says_what_has_to_run_again_and_which_settings_it_ke
         "different": [],
     }
     agreed = {
-        "deft-mine": {"max_samples": 500, "params": {"neighbors": 5}},
-        "deft-train/train": {"epochs": 4},
+        "data-gear/mine": {"max_samples": 500, "params": {"neighbors": 5}},
+        "data-gear/train/train": {"epochs": 4},
     }
 
     shown = proposal_notices({"summary": {"continues": before, "agreed_settings": agreed}})
@@ -223,8 +223,8 @@ def test_a_plan_that_goes_on_says_what_has_to_run_again_and_which_settings_it_ke
         "- Done again: 3 finished steps, because the site has newer images now.",
         "- The limits of the new plan are for the new work only.",
         "- It asks for the same as that plan.",
-        "- It keeps the settings that you agreed to there: max_samples 500, neighbors 5 (deft-mine); "
-        "epochs 4 (deft-train/train).",
+        "- It keeps the settings that you agreed to there: max_samples 500, neighbors 5 (data-gear/mine); "
+        "epochs 4 (data-gear/train/train).",
     ]
 
 

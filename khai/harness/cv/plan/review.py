@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The review of a round (the skill ``deft-review``): before the round mines, an agent looks at the failures
-and may limit how many rows the round takes.
+"""The review of a round (the skill ``data-gear/review``): before the round mines, an agent looks at the
+failures and may limit how many rows the round takes.
 
 The user has to know that an agent decides something. So a plan has a review only when the limits that the
 user approved say so, under ``rounds``:
@@ -25,9 +25,9 @@ from khai.harness.cv.plan.spec import DATA_GEAR, PlannedWork
 from khai.harness.workflow.plans.domain import PlanFacts
 from khai.harness.workflow.store import WorkflowStore
 
-REVIEW_SKILL, REVIEW_STEP = "deft-review", "review"  # its step card too, and its step in the ready file
+REVIEW_SKILL, REVIEW_STEP = "data-gear/review", "review"  # its step card too, and its step in the ready file
 MAX_ROWS, REVIEW_NOTE = "max_samples", "note"  # what it says: a setting of the mining, and why
-_MINING_CARD = "deft-mine"
+_MINING_CARD = "data-gear/mine"
 _LIMITED_BY = {"limited_by": "agent"}
 
 

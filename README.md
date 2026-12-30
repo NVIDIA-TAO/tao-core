@@ -32,10 +32,10 @@ This page gets KHAI running. The current limitations are listed in the
 | `ghcr.io/nvidia-tao/khai-data-services` | Pulled by the worker | analyze, probe, profile, snapshot, check_disjoint, check_embeddings. |
 
 The addresses of the gear images are in the front matter of the master skills, such as
-[khai/skills/deft/SKILL.md](khai/skills/deft/SKILL.md) (`images`): changing one is a commit and a
+[khai/skills/data-gear/SKILL.md](khai/skills/data-gear/SKILL.md) (`images`): changing one is a commit and a
 gateway image rebuild. They are public on the GitHub Container Registry, so the worker pulls them
 without a registry login. Each step of a plan runs in a container of its own, and its step card
-(`khai/skills/*/skill.yaml`) says in which image. The images run `khai-op`, the CV operation
+(`khai/skills/*/*/skill.yaml`) says in which image. The images run `khai-op`, the CV operation
 package (`khai/op/`, moving to the TAO repositories). You can
 [add images of your own](docs/harness/add-your-own.md).
 

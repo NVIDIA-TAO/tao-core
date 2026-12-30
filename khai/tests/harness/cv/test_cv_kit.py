@@ -35,7 +35,7 @@ NO_TEST_SET = ("proxy", "mining_pool")
 
 def loop():
     """The whole loop for a plan that cannot generate, and whose rounds have no review."""
-    return workflow_file("deft", "generate", "review")
+    return workflow_file("data-gear", "generate", "review")
 
 
 def changed(document, id, part="inputs", **lines):
@@ -119,9 +119,9 @@ def test_a_step_that_the_model_cannot_do_is_refused():
 
 
 def test_a_card_that_names_no_job_of_the_worker_images_is_refused():
-    plan = cv_plan(offer=card("deft-mine", {"component": "mine.other"}))
+    plan = cv_plan(offer=card("data-gear/mine", {"component": "mine.other"}))
     assert plan.problems(loop()) == [f"rounds.mine: KHAI has no Job mine with mine.other for {MODEL}"]
-    plan = cv_plan(offer=card("deft-data/check_disjoint", {"operation": "compare"}))
+    plan = cv_plan(offer=card("data-gear/data/check_disjoint", {"operation": "compare"}))
     assert f"disjoint: KHAI has no Job compare for {MODEL}" in plan.problems(loop())
 
 
@@ -159,7 +159,7 @@ def test_a_step_runs_no_other_method_than_the_approved_one():
         "rounds.mine: method is hybrid_mining, but the approved plan says knn_embedding."
         " Use ${plan.methods.mining}"
     ]
-    plan = cv_plan(offer=card("deft-mine", {"method": {"mining": "hybrid_mining"}}))
+    plan = cv_plan(offer=card("data-gear/mine", {"method": {"mining": "hybrid_mining"}}))
     assert plan.problems(loop()) == [
         "rounds.mine: runs the mining method hybrid_mining, but the approved plan has knn_embedding"
     ]
@@ -215,10 +215,10 @@ def test_a_generation_without_its_servers_is_refused():
 
 
 def test_a_server_that_the_card_does_not_name_is_refused():
-    wanted = {**CARDS["deft-analyze"].body["requirements"], "network": "none"}
-    plan = cv_plan(chosen=methods("astra_attribute"), offer=card("deft-analyze", requirements=wanted))
+    wanted = {**CARDS["data-gear/analyze"].body["requirements"], "network": "none"}
+    plan = cv_plan(chosen=methods("astra_attribute"), offer=card("data-gear/analyze", requirements=wanted))
     assert plan.problems(loop()) == [
-        "rounds.gap: its method calls the vision_model, but the card deft-analyze does not list it"
+        "rounds.gap: its method calls the vision_model, but the card data-gear/analyze does not list it"
     ]
 
 
@@ -244,17 +244,17 @@ def test_the_rows_of_each_generation_have_names_of_their_own():
     assert steps["generate"]["task"]["job"]["request"]["namespace"] == "round-${loop.round}"
     document = workflow_file("mining-only")
     reads = {"routing": "${steps.route.outputs.to_generate}"}
-    document["steps"].append({"id": "more_images", "uses": "deft-generate", "inputs": reads})
+    document["steps"].append({"id": "more_images", "uses": "data-gear/generate", "inputs": reads})
     document["deliver"]["made"] = "${steps.more_images.outputs.rows}"
     steps = compiled(document, chosen=methods(generates=True), rounds=None)
     # nothing trains on them, so the user may put them together with those of another plan
     assert steps["more_images"]["task"]["job"]["request"]["namespace"] == "more-images-7f3a91"
     document = loop()
     document["steps"] += [
-        {"id": "groups", "uses": "deft-groups"},
+        {"id": "groups", "uses": "data-gear/groups"},
         {
             "id": "more_images",
-            "uses": "deft-generate",
+            "uses": "data-gear/generate",
             "inputs": {"routing": "${steps.groups.outputs.to_generate}"},
         },
     ]
@@ -382,14 +382,14 @@ def test_a_runtime_setting_has_a_value_that_the_model_takes():
 )
 def test_training_settings_are_checked_with_the_model_before_the_user_is_asked(changes, problem):
     plan = cv_plan()
-    settings = {"deft-train/train": {"hyperparameters": changes}}
+    settings = {"data-gear/train/train": {"hyperparameters": changes}}
     found = settings_problems(settings, plan.approved, plan.offer, plan.kit)
     assert (problem in found[0]) if problem else found == []
 
 
 def test_a_step_without_a_model_has_no_runtime_settings():
     document = changed(loop(), "pool", "with", runtime={"dataset.train.num_workers": 2})
-    text = "pool: deft-data/snapshot has no runtime settings. Leave the line out"
+    text = "pool: data-gear/data/snapshot has no runtime settings. Leave the line out"
     assert cv_plan().problems(document) == [text]
 
 
@@ -505,7 +505,7 @@ def test_rows_that_a_later_gear_trains_on_are_handed_on():
 
 def test_a_loop_that_only_mines_hands_on_the_rows_of_all_rounds():
     plan = cv_plan(roles=NO_TEST_SET)
-    document = workflow_file("deft", "generate", "review", "benchmark")
+    document = workflow_file("data-gear", "generate", "review", "benchmark")
     drop(document, "train", "evaluate", "keep")
     del document["steps"][-1]["loop"]["vars"]["best"], document["deliver"]["best"]
     changed(document, "gap", evaluation="${steps.baseline.outputs.evaluation}")
@@ -533,14 +533,14 @@ def searching(**training):
         gears={"data": {"best": EVALUATION, "rows": ROWS}},
         rounds="trials",
         values={"trials": 4, "search": search, "patience": None},
-        narrows={"training": {"deft-train/train": training}},
+        narrows={"training": {"data-gear/train/train": training}},
     )
 
 
 def test_a_trial_gets_the_settings_that_all_trials_share_and_its_own_ones():
     """The proposed ones go to the program itself, which takes only what a search may change; the others are
     part of the model's settings. The rule that proposes them knows both, so it proposes nothing twice."""
-    locked = searching(**{BATCH: 16}).compile(workflow_file("hpo")).document
+    locked = searching(**{BATCH: 16}).compile(workflow_file("hpo-gear")).document
     train, propose = inner(locked, "train"), inner(locked, "propose")
     assert train["with"]["hyperparameters"] == PROPOSED
     assert train["task"]["job"]["config"]["dataset"]["train"]["batch_size"] == 16
@@ -551,7 +551,7 @@ def test_a_trial_gets_the_settings_that_all_trials_share_and_its_own_ones():
 
 
 def test_a_search_whose_settings_reach_no_training_is_refused():
-    document = workflow_file("hpo")
+    document = workflow_file("hpo-gear")
     del inner(document, "train")["with"]
     assert searching().problems(document) == [
         "trials.propose: no training uses its settings. Add this line under with: of the training step: "
@@ -561,7 +561,7 @@ def test_a_search_whose_settings_reach_no_training_is_refused():
 
 def test_a_new_setting_is_checked_together_with_the_ones_that_all_trials_share():
     """The user has agreed to the first one before, and is asked about the other one now."""
-    asked = {"deft-train/train": {"hyperparameters": {EPOCHS: 2}}}
+    asked = {"data-gear/train/train": {"hyperparameters": {EPOCHS: 2}}}
     fits, not_any_more = searching(**{BATCH: 16}), searching(**{BATCH: "many"})
     assert settings_problems(asked, fits.approved, fits.offer, fits.kit) == []
     [problem] = settings_problems(asked, not_any_more.approved, not_any_more.offer, not_any_more.kit)

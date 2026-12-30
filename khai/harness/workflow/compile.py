@@ -51,7 +51,7 @@ from khai.core.workflow.files import (
     parse_lock,
     parse_workflow,
 )
-from khai.core.workflow.names import LOCK_VERSION, WORKFLOW_KIND, StepType
+from khai.core.workflow.names import LOCK_VERSION, WORKFLOW_KIND, StepType, skill_names
 from khai.core.workflow.problems import refuse
 from khai.core.workflow.references import (
     Reference,
@@ -633,8 +633,11 @@ class _Compiler:
         allowed = [uses for uses, one in self.offer.cards.items() if self.approved.allows(one)]
         if card is not None and step.uses in allowed:
             return card
-        skill = step.uses.partition("/")[0]
-        steps = [uses for uses in allowed if uses.partition("/")[0] == skill]
+        # of a misspelled name, the longest part that is right
+        names = (card.skill,) if card is not None else skill_names(step.uses)
+        beside = {one: [uses for uses in allowed if f"{uses}/".startswith(f"{one}/")] for one in names}
+        skill = next((one for one in names if beside[one]), names[0])
+        steps = beside[skill]
         if steps:
             self._add(place, f"there is no step card {step.uses}. The cards of {skill} are {listed(steps)}")
         elif card is not None:

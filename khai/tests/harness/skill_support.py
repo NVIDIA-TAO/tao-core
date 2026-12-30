@@ -31,14 +31,14 @@ def with_own(
     models: Mapping[str, str] | None = None,
 ) -> Path:
     """The folder ``root`` with KHAI's skills as an admin has changed them: every skill in ``folders`` is
-    copied there, and the front matter of ``deft`` has these ``images`` and ``models`` too. What was in
+    copied there, and the front matter of ``data-gear`` has these ``images`` and ``models`` too. What was in
     ``root`` goes."""
     shutil.rmtree(root, ignore_errors=True)
     shutil.copytree(SKILLS_ROOT, root, ignore=shutil.ignore_patterns("__pycache__"))
     for folder in folders:
         for skill in sorted(one for one in folder.iterdir() if one.is_dir() and one.name != "__pycache__"):
             shutil.copytree(skill, root / skill.name)
-    change_front(root / "deft", images=dict(images or {}), models=dict(models or {}))
+    change_front(root / "data-gear", images=dict(images or {}), models=dict(models or {}))
     return root
 
 

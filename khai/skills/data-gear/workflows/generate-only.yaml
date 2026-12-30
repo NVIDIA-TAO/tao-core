@@ -1,0 +1,14 @@
+# Make synthetic images for the groups that the user has named. It needs no model and no GPU, and trains nothing.
+apiVersion: khai.workflow/v1
+kind: Workflow
+metadata: {name: generate-only, plan: plan-7f3a91, gear: data, skill: data-gear}
+
+steps:
+  - id: groups
+    uses: data-gear/groups
+  - id: images
+    uses: data-gear/generate
+    inputs: {routing: "${steps.groups.outputs.to_generate}"}
+
+deliver:
+  rows: ${steps.images.outputs.rows}

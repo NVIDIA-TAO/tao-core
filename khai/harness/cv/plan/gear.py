@@ -11,7 +11,7 @@ which gear it is:
 The class says what no workflow file can say: what the user is asked, when the gear is offered, what its
 workflow file may use, and what the chat and the report tell of it. It extends the class ``Gear`` here, whose
 methods are the general rules, so it only has the ones that are different for its gear. KHAI's own gears are
-made in the same way: ``skills/deft/gear.py``, ``skills/hpo/gear.py`` and ``skills/model-gear/gear.py``.
+made in the same way: ``gear.py`` in ``skills/data-gear``, ``skills/hpo-gear`` and ``skills/model-gear``.
 
 What protects the user is no part of such a class. KHAI itself makes sure that a plan only runs gears that the
 user has approved (``khai.harness.cv.plan.offers``), keeps to the budget and the time, judges the targets by

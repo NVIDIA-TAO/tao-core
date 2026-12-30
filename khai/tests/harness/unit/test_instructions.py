@@ -104,7 +104,8 @@ def test_the_supervisor_knows_its_tools_and_its_skills():
     assert definition.instructions.count("You are the KHAI plan supervisor.") == 1
 
     gears = skills.of_gears()
-    assert {"deft", "deft-data", "deft-train"} <= set(gears) and not set(PROCEDURES) & set(gears)
+    assert {"data-gear", "data-gear/data", "data-gear/train"} <= set(gears)
+    assert not set(PROCEDURES) & set(gears)
     assert definition.instructions.endswith(skills.index((*PROCEDURES, *gears)))
     own = agent_instructions(PLAN_SUPERVISOR)
     assert all(f"`{name}`" in own for name in PROCEDURES)

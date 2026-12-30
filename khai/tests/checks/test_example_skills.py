@@ -66,7 +66,7 @@ def test_the_files_that_a_skill_names_are_there(skill):
 @pytest.mark.parametrize("skill", LOOP_STEPS)
 def test_a_skill_shows_where_its_step_goes(skill):
     """The first YAML in it has the new step, and the steps of the DEFT loop that read it."""
-    ready = read_yaml((SKILLS_ROOT / "deft" / "workflow.yaml").read_text(), "workflow.yaml")
+    ready = read_yaml((SKILLS_ROOT / "data-gear" / "workflow.yaml").read_text(), "workflow.yaml")
     loop = next(step["loop"]["steps"] for step in ready["steps"] if "loop" in step)
     there = {step["id"]: step for step in loop}
     new, *readers = read_yaml(re.search(r"```yaml\n(.*?)```", text_of(skill), re.DOTALL)[1], skill)

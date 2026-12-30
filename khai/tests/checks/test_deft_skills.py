@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The DEFT skills in ``khai/skills/``: ``deft`` and its op skills. KHAI's workflow engine runs their step
-cards and ready files (``test_gear_skills`` checks what the skills say about those), and other agent
-harnesses run the DEFT loop with ``deft/scripts/deft.py``. Checks that KHAI's skill loader accepts them, that
-``deft.py`` reads the images from the front matter as KHAI does, that every file a skill names exists, that
-deft.py runs as a script, and that its in-image code (``in_image.py``) still builds Jobs and host decisions
-with the current KHAI contracts."""
+"""The DEFT skills in ``khai/skills/``: ``data-gear`` and its op skills. KHAI's workflow engine runs their
+step cards and ready files (``test_gear_skills`` checks what the skills say about those), and other agent
+harnesses run the DEFT loop with ``data-gear/scripts/deft.py``. Checks that KHAI's skill loader accepts
+them, that ``deft.py`` reads the images from the front matter as KHAI does, that every file a skill names
+exists, that deft.py runs as a script, and that its in-image code (``in_image.py``) still builds Jobs and
+host decisions with the current KHAI contracts."""
 import hashlib
 import importlib.util
 import json
@@ -23,19 +23,20 @@ from khai.harness.workflow.skills import SkillFolders
 
 KHAI = Path(__file__).resolve().parents[2]
 SKILLS = KHAI / "skills"
-SCRIPTS = SKILLS / "deft" / "scripts"
+SCRIPTS = SKILLS / "data-gear" / "scripts"
 OPERATIONS = SCRIPTS / "operations.json"
 # The DEFT skill set. The folder's other skills, deft-loop among them, are KHAI's agents' own.
-DEFT = ("deft", "deft-data", "deft-evaluate", "deft-analyze", "deft-route", "deft-review", "deft-mine",
-        "deft-generate", "deft-groups", "deft-train", "deft-keep-best")
+DEFT = ("data-gear", "data-gear/data", "data-gear/evaluate", "data-gear/analyze", "data-gear/route",
+        "data-gear/review", "data-gear/mine", "data-gear/generate", "data-gear/groups",
+        "data-gear/train", "data-gear/keep-best")
 # The ops each op skill documents; its "**Container:**" line must name their image.
 SKILL_OPERATIONS = {
-    "deft-data": ("probe", "snapshot", "check_disjoint"),
-    "deft-evaluate": ("evaluate",),
-    "deft-analyze": ("analyze",),
-    "deft-mine": ("mine",),
-    "deft-generate": ("generate",),
-    "deft-train": ("train",),
+    "data-gear/data": ("probe", "snapshot", "check_disjoint"),
+    "data-gear/evaluate": ("evaluate",),
+    "data-gear/analyze": ("analyze",),
+    "data-gear/mine": ("mine",),
+    "data-gear/generate": ("generate",),
+    "data-gear/train": ("train",),
 }
 NAMED_FILE = re.compile(r"`((?:\.\./|examples/|references/|scripts/)[\w./-]+\.(?:md|json|py))`")
 
@@ -64,10 +65,10 @@ def _skill_images(monkeypatch):
 
 
 def test_deft_py_reads_the_images_from_the_front_matter_as_khai_does(skill_images):
-    file = SKILLS / "deft" / "SKILL.md"
+    file = SKILLS / "data-gear" / "SKILL.md"
     images = skill_images(file)
     assert images == yaml.safe_load(file.read_text().split("---\n")[1])["images"]
-    assert images == SkillFolders(SKILLS).masters()["deft"].images
+    assert images == SkillFolders(SKILLS).masters()["data-gear"].images
     operations = json.loads(OPERATIONS.read_text())
     assert {operations["default_image"], *operations["operation_images"].values()} == set(images)
 

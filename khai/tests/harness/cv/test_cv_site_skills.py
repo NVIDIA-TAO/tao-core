@@ -70,7 +70,7 @@ def test_a_site_adds_its_skills_and_their_images(tmp_path, skills):
     assert found.own == {"label-check"}
     assert found.images == {**IMAGES, "label_check": IMAGE}
     assert found.khai_images == IMAGES  # a smoke test calls khai-op, which only these have
-    assert {"deft-mine", "label-check"} <= set(found.folders.cards())
+    assert {"data-gear/mine", "label-check"} <= set(found.folders.cards())
 
 
 def test_a_site_says_which_image_has_a_model(tmp_path, skills):
@@ -143,15 +143,15 @@ def test_the_rest_of_a_site_file_is_read_as_before(tmp_path):
 # ---- what cannot be right ----------------------------------------------------------------------------------
 def test_everything_that_does_not_fit_is_told_at_once(tmp_path, skills):
     root = skills(models={"segformer": "my_pytorch", "dinov3": "deploy"})
-    change_front(root / "hpo", images={"pytorch": OTHER}, models={"dinov3": "pytorch"})
+    change_front(root / "hpo-gear", images={"pytorch": OTHER}, models={"dinov3": "pytorch"})
     error = refused(lambda: SiteSkills.of(site_config(tmp_path), root))
     assert error.code == "invalid_master_skill"
     assert sorted(error.detail["problems"]) == [
-        "deft/SKILL.md: models.segformer names the image my_pytorch, but images has no such name. It has"
+        "data-gear/SKILL.md: models.segformer names the image my_pytorch, but images has no such name. It has"
         " data_services, deploy, pytorch",
-        f"images.pytorch is {IMAGES['pytorch']} in deft/SKILL.md, but {OTHER} in hpo/SKILL.md. The gears of a"
-        " plan share their images, so write the same address in both",
-        "models.dinov3 is in the image deploy in deft/SKILL.md, but in pytorch in hpo/SKILL.md",
+        f"images.pytorch is {IMAGES['pytorch']} in data-gear/SKILL.md, but {OTHER} in hpo-gear/SKILL.md. The"
+        " gears of a plan share their images, so write the same address in both",
+        "models.dinov3 is in the image deploy in data-gear/SKILL.md, but in pytorch in hpo-gear/SKILL.md",
     ]
 
 
@@ -179,7 +179,7 @@ def test_a_wrong_skill_keeps_the_gateway_from_starting(tmp_path, skills):
 
     assert refused(start).code == "invalid_step_card"
     shutil.rmtree(root / "label-check")
-    front = root / "deft" / "SKILL.md"
+    front = root / "data-gear" / "SKILL.md"
     front.write_text(re.sub(r"@sha256:\w+", "", front.read_text(), count=1))
     error = refused(start)
     assert error.code == "invalid_master_skill"

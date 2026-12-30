@@ -86,7 +86,8 @@ class CommandTask:
         return None
 
     def _skill_folder(self, call: StepCall, files: StepFiles) -> str:
-        for name, path in self.skills.files(call.step.skill, call.step.uses.partition("/")[0]).items():
+        skill = self.skills.skill_of(call.step.uses)
+        for name, path in self.skills.files(call.step.skill, skill).items():
             files.add(f"{SKILL_FOLDER}/{name}", path)
         return str(files.folder / INPUTS / SKILL_FOLDER)
 

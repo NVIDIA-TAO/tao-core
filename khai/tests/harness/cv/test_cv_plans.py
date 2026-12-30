@@ -351,7 +351,7 @@ def test_a_training_goes_on_with_a_smaller_batch_when_the_user_agrees(cv_gateway
     plan_id = stands_still(gateway, round=1)
     batch, rate = {"dataset.train.batch_size": 16}, {"train.optim.vision_lr": 0.0001}
     for question, changes in (("May I learn faster?", rate), ("May I take 16 images at a time?", batch)):
-        settings = {"deft-train/train": {"hyperparameters": changes}}
+        settings = {"data-gear/train/train": {"hyperparameters": changes}}
         gateway.service.ask(ANNA, gateway.key(), plan_id, question, settings)
         gateway.service.answer(ANNA, gateway.key(), plan_id, "yes", agreed=True)
     # the same file once more: KHAI fills in what the user has agreed to
@@ -359,7 +359,7 @@ def test_a_training_goes_on_with_a_smaller_batch_when_the_user_agrees(cv_gateway
     gateway.carry_on(plan_id)
     view = gateway.view(plan_id)
     assert view["status"] == "candidate_found"
-    assert view["settings"] == {"deft-train/train": {"hyperparameters": {**rate, **batch}}}
+    assert view["settings"] == {"data-gear/train/train": {"hyperparameters": {**rate, **batch}}}
     run = gateway.engine_store.runs(plan_id)[-1]
     config = json.loads((run.folder / "steps/rounds.train/r2/job/job.json").read_text())["payload"]["config"]
     assert config["dataset"]["train"]["batch_size"] == 16

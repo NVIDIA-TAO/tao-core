@@ -7,6 +7,9 @@ reads the cards. The engine needs the skill's other files when they are what run
 ``command:`` and the instructions of an agent step. A fingerprint says whether they are still the files that
 the plan was compiled with.
 
+The steps of a gear are in the folder of its master skill. Their names have both folders: ``data-gear/mine``
+(``khai.harness.skills``).
+
 A master skill puts the steps of other skills together. What KHAI has to know of it is in the front matter of
 its ``SKILL.md`` (``khai.core.workflow.masters``), and ``workflow.yaml`` beside it is the workflow file.
 """
@@ -18,9 +21,9 @@ from typing import Any
 from khai.core.cv.validation import digest, file_sha256
 from khai.core.errors import ValidationError
 from khai.core.workflow.cards import StepCard, parse_cards
-from khai.core.workflow.masters import MasterSkill, is_master, parse_master
-from khai.core.workflow.names import CARDS_FILE, READY_FILE, Cause
-from khai.harness.skills import front_matter
+from khai.core.workflow.masters import INVALID_MASTER, MasterSkill, is_master, parse_master
+from khai.core.workflow.names import CARDS_FILE, READY_FILE, Cause, skill_names
+from khai.harness.skills import front_matter, skill_files, skill_folders, skill_place
 from khai.harness.workflow.documents import read_yaml
 from khai.harness.workflow.steps import StepFailed
 
@@ -37,21 +40,36 @@ class SkillFolders:
         one."""
         found: dict[str, Path] = {}
         for root in self.roots:
-            for folder in sorted(
-                path for path in root.iterdir() if path.is_dir() and not _ignored(path.name)
-            ):
-                if folder.name in found:
+            for name, folder in skill_folders(root).items():
+                if name in found:
                     raise ValidationError(
-                        "invalid_step_card",
-                        f"Two skills have the name {folder.name}: {found[folder.name]} and {folder}",
+                        "invalid_step_card", f"Two skills have the name {name}: {found[name]} and {folder}"
                     )
-                found[folder.name] = folder
+                found[name] = folder
+        return found
+
+    def skill_of(self, uses: str) -> str:
+        """The skill whose step card has the name ``uses``. ``StepFailed`` (``bad_request``) when there is no
+        such skill any more."""
+        folders = self.folders()
+        found = next((name for name in skill_names(uses) if name in folders), None)
+        if found is None:
+            raise StepFailed(Cause.BAD_REQUEST, f"This site has no skill for the step {uses}", {"uses": uses})
         return found
 
     def cards(self) -> dict[str, StepCard]:
         """Every step card by the name that a workflow uses, read anew. ``ValidationError``
-        (``invalid_step_card``) for a wrong card or two skills with one name."""
-        return {card.uses: card for folder in self.folders().values() for card in read_cards(folder)}
+        (``invalid_step_card``) for a wrong card, or two skills or two steps with one name."""
+        found: dict[str, StepCard] = {}
+        for card in (card for folder in self.folders().values() for card in read_cards(folder)):
+            if card.uses in found:  # a step of a master skill, and a skill inside it
+                skills = f"{found[card.uses].skill} and {card.skill}"
+                raise ValidationError(
+                    "invalid_step_card",
+                    f"The skills {skills} both have a step card with the name {card.uses}",
+                )
+            found[card.uses] = card
+        return found
 
     def masters(self) -> dict[str, MasterSkill]:
         """Each master skill by its name, read anew. ``ValidationError`` (``invalid_master_skill``) for a
@@ -78,14 +96,8 @@ class SkillFolders:
 
     def _files(self, skill: str) -> dict[str, Path]:
         for root in self.roots:
-            folder = root / skill
-            if folder.is_dir():
-                paths = {path.relative_to(folder): path for path in sorted(folder.rglob("*"))}
-                return {
-                    inside.as_posix(): path
-                    for inside, path in paths.items()
-                    if path.is_file() and not any(_ignored(part) for part in inside.parts)
-                }
+            if (root / skill).is_dir():
+                return skill_files(root / skill)
         raise StepFailed(Cause.BAD_REQUEST, f"This site has no skill {skill}", {"skill": skill})
 
 
@@ -93,14 +105,22 @@ def read_cards(folder: Path) -> tuple[StepCard, ...]:
     """The step cards of the skill in ``folder``; none when it has no ``skill.yaml``.
     ``ValidationError`` (``invalid_step_card``) for a wrong one."""
     document = _document(folder / CARDS_FILE)
-    return () if document is _NO_FILE else parse_cards(document, folder.name)
+    return () if document is _NO_FILE else parse_cards(document, skill_place(folder)[1])
 
 
 def read_master(folder: Path) -> MasterSkill | None:
     """The master skill in ``folder``; None when the skill there is no master skill. ``ValidationError``
     (``invalid_master_skill``) for a wrong one."""
     meta, has_workflow = front_matter(folder), (folder / READY_FILE).is_file()
-    return parse_master(meta, has_workflow) if is_master(meta, has_workflow) else None
+    if not is_master(meta, has_workflow):
+        return None
+    _, name = skill_place(folder)
+    if "/" in name:
+        raise ValidationError(
+            INVALID_MASTER,
+            f"{name} is a master skill inside another skill. Put its folder beside that one",
+        )
+    return parse_master(meta, has_workflow)
 
 
 def read_ready_file(folder: Path) -> Any:
@@ -126,10 +146,6 @@ def _document(file: Path) -> Any:
 
 def _fingerprint(files: Mapping[str, Path]) -> str:
     return digest({name: file_sha256(path) for name, path in files.items()})
-
-
-def _ignored(name: str) -> bool:
-    return name.startswith(".") or name == "__pycache__"
 
 
 __all__ = ["SkillFolders", "read_cards", "read_master", "read_ready_file"]
