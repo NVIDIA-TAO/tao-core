@@ -1,43 +1,66 @@
 ---
 name: quantize
 description: >-
-  Make a copy of a trained model at a lower precision, FP16 or INT8 (component student.quantize, pytorch image,
-  GPU). An INT8 copy is calibrated with some hundred images. Load it with the skill model-gear to write the
-  workflow file, or when a quantize step has failed.
+  Give every layer of exported ONNX graphs a precision - FP32, FP16, INT8 or FP8 - calibrated on samples (khai-op
+  quantize, component student.quantize, pytorch image). Load it to choose which layers run in 8 bits, or to cast a
+  graph to FP16.
 ---
 
-# model-gear/quantize: a copy at a lower precision
+# model-gear/quantize: a precision for every layer
 
-**Container:** pytorch, one GPU, no network. **Comes after:** `model-gear/ladder/pick` and the check of the data sets.
-**Feeds:** `data-gear/evaluate` and `model-gear/export`, which both read the new checkpoint.
+**Container:** PyTorch image `khai-pytorch:ffs` (`khai-pt`), x86, with a GPU for INT8 and FP8. **Comes after:**
+`model-gear/export`. **Feeds:** `model-gear/edit-graph`, `model-gear/compile`.
+
+8 bits can make convolutions and matrix products faster, and can cost accuracy. Which layers gain is for you to
+measure. FP16 alone needs neither a GPU nor samples. `khai-pytorch:dev` cannot calibrate.
+
+```bash
+$PT khai-op quantize --exported export --samples data/calibration --params edits/<name>.json --output quantized_<name>
+```
+
+## Inputs
+
+- `--exported`: an export folder **without** plugin nodes.
+- `--samples`: `<sample>/<input>.npy`, preprocessed as the network takes them ([data.md](../references/data.md)).
+  Never calibrate on the samples that are scored.
+- Params:
+
+| Param | Default | Meaning |
+|---|---|---|
+| `precision` | `fp16` | Of every layer not named below |
+| `layers` | none | List of `{"match": [patterns], "precision": …}`; the last entry that matches wins |
+| `calibration_samples` | 512 | At most this many are used |
+| `algorithm` | `max` | or `entropy`; FP8 takes only `max` |
+
+A params file, to put 8 bits on chosen layers only:
+
+```json
+{"precision": "fp16", "layers": [{"match": ["<node name or pattern>"], "precision": "int8"}]}
+```
+
+`match` takes `fnmatch` patterns of ONNX node names; one that matches nothing fails. A graph has INT8 or FP8, not
+both.
+
+## Outputs
+
+An export folder, and `quantize.json`: the precisions, the samples used and, in `nodes`, each quantized node with the
+largest absolute value calibrated for its input.
 
 ## In KHAI
 
-Step card (`skill.yaml`): `model-gear/quantize`.
+Step card (`skill.yaml`): `model-gear/quantize`. Inputs: `graphs`, an export; `samples`, the calibration samples as a
+list of `{id, inputs: {<input>: <tensor>}}`, only for INT8 and FP8. It gives `graphs`: the quantized export. The
+precisions are the params of the method `ptq` (the table above).
 
-| Input | What to connect |
+## Contracts and checks
+
+- Order: `export`, `quantize`, `edit_graph`. ONNX Runtime cannot calibrate a graph with plugin nodes.
+- The graph's inputs and outputs stay FP32. `quantization.calibration.samples` in `export.json` must be the number of
+  your samples.
+- Quantizing changes the order of the nodes: scripts must not find nodes by position.
+- Whether the precision is good enough is not known here: build the engine, then `run_engine` and `evaluate`.
+
+| Failure | Cause |
 |---|---|
-| `checkpoint` | The best model of an earlier gear, `${gears.<gear>.best.checkpoint}`. KHAI refuses any other one |
-| `calibration` | `${steps.pick.outputs.calibration}`. It is empty for an FP16 copy, which takes no data |
-
-| Setting | Value |
-|---|---|
-| `precision` | `${steps.pick.outputs.precision}` |
-
-It gives `checkpoint`: the copy. It is a PyTorch checkpoint like any other one, so `data-gear/evaluate` can score it.
-
-The other settings come from the approved plan: how many calibration samples (`calibration_samples`, 512), how the
-ranges are found (`algorithm`), and which layers keep their precision (`exclude`, `keep_fp32`).
-
-## Which data it is calibrated with
-
-INT8 has only 256 values for each number inside the model. A look at usual images shows which range they have to
-cover. KHAI takes the first of these that the plan has: a calibration set, the mining pool, the training set. The
-proxy set is never used, because the copy is scored on it. The test set is closed to it as to every other step.
-
-## Errors
-
-| Error | What it means |
-|---|---|
-| "already quantized" | The file makes a copy of a copy. Connect the best model of an earlier gear |
-| `role_overlap` | The calibration data shares images with the proxy or the test set. The folders have to be fixed |
+| `not_available: ONNX Runtime cannot calibrate on cuda:0` | `khai-pytorch:dev`, `GPU=none`, or an ONNX Runtime for another CUDA. `--device cpu` is a slow way out |
+| `No module named 'onnx_graphsurgeon'` | The image is `khai-pytorch:dev`: use `khai-pytorch:ffs` |

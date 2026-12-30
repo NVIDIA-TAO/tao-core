@@ -1,0 +1,29 @@
+# The step card of this skill: what KHAI runs for a step that uses model-gear/build-plugin. SKILL.md says
+# what the step means and when to use it.
+apiVersion: khai.skill/v1
+name: build-plugin
+version: 1.0.0
+description: Build CUDA sources into a TensorRT plugin library, on the GPU that it will run on.
+task:
+  type: docker
+  image: deploy
+  job:
+    operation: build_plugin
+    component: student.build-plugin
+    method: {build_plugin: nvcc}
+    request:
+      sources: ${inputs.sources}
+      defines: ${with.defines}
+# a library runs only on the type of GPU that it was built on
+requirements: {gpu: 1, gpu_type: "${plan.deployment.gpu_type}", shm: 8g, network: none}
+inputs:
+  sources: {type: array}  # each {path, file}, a reference with the schema trt-plugin-source
+params:
+  defines: {type: object, default: {}, description: The macros to set for a variant of the code}
+params_from: build_plugin
+outputs:
+  library: {format: trt-plugin-library, from: result.library}
+  plugins: {type: json, from: result.plugins}
+  log: {format: model-operation.log, from: result.log}
+timeout: 30m
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

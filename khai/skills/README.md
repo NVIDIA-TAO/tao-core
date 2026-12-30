@@ -27,15 +27,17 @@ khai/skills/
     analyze/  data/  evaluate/  generate/  groups/  keep-best/  mine/  review/  route/  train/
   hpo-gear/       # the search for better training settings
     propose/
-  model-gear/     # small copies of the best model
-    compile/  export/  ladder/  measure/  quantize/
+  model-gear/     # a given model, made fast enough for a device
+    export/  quantize/  edit-graph/  build-plugin/  compile/  run-engine/  measure/  evaluate/
+    profile-engine/  profile-kernels/                                   # its ops
+    tensorrt/  cuda/  platforms/  nsys/  ncu/  read-model/              # what its agent has to know
   next-gear/  plan-command/  run-code/  workflow-yaml/    # procedures of the agents, for no gear alone
 ```
 
 The steps of a gear are skills in the folder of its master skill. The name of such a skill has both folders, and that is
 what a workflow file says: `uses: data-gear/mine`, or `uses: data-gear/train/train` when the skill has several steps.
 In the front matter and in the step card, `name` is the last folder alone (`mine`). A gear can use the steps of another
-one: `hpo-gear` and `model-gear` both evaluate with `data-gear/evaluate`. There are no skills further inside.
+one: `hpo-gear` evaluates with `data-gear/evaluate`. There are no skills further inside.
 
 The gateway reads this folder at start-up and refuses to start if a skill is invalid. Files must be
 UTF-8 text of at most 32 KiB, unless only a step reads them. See `../../docs/harness/skills.md`.
@@ -68,9 +70,17 @@ Claude Code or Codex, run the same ops outside the gateway with `data-gear/scrip
 `data-gear/review` is the only one whose step is an agent: its `SKILL.md` is what that agent
 follows, so copy it when you write such a skill yourself.
 
-`hpo-gear` is the gear that searches for better training settings, with the op skill `hpo-gear/propose`. `model-gear` is the
-gear that makes a small copy of the best model, with the five skills in its folder. Their other steps are those of
-`data-gear`. All of them are for KHAI alone.
+`hpo-gear` is the gear that searches for better training settings, with the op skill `hpo-gear/propose`. Its other steps are
+those of `data-gear`. It is for KHAI alone.
+
+`model-gear` makes a given model fast enough for a device. Its folder has two kinds of skills:
+
+- **Ops**, one for each `khai-op` command of the gear. All but `evaluate` have a step card.
+- **Knowledge**, for an agent that writes TensorRT plugins and reads profiles.
+
+It has no `workflow.yaml` and no `gear.py`: the agent chooses the ops and their order from the profile of the model, so the
+planner does not put this gear into a plan by itself. The same folder works outside the gateway, in an agent harness such as
+Claude Code or Codex.
 
 ## Your own skills
 

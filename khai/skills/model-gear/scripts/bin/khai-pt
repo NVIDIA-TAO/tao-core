@@ -1,0 +1,24 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Runs a command in the PyTorch image, on the x86 machine:  khai-pt khai-op export ... ;  khai-pt python3 script.py ...
+# In the container: /work is $WORK (read and write), /scripts this skill's scripts; read only, when set:
+# /checkpoint/<file name> is $CHECKPOINT (a file or a folder), /data is $DATA, /pack is $PACK (a model definition).
+# Settings (environment): WORK, CHECKPOINT, DATA, PACK, GPU (a number, or none), KHAI_PYTORCH_IMAGE. No network inside.
+set -euo pipefail
+: "${WORK:?set WORK to the run folder}"
+scripts=$(cd "$(dirname "$0")/.." && pwd)
+gpu=(--gpus "device=${GPU:-0}"); [ "${GPU:-0}" = none ] && gpu=()
+inputs=()
+add() {  # docker would make a missing path as an empty folder: refuse it
+  [ -e "$1" ] || { echo "khai-pt: no such file or folder: $1" >&2; exit 2; }
+  inputs+=(-v "$(realpath "$1")":"$2":ro)
+}
+[ -n "${CHECKPOINT:-}" ] && add "$CHECKPOINT" "/checkpoint/$(basename "$CHECKPOINT")"
+[ -n "${DATA:-}" ] && add "$DATA" /data
+[ -n "${PACK:-}" ] && add "$PACK" /pack
+mkdir -p "$WORK"
+program=$1; shift
+exec docker run --rm "${gpu[@]}" --network none --shm-size 8g --user "$(id -u):$(id -g)" -e HOME=/tmp -e USER=khai \
+  -v "$WORK":/work -v "$scripts":/scripts:ro "${inputs[@]}" \
+  -w /work --entrypoint "$program" "${KHAI_PYTORCH_IMAGE:-khai-pytorch:ffs}" "$@"

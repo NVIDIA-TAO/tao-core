@@ -1,5 +1,5 @@
-# The step card of this skill: what KHAI runs for a step that uses model-gear/measure. SKILL.md says what the step
-# means and when to use it.
+# The step card of this skill: what KHAI runs for a step that uses model-gear/measure. SKILL.md says
+# what the step means and when to use it.
 apiVersion: khai.skill/v1
 name: measure
 version: 1.0.0
@@ -19,6 +19,7 @@ task:
         runtime: ${plan.deployment.runtime}
         batch: ${plan.deployment.batch}
       guards: ${plan.limits}
+# an engine runs only on the type of GPU that it was built on
 requirements: {gpu: 1, gpu_type: "${plan.deployment.gpu_type}", shm: 8g, network: none}
 inputs:
   engine: {format: khai.engine-set}

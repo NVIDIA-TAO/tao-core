@@ -1,28 +1,57 @@
 ---
 name: export
 description: >-
-  Write a model as ONNX graphs (component export.<model>, pytorch image, GPU). A quantized copy keeps its
-  precision. Load it with the skill model-gear to write the workflow file, or when an export step has failed.
+  Write a PyTorch checkpoint as ONNX graphs with export.json (khai-op export, component export.<model>, pytorch
+  image). Load it to make the first graph, or to change what is fixed at export: resolution, batch, opset, and
+  settings of the model such as the passes of a loop.
 ---
 
-# model-gear/export: the model as ONNX graphs
+# model-gear/export: a PyTorch checkpoint to ONNX graphs
 
-**Container:** pytorch, one GPU, no network. **Comes after:** `model-gear/quantize`. **Feeds:** `model-gear/compile` and
-`model-gear/ladder/judge`.
+**Container:** PyTorch image (`khai-pt`), x86. GPU optional, no network. **Comes after:** nothing: it is the first op.
+**Feeds:** `model-gear/quantize`, `model-gear/edit-graph`, `model-gear/compile`.
+
+TensorRT builds from ONNX. What the graph fixes is chosen here: the resolution, the batch, the model's settings.
+
+```bash
+$PT khai-op export --model $MODEL --checkpoint $CKPT --config config.json --output export
+```
+
+## Inputs
+
+- `--model`: a built-in model (`khai-op list`), or `--pack DIR`: a folder with `manifest.json` and `pack.py`.
+- `--checkpoint`: every key must match.
+- `--config`: JSON over the model's defaults. Two parts matter here:
+
+| Part | Fields |
+|---|---|
+| `model` | The network's settings. Names, types and defaults: `khai/core/cv/config/models/<name>/{model.py,experiment.yaml}` in the image. Which you may change: section 6 of the [main page](../SKILL.md) |
+| `export` | Usually `input_height`, `input_width`, `batch_size` (`-1`: dynamic), `opset_version`. See the same folder and the model's `scripts/export.py` |
+
+```json
+{"export": {"batch_size": 1, "input_height": 480, "input_width": 640, "opset_version": 17}}
+```
+
+A field that you misspell or that the exporter does not read may change nothing: check the shapes in `export.json`,
+and that the number of nodes changed when it should.
+
+## Outputs
+
+`model.onnx` (FP32; a model can have several graphs), `result.json` and `export.json` (`khai.export.v1`):
+
+- `graphs[].inputs`, `outputs`: name, type, shape. `graphs[].preprocess`: size, color order, `normalize` (`mean`,
+  `std`, `scale`).
+  **`in_graph: false` means that the graph expects normalized input.**
+- `source` (the checkpoint's SHA-256), `producer` (versions), `validation`.
 
 ## In KHAI
 
-Step card (`skill.yaml`): `model-gear/export`. Its one input is `checkpoint`, the copy of this round. It gives `graphs`:
-the ONNX files with `export.json`, which says how each graph is fed. The user gets these files with the report.
+Step card (`skill.yaml`): `model-gear/export`. Input: `checkpoint`. It gives `graphs`: the ONNX files with
+`export.json`. The settings of the model and of the export are the binding's `config`, as in `--config`.
 
-How the graphs are cut, their opset and their input size are part of the model's settings (`export` in its config).
-The number of images in one batch stays open, so one graph serves every batch.
+## Contracts and checks
 
-One setting is yours, because it cannot change the result: `runtime: {export.on_cpu: true}` writes the graphs on
-the CPU.
-
-## Errors
-
-| Error | What to do |
-|---|---|
-| "needs ModelOpt's CUDA extension" | An INT8 model is written on the GPU only with this extension. Set `export.on_cpu`, as above |
+- The folder must not hold an export already. `validation.onnx_checker` in `export.json` must be true.
+- Tracer and constant folding warnings are normal. A warning that a Python value was made constant can mean that the
+  graph is right only for this shape: fine with fixed shapes.
+- Node names start with `/model/` and follow the modules of the source code. Loops are unrolled: one copy per pass.

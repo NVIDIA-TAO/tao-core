@@ -1,5 +1,5 @@
-# The step card of this skill: what KHAI runs for a step that uses model-gear/export. SKILL.md says what the step
-# means and when to use it.
+# The step card of this skill: what KHAI runs for a step that uses model-gear/export. SKILL.md says
+# what the step means and when to use it.
 apiVersion: khai.skill/v1
 name: export
 version: 1.0.0

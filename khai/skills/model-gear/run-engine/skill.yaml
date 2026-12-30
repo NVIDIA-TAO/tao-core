@@ -1,0 +1,27 @@
+# The step card of this skill: what KHAI runs for a step that uses model-gear/run-engine. SKILL.md says
+# what the step means and when to use it.
+apiVersion: khai.skill/v1
+name: run-engine
+version: 1.0.0
+description: Run an engine on input tensors, and keep its outputs.
+task:
+  type: docker
+  image: deploy
+  job:
+    operation: run_engine
+    component: student.run-engine
+    method: {run_engine: tensorrt}
+    request:
+      model: ${plan.model}
+      compiled: ${inputs.engine}
+      samples: ${inputs.samples}
+# an engine runs only on the type of GPU that it was built on
+requirements: {gpu: 1, gpu_type: "${plan.deployment.gpu_type}", shm: 8g, network: none}
+inputs:
+  engine: {format: khai.engine-set}
+  samples: {type: array}
+params_from: run_engine
+outputs:
+  outputs: {format: model-engine-outputs, from: result.outputs}
+timeout: 1h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

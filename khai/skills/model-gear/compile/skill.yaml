@@ -1,5 +1,5 @@
-# The step card of this skill: what KHAI runs for a step that uses model-gear/compile. SKILL.md says what the step
-# means and when to use it.
+# The step card of this skill: what KHAI runs for a step that uses model-gear/compile. SKILL.md says
+# what the step means and when to use it.
 apiVersion: khai.skill/v1
 name: compile
 version: 1.0.0
@@ -18,12 +18,18 @@ task:
         device: ${plan.deployment.device}
         runtime: ${plan.deployment.runtime}
         batch: ${plan.deployment.batch}
+      plugins:
+        - ${inputs.library}  # left out when it is empty
+      timing_cache: ${inputs.timing_cache}
 # an engine runs only on the type of GPU that it was built on
 requirements: {gpu: 1, gpu_type: "${plan.deployment.gpu_type}", shm: 8g, network: none}
 inputs:
   graphs: {format: khai.export.v1}
+  library: {format: trt-plugin-library, required: false}  # only for a graph with plugin nodes
+  timing_cache: {format: trt-timing-cache, required: false}  # makes the build faster
 params_from: compile
 outputs:
   engine: {format: khai.engine-set, from: result}
+  timing_cache: {format: trt-timing-cache, from: result.timing_cache, required: false}
 timeout: 2h
 retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

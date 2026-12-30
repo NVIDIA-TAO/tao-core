@@ -1,0 +1,34 @@
+# The step card of this skill: what KHAI runs for a step that uses model-gear/edit-graph. SKILL.md says
+# what the step means and when to use it.
+apiVersion: khai.skill/v1
+name: edit-graph
+version: 1.0.0
+description: Change the ONNX graphs of a model with a script.
+task:
+  type: docker
+  image: pytorch
+  job:
+    operation: edit_graph
+    component: student.edit-graph
+    method: {edit_graph: python}
+    request:
+      model: ${plan.model}
+      exported: ${inputs.graphs}
+      script: ${inputs.script}
+      arguments: ${with.arguments}
+      new_interface: ${with.new_interface}
+      samples: ${inputs.samples}
+requirements: {gpu: 0, shm: 8g, network: none}
+inputs:
+  graphs: {format: khai.export.v1}
+  script: {type: object}  # the stored script: a reference with the schema graph-edit-script
+  samples: {type: array, required: false}  # not for a graph with plugin nodes
+params:
+  arguments: {type: object, default: {}, description: The arguments of the script's rewrite function}
+  new_interface: {type: boolean, default: false, description: Whether the inputs or outputs of a graph may change}
+params_from: edit_graph
+outputs:
+  graphs: {format: khai.export.v1, from: result.exported}
+  edited: {type: json, from: result.graphs}  # what changed, and the plugin nodes
+timeout: 1h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}
