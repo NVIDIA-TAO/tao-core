@@ -46,7 +46,7 @@ ROUND n  analyze the kept evaluation ─ route ─┬─ review ─ mine  (real 
 | data | `probe` and `snapshot` dataset services | data_services | no | no | Check a dataset folder, then freeze it into a content-addressed `khai.dataset.v1` bundle for its role | data-gear/data |
 | check-disjoint | `check_disjoint` dataset service | data_services | no | no | Prove that the roles share no sample and no image. KHAI refuses mine and train until it passes | data-gear/data |
 | evaluate | component `evaluate.<model>` | pytorch | yes | no | Score a checkpoint on proxy (KPI metrics). Also writes the predictions, the embeddings and the analysis request | data-gear/evaluate |
-| analyze | component `analyze.<model>.<task>` | data_services | no | with `astra_attribute` (it calls its VLM only with `verify`) | Group the failed proxy queries into failure groups. `astra_attribute` also writes the root-cause ledger with its mine/generate advice | data-gear/analyze |
+| analyze | component `analyze.<model>.<task>` | data_services | no | with `astra_attribute` (it calls its VLM only with `verify`) and `astra_discover` | Group the failed proxy queries into failure groups. These two methods also write the root-cause ledger with its mine/generate advice | data-gear/analyze |
 | route | KHAI's `FailureRouter`, a host step | none in KHAI. deft.py runs it in the pytorch image, offline | no | no | Send each failure to mine or to generate. Stops the round when there is nothing to fix or a failure cannot be routed | data-gear/route |
 | review | a small agent with a counting script; optional | none in KHAI: a sandbox of the gateway. Outside KHAI, you | no | no | Look at the failures, and choose how many rows the round may mine at most (`max_samples`) | data-gear/review |
 | mine | component `mine.<model>` | pytorch (needs the model) | yes | no | Select mining-pool rows near the routed failure queries | data-gear/mine |
@@ -174,7 +174,7 @@ python3 $DEFT train    --name round-1-train --checkpoint start --selection round
 python3 $DEFT evaluate --name round-1-eval --checkpoint round-1-train
 python3 $DEFT keep-best --name round-1-best --previous baseline --candidate round-1-eval
 
-# round n >= 2, where p = n-1 (the --round/--previous/--trained options only matter for astra_attribute)
+# round n >= 2, where p = n-1 (the --round/--previous/--trained options only matter for astra_attribute and astra_discover)
 python3 $DEFT analyze  --name round-n-gap --evaluation round-p-best --round n --previous round-p-gap --trained round-p-train-selection
 python3 $DEFT route    --name round-n-route --analysis round-n-gap
 python3 $DEFT mine     --name round-n-mine --analysis round-n-gap --routing round-n-route --checkpoint round-p-best --embeddings round-p-best --exclude round-p-train-selection
@@ -200,7 +200,7 @@ python3 $DEFT keep-best --name round-n-best --previous round-p-best --candidate 
   the image defaults, and KHAI's schema checks them before any Job starts.
 - **Network and keys:** only an analyze or generate Job whose method names an endpoint
   (`base_url`) gets a network (`--add-host host.docker.internal:host-gateway`).
-  `astra_attribute` always names its VLM, even with `verify` false. Every other Job runs with
+  `astra_attribute` and `astra_discover` always name their VLM, even with `verify` false. Every other Job runs with
   `--network none`. A method's `api_key_env` names an environment variable: export it in the
   shell that runs deft.py, and those Jobs receive it by name only (`docker run -e NAME`).
 - **GPUs and budget:** `init --gpus all` pins every GPU that `nvidia-smi` lists, numbered from 0

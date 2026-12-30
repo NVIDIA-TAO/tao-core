@@ -16,6 +16,8 @@ from pathlib import Path
 
 INSIDE = "/khai/jobs"  # the work folder in the helper container
 REFERENCE = {"uri", "sha256", "schema"}
+# the gap analysis methods that keep a root-cause ledger. By name: an older image does not know them all
+WITH_LEDGER = ("astra_attribute", "astra_discover")
 
 
 def read(path):
@@ -130,7 +132,7 @@ def in_prepare(work, args):
     from khai.core.cv.resolved import Uses, resolve, with_values
     from khai.core.cv.schema.packs import PackJob
     from khai.core.cv.validation import canonical_json, digest
-    from khai.core.cv.vocab import Method, Operation, operation_component
+    from khai.core.cv.vocab import Operation, operation_component
     from khai.harness.cv.contracts import contract
     from khai.harness.cv.mining import mining_configuration
     from khai.harness.cv.objects import ObjectStore
@@ -150,7 +152,7 @@ def in_prepare(work, args):
         request = spec["request"]
         if operation == Operation.MINE.value and request.get("configuration") is None:
             request["configuration"] = dict(mining_configuration(defaults))
-        astra = defaults["methods"]["gap_analysis"]["default"] == Method.ASTRA_ATTRIBUTE.value
+        astra = defaults["methods"]["gap_analysis"]["default"] in WITH_LEDGER
         if operation == Operation.ANALYZE.value and spec.get("history") and astra:
             request["options"] = {**(request.get("options") or {}), **spec["history"]}
         routing = request.get("routing")

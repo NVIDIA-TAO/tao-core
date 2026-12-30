@@ -16,8 +16,9 @@ later train (`generated`).
 ## When to use
 
 When route's `choice.actions` contains `generate`. That needs four things: round 2 or later,
-`astra_attribute` with `verify: true` advising generate for an open cause, that cause's slice
-in this method's `groups`, and a `generator` plus a `verifier` set in the synthetic params.
+`astra_discover`, or `astra_attribute` with `verify: true`, advising generate for an open cause, that
+cause's slice (or, for a failure type of `astra_discover`, an attribute group that its failures
+violate) in this method's `groups`, and a `generator` plus a `verifier` set in the synthetic params.
 Run the generate step every round anyway. When route sent it nothing, it returns an empty
 result without a Job.
 

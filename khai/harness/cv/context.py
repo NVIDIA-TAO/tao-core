@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from khai.core.cv.defaults import load as load_defaults
+from khai.core.cv.vocab import Method
 from khai.harness.cv.registries.bindings import BindingCatalog, HostBinding
 from khai.harness.cv.registries.models import ModelRegistry
 from khai.harness.cv.registries.tasks import TaskRegistry, default_tasks
@@ -21,9 +22,14 @@ from khai.harness.cv.registries.workflows import WorkflowRegistry, default_workf
 from khai.harness.cv.stores import Stores
 
 # The params of a method that calls an LLM endpoint (``gap_analysis.astra_attribute``, whose VLM checks
-# the failures): the model, the OpenAI-compatible base URL and the environment variable holding the API key.
+# the failures, and ``gap_analysis.astra_discover``, whose VLM describes them): the model, the
+# OpenAI-compatible base URL and the environment variable holding the API key.
 # The gateway's own endpoints (``CvContext.endpoints``) are these params too, the model being their default.
 ENDPOINT_PARAMS = ("model", "base_url", "api_key_env")
+# The gap analysis methods that ask the vision model and that remember the rounds before, in the root-cause
+# ledger. KHAI treats them alike: it pins the vision model's endpoint into their params, warns when a
+# container cannot reach it, and hands each round the ledger of the one before.
+VLM_GAP_METHODS = (Method.ASTRA_ATTRIBUTE, Method.ASTRA_DISCOVER)
 # KHAI's own servers, by the names that step cards use (``khai.harness.cv.methods`` knows where they are)
 KHAI_SERVERS = VISION_MODEL, IMAGE_GENERATOR, IMAGE_CHECKER = (
     "vision_model",

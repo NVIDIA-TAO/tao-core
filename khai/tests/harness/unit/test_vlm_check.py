@@ -81,12 +81,13 @@ def test_a_localhost_vlm_warns_naming_the_workers_on_other_machines():
     assert "workers w2, w3 are not on the gateway's machine" in warning["message"]
 
 
-def test_a_proposal_whose_gap_analysis_vlm_is_localhost_warns_before_approval():
+@pytest.mark.parametrize("name", ["astra_attribute", "astra_discover"])
+def test_a_proposal_whose_gap_analysis_vlm_is_localhost_warns_before_approval(name):
     context = site()
     context.vlm_endpoint = {"model": "qwen", "base_url": "http://localhost:8000/v1", "api_key_env": KEY}
-    warnings = PlanCompiler(context).draft(task(methods={"gap_analysis": {"name": "astra_attribute"}}))[
-        "summary"
-    ].get("warnings", [])
+    warnings = PlanCompiler(context).draft(task(methods={"gap_analysis": {"name": name}}))["summary"].get(
+        "warnings", []
+    )
 
     (warning,) = [item for item in warnings if item["code"] == LOOPBACK_VLM]
     assert warning["details"] == {"base_url": "http://localhost:8000/v1"}
@@ -94,7 +95,7 @@ def test_a_proposal_whose_gap_analysis_vlm_is_localhost_warns_before_approval():
     assert "did not say which machine it is on" in warning["message"]  # no worker known
 
     context.vlm_endpoint = {**context.vlm_endpoint, "base_url": "http://10.63.177.208:8000/v1"}
-    warnings = PlanCompiler(context).draft(task(methods={"gap_analysis": {"name": "astra_attribute"}}))[
-        "summary"
-    ].get("warnings", [])
+    warnings = PlanCompiler(context).draft(task(methods={"gap_analysis": {"name": name}}))["summary"].get(
+        "warnings", []
+    )
     assert LOOPBACK_VLM not in [item["code"] for item in warnings]

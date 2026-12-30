@@ -297,3 +297,21 @@ def test_malformed_usage_observation_cannot_break_the_observed_operation():
     values, complete = usage.finish()
     assert values["input_tokens"] is None and values["output_tokens"] is None
     assert not complete
+
+
+def test_context_returns_copies_of_the_bound_ids_and_labels():
+    recorder = TelemetryRecorder(type("Sink", (), {"emit": lambda self, value: None})(),
+                                 AccessScope(user_id="u", workspace_id="w"))
+    assert recorder.context() == ({}, {})
+    with observe(
+        recorder, "agent.turn", component="runtime", category="agent",
+        session_id="s", attributes={"purpose": "agent", "agent_name": "intake"},
+    ):
+        ids, labels = recorder.context()
+        assert ids["session_id"] == "s"
+        assert labels == {"purpose": "agent", "agent_name": "intake"}
+        ids["session_id"] = "changed"
+        labels["purpose"] = "changed"
+        assert recorder.context()[0]["session_id"] == "s"
+        assert recorder.context()[1]["purpose"] == "agent"
+    assert recorder.context() == ({}, {})

@@ -33,7 +33,7 @@ failures are for a step of the site.
 | Input | Where it comes from |
 |---|---|
 | The analysis (GapAnalysis) | The analyze step. Each failure's `id`, `slice`, `kind` and `sample_ids` (the failed queries that seed mining) |
-| The root-cause ledger | The analysis's `provenance.ledger` (`astra_attribute` only). From it the router reads each cause's `name`, `status` and `suggestion.action` |
+| The root-cause ledger | The analysis's `provenance.ledger` (`astra_attribute` and `astra_discover` only). From it the router reads each cause's `name`, `status` and `suggestion.action`, and for a failure type of `astra_discover` the `task_groups` of its latest attempt |
 | Rules | Every failure kind of the task (`binding.json` `failure_kinds`) goes to `mine.<model>` with the mining configuration |
 | Generate path | Offered only when the synthetic method (`zimage_t2i_v2`) has both a `generator` and a `verifier` endpoint, set with `init --methods` |
 | `advice.groups` | The synthetic params' `groups`: the failure groups the generator can make |
@@ -43,16 +43,18 @@ failures are for a step of the site.
 1. No ledger: every failure is mined.
 2. Failures whose cause is not `open` (it is `fixed` or `review`) are never generated for and
    do not count in the share. They are still mined.
-3. A failure is a generate candidate when its cause's suggestion is `generate` **and** its
-   slice is in `advice.groups`.
+3. A failure is a generate candidate when its cause's suggestion is `generate` **and** the
+   generator can make rows for it: its slice is in `advice.groups`. A failure type of
+   `astra_discover` has a name of its own, such as "Footwear mismatch". It is made through the
+   attribute groups that its failures violate and that are in `advice.groups`.
 4. No candidate: every failure is mined.
 5. Candidates, but no generator configured: every failure is mined. The reason then says
    "...but no generator is configured".
 6. Otherwise the candidates go to generate and every other failure goes to mine.
 
 So **round 1 always mines**, because every cause is new there and new causes are advised to
-mine. Generation needs `astra_attribute` with `verify: true` (the advice call) from round 2 on,
-plus a configured generator.
+mine. Generation needs `astra_discover`, or `astra_attribute` with `verify: true` (the advice call), from
+round 2 on, plus a configured generator.
 
 ## Output: the result document (RoutingResult)
 
@@ -60,7 +62,7 @@ plus a configured generator.
 |---|---|
 | `status` | `proposed` (there is work), `no_action` (no failures) or `needs_review` (a failure no rule routes) |
 | `decisions[]` | One per routed failure: `{failure_id, disposition: "propose", reason_code (MATCHED_EXPLICIT_RULE or ADVISED_GENERATE), component: {component_id: "mine.<model>" or "generate.synthetic", version, configuration}, selectors, query_sample_ids}` |
-| `choice` | `{actions: ["mine"], ["generate"] or both, share (the generated share), reason, causes: [{cause: "RC-nn", name, failures}] (those sent to generate), ledger}` |
+| `choice` | `{actions: ["mine"], ["generate"] or both, share (the generated share), reason, causes: [{cause: "RC-nn", name, failures, cause_name?}] (those sent to generate), ledger}`. `name` is the attribute group to make. A failure type has one entry for each of its groups, and `cause_name` is the type |
 | `report_digest`, `rules_digest`, `task_profile` | Provenance |
 
 mine runs only on the decisions for `mine.<model>`, and generate only on those for

@@ -163,7 +163,7 @@ System settings live under `systemconfig`. The loopback gateway serves configura
 | --- | --- | --- | --- |
 | Intake, CV agent and chat feedback | `KHAI_LLM_MODEL`, `KHAI_LLM_BASE_URL` | `KHAI_LLM_API_KEY`, or the variable named by `KHAI_LLM_API_KEY_ENV` | Chat Completions |
 | Plan supervisor | `KHAI_DEFT_MODEL`, `KHAI_DEFT_BASE_URL` | `KHAI_DEFT_API_KEY` (optional on a keyless endpoint) | Responses, including function tools for the supervisor |
-| Astra attribute gap analysis | Same DEFT model and endpoint | Same DEFT credential | Responses with images |
+| Astra gap analysis (`astra_attribute`, `astra_discover`) | Same DEFT model and endpoint | Same DEFT credential | Responses with images |
 | Synthetic data (a DEFT round that generates, `zimage_t2i_v2`) | `KHAI_SDG_BASE_URL`, `KHAI_SDG_MODEL` (the generator); `KHAI_SDG_VERIFIER_BASE_URL`, `KHAI_SDG_VERIFIER_MODEL` (the verifier) | `KHAI_SDG_API_KEY`, `KHAI_SDG_VERIFIER_API_KEY` (each optional) | OpenAI images API (generator); `/v1/verify_pas`, or Chat Completions when the verifier names a model |
 
 The worker's generate Job calls the synthetic-data services, not the gateway: they need no rule in the
@@ -202,6 +202,8 @@ Astra is a gap analysis for person attribute search (PAS) data: its queries ask 
 - `trace_depth` (5, `default_config.py`) makes `predict` save each query's ranking (`top_ids`, `gt_ids`).
 - The dataset's PAS vocabulary: a `vocab/` folder beside the dataset's `proxy/` (`attribute_vocab.json`, `accessory_vocab.json`, from the PAS export's `meta/`), which the plan passes as `gap_options.vocab_dir`. A dataset without it stops at staging: prepare it with the dataset.
 - The round's `analyze` Job then runs Astra in the data-services image on the saved measurements and shows the proxy images, staged with it, to the VLM. Its failures (`attribute.violation`) are routed to mining like the task's own kinds.
+
+A plan can use `astra_discover` instead, when the user asks for it. The VLM then describes a sample of the failed queries and defines the failure types itself, such as "footwear mismatch"; later rounds keep the same types. It reads the same inputs and reports the same kind (`attribute.violation`). It needs a data-services image that has this method.
 
 ## Model token limits
 

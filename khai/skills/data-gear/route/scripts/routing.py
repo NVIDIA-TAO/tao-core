@@ -106,6 +106,21 @@ def _status(decisions: Sequence[Mapping[str, Any]]) -> RoutingStatus:
     return RoutingStatus.PROPOSED if decisions else RoutingStatus.NO_ACTION
 
 
+def made_groups(
+    failure: Mapping[str, Any], cause: Mapping[str, Any] | None, groups: Collection[str]
+) -> list[str]:
+    """The groups that the generator makes (``groups``) for the cause of a failure. This is the failure group
+    itself when the generator can make it. Else the cause has the name of a failure type that a vision model
+    defined, not of an attribute group: then they are the attribute groups that its failures violate, the most
+    frequent first (``task_groups`` of its latest attempt), as far as the generator can make them. Empty when
+    there is none."""
+    if failure.get("slice") in groups:
+        return [failure["slice"]]
+    attempts = (cause or {}).get("attempts") or []
+    found = attempts[-1].get("task_groups") or [] if attempts else []
+    return [group for group in found if group in groups]
+
+
 def round_choice(
     report: Mapping[str, Any], ledger: Mapping[str, Any] | None, groups: Collection[str], can_generate: bool
 ) -> tuple[dict[str, Any], list[Mapping[str, Any]]]:
@@ -117,7 +132,9 @@ def round_choice(
     ``slice``; None when it wrote none) that the generator can make (``groups``) when a generator is
     configured (``can_generate``), however small their part of the failures. ``share`` is that part of the
     open causes' failures: a failure of no ledger cause counts as open; one of a ``fixed`` or ``review``
-    cause does not count. ``ValueError`` for a ledger of another schema.
+    cause does not count. A failure type that a vision model defined is made through the attribute groups that
+    its failures violate (``made_groups``): then ``causes`` has one entry for each of these groups, with the
+    type in ``cause_name``. ``ValueError`` for a ledger of another schema.
     """
     if ledger is None:
         reason = "the gap analysis wrote no root-cause ledger, so there is no advice: " + TO_MINING
@@ -134,24 +151,28 @@ def round_choice(
         total += failure["affected_count"]
         if ((cause or {}).get("suggestion") or {}).get("action") == Operation.GENERATE:
             advice = True
-            if failure.get("slice") in groups:
-                chosen.append((key, failure))
+            if made := made_groups(failure, cause, groups):
+                chosen.append((key, failure, made))
     if not chosen:
         why = "no cause advised generate is one the generator can make" if advice else NO_ADVICE
         return {"share": 0.0, "reason": f"{why}: {TO_MINING}", "causes": []}, []
-    share = sum(failure["affected_count"] for _, failure in chosen) / total
-    counts: dict[str, dict[str, Any]] = {}
-    for key, failure in chosen:
-        entry = counts.setdefault(key, {"cause": key, "name": failure["slice"], "failures": 0})
-        entry["failures"] += failure["affected_count"]
-    held = f"{', '.join(counts)}, advised generate and made by the generator, hold {share:.0%} of the open "
+    share = sum(failure["affected_count"] for _, failure, _ in chosen) / total
+    counts: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, failure, made in chosen:
+        for group in made:
+            entry = counts.setdefault((key, group), {"cause": key, "name": group, "failures": 0})
+            if group != failure["slice"]:
+                entry["cause_name"] = failure["slice"]
+            entry["failures"] += failure["affected_count"]
+    keys = ", ".join(dict.fromkeys(key for key, _, _ in chosen))
+    held = f"{keys}, advised generate and made by the generator, hold {share:.0%} of the open "
     held += "failures"
     if not can_generate:
         reason = f"{held}, but no generator is configured (/model sdg): {TO_MINING}"
         return {"share": share, "reason": reason, "causes": []}, []
     rest = "mines the others" if len(chosen) < len(report["failures"]) else "has none to mine"
     reason = f"{held}: the round generates for them and {rest}"
-    return {"share": share, "reason": reason, "causes": list(counts.values())}, [f for _, f in chosen]
+    return {"share": share, "reason": reason, "causes": list(counts.values())}, [f for _, f, _ in chosen]
 
 
 def with_advice(
@@ -200,6 +221,7 @@ def with_own(routing: Mapping[str, Any], own: Sequence[Mapping[str, Any]]) -> di
 __all__ = [
     "LEDGER_SCHEMA",
     "check_routing",
+    "made_groups",
     "round_choice",
     "route_by_kind",
     "split_own",

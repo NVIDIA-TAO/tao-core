@@ -72,6 +72,21 @@ def test_each_round_of_the_loop_with_what_it_found_did_and_brought(cv_site):
     assert 0 < used < site.store.gpu_seconds("plan-7f3a91")
 
 
+def test_a_round_that_generates_for_a_failure_type_says_so(cv_site):
+    """astra_discover names its groups after what goes wrong. The images are made through the attribute group
+    that the failures violate, and the report speaks of the type."""
+    site = cv_site()
+    plan = site.plan(chosen=site.methods("astra_discover", generates=True))
+    first, second = rounds_of(site, site.drive(plan, workflow_file("data-gear", "review")))
+    found = [one["group"] for one in first["root_causes"]["failures"]]
+    assert found == ["Wrong black hat", "Wrong black bag"]
+    shown = ("choice", "choice_causes", "seeds", "selected", "generated")
+    assert [[one["action"][name] for name in shown] for one in (first, second)] == [
+        [["mine"], [], 3, 3, 0],
+        [["mine", "generate"], ["Wrong black bag"], 2, 3, 2],
+    ]
+
+
 def test_why_the_loop_ended_with_a_round(cv_site):
     site = cv_site(model={"gain": -0.01})
     run = site.drive(site.plan(roles=SMALL, chosen=site.methods()), workflow_file(*MINING_LOOP))

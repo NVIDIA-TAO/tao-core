@@ -12,6 +12,9 @@ A model is a JSON file here: what it scores, and where it fails.
      "groups": [{"name": "accessory=black hat", "kind": "attribute.violation", "queries": ["q1"],
                  "advice": "mine"}]}
 
+With ``astra_discover`` the analysis gives each group the name of a failure type (``failure_type``) and says
+in the ledger which attribute group its failures violate.
+
 ``rows``: how many rows it was trained on; its score is ``base + gain * rows``. ``groups``: its groups of
 failures, each with the action that the gap analysis advises from the second round on (in the first one it
 always advises to mine). A group with ``until`` is gone once the model was trained on so many rows; its cause
@@ -63,6 +66,8 @@ from khai.op import cli, container, plugins, progress
 from khai.op.components.data import read_jsonl, write_jsonl
 from khai.op.datasets import DatasetOverlap, dataset_index, dataset_rows, get_format, require_disjoint
 
+# the gap analysis methods that ask a vision model and keep a ledger
+WITH_LEDGER = (Method.ASTRA_ATTRIBUTE, Method.ASTRA_DISCOVER)
 PATHS = "KHAI_TEST_PATHS"  # container path -> path on this machine, as JSON (container_support.PATHS)
 # The error that this Job ends with, as JSON. ``killed``: as if out of memory. ``goes_on``: none, it works on
 # until it is asked to end, and says how far it is.
@@ -127,6 +132,11 @@ OF_NO_MODEL = {
     Operation.COMPILE: ComponentId.COMPILER,
     Operation.MEASURE: ComponentId.DEPLOYMENT_CHECKER,
 }
+
+
+def failure_type(group: Mapping[str, Any]) -> str:
+    """The name that a vision model gives to this group of failures: not that of the attribute group."""
+    return f"Wrong {group['name'].split('=')[1]}"
 
 
 def groups_left(weights: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -224,11 +234,16 @@ class Work(Copies):
         method, options = self.resolved.method(Module.GAP_ANALYSIS), request.get("options") or {}
         weights = self.artifacts.read_json(request["context"]["checkpoint"])
         rows = read_jsonl(self.artifacts.path(request["context"]["dataset"]))
+        types = method.name == Method.ASTRA_DISCOVER
+
+        def name_of(group: Mapping[str, Any]) -> str:
+            return failure_type(group) if types else group["name"]
+
         failures = [
             {
                 "id": f"F-{rank}",
                 "kind": group["kind"],
-                "slice": group["name"],
+                "slice": name_of(group),
                 "support": len(rows),
                 "affected_count": len(group["queries"]),
                 "affected_fraction": len(group["queries"]) / len(rows),
@@ -239,10 +254,10 @@ class Work(Copies):
             for rank, group in enumerate(groups_left(weights), 1)
         ]
         provenance = {"report": self.artifacts.put_json({"failures": failures, "method": method.name})}
-        if method.name == Method.ASTRA_ATTRIBUTE:
+        if method.name in WITH_LEDGER:
             if not (here(options["vocab_dir"]) / VOCABULARY).is_file():
                 raise ValueError(f"No vocabulary in {options['vocab_dir']}")
-            if method.params["verify"]:
+            if types or method.params["verify"]:
                 self.call(method.params)
             before = options.get("previous_ledger")
             earlier = self.artifacts.read_json(before)["rounds"] if before else []
@@ -251,12 +266,13 @@ class Work(Copies):
             rounds = [*earlier, seen]
             causes = {
                 f"RC-{number:02}": {
-                    "name": group["name"],
+                    "name": name_of(group),
                     "status": "open",
                     "attempts": [
-                        {"round": one["round"], "model_error_rate": one["rates"][group["name"]]}
+                        {"round": one["round"], "model_error_rate": one["rates"][name_of(group)]}
+                        | ({"task_groups": [group["name"]]} if types else {})
                         for one in rounds
-                        if group["name"] in one["rates"]
+                        if name_of(group) in one["rates"]
                     ],
                     "suggestion": {
                         "action": group["advice"] if earlier else Operation.MINE,
@@ -265,7 +281,7 @@ class Work(Copies):
                     },
                 }
                 for number, group in enumerate(weights["groups"], 1)
-                if any(group["name"] in one["rates"] for one in rounds)
+                if any(name_of(group) in one["rates"] for one in rounds)
             }
             ledger = {
                 "schema_version": "khai.root-cause-ledger.v1",

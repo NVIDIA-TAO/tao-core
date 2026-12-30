@@ -219,6 +219,7 @@ class Method(Name):
 
     TASK_METRICS = "task_metrics"  # gap_analysis
     ASTRA_ATTRIBUTE = "astra_attribute"  # gap_analysis: attribute-group failures verified by a VLM (Astra)
+    ASTRA_DISCOVER = "astra_discover"  # gap_analysis: failure types a VLM (Astra) defines from failures
     KNN_EMBEDDING = "knn_embedding"  # mining
     HYBRID_MINING = "hybrid_mining"  # failure retrieval and uncertainty exploration
     # gap_analysis and mining: the lowest-AP tuning queries and their attribute confusions; positive and

@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from khai.core.interfaces.sandbox import GatewaySandbox
     from khai.integrations.compute.backends.registered import WorkerComputes
     from khai.integrations.compute.connections import HostWorkerListener
+    from khai.integrations.llm.relay import NemoRelay
 
 _LOGGER = logging.getLogger(__name__)
 JOURNAL_DIR = "journal"  # <execution root>/journal: the compute controller's journal of its Projects and Jobs
@@ -128,6 +129,8 @@ class Application:
     health: SystemHealth | None = None
     # The sandboxes agents run their scripts in (exec_bash, exec_python); None: agents have no sandbox.
     sandbox: "GatewaySandbox | None" = None
+    # The NeMo Relay gateways started for the harness endpoint (KHAI_NEMO_RELAY=true); stopped on close.
+    relay: "NemoRelay | None" = None
 
     async def close_resources(self) -> None:
         """Close application-owned plans, RAG resources and agents' sandboxes after chat/plan work has
@@ -139,6 +142,8 @@ class Application:
                 await self.knowledge.close()
             if self.sandbox is not None:
                 await self.sandbox.close()
+            if self.relay is not None:
+                await asyncio.to_thread(self.relay.close)
         finally:
             try:
                 self.storage_endpoints.close()
@@ -210,6 +215,7 @@ class ApplicationFactory:
         chat = None
         sandbox = None
         cv_plans = None
+        relay = _nemo_relay(config)
         storage_endpoints = S3EndpointRegistry(telemetry=recorder)
         uploads = partial(_move_objects, storage_endpoints, _put_object, telemetry=recorder)
         downloads = partial(_move_objects, storage_endpoints, _get_object, telemetry=recorder)
@@ -219,9 +225,9 @@ class ApplicationFactory:
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
             execution = _gear_execution(config.cv) if config.worker_listener is not None else None
-            relay = None  # the files that go over the worker channel
+            worker_files = None  # the files that go over the worker channel
             if execution is not None:
-                relay = await asyncio.to_thread(GatewayFiles, execution.root / RELAY_DIR)
+                worker_files = await asyncio.to_thread(GatewayFiles, execution.root / RELAY_DIR)
             if config.worker_listener is not None:
                 if config.worker_listener.certificate is not None:  # files that cannot be used stop the start
                     await asyncio.to_thread(config.worker_listener.certificate.context)
@@ -232,7 +238,7 @@ class ApplicationFactory:
                     telemetry_store,
                     config.llm if config.cv is not None else None,
                     jobs=_sent_jobs(execution),
-                    files=relay,
+                    files=worker_files,
                 )
             if config.cv is not None:  # the site's model files come from its catalog sources
                 from khai.integrations.model_sources import model_store
@@ -257,7 +263,7 @@ class ApplicationFactory:
                     execution.worker_id,
                     uploads=uploads,
                     downloads=downloads,
-                    relay=relay,
+                    relay=worker_files,
                     telemetry=recorder,
                 )
                 config = replace(config, cv=replace(config.cv, compute=cv_compute))
@@ -317,7 +323,7 @@ class ApplicationFactory:
                     return _build_agents(_AgentSettings(
                         llm=model_settings, cv=cv_settings, gateway=config.gateway_agent,
                         knowledge=catalog, rag=config.knowledge, telemetry=recorder,
-                        restart_command=RESTART[live.mode] if live else "", sandbox=sandbox,
+                        restart_command=RESTART[live.mode] if live else "", sandbox=sandbox, relay=relay,
                         plans=cv_plans, supervised=lambda: cv_now().plans_enabled,
                     ), retrieval)
 
@@ -375,6 +381,7 @@ class ApplicationFactory:
                 telemetry=recorder,
                 health=health,
                 sandbox=sandbox,
+                relay=relay,
             )
         except BaseException:
             try:
@@ -384,6 +391,7 @@ class ApplicationFactory:
                     await sandbox.close()
                 if cv_plans is not None:
                     cv_plans.close()
+                await asyncio.to_thread(relay.close)
             finally:
                 try:
                     if resources is not None:
@@ -668,6 +676,33 @@ class _AgentSettings:
     sandbox: "GatewaySandbox | None" = None
     plans: CvPlans | None = None
     supervised: Callable[[], bool] = lambda: True
+    relay: "NemoRelay | None" = None
+
+
+def _nemo_relay(config: AppConfig) -> "NemoRelay":
+    """The NeMo Relay gateways for the harness endpoint, kept beside the database (owner-only); none
+    starts until a ``KHAI_NEMO_RELAY=true`` model profile asks for one."""
+    from khai.integrations.llm.relay import NemoRelay
+
+    base = Path(config.database.path).parent if config.database.path else Path.home() / ".khai"
+    return NemoRelay(base / "nemo-relay")
+
+
+def _harness_endpoint(llm: LLMSettings, relay: "NemoRelay | None") -> tuple[str, bool | None, bool]:
+    """The harness provider's base URL, HTTP flag and trace-header flag: through NeMo Relay when
+    ``KHAI_NEMO_RELAY`` is on and Relay runs (headers on, so Relay groups each session's calls), else
+    the configured endpoint as it is."""
+    if llm.nemo_relay is not None and relay is not None:
+        options = llm.nemo_relay
+        routed = relay.route(
+            llm.base_url,
+            binary=options.binary,
+            otlp_endpoint=options.otlp_endpoint,
+            service_name=options.service_name,
+        )
+        if routed is not None:
+            return routed, True, True
+    return llm.base_url, llm.allow_http, llm.trace_headers
 
 
 def _model_catalog(plans: CvPlans) -> CvModelCatalog:
@@ -710,15 +745,17 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         max_output_tokens=llm.max_output_tokens,
         supports_tools=cv is not None,
     )
+    base_url, allow_http, traced = _harness_endpoint(llm, settings.relay)
     chat_config = OpenAICompatibleConfig(
         model=model,
         capabilities=capabilities,
-        base_url=llm.base_url,
+        base_url=base_url,
         api_key_env_var=None if llm.anonymous else llm.api_key_env_var,
         timeout_seconds=llm.timeout_seconds,
         max_response_bytes=llm.max_response_bytes,
         output_token_parameter=OutputTokenParameter(llm.output_token_parameter),
-        allow_http=llm.allow_http,
+        allow_http=allow_http,
+        trace_headers=traced,
     )
     provider = OpenAICompatibleProvider(chat_config, telemetry=settings.telemetry)
     agent_model = AgentModelConfig(model=model, max_output_tokens=llm.max_output_tokens)
@@ -835,6 +872,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     plan_config = replace(
         chat_config, model=plan_model.model, base_url=profile.base_url, allow_http=profile.allow_http,
         api_key_env_var=profile.api_key_env_var if profile.api_key_set else None, use_responses=True,
+        trace_headers=llm.trace_headers,  # KHAI_LLM_TRACE_HEADERS only: KHAI_NEMO_RELAY routes the harness
     )
     plan_provider = OpenAICompatibleProvider(plan_config, telemetry=settings.telemetry)
     definition = plan_supervisor_definition(plan_model, internal, skills, sandbox=settings.sandbox is not None)

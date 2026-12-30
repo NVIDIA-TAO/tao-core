@@ -107,6 +107,12 @@ SENT_BY_METHOD = {
     ): "tuning-set images and attribute claims, to its VLM endpoint (verification); the failure groups' "
     "names and error rates by round, to the same endpoint (advice on mining or generating)",
     (
+        "gap_analysis",
+        "astra_discover",
+    ): "tuning-set images and queries, to its VLM endpoint (description of failed searches); those "
+    "descriptions, and the names and error rates of the failure types by round, to the same endpoint (the "
+    "failure types, and advice on mining or generating)",
+    (
         "synthetic",
         "zimage_t2i_v2",
     ): "prompts built from the failure groups' attributes, to the image generator; the generated images, "

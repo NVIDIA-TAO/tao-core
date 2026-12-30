@@ -151,6 +151,50 @@ def paths(given):
     return {name for name in ("to_mine", "to_generate", "to_own") if given[name] is not None}
 
 
+def typed_ledger(rules, **types):
+    """What astra_discover remembers. Its causes have the names of failure types, not of attribute groups: for
+    each one ``(name, action, the attribute groups that its failures violate now)``."""
+    causes = {
+        f"RC-{key}": {
+            "name": name,
+            "status": "open",
+            "suggestion": {"action": action},
+            "attempts": [{"round": 1, "task_groups": [BAGS]}, {"round": 2, "task_groups": groups}],
+        }
+        for key, (name, action, groups) in types.items()
+    }
+    return rules.objects.put_json({"schema_version": "khai.root-cause-ledger.v1", "causes": causes})
+
+
+COLOUR, VIEW = "Garment color mismatch", "Viewing direction missed"
+SHOES, HOODIE = "shoe color=black", "top outer type=hoodie"
+
+
+def test_a_failure_type_is_made_through_the_groups_that_its_failures_violate(rules):
+    known = typed_ledger(
+        rules, colour=(COLOUR, "generate", [HATS, SHOES, HOODIE]), view=(VIEW, "mine", [SHOES])
+    )
+    given = routed(rules, report((COLOUR, 3), (VIEW, 7), ledger=known), groups=(SHOES, HOODIE, BAGS))
+    # only the groups that the generator makes, the most frequent first, and none of an earlier round
+    choice = given["to_generate"]["choice"]
+    assert choice["causes"] == [
+        {"cause": "RC-colour", "name": SHOES, "failures": 3, "cause_name": COLOUR},
+        {"cause": "RC-colour", "name": HOODIE, "failures": 3, "cause_name": COLOUR},
+    ]
+    assert choice["share"] == pytest.approx(0.3)
+    assert choice["reason"].startswith("RC-colour, advised generate and made by the generator, hold 30%")
+    assert sent(given["to_generate"]) == {"F-1": "generate.synthetic", "F-2": "mine.a-model"}
+
+
+@pytest.mark.parametrize("groups", [[HATS], []], ids=["none that it can make", "none at all"])
+def test_a_failure_type_that_the_generator_cannot_make_is_mined(rules, groups):
+    known = typed_ledger(rules, colour=(COLOUR, "generate", groups))
+    given = routed(rules, report((COLOUR, 3), ledger=known), groups=(SHOES,))
+    assert given["to_generate"] is None and sent(given["to_mine"]) == {"F-1": "mine.a-model"}
+    reason = given["to_mine"]["choice"]["reason"]
+    assert reason.startswith("no cause advised generate is one the generator can make")
+
+
 @pytest.mark.parametrize("advice", ["mine", "generate"])
 def test_the_groups_of_the_sites_step_go_there_and_nowhere_else(rules, advice):
     """Whatever the analysis advises for them. The rule for the others does not count them."""

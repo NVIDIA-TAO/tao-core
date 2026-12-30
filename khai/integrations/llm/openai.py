@@ -41,6 +41,9 @@ _SUCCESS_STATUS_MIN = 200
 _SUCCESS_STATUS_MAX = 300
 _RESPONSE_CHUNK_BYTES = 64 * 1024
 _ENV_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A trace header's value: an identifier or label only (no spaces, no control characters, bounded), so a
+# value can never split a header or carry text. A value that does not match is left out.
+_TRACE_VALUE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 _FINISH_REASONS = {
     "stop": FinishReason.END_TURN,
     "length": FinishReason.MAX_TOKENS,
@@ -58,7 +61,13 @@ class OutputTokenParameter(str, Enum):
 
 @dataclass(frozen=True, kw_only=True)
 class OpenAICompatibleConfig:
-    """Pinned model/capabilities and an environment-variable credential reference."""
+    """Pinned model/capabilities and an environment-variable credential reference.
+
+    ``trace_headers``: send each request's correlation (``trace_headers``) as HTTP headers, so a tracing
+    gateway in front of the endpoint, such as NeMo Relay, can group the calls by session and record which
+    agent and plan made each one. Off by default: the endpoint then gets only ``Accept`` and
+    ``Authorization``.
+    """
 
     model: ModelRef
     capabilities: ModelCapabilities
@@ -69,6 +78,7 @@ class OpenAICompatibleConfig:
     output_token_parameter: OutputTokenParameter
     allow_http: bool = False
     use_responses: bool = False  # DEFT supervisor
+    trace_headers: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, ModelRef) or not isinstance(self.capabilities, ModelCapabilities):
@@ -82,6 +92,8 @@ class OpenAICompatibleConfig:
                 )
         if type(self.allow_http) is not bool:
             raise ValidationError("invalid_provider_config", "HTTP opt-in must be a boolean")
+        if type(self.trace_headers) is not bool:
+            raise ValidationError("invalid_provider_config", "Trace headers opt-in must be a boolean")
         self._validate_url()
         if (
             type(self.timeout_seconds) not in (int, float)
@@ -227,9 +239,12 @@ class OpenAICompatibleProvider:
                 "Configured provider credential is unavailable",
                 {"phase": "before_dispatch", "outcome": "not_started"},
             )
-        return await self._send(payload, credential)
+        extra = trace_headers(request.request_id, self._telemetry) if self._config.trace_headers else {}
+        return await self._send(payload, credential, extra)
 
-    async def _send(self, payload: dict[str, Any], credential: str | None) -> LLMTurn:
+    async def _send(
+        self, payload: dict[str, Any], credential: str | None, extra: dict[str, str] | None = None
+    ) -> LLMTurn:
         dependency_failure = None
         try:
             import httpx
@@ -243,10 +258,11 @@ class OpenAICompatibleProvider:
             raise dependency_failure
         failure = None
         try:
+            submission = (payload, credential, extra or {})
             if self._client is not None:
-                return await self._post(self._client, (payload, credential))
+                return await self._post(self._client, submission)
             async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
-                return await self._post(client, (payload, credential))
+                return await self._post(client, submission)
         except (httpx.TimeoutException, asyncio.TimeoutError):
             failure = ProviderError(
                 "provider_timeout",
@@ -265,7 +281,7 @@ class OpenAICompatibleProvider:
         raise failure
 
     async def _post(
-        self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str | None]
+        self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str | None, dict[str, str]]
     ) -> LLMTurn:
         content = await asyncio.wait_for(
             self._read_response(client, submission), timeout=self._config.timeout_seconds
@@ -273,12 +289,12 @@ class OpenAICompatibleProvider:
         return _decode_turn(content, self._config.model, responses=self._config.use_responses)
 
     async def _read_response(
-        self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str | None]
+        self, client: httpx.AsyncClient, submission: tuple[dict[str, Any], str | None, dict[str, str]]
     ) -> bytearray:
-        payload, credential = submission
+        payload, credential, extra = submission
         path = "/responses" if self._config.use_responses else "/chat/completions"
         endpoint = self._config.base_url.rstrip("/") + path
-        headers = {"Accept": "application/json"}
+        headers = {**extra, "Accept": "application/json"}
         if credential is not None:
             headers["Authorization"] = "Bearer " + credential
         async with client.stream(
@@ -307,6 +323,38 @@ class OpenAICompatibleProvider:
                 raise _http_failure(response.status_code, content, response.headers.get("Retry-After"))
 
         return content
+
+
+def trace_headers(request_id: str, telemetry: TelemetryRecorder | None) -> dict[str, str]:
+    """The correlation headers of one model request, for a tracing gateway in front of the endpoint.
+
+    ``x-nemo-relay-session-id`` (the chat session, else the plan) and ``x-nemo-relay-request-id`` (the
+    model request, the same on every retry of it) are NeMo Relay's correlation headers: its gateway
+    groups the call under that session. The ``x-khai-*`` headers name the KHAI session, chat turn
+    (``turn-id``), plan, agent invocation, agent, purpose and task the call was made for; a gateway that
+    records request headers, as NeMo Relay does, keeps them with the call. The values come from the
+    telemetry correlation bound where the call was made (``TelemetryRecorder.context``): identifiers and
+    labels only, never content or credentials. A value that is not a plain identifier
+    (``_TRACE_VALUE_PATTERN``) and every value without a telemetry recorder are left out.
+    """
+    ids, labels = telemetry.context() if telemetry is not None else ({}, {})
+
+    def safe(*values: Any) -> str | None:
+        """The first value that is a plain identifier."""
+        return next((v for v in values if type(v) is str and _TRACE_VALUE_PATTERN.fullmatch(v)), None)
+
+    candidates = {
+        "x-nemo-relay-session-id": safe(ids.get("session_id"), ids.get("plan_id")),
+        "x-nemo-relay-request-id": safe(request_id),
+        "x-khai-session-id": safe(ids.get("session_id")),
+        "x-khai-turn-id": safe(ids.get("request_id")),
+        "x-khai-plan-id": safe(ids.get("plan_id")),
+        "x-khai-invocation-id": safe(ids.get("invocation_id")),
+        "x-khai-agent": safe(labels.get("agent_name"), ids.get("agent_id")),
+        "x-khai-purpose": safe(labels.get("purpose")),
+        "x-khai-task": safe(labels.get("task_name")),
+    }
+    return {name: value for name, value in candidates.items() if value is not None}
 
 
 def _http_failure(status: int, content: bytearray, retry_after: str | None) -> ProviderError:

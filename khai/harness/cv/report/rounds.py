@@ -147,7 +147,7 @@ def round_record(parts: RoundParts, read_json: ReadJson) -> dict[str, Any]:
             "choice": parts.choice.get("actions"),
             "choice_share": parts.choice.get("share"),
             "choice_reason": parts.choice.get("reason"),
-            "choice_causes": [cause["name"] for cause in parts.choice.get("causes") or []],
+            "choice_causes": _generated_for(parts.choice.get("causes") or []),
             "generated": parts.generated.get("count"),
             # the failure groups that went to a step of the site, and the rows that it made for them
             "own_groups": list(parts.own_groups),
@@ -193,6 +193,13 @@ def _failure(
         "examples": ids[:EXAMPLES],
         "group_map": {"before": _mean_ap(ids, before), "after": _mean_ap(ids, after), "of": len(ids)},
     }
+
+
+def _generated_for(causes: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The failure groups of the round that it generated for. A failure type that a vision model has named is
+    one group, also when the images were made through several attribute groups
+    (``cause_name`` has its name)."""
+    return list(dict.fromkeys(cause.get("cause_name") or cause["name"] for cause in causes))
 
 
 def _grouped_count(failures: Sequence[Mapping[str, Any]]) -> int | None:

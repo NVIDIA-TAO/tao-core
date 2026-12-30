@@ -39,6 +39,7 @@ from khai.integrations.llm.openai import (
     OpenAICompatibleConfig,
     OpenAICompatibleProvider,
     OutputTokenParameter,
+    trace_headers,
 )
 
 
@@ -442,6 +443,8 @@ def test_missing_credential_is_safe(config, model_request, monkeypatch) -> None:
         ("max_response_bytes", False),
         ("max_response_bytes", 0),
         ("allow_http", "yes"),
+        ("trace_headers", "true"),
+        ("trace_headers", 1),
         ("output_token_parameter", "max_tokens"),
         ("model", {}),
     ],
@@ -863,3 +866,104 @@ def test_rejection_metadata_only_keeps_known_parameter_and_type(config, model_re
         asyncio.run(run())
     assert "provider_parameter" not in caught.value.detail and "provider_type" not in caught.value.detail
     assert "PRIVATE_" not in repr(caught.value.info.to_dict())
+
+
+_RESPONSES_ANSWER = {
+    "model": "reported-resolved-model",
+    "status": "completed",
+    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}],
+}
+
+
+def _sent_headers(config, model_request, *, telemetry=None, bind=None) -> list[httpx.Headers]:
+    captured = []
+
+    def handle(submitted: httpx.Request) -> httpx.Response:
+        captured.append(submitted.headers)
+        if submitted.url.path.endswith("/responses"):
+            return httpx.Response(200, json=_RESPONSES_ANSWER)
+        return httpx.Response(200, json=_completion())
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            provider = OpenAICompatibleProvider(config, client, telemetry=telemetry)
+            if bind is None:
+                await provider.generate(model_request)
+                return
+            with telemetry.bind(**bind):
+                await provider.generate(model_request)
+
+    asyncio.run(scenario())
+    return captured
+
+
+def _bound_recorder() -> TelemetryRecorder:
+    return TelemetryRecorder(SimpleNamespace(emit=lambda _: None), AccessScope(user_id="u", workspace_id="w"))
+
+
+def test_trace_headers_are_off_by_default(config, model_request) -> None:
+    recorder = _bound_recorder()
+    (headers,) = _sent_headers(config, model_request, telemetry=recorder, bind={"session_id": "sess-1"})
+    assert not config.trace_headers
+    assert not [name for name in headers if name.startswith(("x-nemo-relay-", "x-khai-"))]
+
+
+@pytest.mark.parametrize("use_responses", [False, True])
+def test_trace_headers_carry_the_bound_correlation_on_both_apis(config, model_request, use_responses) -> None:
+    recorder = _bound_recorder()
+    traced = replace(config, trace_headers=True, use_responses=use_responses)
+    bind = {"session_id": "sess-1", "request_id": "turn-7", "plan_id": "plan-3", "invocation_id": "inv-9"}
+    with recorder.bind_attributes(purpose="plan_supervisor", agent_name="cv", task_name="deft"):
+        (headers,) = _sent_headers(traced, model_request, telemetry=recorder, bind=bind)
+    assert headers["x-nemo-relay-session-id"] == "sess-1"
+    assert headers["x-nemo-relay-request-id"] == model_request.request_id
+    assert headers["x-khai-session-id"] == "sess-1"
+    assert headers["x-khai-turn-id"] == "turn-7"
+    assert headers["x-khai-plan-id"] == "plan-3"
+    assert headers["x-khai-invocation-id"] == "inv-9"
+    assert headers["x-khai-agent"] == "cv"
+    assert headers["x-khai-purpose"] == "plan_supervisor"
+    assert headers["x-khai-task"] == "deft"
+    assert headers["authorization"] == "Bearer test-only-credential"
+    others = [value for name, value in headers.items() if name != "authorization"]
+    assert all("test-only-credential" not in value for value in others)
+
+
+def test_a_plan_without_a_session_groups_its_calls_by_plan(config, model_request) -> None:
+    recorder = _bound_recorder()
+    (headers,) = _sent_headers(
+        replace(config, trace_headers=True), model_request, telemetry=recorder, bind={"plan_id": "plan-3"}
+    )
+    assert headers["x-nemo-relay-session-id"] == "plan-3"
+    assert "x-khai-session-id" not in headers
+
+
+def test_trace_headers_without_telemetry_send_only_the_request_id(config, model_request) -> None:
+    (headers,) = _sent_headers(replace(config, trace_headers=True), model_request)
+    traced = sorted(name for name in headers if name.startswith(("x-nemo-relay-", "x-khai-")))
+    assert traced == ["x-nemo-relay-request-id"]
+    assert headers["x-nemo-relay-request-id"] == model_request.request_id
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["has space", "line\r\nInjected: yes", "", "-leading-dash", "x" * 129, "caf\u00e9", "semi;colon"],
+)
+def test_unsafe_correlation_values_are_dropped_not_sent(value) -> None:
+    recorder = _bound_recorder()
+    with recorder.bind(session_id=value, plan_id="plan-3"):
+        headers = trace_headers("req-1", recorder)
+    assert "x-khai-session-id" not in headers
+    assert headers["x-nemo-relay-session-id"] == "plan-3"
+    assert trace_headers(value, None) == {}
+
+
+def test_trace_headers_cannot_replace_authorization_or_accept(config, model_request, monkeypatch) -> None:
+    import khai.integrations.llm.openai as module
+
+    monkeypatch.setattr(
+        module, "trace_headers", lambda *_: {"Authorization": "Bearer forged", "Accept": "text/plain"}
+    )
+    (headers,) = _sent_headers(replace(config, trace_headers=True), model_request)
+    assert headers["authorization"] == "Bearer test-only-credential"
+    assert headers["accept"] == "application/json"

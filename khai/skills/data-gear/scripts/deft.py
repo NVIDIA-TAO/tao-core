@@ -187,14 +187,14 @@ def cmd_analyze(args):
     s = settings(work)
     step = new_step(work, s, args.name, args.force)
     request = dict(evaluation(work, args.evaluation)["analysis_request"])
-    history = {}  # the round options KHAI gives astra_attribute in a round (in-image: astra only)
+    history = {}  # the round options KHAI gives an Astra method in a round (in-image: astra only)
     if args.round is not None:
         history["round"] = args.round
         history["pool_used"] = 0.0  # nothing trained yet; --trained gives the share trained so far
     if args.previous:
         ledger = (result(work, args.previous).get("provenance") or {}).get("ledger")
         if ledger is None:
-            sys.exit(f"step {args.previous!r} wrote no root-cause ledger (only astra_attribute does)")
+            sys.exit(f"step {args.previous!r} wrote no root-cause ledger (only the Astra methods do)")
         history["previous_ledger"] = ledger
     if args.trained:
         rows = result(work, data_step("mining_pool"))["profile"]["sample_count"]
@@ -389,9 +389,9 @@ def parser():
                   method="gap_analysis")
     sub.add_argument("--evaluation", required=True,
                      help="an evaluate step, or a keep-best step (its kept one)")
-    sub.add_argument("--round", type=int, help="astra_attribute: this round's number")
-    sub.add_argument("--previous", help="astra_attribute: the previous round's analyze step (its ledger)")
-    sub.add_argument("--trained", help="astra_attribute: the last train's <train>-selection step (pool_used)")
+    sub.add_argument("--round", type=int, help="Astra methods: this round's number")
+    sub.add_argument("--previous", help="Astra methods: the previous round's analyze step (its ledger)")
+    sub.add_argument("--trained", help="Astra methods: the last train's <train>-selection step (pool_used)")
 
     sub = command("route", cmd_route, "Route an analysis' failures to mine and generate (KHAI's router).")
     sub.add_argument("--analysis", required=True, help="the analyze step")

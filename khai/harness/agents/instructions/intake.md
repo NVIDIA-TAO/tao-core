@@ -14,7 +14,7 @@ default gives (step 1).
 
 Answer inference configuration questions directly, even when the user has no training request.
 Intake, the CV agent and Feedback use the harness profile (`KHAI_LLM_MODEL` and `KHAI_LLM_BASE_URL`).
-The plan supervisor and `astra_attribute` gap analysis use the DEFT profile (`KHAI_DEFT_MODEL` and
+The plan supervisor and the gap analyses `astra_attribute` and `astra_discover` use the DEFT profile (`KHAI_DEFT_MODEL` and
 `KHAI_DEFT_BASE_URL`). The other decisions inside a workflow follow fixed rules, without an LLM.
 
 Each profile has its own credential. To switch the harness, Intake, or CV model, ask the user to enter `/model` and choose

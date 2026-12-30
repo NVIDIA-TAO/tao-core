@@ -206,6 +206,23 @@ def test_an_analyze_job_takes_the_round_history_and_the_step_s_params(work):
     assert options == {"vocab_dir": "/khai/data/vocab", "round": 2, "pool_used": 0.25}
 
 
+def test_an_analyze_job_of_astra_discover_takes_the_round_history_too(work):
+    context = {"dataset_role": "proxy", "protocol": "khai-retrieval-cosine-map.v2",
+               "checkpoint": work.refs["checkpoint"], "dataset": work.refs["rows"],
+               "predictions": work.refs["predictions"], "embeddings": work.refs["embeddings"],
+               "snapshot": work.refs["proxy"]}
+    request = {"schema_version": 1, "task_profile": "embedding.retrieval.v1",
+               "options": {"vocab_dir": "/khai/data/vocab"}, "context": context}
+    spec = {"operation": "analyze", "component": "analyze.siglip2-pas.retrieval", "request": request,
+            "history": {"round": 2, "pool_used": 0.25},
+            "methods": {"gap_analysis": {"name": "astra_discover", "params": {"samples": 50}}}}
+    _, job = _prepare(work, "round-2-types", spec)
+    options = job["payload"]["options"]
+    method = options["methods"]["gap_analysis"]
+    assert (method["name"], method["params"]["samples"]) == ("astra_discover", 50)
+    assert options["request"]["options"] == {"vocab_dir": "/khai/data/vocab", "round": 2, "pool_used": 0.25}
+
+
 def _routing(component):
     decision = {"failure_id": "f1", "disposition": "propose", "reason_code": "ADVISED_GENERATE",
                 "component": {"component_id": component, "version": "1.0.0", "configuration": {}},

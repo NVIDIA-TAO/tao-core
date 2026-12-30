@@ -26,10 +26,11 @@ from khai.core.cv.defaults import with_methods
 from khai.core.cv.resolved import Uses, method_choice, resolve
 from khai.core.cv.schema.methods import params_model
 from khai.core.cv.validation import json_schema
-from khai.core.cv.vocab import ComponentId, Method, Module, Operation, operation_component
+from khai.core.cv.vocab import ComponentId, Module, Operation, operation_component
 from khai.core.workflow.cards import NO_NETWORK, VALUE_TYPES, StepCard
 from khai.core.workflow.references import fill, references, whole
 from khai.harness.cv.calibration import calibration_problems
+from khai.harness.cv.context import VLM_GAP_METHODS
 from khai.harness.cv.contracts import OPERATION_USES, contract
 from khai.harness.cv.formats import formats
 from khai.harness.cv.handed_on import lost_for_later, lost_results
@@ -266,9 +267,9 @@ class CvKit:
         """Lines of a card that are only for the rounds of a loop."""
         request, inside = job.get("request", {}), step.part is Part.LOOP
         if job["operation"] == Operation.ANALYZE:
-            # only this method remembers the rounds before, and no analysis outside the loop is one of them
+            # only these methods remember the rounds before, and no analysis outside the loop is one of them
             methods = [one["name"] for one in self.methods.get(Module.GAP_ANALYSIS.value, ())]
-            if not inside or Method.ASTRA_ATTRIBUTE not in methods:
+            if not inside or not set(VLM_GAP_METHODS) & set(methods):
                 request.pop("options", None)
 
     def _complete_route(self, step: DraftStep, draft: Draft) -> None:

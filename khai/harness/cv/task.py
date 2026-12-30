@@ -38,7 +38,7 @@ from khai.core.cv.workflows.steps import steps
 from khai.core.errors import KhaiError, ValidationError
 from khai.harness import __version__
 from khai.harness.cv.approval import execution_disclosure
-from khai.harness.cv.context import CvContext
+from khai.harness.cv.context import VLM_GAP_METHODS, CvContext
 from khai.harness.cv.defaults import DATA_ROOT_FIELD, SiteDefaults
 from khai.harness.cv.gears import CONFIG_FIELD, GearsContext, Teachers, render
 from khai.harness.cv.gpus import (
@@ -980,8 +980,8 @@ def _vlm_warnings(
     task: Mapping[str, Any], workflow: Workflow, context: CvContext, remote: Sequence[str] | None = None
 ) -> list[dict[str, Any]]:
     """``vlm_endpoint_loopback`` when the workflow runs the gap analysis (its ``analyzer`` steps) with
-    Astra's VLM checks, their endpoint (the gateway's DEFT VLM, else the method's) names the gateway's
-    machine (``localhost``, a loopback address), and the plan may run on a worker on another machine
+    Astra's VLM (``VLM_GAP_METHODS``), whose endpoint (the gateway's DEFT VLM, else the method's) names the
+    gateway's machine (``localhost``, a loopback address), and the plan may run on a worker on another machine
     (``remote``: those workers' ids; None when not known): the gap analysis runs in a container, in which
     that name means the worker's own machine, so its first question to the model would fail. None when every
     worker the plan may run on is on the gateway's machine: its Jobs get the URL as their containers reach
@@ -989,9 +989,12 @@ def _vlm_warnings(
     if ComponentKind.ANALYZER.value not in workflow.component_kinds:
         return []
     gap = with_methods(context.defaults, task.get("methods") or {})["methods"][Module.GAP_ANALYSIS.value]
-    if gap["default"] != Method.ASTRA_ATTRIBUTE or gap[Method.ASTRA_ATTRIBUTE.value].get("verify") is False:
+    if gap["default"] not in VLM_GAP_METHODS:
         return []
-    base_url = str((context.vlm_endpoint or gap[Method.ASTRA_ATTRIBUTE.value]).get("base_url") or "")
+    params = gap[Method(gap["default"]).value]
+    if params.get("verify") is False:
+        return []
+    base_url = str((context.vlm_endpoint or params).get("base_url") or "")
     if remote is not None and not remote:
         return []
     hint = loopback_hint(base_url, remote or ())

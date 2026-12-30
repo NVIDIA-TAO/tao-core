@@ -146,7 +146,7 @@ KHAI keeps one container per image running (`khai-op idle`) and starts each Job 
 Job. `$WORK` is mounted at `/khai/jobs`:
 
 ```
-# data_services: probe, snapshot, check_disjoint, and analyze without astra_attribute (no GPU)
+# data_services: probe, snapshot, check_disjoint, and analyze without an Astra method (no GPU)
 docker run --rm --init --user $(id -u):$(id -g) -e HOME=/tmp --shm-size 8g --network none \
   -e KHAI_IMAGE_DIGEST=sha256:<digest> \
   -v $WORK:/khai/jobs -v $DATA:/khai/data:ro -v $MODELS:/khai/models:ro \
@@ -160,8 +160,8 @@ docker run --rm --init --gpus '"device=0"' -e CUDA_VISIBLE_DEVICES=0 --user $(id
   -v $WORK:/khai/jobs -v $DATA:/khai/data:ro -v $MODELS:/khai/models:ro \
   --entrypoint khai-op ghcr.io/nvidia-tao/khai-pytorch@sha256:<digest> run ...
 
-# a Job whose method names an endpoint (base_url): analyze with astra_attribute (data_services, even
-# with verify false) and generate (pytorch, no GPU). The default network plus the host alias, in
+# a Job whose method names an endpoint (base_url): analyze with astra_discover or astra_attribute
+# (data_services, even with verify false) and generate (pytorch, no GPU). The default network plus the host alias, in
 # place of --network none, and each key by name only (astra: NVIDIA_API_KEY; SDG: KHAI_SDG_*)
 docker run ... --add-host host.docker.internal:host-gateway -e KHAI_SDG_API_KEY ... run ...
 ```

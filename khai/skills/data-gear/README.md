@@ -91,7 +91,7 @@ of an op from there, as a file.
 - A models root holding the model's Hugging Face snapshot (siglip2:
   `hf/google/siglip2-so400m-patch16-256/<revision>`), and PeopleNet for SDG.
 - A start checkpoint file.
-- For `astra_attribute` with `verify` (the VLM) and for SDG: the endpoints, and their keys in
+- For `astra_discover`, for `astra_attribute` with `verify` (the VLM) and for SDG: the endpoints, and their keys in
   environment variables.
 
 ## Keeping it current

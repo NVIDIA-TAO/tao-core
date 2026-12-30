@@ -79,7 +79,7 @@ siglip2-pas uses `retrieval.identities`: `binding.json` `data_format` names the 
 
 ### The PAS vocab folder
 
-`astra_attribute` analysis and SDG read attribute names from a vocab folder. It is not a role:
+The gap analyses `astra_attribute`, `astra_discover` and `deterministic_v2`, and SDG, read attribute names from a vocab folder. It is not a role:
 the binding config gives it as `gap_options.vocab_dir`, and the synthetic params give it as
 `vocab_dir`, both as paths in the container.
 

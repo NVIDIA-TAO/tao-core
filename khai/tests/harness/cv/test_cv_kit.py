@@ -186,11 +186,12 @@ def test_a_job_gets_the_other_values_that_its_work_decides_with():
     [
         (methods(), "gap", []),
         (methods("astra_attribute"), "gap", [VISION]),
+        (methods("astra_discover"), "gap", [VISION]),
         (methods("astra_attribute"), "mine", []),
         (methods(generates=True), "generate", [DRAWS, CHECKS, VISION]),
         (methods(generates=True), "gap", []),
     ],
-    ids=["no-checks", "checks", "mining", "generation", "analysis-beside-generation"],
+    ids=["no-checks", "checks", "types", "mining", "generation", "analysis-beside-generation"],
 )
 def test_a_job_reaches_only_the_servers_that_its_method_calls(chosen, step, servers):
     document = workflow_file() if "synthetic" in chosen else loop()
@@ -230,8 +231,9 @@ def test_a_site_that_lost_a_server_cannot_run_the_step():
 
 
 # ---- lines that are only for some steps --------------------------------------------------------------------
-def test_only_an_analysis_in_a_round_gets_what_the_rounds_before_found():
-    astra = methods("astra_attribute")
+@pytest.mark.parametrize("name", ["astra_attribute", "astra_discover"])
+def test_only_an_analysis_in_a_round_gets_what_the_rounds_before_found(name):
+    astra = methods(name)
     options = compiled(loop(), chosen=astra)["gap"]["task"]["job"]["request"]["options"]
     assert set(options) == {"round", "pool_used", "previous_ledger"}
     assert "options" not in compiled(loop())["gap"]["task"]["job"]["request"]  # this method remembers none

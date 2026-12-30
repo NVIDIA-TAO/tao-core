@@ -25,7 +25,7 @@ inputs:
 params:
   method:
     type: string
-    enum: [task_metrics, astra_attribute, deterministic_v2]
+    enum: [task_metrics, astra_attribute, astra_discover, deterministic_v2]
     default: ${plan.methods.gap_analysis}
 params_from: gap_analysis
 outputs:

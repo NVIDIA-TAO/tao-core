@@ -133,8 +133,11 @@ mine or generate per failure group, from its trend over the rounds, and the loop
 advice: the round generates for the groups advised to generate that the generator can make, when an
 image generator is registered (`/model` → `sdg`, see [Which model a plan
 uses](docs/apps/gateway-configuration.md#which-model-a-plan-uses)), and mines the failed searches of
-every other group. Training then uses every row mined and generated so far. The run record gives each
-round's split (`mine`, `generate` or both) and its reason.
+every other group. A failure group that is not an attribute group (a failure type the
+`astra_discover` gap analysis's VLM defined) is generated for through the attribute groups its failures
+violate that the generator can make (the ledger keeps them per round). Training then uses every row
+mined and generated so far. The run record gives each round's split (`mine`, `generate` or both) and its
+reason.
 
 A gap analysis only, training only, mining only or image generation only plan ends `completed` once its steps have run; it
 does not stop early at the KPI. A mining only plan also ends `completed`, with nothing mined, when the

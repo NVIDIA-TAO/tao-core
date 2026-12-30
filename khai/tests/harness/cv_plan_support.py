@@ -20,6 +20,7 @@ from khai.core.cv.kpi import SYSTEM_TASK
 from khai.core.cv.vocab import ArtifactSchema, Method
 from khai.core.errors import ValidationError
 from khai.core.workflow.cards import GATEWAY_SANDBOX
+from khai.harness.cv.context import VLM_GAP_METHODS
 from khai.harness.cv.formats import EVALUATION
 from khai.harness.cv.jobs import pin_gpus
 from khai.harness.cv.kit import CvKit
@@ -75,7 +76,7 @@ def methods(
         "mining": {"name": "knn_embedding", "params": {}},
         "gap_analysis": {"name": gap_analysis, "params": {}},
     }
-    if gap_analysis == Method.ASTRA_ATTRIBUTE:
+    if gap_analysis in VLM_GAP_METHODS:
         chosen["gap_analysis"]["params"] = endpoint(VISION_MODEL)
     if generates:
         params = {

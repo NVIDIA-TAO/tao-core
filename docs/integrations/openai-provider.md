@@ -31,6 +31,12 @@ parses. Finish reasons and provider-reported model/usage are preserved; missing
 usage stays unknown. Effective model aliases are metadata, not permission to
 change the requested model.
 
+`trace_headers=True` (off by default; the gateway's `KHAI_LLM_TRACE_HEADERS`) adds each request's
+correlation headers (`x-nemo-relay-session-id`, `x-nemo-relay-request-id`, `x-khai-*`) from the
+injected telemetry recorder's bound ids and labels, for a tracing gateway such as NeMo Relay set as the
+base URL. Only plain-identifier values are sent; they never replace `Authorization` or `Accept`. See
+[Tracing model calls through NeMo Relay](nemo-relay.md).
+
 HTTP redirects and implicit provider retries are disabled. HTTPS is required
 unless `allow_http=True` is explicitly chosen for a trusted local endpoint.
 Response sizes and total elapsed time are bounded; cancellation closes the active

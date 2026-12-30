@@ -19,13 +19,14 @@ from khai.harness.cv.context import (
     IMAGE_CHECKER,
     IMAGE_GENERATOR,
     VISION_MODEL,
+    VLM_GAP_METHODS,
     CvContext,
 )
 from khai.harness.cv.plan.data import vocab_dir
 from khai.harness.workflow.services import Service
 
 # The gap analysis methods that read the dataset's PAS vocabulary (``vocab_dir``).
-VOCABULARY_METHODS = (Method.ASTRA_ATTRIBUTE, Method.DETERMINISTIC_V2)
+VOCABULARY_METHODS = (*VLM_GAP_METHODS, Method.DETERMINISTIC_V2)
 # (a method's module, the param that says where the server is; None: its params themselves say it) -> the
 # server's name on a step card
 SERVERS = {
@@ -138,15 +139,17 @@ def as_service(endpoint: Mapping[str, Any]) -> Service:
 
 
 def pin_vlm(context: CvContext, methods: dict[str, Any]) -> Mapping[str, Any]:
-    """Astra's VLM endpoint (the gateway's, else the CV defaults'), pinned into ``methods`` (changed in
-    place) when their gap analysis runs Astra: the worker's route and its credential reference then stay
-    the same across gateway restarts."""
+    """Astra's VLM endpoint (the gateway's, else the CV defaults' for the method of the gap analysis), pinned
+    into ``methods`` (changed in place) when their gap analysis runs Astra (``VLM_GAP_METHODS``): the
+    worker's route and its credential reference then stay the same across gateway restarts."""
     gap = with_methods(context.defaults, methods)["methods"]["gap_analysis"]
-    astra = context.vlm_endpoint or gap[Method.ASTRA_ATTRIBUTE]
-    if gap["default"] == Method.ASTRA_ATTRIBUTE:
+    runs_astra = gap["default"] in VLM_GAP_METHODS
+    name = Method(gap["default"]) if runs_astra else Method.ASTRA_ATTRIBUTE
+    astra = context.vlm_endpoint or gap[name]
+    if runs_astra:
         params = methods.get("gap_analysis", {}).get("params", {})
         methods["gap_analysis"] = {
-            "name": Method.ASTRA_ATTRIBUTE.value,
+            "name": name.value,
             "params": {**params, **{key: astra[key] for key in ENDPOINT_PARAMS}},
         }
     return astra
