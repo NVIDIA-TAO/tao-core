@@ -202,9 +202,23 @@ def _status(decisions):
     return RoutingStatus.PROPOSED if decisions else RoutingStatus.NO_ACTION
 
 
+def made_groups(failure, cause, groups):
+    """The generator groups (``groups``) a failure's cause is made through: its own failure group when the
+    generator makes it, else (a cause named by a failure type a VLM defined, not by an attribute group) the
+    attribute groups its failures violate that the generator makes: its latest attempt's ``task_groups``, most
+    frequent first. Empty when there is none."""
+    if failure.get("slice") in groups:
+        return [failure["slice"]]
+    attempts = (cause or {}).get("attempts") or []
+    found = attempts[-1].get("task_groups") or [] if attempts else []
+    return [group for group in found if group in groups]
+
+
 def round_choice(report, ledger, groups, can_generate):
     """The failures the round generates for and why: ``({share, reason, causes}, [failure])``; every other
-    failure goes to mining (``advised``).
+    failure goes to mining (``advised``). A cause the generator cannot make by its name (a VLM-defined
+    failure type) is made through the attribute groups its failures violate (``made_groups``): one
+    ``causes`` entry per group, with ``cause_name`` naming the cause.
 
     The round generates for the failures of the open causes advised ``generate`` (``ledger``: the root-cause
     ledger the round's gap analysis wrote, whose causes are named by their failure group, a failure's
@@ -228,24 +242,29 @@ def round_choice(report, ledger, groups, can_generate):
         total += failure["affected_count"]
         if ((cause or {}).get("suggestion") or {}).get("action") == Operation.GENERATE:
             advice = True
-            if failure.get("slice") in groups:
-                chosen.append((key, failure))
+            made = made_groups(failure, cause, groups)
+            if made:
+                chosen.append((key, failure, made))
     if not chosen:
         why = "no cause advised generate is one the generator can make" if advice else NO_ADVICE
         return {"share": 0.0, "reason": f"{why}: {TO_MINING}", "causes": []}, []
-    share = sum(failure["affected_count"] for _, failure in chosen) / total
-    counts: dict[str, dict[str, Any]] = {}
-    for key, failure in chosen:
-        entry = counts.setdefault(key, {"cause": key, "name": failure["slice"], "failures": 0})
-        entry["failures"] += failure["affected_count"]
-    held = f"{', '.join(counts)}, advised generate and made by the generator, hold {share:.0%} of the open "
+    share = sum(failure["affected_count"] for _, failure, _ in chosen) / total
+    counts: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, failure, made in chosen:
+        for group in made:
+            entry = counts.setdefault((key, group), {"cause": key, "name": group, "failures": 0})
+            if group != failure["slice"]:
+                entry["cause_name"] = failure["slice"]
+            entry["failures"] += failure["affected_count"]
+    keys = ", ".join(dict.fromkeys(key for key, _, _ in chosen))
+    held = f"{keys}, advised generate and made by the generator, hold {share:.0%} of the open "
     held += "failures"
     if not can_generate:
         reason = f"{held}, but no generator is configured (/model sdg): {TO_MINING}"
         return {"share": share, "reason": reason, "causes": []}, []
     rest = "mines the others" if len(chosen) < len(report["failures"]) else "has none to mine"
     reason = f"{held}: the round generates for them and {rest}"
-    return {"share": share, "reason": reason, "causes": list(counts.values())}, [f for _, f in chosen]
+    return {"share": share, "reason": reason, "causes": list(counts.values())}, [f for _, f, _ in chosen]
 
 
 def advised(result, request, registry, ledger):

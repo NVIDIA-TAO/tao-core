@@ -118,6 +118,50 @@ def test_when_no_cause_it_can_make_is_advised_generate_every_failure_goes_to_min
         assert choice["reason"] == f"{why}: every failure goes to mining"
 
 
+# failure types an astra_discover VLM named
+COLOUR, VIEW = "Garment color mismatch", "Viewing direction missed"
+
+
+def typed_ledger(*causes):
+    """A ledger of astra_discover causes: one per ``(type name, advised action, task_groups of its latest
+    attempt)``; the type name is not an attribute group, so the generator cannot make it by name."""
+    advice = ledger(*((name, "open", action) for name, action, _ in causes))
+    for cause, (_, _, groups) in zip(advice["causes"].values(), causes):
+        cause["attempts"] = [{"round": 1, "task_groups": ["bag=yes"]}, {"round": 2, "task_groups": groups}]
+    return advice
+
+
+def test_a_failure_type_is_made_through_the_attribute_groups_of_its_latest_attempt():
+    report = pas_report((COLOUR, 30), (VIEW, 70))
+    advice = typed_ledger(
+        (COLOUR, "generate", [HAT, BLACK, "bottom color=pink", HOODIE]), (VIEW, "mine", [BLACK])
+    )
+
+    choice, failures = round_choice(report, advice, GROUPS, can_generate=True)
+
+    # only the groups the generator makes, most frequent first; the earlier attempt's groups are not used
+    assert choice["causes"] == [
+        {"cause": "RC-01", "name": BLACK, "failures": 30, "cause_name": COLOUR},
+        {"cause": "RC-01", "name": HOODIE, "failures": 30, "cause_name": COLOUR},
+    ]
+    assert (choice["share"], [failure["slice"] for failure in failures]) == (pytest.approx(0.3), [COLOUR])
+    assert choice["reason"].startswith("RC-01, advised generate and made by the generator, hold 30%")
+
+
+def test_a_failure_type_without_a_group_the_generator_makes_is_mined():
+    report = pas_report((COLOUR, 30), (VIEW, 70))
+    cases = (
+        typed_ledger((COLOUR, "generate", [HAT]), (VIEW, "generate", [])),
+        ledger((COLOUR, "open", "generate")),
+    )
+
+    for advice in cases:   # groups the generator cannot make, none, or no attempts at all (an older ledger)
+        choice, failures = round_choice(report, advice, GROUPS, can_generate=True)
+
+        assert (choice["causes"], failures) == ([], [])
+        assert choice["reason"].startswith("no cause advised generate is one the generator can")
+
+
 def test_a_round_that_generates_for_every_failure_has_none_to_mine():
     report = pas_report((BLACK, 30), (HOODIE, 10))
     advice = ledger((BLACK, "open", "generate"), (HOODIE, "open", "generate"))
