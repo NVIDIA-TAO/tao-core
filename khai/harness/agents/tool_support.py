@@ -39,25 +39,22 @@ APPROVAL_PENDING = "approval_pending"
 
 @dataclass(frozen=True, kw_only=True)
 class KhaiCvToolSettings:
-    """Where the khai.cv config is, and the agents' tool limits.
+    """The gateway's working folder, and the agents' tool limits.
 
-    ``config_path`` is every action's config; ``work_dir`` (absolute) is the folder its relative paths
-    resolve against, default the config file's own folder. ``max_tool_rounds`` limits the model calls of one
-    agent run, ``max_tool_calls`` its tool calls, and ``tool_timeout_seconds`` is each tool call's
-    deadline (``cv_agent`` runs a whole CV agent within it). A chat turn lasts at most
-    ``turn_timeout_seconds`` and starts at most ``max_handoffs`` CV agent runs; a CV agent or plan
-    supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations ``RegisteredCompute``) and
-    ``model_store`` are the composition root's injected providers. The gateway supplies its DEFT
-    profile in ``vlm_endpoint``, its synthetic-data services in ``sdg_endpoint`` (``/model sdg``) and only
-    those profiles' key references and base URLs in ``credentials``.
-    Standalone callers may use the older ``llm_endpoint``. ``vlm_check`` is an optional probe, and
-    ``log_dir`` (absolute) is the gateway's log folder, which
-    ``diagnose`` and ``search_logs`` read; None: no log.
+    ``work_dir`` (absolute) has the plans, their files and the optional site file (``CvConfig``).
+    ``max_tool_rounds`` limits the model calls of one agent run, ``max_tool_calls`` its tool calls, and
+    ``tool_timeout_seconds`` is each tool call's deadline (``cv_agent`` runs a whole CV agent within it). A
+    chat turn lasts at most ``turn_timeout_seconds`` and starts at most ``max_handoffs`` CV agent runs; a CV
+    agent or plan supervisor run at most ``run_timeout_seconds``. ``compute`` (khai.integrations
+    ``RegisteredCompute``) and ``model_store`` are the composition root's injected providers. The gateway
+    supplies its DEFT profile in ``vlm_endpoint``, its synthetic-data services in ``sdg_endpoint`` (``/model
+    sdg``) and only those profiles' key references and base URLs in ``credentials``. Standalone callers may
+    use the older ``llm_endpoint``. ``vlm_check`` is an optional probe, and ``log_dir`` (absolute) is the
+    gateway's log folder, which ``diagnose`` and ``search_logs`` read; None: no log.
     """
 
-    config_path: Path
+    work_dir: Path
     plans_enabled: bool = True
-    work_dir: Path | None = None
     log_dir: Path | None = None
     max_tool_rounds: int = DEFAULT_CV_MAX_TOOL_ROUNDS
     max_tool_calls: int = DEFAULT_CV_MAX_TOOL_CALLS

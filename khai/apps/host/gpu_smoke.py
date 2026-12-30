@@ -130,8 +130,7 @@ class GpuSmokeRunner:
         if tests is None:
             raise CapabilityError(
                 "gpu_smoke_needs_gear_site",
-                "The GPU smoke test runs like a plan: set KHAI_WORK_DIR to the working folder whose site.json"
-                " declares the stores",
+                "The GPU smoke test runs like a plan: set KHAI_WORK_DIR to the gateway's working folder",
             )
         step = _StepReport(uuid.uuid4().hex[:12], report)
         storage_url = None

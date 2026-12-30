@@ -227,23 +227,43 @@ The component maps go further: [apps](docs/apps/components.md), [harness](docs/h
 
 ## Working folder
 
-`KHAI_WORK_DIR` is the gateway's folder on this machine (onboarding offers `$HOME/.khai/working_directory`). `scripts/sandbox.sh create` and `scripts/container.sh run` create it, its `data/` and `models/` stores and `logs/gateway/`, owned by your group, group-writable and setgid, and mount it read-write at the same path into the sandbox or container. The gateway runs as the image's user, which `scripts/build_image.sh` builds with your uid, and with your group (OpenShell `run_as_group`, Docker `--group-add`); the gear containers run as your uid and group (`container_user` below), and a GPU worker of this machine as you. So you, the gateway, the worker and the gear containers use the folder as one account: each can read and change what another wrote, whatever its mode (khai writes some files `0600` and SQLite its databases `0644`), and files you copy in need no `chmod`. `scripts/sandbox.sh` and `scripts/container.sh` refuse an image built for another uid, including one built before the uid followed the account (uid 1000): rebuild it with `scripts/build_image.sh`. Files a gateway of another uid wrote keep their owner; take them over with `sudo chown -R "$(id -u):$(id -g)" <KHAI_WORK_DIR>`, and change `container_user` in an existing `site.json` yourself. The path must be absolute and must not hold this checkout, and may not contain a comma, colon, quote or backslash (the mount settings are lists).
+`KHAI_WORK_DIR` is the gateway's folder on this machine (onboarding offers `$HOME/.khai/working_directory`). `scripts/sandbox.sh create` and `scripts/container.sh run` create it, its `data/` and `models/` stores and `logs/gateway/`, owned by your group, group-writable and setgid, and mount it read-write at the same path into the sandbox or container. The gateway runs as the image's user, which `scripts/build_image.sh` builds with your uid, and with your group (OpenShell `run_as_group`, Docker `--group-add`); the containers of the steps run as the gateway's user with the folder's group (`container_user` below), and a GPU worker of this machine as you. So you, the gateway, the worker and the gear containers use the folder as one account: each can read and change what another wrote, whatever its mode (khai writes some files `0600` and SQLite its databases `0644`), and files you copy in need no `chmod`. `scripts/sandbox.sh` and `scripts/container.sh` refuse an image built for another uid, including one built before the uid followed the account (uid 1000): rebuild it with `scripts/build_image.sh`. Files a gateway of another uid wrote keep their owner; take them over with `sudo chown -R "$(id -u):$(id -g)" <KHAI_WORK_DIR>`, and when the folder has a `site.json` with `container_user`, change it there too, or remove it. The path must be absolute and must not hold this checkout, and may not contain a comma, colon, quote or backslash (the mount settings are lists).
 
 Checked on OpenShell 0.1.6 (Docker driver, Linux) with an image built for uid 1001: the gateway ran as uid 1001 and, inside the sandbox, read and opened for writing every file of a dataset and a model copied in with `cp -a` (13,751 files `0644`, one `0600`), created and removed a file in each of their 12,922 folders and edited a `0644` file in place; the account read and appended to the `0600` record the gateway wrote with `atomic_json`, and owns the gateway's database of the plans and its log. The state volume handover of `scripts/container.sh run` was run on a throwaway volume; the plain Docker gateway was not run with this change.
 
-The khai-cv config is built in: [`khai/apps/config/khai-cv.json`](khai/apps/config/khai-cv.json). It names no image: the master skills do, in the front matter of their `SKILL.md` ([`khai/skills/data-gear/SKILL.md`](khai/skills/data-gear/SKILL.md)), so a new image is a commit and a gateway image rebuild. Its paths are relative to the working folder:
+Where KHAI keeps its files there, and its usual values, are in the code ([`khai/harness/cv/site.py`](khai/harness/cv/site.py)); there is no configuration file for them. The images are in the master skills, in the front matter of their `SKILL.md` ([`khai/skills/data-gear/SKILL.md`](khai/skills/data-gear/SKILL.md)), so a new image is a commit and a gateway image rebuild. The working folder has:
 
 | Path | Holds |
 | --- | --- |
-| `site.json` | The site: the `data/` and `models/` stores and this machine's gear values (`data_gear`); the model sources' keys are in `.env`, not here ([Model sources](#model-sources)). Written when missing, never overwritten. It names no images, no skills, no models and no CV methods: the model catalog is khai's built-in model configurations (`khai/core/cv/config/models`, today `siglip2-pas` for `embedding.retrieval.v1`), one binding per model, the CV defaults are khai's (`khai/core/cv/defaults.py`) and a plan's request chooses its methods (`methods`); a site file that still lists `bindings` or has `cv_defaults` is refused. |
+| `site.json` | Optional, and only an admin writes it: what is different on this site ([below](#the-site-file)). The model sources' keys are in `.env`, not here ([Model sources](#model-sources)). It names no images, no skills, no models and no CV methods: the model catalog is khai's built-in model configurations (`khai/core/cv/config/models`, today `siglip2-pas` for `embedding.retrieval.v1`), one binding per model, the CV defaults are khai's (`khai/core/cv/defaults.py`) and a plan's request chooses its methods (`methods`); a site file that still lists `bindings` or has `cv_defaults` is refused. |
 | `data/`, `models/` | The stores; the gear containers mount them read-only. |
 | `state/` | The database of the plans (`plans.sqlite`) and a folder for each plan (`work/<plan>`). A `loop.sqlite` there has the [plans of an earlier version](docs/harness/cv-workflow-plans.md#plans-of-earlier-versions), and KHAI only reads it. |
 | `gears/` | What the gears make: the folders of the running steps (`gears/steps`), what the steps have made (`gears/objects`) and the workers' journals (`gears/compute`). |
 | `logs/gateway/` | The OpenShell or Docker gateway's output, one log per start named by its start time in UTC. |
 
-`site.json`'s optional `data_gear` section holds what differs per machine. Under `execution` it has `worker_id`, `container_user` (onboarding writes `<your uid>:<your group>`: the gateway's user, so the containers can write the folders the gateway creates for them and the gateway and you can change what they write), `shm_size` (the built-in config says `8g`), `transfers_url` (object storage for workers that share no folder with the gateway; without it their files go over the worker's connection) and `min_free_gb`. Beside `execution`, `keep_files_days` (default 7) says how long the large files of an ended plan stay in KHAI's file store.
+### The site file
 
-Its optional `servers` names servers that your own steps call ([how](docs/harness/add-your-own.md#a-server-of-your-own)).
+Most sites need no `site.json`. Write one into the working folder only for what is different on your site, and restart the gateway. For example, for workers with small disks, and S3 for large files:
+
+```json
+{
+  "data_gear": {"execution": {"min_free_gb": 50, "transfers_url": "s3://my-bucket/khai/"}}
+}
+```
+
+| Setting | What it does | Without it |
+| --- | --- | --- |
+| `stores.data`, `stores.models` | The folders for data and models. A relative `root` is in the working folder. The gateway must see a folder outside it too (`KHAI_SANDBOX_MOUNTS`) | `data` and `models` in the working folder |
+| `stores.sources.mirror` | Local copies of model files | None |
+| `data_gear.execution.container_user` | The account (`user[:group]`) of the containers | The gateway's user with the group of the working folder, so the gateway, the containers and you can change what the others write. For a gateway that runs as root: `1000` with that group |
+| `data_gear.execution.shm_size` | The shared memory of each container | `8g` |
+| `data_gear.execution.min_free_gb` | The free disk space that a worker needs before a step starts | `200` |
+| `data_gear.execution.worker_id` | Use only this worker | All registered workers |
+| `data_gear.execution.transfers_url` | Object storage for workers that share no folder with the gateway | Their files go over the worker's connection |
+| `data_gear.keep_files_days` | How long the large files of an ended plan stay in KHAI's file store | `7` |
+| `servers` | Servers that your own steps call ([how](docs/harness/add-your-own.md#a-server-of-your-own)) | None |
+
+A file that onboarding wrote in an earlier version still works. It only repeats these values, so you can delete it when you have changed nothing in it.
 
 Steps, gears, pipelines and models of your own do not stand in `site.json`. A skill is a folder in `khai/skills`, and KHAI loads
 all of them. The master skill that uses an image has its address. See how to add [a step](docs/harness/add-your-own.md),
@@ -251,7 +271,7 @@ all of them. The master skill that uses an image has its address. See how to add
 
 A GPU worker's working directory is its `KHAI_TARGET_ROOT` (for example `~/khai-worker`), which only the worker knows. Its containers may mount only inside its `data/` folder, which is also where its transfers keep their files; its environment, state and `worker.json` beside it stay out of reach. When the worker runs on the gateway's machine (onboarding installs it on request), the gateway's working folder is that `data/` folder, so they share files directly; the sandboxed gateway never reaches the worker's code, which runs on this machine with access to Docker.
 
-Without `KHAI_WORK_DIR` the gateway has no plans and no GPU smoke test; plans also need `KHAI_LLM_MODEL` and the worker listener. `KHAI_CV_CONFIG` is retired: the gateway refuses to start with it set (`retired_setting`). To move a deployment that used it, set `KHAI_WORK_DIR` to the folder its config was in, and move the config's `worker_id`, `container_user`, `shm_size`, `transfers_url` and `min_free_gb` into that folder's `site.json` (`data_gear`); the built-in config replaces the rest. To share it with a worker on this machine, the folder must lie inside that worker's `<KHAI_TARGET_ROOT>/data`.
+Without `KHAI_WORK_DIR` the gateway has no plans and no GPU smoke test; plans also need `KHAI_LLM_MODEL` and the worker listener. `KHAI_CV_CONFIG` is retired: the gateway refuses to start with it set (`retired_setting`). To move a deployment that used it, set `KHAI_WORK_DIR` to the folder its config was in, and move the config's `worker_id`, `container_user`, `shm_size`, `transfers_url` and `min_free_gb` into that folder's `site.json` (`data_gear`); KHAI's own values replace the rest. To share it with a worker on this machine, the folder must lie inside that worker's `<KHAI_TARGET_ROOT>/data`.
 
 ### Model sources
 

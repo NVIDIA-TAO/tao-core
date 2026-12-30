@@ -21,8 +21,8 @@ this folder; it is moving to the TAO repositories. The rules below still set its
 **Read this before you change anything about a gear, DEFT, a step, a model or a Docker image.** A gear is a folder in `skills/`. It is
 not code of the harness. The harness has a generic workflow engine that runs the steps of any skill.
 
-Before, the gears, their steps and their images were fixed in the harness and in `khai-cv.json`. Each new step needed a change in four or
-more places there. That design was removed on purpose. Do not bring any part of it back, also not as a quick fix.
+Before, the gears, their steps and their images were fixed in the harness and in a file `apps/config/khai-cv.json`. Each new step needed
+a change in four or more places there. That design was removed on purpose, and the file with it. Do not bring any part of it back, also not as a quick fix.
 
 ### 1. Ask who needs the change
 
@@ -51,11 +51,12 @@ more places there. That design was removed on purpose. Do not bring any part of 
 
 ### 3. Never do this
 
-1. **Never write the address of a Docker image anywhere but in the front matter of a master skill.** Not in `apps/config/khai-cv.json`,
-   `site.json`, `.env`, Python code, a step card or the settings of a worker. A step card has only the short name, such as `pytorch`.
+1. **Never write the address of a Docker image anywhere but in the front matter of a master skill.** Not in `site.json`,
+   `.env`, Python code, a step card or the settings of a worker. A step card has only the short name, such as `pytorch`.
    The one exception is the image of the sandbox for agents' code (`KHAI_EXEC_IMAGE`), because it belongs to no gear.
 2. **Never add a list that says which operation, step or model runs in which image.** The step card and the master skill say it.
-3. **Never add a list of allowed images or skills** to the gateway, a worker or the site file.
+3. **Never add a list of allowed images or skills** to the gateway, a worker or the site file. And never bring `khai-cv.json` or another
+   configuration file of KHAI back: KHAI's own values are in `harness/cv/site.py`.
 4. **Never put a gear, a step or DEFT into the engine.** `harness/workflow/` and `core/workflow/` know no gear and no computer vision.
 5. **Never put the logic of one gear or one step into `harness/cv/`.** No package for a gear, no session or runner for it, and no
    `if gear == "data"`. When a gear needs another behavior, write a method in its `gear.py`.
@@ -65,7 +66,8 @@ more places there. That design was removed on purpose. Do not bring any part of 
 8. **Never load code that an agent wrote into the gateway.** It runs in a sandbox. Code in `skills/` has all rights of the gateway, and
    KHAI cannot stop it when it hangs. So keep it short, and review it like the harness.
 
-`site.json` is only for what differs from one machine to another, such as folders, disk space, S3 and the site's own servers.
+`site.json` is optional. It is only for what differs from one machine to another, such as folders, disk space, S3 and the site's own servers.
+Every new setting in it needs a value that works without the file.
 
 **What is still left of the old design.** A few places in the harness still name a skill or ask which gear it is. And the request for
 KHAI's own three gears is still described outside `skills/`: the kinds of steps in `core/cv/workflows/`, and their checks in
@@ -104,8 +106,8 @@ khai workflow check <folder of the new skill>              # what it runs, and w
 python -m pytest tests/checks tests/harness/workflow       # from this folder
 ```
 
-`tests/checks/test_gears_stay_in_skills.py` fails when an image address, a key for images in the configuration, or the name or a file of
-a gear comes back into the harness. When it fails, move your change into a skill. Do not change the test to make it pass, unless the user
+`tests/checks/test_gears_stay_in_skills.py` fails when an image address, a configuration file, a setting for images, or the name or a
+file of a gear comes back into the harness. When it fails, move your change into a skill. Do not change the test to make it pass, unless the user
 asks for exactly that.
 
 ## Package responsibilities

@@ -122,7 +122,7 @@ def test_without_a_model_default_compaction_is_off_and_only_an_explicit_one_fail
 @pytest.mark.parametrize("with_cv", [False, True])
 def test_composition_uses_estimator_for_configured_model_and_all_shared_loop_agents(with_cv):
     configured = settings(KHAI_DEFT_MODEL="plan", KHAI_DEFT_BASE_URL="https://plan.example/v1")
-    cv = KhaiCvToolSettings(config_path=Path("/configured/cv.json")) if with_cv else None
+    cv = KhaiCvToolSettings(work_dir=Path("/work")) if with_cv else None
     agents = _build_agents(
         _AgentSettings(
             llm=configured,

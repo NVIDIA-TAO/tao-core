@@ -42,7 +42,6 @@ DEFT_SKILLS = frozenset(card.skill for card in CARDS.values())
 # The ready files: ``data-gear``, ``hpo-gear`` and ``model-gear`` are the ones at the top of these skills
 FILES = {skill: SKILLS_ROOT / skill / "workflow.yaml" for skill in ("data-gear", "hpo-gear", "model-gear")}
 FILES |= {path.stem: path for skill in FILES for path in SKILLS_ROOT.glob(f"{skill}/workflows/*.yaml")}
-SITE_CONFIG = Path(__file__).resolve().parents[2] / "apps" / "config" / "khai-cv.json"
 IMAGES = {name: url for master in SKILLS.masters().values() for name, url in master.images.items()}
 SERVERS = {
     VISION_MODEL: Service("http://vision.example/v1", "a-vision-model", "VISION_KEY"),

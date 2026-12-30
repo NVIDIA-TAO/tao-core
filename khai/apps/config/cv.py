@@ -22,9 +22,6 @@ from khai.harness.agents.tool_support import (
 
 DEFAULT_PLAN_POLL_SECONDS = 5.0
 DEFAULT_MAX_EXECUTING_PLANS = 1
-# The khai-cv config built into khai.apps: the gear images and which operation runs in which. Its
-# relative paths (site.json, the loop database, the gear folders) resolve against KHAI_WORK_DIR.
-BUILTIN_CV_CONFIG = Path(__file__).with_name("khai-cv.json")
 # Where the gateway's logs are under KHAI_WORK_DIR: scripts/lib/common.sh gateway_log_dir, whose
 # gateway_script writes one log per gateway start there. A diagnosis searches them.
 GATEWAY_LOGS = Path("logs", "gateway")
@@ -61,8 +58,8 @@ def plan_runtime_settings(environment: Mapping[str, str]) -> PlanRuntimeSettings
 
 
 def cv_tool_settings(environment: Mapping[str, str]) -> KhaiCvToolSettings | None:
-    """Read KHAI_WORK_DIR and the KHAI_CV_* variables into the built-in config's settings (the gateway's
-    logs in KHAI_WORK_DIR's ``GATEWAY_LOGS``); return None when KHAI_WORK_DIR is unset (no CV tools)."""
+    """Read KHAI_WORK_DIR and the KHAI_CV_* variables (the gateway's logs are in KHAI_WORK_DIR's
+    ``GATEWAY_LOGS``); return None when KHAI_WORK_DIR is unset (no CV tools)."""
     work_dir = environment.get("KHAI_WORK_DIR", "").strip()
     if not work_dir:
         return None
@@ -89,7 +86,6 @@ def cv_tool_settings(environment: Mapping[str, str]) -> KhaiCvToolSettings | Non
     if not all(math.isfinite(value) for value in timeouts.values()):
         raise ValidationError("invalid_cv_setting", "The KHAI_*_TIMEOUT_SECONDS settings must be finite")
     return KhaiCvToolSettings(
-        config_path=BUILTIN_CV_CONFIG,
         work_dir=Path(work_dir),
         log_dir=Path(work_dir) / GATEWAY_LOGS,
         max_tool_rounds=rounds,

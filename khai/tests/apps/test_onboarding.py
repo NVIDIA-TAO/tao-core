@@ -21,6 +21,7 @@ import unittest
 from pathlib import Path
 
 from khai.apps.config.dotenv import parse_dotenv
+from khai.harness.cv.site import CvConfig
 
 ROOT = Path(__file__).resolve().parents[2]  # khai/: the folder onboarding.sh and scripts/ live in
 # The uid of the image's user and the gear containers (lib/common.sh GATEWAY_UID): this account's, 1000 for root.
@@ -372,7 +373,7 @@ class OnboardingTests(unittest.TestCase):
         if shutil.which("systemd-analyze"):
             subprocess.run(["systemd-analyze", "--man=no", "verify", str(unit)], check=True, capture_output=True)
         self.assertNotIn(API_KEY, unit.read_text() + result.stdout + result.stderr + self.log.read_text())
-        self.assertTrue((self.work / "site.json").is_file())
+        self.assertTrue((self.work / "data").is_dir())
         self.assertFalse(self.khai_command().exists())
         self.assertIn(["--user", "enable", unit.name], self.calls("systemctl"))
         self.assertEqual(self.calls("curl")[0][-1], "http://127.0.0.1:18650/v1/user")
@@ -392,7 +393,7 @@ class OnboardingTests(unittest.TestCase):
         )
         result = self.onboard("host", "y", "", "", "", "")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((worker / "data/site.json").is_file())
+        self.assertTrue((worker / "data/data").is_dir())
         self.assertTrue(self.khai_command().is_file())
         self.assertIn("KHAI_HOST_PORT=12333", Path(f"{self.log}.worker").read_text())
         self.assertIn("KHAI_HOST=::1", Path(f"{self.log}.worker").read_text())
@@ -626,11 +627,10 @@ class OnboardingTests(unittest.TestCase):
             mode = folder.stat().st_mode
             self.assertTrue(mode & stat.S_ISGID and mode & stat.S_IWGRP, (folder, oct(mode)))
             self.assertEqual(folder.stat().st_gid, os.getgid())
-        site = json.loads((self.work / "site.json").read_text(encoding="utf-8"))
-        self.assertNotIn("bindings", site)  # the models are the built-in configurations, not the site's
-        self.assertEqual(site["stores"]["data"], {"backend": "local", "root": "data"})
-        # The containers run as this account, as the gateway does.
-        self.assertEqual(site["data_gear"], {"execution": {"container_user": f"{GATEWAY_UID}:{os.getgid()}"}})
+        self.assertFalse((self.work / "site.json").exists())  # only an admin writes one
+        # Without one, the containers run as this account, as the gateway does.
+        execution = CvConfig.load(self.work).gear_execution
+        self.assertEqual(execution.container_user, f"{GATEWAY_UID}:{os.getgid()}")
         self.assertIn("KHAI_HOST=<address of this machine> KHAI_HOST_PORT=2444", result.stdout)
 
         (self.work / "site.json").write_text('{"cv_defaults": {}}\n', encoding="utf-8")
@@ -766,7 +766,7 @@ class OnboardingTests(unittest.TestCase):
             result.stdout,
         )
         self.assertIn("Every machine that reaches port 2333 can register as a worker", result.stdout)
-        self.assertIn("gear files reach it over S3", result.stdout)
+        self.assertIn("the gateway sends it the files of a plan", result.stdout)
 
     def test_the_working_folder_must_be_absolute_and_outside_this_checkout(self):
         self.install_stubs(openshell=False)
@@ -779,7 +779,7 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn(f"{self.root.parent} is a folder holding this checkout", result.stderr)
         self.assertIn("/srv/a,b is a path with a quote, backslash, comma or colon", result.stderr)
         self.assertEqual(self.settings()["KHAI_WORK_DIR"], str(chosen))
-        self.assertTrue((chosen / "site.json").is_file())
+        self.assertTrue((chosen / "data").is_dir())
 
     def test_restart_uses_workspace_ports_and_replaces_old_openshell_forwards(self):
         self.install_stubs()
@@ -1094,8 +1094,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertNotIn("NGC_API_KEY", self.inference_keys(self.settings()))
         self.assertIn("No NGC API key yet: the GPU smoke test and other ngc:// model downloads need one", result.stdout)
         self.assertIn("/ngc_api and /hugging_face", result.stdout)
-        site = json.loads((self.work / "site.json").read_text(encoding="utf-8"))
-        self.assertNotIn("sources", site["stores"])  # the gateway reads the keys from its configuration
 
         # Keys an older .env holds are carried over: staged privately, never written to .env or its backup.
         env = self.root / ".env"

@@ -82,7 +82,7 @@ the program in it afterwards. What else is different from a container that you s
 - It has no network, unless the card names a server (`network: [vision_model]`, or [one of your own](#a-server-of-your-own)). So
   put the weights of your model into the image.
 - What it writes outside of `${step.outputs}` is gone when the step ends.
-- It runs as the user that the site chose (`container_user`), and `HOME` is not set.
+- It runs as the gateway's user, or as the `container_user` of the site file, and `HOME` is not set.
 
 ## 3. Write the step card
 
@@ -166,16 +166,12 @@ again. With a digest (`@sha256:…`) in the address, it is always the same image
 ### A server of your own
 
 A step can call a server outside KHAI, such as a language model that you run. A server is something of your site, so it stands
-in the site file, `<KHAI_WORK_DIR>/site.json`:
+in the site file, `<KHAI_WORK_DIR>/site.json`. Write this file when you have none yet:
 
 ```json
 {
   "servers": {
     "label_model": {"base_url": "https://models.example.com/v1", "model": "label-7b", "api_key_env": "LABEL_MODEL_KEY"}
-  },
-  "stores": {
-    "data": {"backend": "local", "root": "data"},
-    "models": {"backend": "local", "root": "models"}
   }
 }
 ```

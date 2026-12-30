@@ -45,8 +45,8 @@ RETIRED_SETTINGS = {
     "KHAI_GATEWAY_AGENT_VERSION": "the gateway agent is Intake (khai.harness agents/intake.py, INTAKE_AGENT)",
     "KHAI_CHAT_SYSTEM_PROMPT": "Intake's base prompt is in its code (khai.harness agents/intake.py, INTAKE_BASE_PROMPT)",
     "KHAI_CV_CONFIG": (
-        "the khai-cv config is built in (apps/config/khai-cv.json); set KHAI_WORK_DIR to the folder its"
-        " paths are relative to, and this machine's gear values in that folder's site.json"
+        "KHAI's CV settings are built in; set KHAI_WORK_DIR to the gateway's working folder, and write what is"
+        " different on this machine into site.json in that folder"
     ),
 }
 

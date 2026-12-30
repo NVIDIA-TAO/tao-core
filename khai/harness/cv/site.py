@@ -1,29 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""How a site is configured for computer vision: KHAI's own config file and the user's ``site.json``.
+"""How a site is configured for computer vision: KHAI's own values, and what the site says in ``site.json``.
 
-``CvConfig.load`` reads the config, a JSON file. Relative paths in it are resolved against the file's folder,
-or against the folder that ``load`` is given (the gateway's working folder, for its built-in config)::
+``CvConfig.load`` gives both for the gateway whose working folder (``KHAI_WORK_DIR``) it is told. KHAI's own
+values are in this module, and there is no file for them: where the plans keep their files in the working
+folder, and how the containers of steps are made (``GearExecution``).
 
-    {"db": "loop.sqlite", "workspace": "work", "site": "site.json", "defaults": "defaults.json",
-     "data_gear": {"root": "gears", "execution": {"shm_size": "8g"}}}
+``site.json`` in the working folder is optional. A site writes it only for what is different there::
 
-- ``data_gear``: ``root`` holds what the steps read and write; ``execution`` says how
-  the containers of steps are made (``GearExecution``).
-- ``defaults`` (optional): the site's task defaults, which complete a partial request (``cv/defaults.py``).
-- ``decision_overdue_seconds`` (optional): how long a plan may wait for the plan supervisor's decision before
-  the user is told.
-
-``load_site`` reads ``site.json``, what a site says of itself (``CvContext``)::
-
-    {"stores": {...}, "data_gear": {...},
+    {"stores": {"data": {"backend": "local", "root": "datasets"}},
+     "data_gear": {"execution": {"min_free_gb": 50, "transfers_url": "s3://bucket/khai/"}},
      "servers": {"label_model": {"base_url": "https://models.example.com/v1", "model": "label-7b",
                                  "api_key_env": "LABEL_MODEL_KEY"}}}
 
-- ``stores``: the site's dataset and model folders, and the model sources' local mirrors (``cv/stores.py``;
-  the sources' keys are in the gateway's environment, not here).
-- ``data_gear`` (optional): this machine's values of the config's ``data_gear``: the
-  ``worker_id``, ``container_user``, ``shm_size``, ``transfers_url`` and ``min_free_gb`` of its execution.
+- ``stores`` (optional): the site's dataset and model folders, else ``data`` and ``models`` in the working
+  folder, and the model sources' local mirrors (``cv/stores.py``; the sources' keys are in the gateway's
+  environment, not here).
+- ``data_gear`` (optional): ``keep_files_days``, and under ``execution`` the ``worker_id``,
+  ``container_user``, ``shm_size``, ``transfers_url`` and ``min_free_gb`` of this machine.
 - ``plans`` (optional): only ``workflows``, as all plans run. A site file that chose this way when there was
   another one stays valid; one that asks for the way of earlier versions (``segments``) is refused.
 - ``servers`` (optional): servers outside KHAI that the steps of the site call, by the name that a step card
@@ -45,10 +39,11 @@ The gateway's own servers come from its settings (``/model``): the vision model 
 can name one for all methods (``llm_endpoint``).
 """
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 from khai.core.cv.defaults import load as load_cv_defaults
 from khai.core.errors import KhaiError, ValidationError
@@ -62,8 +57,13 @@ from khai.harness.cv.stores import STORES_SCHEMA, Stores
 DECISION_OVERDUE_SECONDS = 600.0
 WORKFLOWS, _SEGMENTS = "workflows", "segments"  # how plans run, and how they ran in earlier versions
 
+# Where a gateway keeps its files, in its working folder
+SITE_FILE = "site.json"
+_DATABASE, _PLANS, _GEARS = Path("state", "loop.sqlite"), Path("state", "work"), Path("gears")
 COMPUTE_FOLDER = "compute"
+DEFAULT_SHM_SIZE = "8g"  # what the loaders of a training need; Docker's own default is 64 MB
 DEFAULT_MIN_FREE_GB = 200.0
+_USER_FOR_ROOT = 1000  # the user of KHAI's images, as in scripts/lib/common.sh (GATEWAY_UID)
 DEFAULT_KEEP_FILES_DAYS = 7.0
 KEEP_FILES_DAYS = {"type": "number", "minimum": 1}
 IMAGE_KEY = {"type": "string", "pattern": f"^{IMAGE_NAME}$"}
@@ -99,7 +99,7 @@ EXECUTION_SCHEMA = {
 @dataclass(frozen=True)
 class GearExecution:
     """How the containers of steps run: the only worker that the gateway uses (``worker_id``; None: all that
-    are connected); the containers' ``container_user`` and ``shm_size`` (None: the image's, Docker's); the
+    are connected); the containers' ``container_user`` (None: the image's) and ``shm_size``; the
     ``root`` folder of the gateway's journals of its containers and Jobs; the ``transfers_url`` (an object URL
     prefix, ``s3://<bucket>/<prefix>/``) over which a worker that shares no folders with the gateway gets its
     files (None: the site has no object storage); and ``min_free_gb``, the GB (10^9 bytes) that the disk of a
@@ -107,61 +107,28 @@ class GearExecution:
 
     worker_id: str | None = None
     container_user: str | None = None
-    shm_size: str | None = None
+    shm_size: str = DEFAULT_SHM_SIZE
     root: Path = Path(COMPUTE_FOLDER)
     transfers_url: str | None = None
     min_free_gb: float = DEFAULT_MIN_FREE_GB
 
 
-def gear_execution(section: Mapping[str, Any], root: Path = Path(COMPUTE_FOLDER)) -> GearExecution:
-    """A schema-valid ``data_gear.execution`` section, with its journals under ``root``."""
-    return GearExecution(
-        section.get("worker_id"),
-        section.get("container_user"),
-        section.get("shm_size"),
-        root,
-        section.get("transfers_url"),
-        float(section.get("min_free_gb", DEFAULT_MIN_FREE_GB)),
-    )
+def _gateway_user(folder: Path) -> str:
+    """The user of this process with the group of the working ``folder``, as ``uid:gid``. The containers of
+    steps run as it, so the gateway and they can change what the other has written. The group of the process
+    may be another one: a gateway in Docker gets that of the folder only as an extra group. KHAI makes no
+    container root."""
+    group = folder.stat().st_gid if folder.is_dir() else os.getgid()
+    return f"{os.getuid() or _USER_FOR_ROOT}:{group}"
 
 
-CONFIG_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["db", "workspace", "site", "data_gear"],
-    "properties": {
-        "db": {"type": "string"},
-        "workspace": {"type": "string"},
-        "site": {"type": "string"},
-        "defaults": {"type": "string"},
-        "decision_overdue_seconds": {"type": "number", "exclusiveMinimum": 0},
-        "data_gear": {
-            "type": "object",
-            "additionalProperties": False,
-            "required": ["root", "execution"],
-            "properties": {
-                "root": {"type": "string"},
-                "execution": EXECUTION_SCHEMA,
-                "keep_files_days": KEEP_FILES_DAYS,
-            },
-        },
-    },
-}
-
-
-# What a site file may say in its ``data_gear.execution``, over the config's own values.
-SITE_EXECUTION_KEYS = ("worker_id", "container_user", "shm_size", "transfers_url", "min_free_gb")
 SITE_DATA_GEAR_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
         "gpus": {"type": "integer", "minimum": 0},  # retired: refused with what to do instead
         "keep_files_days": KEEP_FILES_DAYS,
-        "execution": {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {key: EXECUTION_SCHEMA["properties"][key] for key in SITE_EXECUTION_KEYS},
-        },
+        "execution": EXECUTION_SCHEMA,
     },
 }
 
@@ -184,7 +151,10 @@ DERIVED_DIR = "derived"  # beside the site file: the one folder that the scripts
 
 @dataclass(frozen=True)
 class CvConfig:
-    """KHAI's CV config with this machine's values from the site file (see the module docstring).
+    """KHAI's own values with those of the site file over them (see the module docstring).
+    ``defaults``: a file with task defaults, which complete a partial request (``cv/defaults.py``); a site
+    has none. ``decision_overdue_seconds``: how long a plan may wait for the plan supervisor's decision
+    before the user is told.
     ``servers``: the servers that the site's own steps call.
     ``keep_files_days``: how long the large files of an ended plan stay in KHAI's file store
     (``FileCleanup``)."""
@@ -210,33 +180,21 @@ class CvConfig:
         return self.site.parent.resolve() / DERIVED_DIR
 
     @classmethod
-    def load(cls, path: Path, base: Path | None = None) -> "CvConfig":
-        """The config at ``path``, its relative paths resolved against ``base`` (default: the file's
-        own folder). When the site file exists, this machine's values in its ``data_gear`` section
-        (``SITE_DATA_GEAR_SCHEMA``) go over the config's, and its ``servers`` come on top."""
-        if not path.is_file():
-            raise ValidationError("invalid_config", f"No khai.op config at {path}", {"path": str(path)})
-        raw = read_json(path, "khai.op config")
-        gear = raw.get("data_gear") if isinstance(raw, Mapping) else None
-        execution = gear.get("execution") if isinstance(gear, Mapping) else None
-        if isinstance(execution, Mapping) and "images" in execution:
-            _refuse_moved("data_gear.execution.images", _MOVED["images"], path)
-        require_schema(CONFIG_SCHEMA, raw, "invalid_config", "The khai.op config is invalid")
-        root = base if base is not None else path.parent
-        site = root / raw["site"]
-        machine = _site_values(site)
-        gear, own = raw["data_gear"], machine.get("data_gear", {})
-        execution = {**gear["execution"], **own.get("execution", {})}
+    def load(cls, folder: Path) -> "CvConfig":
+        """The configuration of the gateway with this working folder. ``invalid_config`` for a site file with
+        a wrong value."""
+        site = folder / SITE_FILE
+        said = _site_values(site)
+        gear, gears = said.get("data_gear", {}), folder / _GEARS
+        execution = {"container_user": _gateway_user(folder), **gear.get("execution", {})}
         return cls(
-            db=root / raw["db"],
-            workspace=root / raw["workspace"],
+            db=folder / _DATABASE,
+            workspace=folder / _PLANS,
             site=site,
-            data_gear_root=root / gear["root"],
-            gear_execution=gear_execution(execution, root / gear["root"] / COMPUTE_FOLDER),
-            defaults=root / raw["defaults"] if "defaults" in raw else None,
-            decision_overdue_seconds=raw.get("decision_overdue_seconds", DECISION_OVERDUE_SECONDS),
-            servers=machine.get("servers", {}),
-            keep_files_days=float({**gear, **own}.get("keep_files_days", DEFAULT_KEEP_FILES_DAYS)),
+            data_gear_root=gears,
+            gear_execution=GearExecution(**execution, root=gears / COMPUTE_FOLDER),
+            keep_files_days=float(gear.get("keep_files_days", DEFAULT_KEEP_FILES_DAYS)),
+            servers=said.get("servers", {}),
         )
 
 
@@ -254,17 +212,12 @@ def _check_moved(raw: Any, path: Path) -> None:
     """``invalid_config`` for a site file with something that has another place now."""
     for name, text in _MOVED.items():
         if isinstance(raw, Mapping) and name in raw:
-            _refuse_moved(name, text, path)
-
-
-def _refuse_moved(name: str, text: str, path: Path) -> NoReturn:
-    raise ValidationError("invalid_config", f"Remove {name} from {path}. {text}", {"path": str(path)})
+            raise ValidationError("invalid_config", f"Remove {name} from {path}. {text}", {"path": str(path)})
 
 
 def _site_values(site: Path) -> dict[str, Any]:
-    """What the site file says about the config's own settings (``_READ_BY_CONFIG``). A missing file says
-    nothing (``load_site`` reports it). ``invalid_config`` for a wrong value, and for one that has no meaning
-    any more."""
+    """What the site file says about the settings of ``CvConfig`` (``_READ_BY_CONFIG``). A missing file says
+    nothing. ``invalid_config`` for a wrong value, and for one that has no meaning any more."""
     if not site.is_file():
         return {}
     raw = read_json(site, "site")
@@ -301,10 +254,10 @@ def load_site(
     return site_context(site_stores(path), llm_endpoint, vlm_endpoint, sdg_endpoint)
 
 
-def site_stores(path: Path) -> Stores | None:
-    """The stores that the site file at ``path`` names; None when it names none. ``invalid_config`` as for
-    ``load_site``."""
-    raw = read_json(path, "site")
+def site_stores(path: Path) -> Stores:
+    """The stores of the site whose file is at ``path``: those that it names, else ``data`` and ``models``
+    beside it, also when there is no file. ``invalid_config`` as for ``load_site``."""
+    raw = read_json(path, "site") if path.is_file() else {}
     if isinstance(raw, Mapping) and "cv_defaults" in raw:
         raise ValidationError(
             "invalid_config",
@@ -322,18 +275,17 @@ def site_stores(path: Path) -> Stores | None:
             " configurations (khai/core/cv/config/models). Remove the bindings from the site file.",
             {"path": str(path)},
         )
-    return Stores.load(raw["stores"], path.parent) if "stores" in raw else None
+    return Stores.load(raw.get("stores", {}), path.parent)
 
 
 def store_paths(site: Path) -> dict[str, Path]:
     """Where the stores of the site file at ``site`` are, for a gateway that lists its folders: ``datasets``
-    and ``models``. Nothing for a file that names none or cannot be read; ``load_site`` says why."""
+    and ``models``. Nothing for a file that is wrong or cannot be read; ``load_site`` says why."""
     try:
-        raw = read_json(site, "site")
-        stores = Stores.load(raw["stores"], site.parent) if "stores" in raw else None
-    except (KhaiError, KeyError, TypeError, OSError):
-        stores = None
-    return {"datasets": stores.data, "models": stores.models} if stores else {}
+        stores = site_stores(site)
+    except (KhaiError, OSError):
+        return {}
+    return {"datasets": stores.data, "models": stores.models}
 
 
 def site_context(
@@ -400,9 +352,9 @@ __all__ = [
     "DECISION_OVERDUE_SECONDS",
     "DERIVED_DIR",
     "GearExecution",
+    "SITE_FILE",
     "WORKFLOWS",
     "endpoint_defaults",
-    "gear_execution",
     "load_site",
     "site_context",
     "site_stores",

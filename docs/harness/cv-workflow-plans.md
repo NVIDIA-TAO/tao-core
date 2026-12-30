@@ -87,7 +87,8 @@ and then `close()`.
 | `<data_gear.root>/steps/` | The folders of the steps that run now, as their containers see them |
 | `<data_gear.root>/files.sqlite` | Which files the object storage and the workers have |
 
-**What the site says.** Each container runs as `container_user`. It gets `shm_size` as shared memory, or more when its step card
+**What the site says.** These settings have usual values, and an optional `site.json` can change them
+([all settings](../../Architecture.md#the-site-file)). Each container runs as `container_user`. It gets `shm_size` as shared memory, or more when its step card
 asks for more. `transfers_url` carries the files to a worker that does not have the site's folders; without it they go over the
 worker's connection. A worker whose disk has less than `min_free_gb` free starts no step. `worker_id` limits KHAI to that worker.
 The step cards say which image a step runs in.

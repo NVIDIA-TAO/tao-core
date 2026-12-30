@@ -10,10 +10,11 @@ The lists ``..._TODAY`` are what is still left of the old design. They may only 
 such a place, remove its entry too, and never add one."""
 
 import ast
-import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
+
+from khai.harness.cv.site import SITE_SCHEMA
 
 KHAI = Path(__file__).resolve().parents[2]
 CODE = ("core", "harness", "apps", "integrations", "scripts", "onboarding.sh", "Dockerfile")
@@ -127,13 +128,12 @@ def images_in_settings(text: str) -> set[str]:
     return found
 
 
-def image_keys(value: object, at: str = "") -> list[str]:
-    if isinstance(value, list):
-        return [key for item in value for key in image_keys(item, at)]
-    if not isinstance(value, dict):
-        return []
-    here = [f"{at}{key}" for key in value if "image" in key.lower()]
-    return here + [key for name, item in value.items() for key in image_keys(item, f"{at}{name}.")]
+def settings(schema: object) -> Iterator[str]:
+    """The names of all settings in a JSON schema."""
+    if isinstance(schema, dict):
+        yield from schema.get("properties", {})
+        for part in schema.values():
+            yield from settings(part)
 
 
 def test_the_harness_names_no_more_skills_than_today():
@@ -180,13 +180,11 @@ def test_no_settings_file_names_an_image():
     assert found == {}, "an image address belongs in the front matter of a master skill"
 
 
-def test_the_configuration_has_no_key_for_images():
-    found = {
-        path: keys
-        for path, text in files("apps", suffixes=(".json",))
-        if (keys := image_keys(json.loads(text)))
-    }
-    assert found == {}, "an image address belongs in the front matter of a master skill"
+def test_khai_has_no_configuration_file_and_a_site_cannot_name_images():
+    """KHAI's own values are in ``harness/cv/site.py``. A file for them once had the list of the images."""
+    assert [path for path, _ in files("apps", suffixes=(".json", ".yaml", ".yml", ".toml"))] == []
+    assert SITE_SCHEMA["properties"].keys() == {"bindings", "stores", "data_gear", "plans", "servers"}
+    assert [name for name in settings(SITE_SCHEMA) if "image" in name.lower()] == []
 
 
 def test_these_checks_find_what_was_there_before():
@@ -202,8 +200,6 @@ def test_these_checks_find_what_was_there_before():
     assert named_skills(old, list(gears())) == {"data-gear/mine", "data-gear/route"}
     assert compares_a_gear(old, {"data", "hpo", "model"}) == [6, 6]
     assert len(images_in_python(old)) == 1
-    config = {"gears": {"images": {"pytorch": "x"}, "operations": [{"image": "pytorch"}]}}
-    assert image_keys(config) == ["gears.images", "gears.operations.image"]
     for image in (
         "ghcr.io/a/b:v1",
         "localhost.example:5000/b:latest",

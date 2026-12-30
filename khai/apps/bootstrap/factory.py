@@ -329,7 +329,7 @@ class ApplicationFactory:
 
                 agents = await asyncio.to_thread(build, llm, cv)
 
-                workspace = CvConfig.load(Path(cv.config_path), cv.work_dir).workspace if live and cv else None
+                workspace = CvConfig.load(cv.work_dir).workspace if live and cv else None
                 first_runtime = plans is None
                 runtime = plans or _plan_runtime(
                     agents, config.plans, recorder, live.profiles if live else None, cv_plans
@@ -515,7 +515,7 @@ def _log_paths(config: AppConfig, execution: Any) -> None:
     """Log where the gateway keeps its state (``gateway.paths``), once at start: the conversation
     database (sessions, requests, invocations, memory), the telemetry and knowledge databases when they
     are on and, with plans, their work folder (``KHAI_WORK_DIR``), the gateway's logs, the
-    khai-cv config, the plans' state (``_cv_paths``: the database, the plans' records and
+    plans' state (``_cv_paths``: the database, the plans' records and
     deliveries, the Job folders, what the Jobs made, the site's stores) and the compute journal."""
     paths: dict[str, Any] = {"database": config.database.path}
     if config.telemetry.enabled:
@@ -524,7 +524,7 @@ def _log_paths(config: AppConfig, execution: Any) -> None:
         paths["knowledge"] = config.knowledge.path
     cv = config.cv
     if cv is not None:
-        paths |= {"work_dir": cv.work_dir, "logs": cv.log_dir, "cv_config": cv.config_path}
+        paths |= {"work_dir": cv.work_dir, "logs": cv.log_dir}
         try:
             paths |= _cv_paths(cv)
         except KhaiError as error:  # the plans report it where they load their config
@@ -536,7 +536,7 @@ def _log_paths(config: AppConfig, execution: Any) -> None:
 
 def _cv_paths(cv: KhaiCvToolSettings) -> dict[str, str]:
     """Where the plans keep their things, by name."""
-    return plan_paths(CvConfig.load(Path(cv.config_path), cv.work_dir))
+    return plan_paths(CvConfig.load(cv.work_dir))
 
 
 def _workflow_plans(
@@ -548,9 +548,9 @@ def _workflow_plans(
 ) -> CvPlans | None:
     """The plans of the site; None for a gateway without a CV configuration. ``settings``: the CV settings as
     they are now. ``agent_model`` and ``sandbox``: for the agents that do steps (``CvPlans``)."""
-    if cv is None or not Path(cv.config_path).is_file():
+    if cv is None:
         return None
-    config = CvConfig.load(Path(cv.config_path), cv.work_dir)
+    config = CvConfig.load(cv.work_dir)
     if listener is None:
         raise ValidationError(
             "worker_listener_disabled",
@@ -892,7 +892,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
 
 
 def _gear_execution(cv: Any) -> Any:
-    """The khai-cv config's ``data_gear.execution`` (``GearExecution``); None without one."""
-    if cv is None or not Path(cv.config_path).is_file():
+    """How the containers of steps are made on this site (``GearExecution``); None without the CV settings."""
+    if cv is None:
         return None
-    return CvConfig.load(Path(cv.config_path), cv.work_dir).gear_execution
+    return CvConfig.load(cv.work_dir).gear_execution

@@ -7,7 +7,7 @@ import tempfile
 
 import pytest
 from cv_gateway_support import site_config
-from cv_plan_support import MODEL, SITE_CONFIG
+from cv_plan_support import MODEL
 from cv_request_support import image_answer, one_gpu_specs, renamed
 from skill_support import with_own
 
@@ -147,7 +147,7 @@ def test_a_model_of_a_gateway_that_runs(cv_gateway):
     docker.images.add(IMAGE)
     docker.answers[IMAGE] = image_answer(renamed(RETRIEVAL))
     gateway.ask_images()
-    config, started = CvConfig.load(SITE_CONFIG, gateway.site.folder), len(docker.profiles)
+    config, started = CvConfig.load(gateway.site.folder), len(docker.profiles)
     before = files_of(config)
     assert config.db.with_name("plans.sqlite") in before
 

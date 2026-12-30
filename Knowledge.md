@@ -367,13 +367,13 @@ which image it runs in, how many GPUs it gets, which servers it may call and how
 starts such a program itself. [Container steps](docs/harness/workflow-engine.md#container-steps-stepsdockerpy) describes how
 it goes; here is what an administrator needs to know.
 
-The master skill of a gear has the addresses of the images ([Images](docs/harness/workflow-engine.md#images)). The working folder's `site.json` (`data_gear.execution`, see
-[Working folder](Architecture.md#working-folder)) can set:
+The master skill of a gear has the addresses of the images ([Images](docs/harness/workflow-engine.md#images)). A `site.json` in the working folder can change these values, under `data_gear.execution` ([the site file](Architecture.md#the-site-file)). Most sites
+need none:
 
 | Setting | What it does |
 | --- | --- |
 | `worker_id` | Use only this worker. Without it, KHAI uses every registered worker |
-| `container_user` | The account (`user[:group]`) that the programs run as. It must be able to write the gateway's folders |
+| `container_user` | The account (`user[:group]`) that the programs run as. It must be able to write the gateway's folders. Without it: the gateway's user with the group of the working folder |
 | `shm_size` | The shared memory of each container (`8g`), when the step card does not ask for more |
 | `transfers_url` | The object storage for workers that do not have the gateway's folders (below). Without it their files go over the workers' own connections |
 | `min_free_gb` | The free space that the worker's disk needs before a step starts (default 200) |

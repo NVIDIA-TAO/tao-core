@@ -4,6 +4,7 @@
 servers that it was approved with, and a site that cannot run plans this way is refused at the start."""
 
 import json
+import os
 from dataclasses import replace
 
 import pytest
@@ -20,6 +21,7 @@ from khai.core.workflow.names import CommandKind, StepType
 from khai.harness.cv.jobs import JOB_FOLDER
 from khai.harness.cv.methods import VISION_MODEL
 from khai.harness.cv.plan.gateway import CvPlans
+from khai.harness.cv.site import CvConfig
 
 WITHOUT_KEY = {"model": "another-model", "base_url": OPEN_SERVER, "api_key_env": "OTHER_KEY"}
 
@@ -137,10 +139,26 @@ def test_test_sets_and_what_a_plan_scores_on_them_are_closed_to_scripts(cv_gatew
     assert gateway.plans.closed_folders() == [test_set]
 
 
+def test_a_gateway_needs_no_site_file(tmp_path):
+    """It makes the folders for data and models that no onboarding has made."""
+    folder = tmp_path / "work"
+    plans = CvPlans(CvConfig.load(folder), Workers(worker("w1", RTX)), lambda: None, lambda: ())
+    try:
+        assert not (folder / "site.json").exists()
+        assert (folder / "data").is_dir() and (folder / "models").is_dir()
+        site = plans.containers.site
+        assert [one.source for one in site.folders] == [folder / "data", folder / "models"]
+        assert (site.user, site.shm) == (f"{os.getuid() or 1000}:{os.getgid()}", "8g")
+    finally:
+        plans.close()
+
+
 # ---- refused at the start ----------------------------------------------------------------------------------
-def without_stores(folder):
-    """A site file without folders for data and models."""
-    return site_config(folder, stores=False)
+def with_images(folder):
+    """A site file that still names images."""
+    config = site_config(folder)
+    config.site.write_text('{"images": {}}')
+    return config
 
 
 def with_a_time_for_each_model(folder):
@@ -153,7 +171,7 @@ def with_a_time_for_each_model(folder):
 @pytest.mark.parametrize(
     "configure, code, words",
     [
-        (without_stores, "compute_mounts_need_stores", "Name them in {folder}/site.json, as its stores"),
+        (with_images, "invalid_config", "Remove images from {folder}/site.json"),
         (with_a_time_for_each_model, "invalid_config", "Remove teacher.wall_clock_s from {folder}/defaults"),
     ],
 )

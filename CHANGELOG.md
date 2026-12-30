@@ -13,7 +13,8 @@ from start to end ([how it works](docs/harness/cv-workflow-plans.md)). The old w
 - The skills `deft-loop`, `workflow`, `next-teacher` and `run-report`.
 - The setting `data_gear.gpus` of the site file, and `KHAI_GPU_SMOKE_DIR`. The gateway does not start with one of them, and says
   what to do.
-- The list of images in `khai/apps/config/khai-cv.json`, and which operation runs in which of them.
+- The file `khai/apps/config/khai-cv.json`, with its list of images and of the operations in each of them. The master skills name
+  the images now, and the rest are values in the code (`khai/harness/cv/site.py`).
 
 **What to do when you update a site:**
 
@@ -66,6 +67,8 @@ changed, and no new plan can go on from them. A plan that had not ended is shown
 - A plan can only make synthetic images, of groups that the user names, such as `shoe color=grey`. It needs no model and no
   GPU, and it delivers a folder that a later training can use
   ([how](docs/harness/cv-workflow-plans.md#a-plan-that-only-makes-images)).
+- The site file `<KHAI_WORK_DIR>/site.json` is optional. Onboarding does not write it any more, and a site needs one only for what is
+  different there. An existing file still works ([all settings](Architecture.md#the-site-file)).
 - A site can name servers that its own steps call (`servers` in `site.json`,
   [how](docs/harness/add-your-own.md#a-server-of-your-own)).
 - The GPU of a Jetson has the name of its board, and `DGX Spark` can be asked for by this name.

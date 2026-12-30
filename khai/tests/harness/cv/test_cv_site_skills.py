@@ -10,7 +10,7 @@ import shutil
 import pytest
 from container_support import IMAGE
 from cv_gateway_support import EXAMPLES, site_config
-from cv_plan_support import IMAGES, SITE_CONFIG
+from cv_plan_support import IMAGES
 from skill_support import change_front, with_own
 
 from khai.core.errors import ValidationError
@@ -33,7 +33,7 @@ def refused(make):
 def site(folder, **sections):
     """The configuration of a site with these sections in its site file."""
     (folder / "site.json").write_text(json.dumps(sections))
-    return CvConfig.load(SITE_CONFIG, folder)
+    return CvConfig.load(folder)
 
 
 @pytest.fixture
@@ -106,14 +106,12 @@ def test_what_a_site_file_had_before_has_another_place_now(tmp_path, sections, t
     assert error.message.startswith("Remove " + text.format(tmp_path / "site.json"))
 
 
-def test_the_images_of_khais_own_configuration_have_another_place_too(tmp_path):
-    raw = json.loads(SITE_CONFIG.read_text())
-    assert "images" not in raw["data_gear"]["execution"]
-    raw["data_gear"]["execution"]["images"] = {"pytorch": IMAGE}
-    (tmp_path / "khai-cv.json").write_text(json.dumps(raw))
-    error = refused(lambda: CvConfig.load(tmp_path / "khai-cv.json", tmp_path))
-    assert error.message.startswith("Remove data_gear.execution.images from ")
-    assert "in the front matter of its SKILL.md" in error.message
+def test_a_site_file_cannot_name_images_for_the_steps(tmp_path):
+    error = refused(lambda: site(tmp_path, data_gear={"execution": {"images": {"pytorch": IMAGE}}}))
+    assert (error.code, error.message) == (
+        "invalid_config",
+        f"data_gear in {tmp_path / 'site.json'} is invalid",
+    )
 
 
 @pytest.mark.parametrize(

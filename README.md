@@ -172,5 +172,6 @@ machine that reaches this port can register as a worker, so use it on a trusted 
 worker service of one is outdated and has to be upgraded.
 
 Such a worker shares no folder with the gateway, so the files of the steps go over its connection to the
-gateway. For large data, S3 is faster: set `transfers_url` in the working folder's `site.json` and add the
-endpoint with `khai storage endpoint add` ([steps on a worker](Knowledge.md#steps-on-a-worker)).
+gateway. For large data, S3 is faster: write `transfers_url` into a `site.json` in the working folder
+([the site file](Architecture.md#the-site-file)) and add the endpoint with `khai storage endpoint add`
+([steps on a worker](Knowledge.md#steps-on-a-worker)).

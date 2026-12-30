@@ -28,7 +28,7 @@ from khai.harness.tools.registry import ToolContext
 
 from khai.apps.bootstrap import factory
 from khai.apps.bootstrap.factory import _Agents, _AgentSettings, _build_agents, _log_paths, _plan_runtime
-from khai.apps.config.cv import BUILTIN_CV_CONFIG, PlanRuntimeSettings
+from khai.apps.config.cv import PlanRuntimeSettings
 from khai.apps.config.llm import DeftModelSettings, LLMSettings, NemoRelaySettings
 from khai.integrations.sandbox import LocalSandbox, OpenShellSandbox, OpenShellSandboxSettings
 
@@ -74,7 +74,7 @@ def test_supervisor_tools_and_inference_use_only_the_deft_profile(tmp_path, monk
     client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(reply), **kw))
     settings = _AgentSettings(
-        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+        llm=llm, cv=KhaiCvToolSettings(work_dir=tmp_path), gateway=make_config(tmp_path).gateway_agent,
         plans=made_up_plans(),
     )
     agents = _build_agents(settings, RetrievalPorts())
@@ -141,7 +141,7 @@ def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scri
         deft=DeftModelSettings(model="vision", base_url="https://deft.example/v1"),
     )
     settings = _AgentSettings(
-        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+        llm=llm, cv=KhaiCvToolSettings(work_dir=tmp_path), gateway=make_config(tmp_path).gateway_agent,
         plans=made_up_plans(),
     )
 
@@ -165,9 +165,7 @@ class CodeSandboxTests(unittest.TestCase):
     def config(self, root: Path, **changes):
         work = root / "work"
         work.mkdir()
-        stores = {name: {"backend": "local", "root": name} for name in ("data", "models")}
-        (work / "site.json").write_text(json.dumps({"stores": stores}))
-        cv = KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=work, log_dir=work / "logs" / "gateway")
+        cv = KhaiCvToolSettings(work_dir=work, log_dir=work / "logs" / "gateway")
         return replace(make_config(root), cv=cv, **changes), work
 
     def test_in_an_openshell_sandbox_scripts_run_in_place_reading_the_datasets_and_the_plans(self):
@@ -285,7 +283,7 @@ class GatewayPathsTests(unittest.TestCase):
             work.mkdir()
             stores = {name: {"backend": "local", "root": name} for name in ("data", "models")}
             (work / "site.json").write_text(json.dumps({"stores": stores}))
-            cv = KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=work, log_dir=work / "logs" / "gateway")
+            cv = KhaiCvToolSettings(work_dir=work, log_dir=work / "logs" / "gateway")
             config = replace(make_config(root), cv=cv)
             with self.assertLogs("khai.apps.bootstrap.factory", "INFO") as logs:
                 _log_paths(config, SimpleNamespace(root=work / "gears" / "compute"))
@@ -297,7 +295,6 @@ class GatewayPathsTests(unittest.TestCase):
                     "database": str(root / "khai.db"),
                     "work_dir": str(work),
                     "logs": str(work / "logs" / "gateway"),
-                    "cv_config": str(BUILTIN_CV_CONFIG),
                     "cv_database": str(work / "state" / "plans.sqlite"),
                     "plans": str(work / "state" / "work"),
                     "site": str(work / "site.json"),
@@ -354,7 +351,7 @@ def test_trace_headers_reach_both_the_harness_and_the_deft_provider(tmp_path, mo
         deft=DeftModelSettings(model="vision", base_url="https://deft.example/v1"), trace_headers=traced,
     )
     settings = _AgentSettings(
-        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+        llm=llm, cv=KhaiCvToolSettings(work_dir=tmp_path), gateway=make_config(tmp_path).gateway_agent,
         plans=made_up_plans(),
     )
     _build_agents(settings, RetrievalPorts())
@@ -393,7 +390,7 @@ def test_nemo_relay_routes_the_harness_and_leaves_deft_direct(tmp_path, monkeypa
     )
     relay = _Relay("http://127.0.0.1:41234/v1" if running else None)
     settings = _AgentSettings(
-        llm=llm, cv=KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG), gateway=make_config(tmp_path).gateway_agent,
+        llm=llm, cv=KhaiCvToolSettings(work_dir=tmp_path), gateway=make_config(tmp_path).gateway_agent,
         plans=made_up_plans(),
         relay=relay,
     )

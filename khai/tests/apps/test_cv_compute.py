@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The compute over all workers in the gateway: built from the khai-cv config's ``data_gear.execution``
-and called on the gateway's loop."""
+"""The compute over all workers in the gateway: built from the site's ``data_gear.execution`` and called on the gateway's loop."""
 
 import json
 import unittest
@@ -21,20 +20,12 @@ from apps_support import TemporaryDirectoryMixin, make_config, open_application
 
 
 class ComputeCompositionTests(TemporaryDirectoryMixin, unittest.TestCase):
-    def test_the_gateway_reads_the_execution_of_the_khai_cv_config(self):
-        execution = {"worker_id": "worker-1"}
-        config = {
-            "db": "state/loop.sqlite",
-            "workspace": "state/work",
-            "site": "site.json",
-            "data_gear": {"root": "gears", "execution": execution},
-        }
-        path = self.directory / "khai-cv.json"
-        path.write_text(json.dumps(config))
-        gear = _gear_execution(KhaiCvToolSettings(config_path=path))
+    def test_the_gateway_reads_the_execution_of_the_site(self):
+        site = {"data_gear": {"execution": {"worker_id": "worker-1"}}}
+        (self.directory / "site.json").write_text(json.dumps(site))
+        gear = _gear_execution(KhaiCvToolSettings(work_dir=self.directory))
         self.assertEqual((gear.worker_id, gear.root), ("worker-1", self.directory / "gears" / "compute"))
         self.assertIsNone(_gear_execution(None))
-        self.assertIsNone(_gear_execution(KhaiCvToolSettings(config_path=self.directory / "missing.json")))
 
     def test_the_gateway_runs_the_compute_calls_on_its_loop(self):
         application = open_application(make_config(self.directory))

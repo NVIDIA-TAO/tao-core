@@ -3,12 +3,13 @@
 
 """The site's stores (``stores`` in the site file) and how a Job's container sees them.
 
-``data`` holds the requests' datasets, ``models`` the releases downloaded from the catalog's sources;
-each names its backend (only ``local`` runs: else ``unsupported_store``) and a root (relative to the
-site file's folder). ``sources`` holds the model sources' local mirrors (``mirror``); the providers
-read their keys from the gateway's environment, never from the site file. The retired ``ngc`` and
-``hf`` entries named those variables: one that names the variable the gateway reads (as onboarding
-wrote) is accepted and dropped, one that names another is refused (``invalid_config``).
+``data`` holds the requests' datasets, ``models`` the releases downloaded from the catalog's
+sources; each names its backend (only ``local`` runs: else ``unsupported_store``) and a root
+(relative to the site file's folder). One that the site does not name is the folder ``data`` or
+``models`` beside the file. ``sources`` holds the model sources' local mirrors (``mirror``); the
+providers read their keys from the gateway's environment, never from the site file. The retired
+``ngc`` and ``hf`` entries named those variables: one that names the variable the gateway reads (as
+onboarding wrote) is accepted and dropped, one that names another is refused (``invalid_config``).
 ``ContainerPaths`` mounts the stores read-only at the container's ``data`` and ``models`` roots and
 rewrites a Job request's host paths onto them (``path_outside_stores`` otherwise).
 """
@@ -51,9 +52,7 @@ STORES_SCHEMA = _closed(
                 "hf": _closed({"token_env": _TEXT}),  # retired: RETIRED_KEY_SETTINGS
             }
         ),
-    },
-    "data",
-    "models",
+    }
 )
 
 
@@ -72,7 +71,7 @@ class Stores:
         variable the gateway does not read)."""
         roots = {}
         for name in ("data", "models"):
-            store = raw[name]
+            store = raw.get(name, {"backend": LOCAL_BACKEND, "root": name})
             if store["backend"] != LOCAL_BACKEND:
                 raise ValidationError(
                     ErrorCode.UNSUPPORTED_STORE.value,

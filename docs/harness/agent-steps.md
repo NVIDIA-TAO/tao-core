@@ -170,7 +170,7 @@ the restart still counts.
 | There is no sandbox, or it cannot be made | `worker_not_ready` |
 | The worker has lost the sandbox, was started again, or is away for more than 15 minutes | `worker_lost` |
 | The worker cannot fetch the image, or may not start it | `image_pull_failed` |
-| The site's `container_user` is a name. OpenShell takes only numbers | `bad_request` |
+| The `container_user` in the site file is a name. OpenShell takes only numbers | `bad_request` |
 | The skill has changed since the workflow was compiled | `bad_request` |
 | The plan's time is over | The run ends with that reason |
 

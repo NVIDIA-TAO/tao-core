@@ -280,8 +280,8 @@ print_next_steps() {
         "bash khai/integrations/compute/scripts/setup_worker.sh"
     fi
     info "  Every machine that reaches port $port can register as a worker: use it on a trusted network only."
-    info "  It shares no folder with the gateway: gear files reach it over S3 (transfers_url in the"
-    info "  working folder's site.json; see README, Gear-session Jobs on a worker)."
+    info "  It shares no folder with the gateway: the gateway sends it the files of a plan."
+    info "  For large data S3 is faster: write transfers_url into site.json in the working folder (README, A GPU worker on another machine)."
     if [ "$listener" = 127.0.0.1 ]; then
       warn "the worker listener accepts this machine only (KHAI_WORKER_LISTENER_ADDRESS=127.0.0.1)"
     fi

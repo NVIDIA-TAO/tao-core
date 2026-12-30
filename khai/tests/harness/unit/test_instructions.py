@@ -47,7 +47,7 @@ NAME = re.compile(r"`([a-z]+(?:_[a-z0-9]+)+)`")  # a name in the code, such as `
 
 def intake():
     """Intake on a gateway that can plan."""
-    settings = KhaiCvToolSettings(config_path=Path("khai-cv.json"))
+    settings = KhaiCvToolSettings(work_dir=Path("/work"))
     gateway = AgentRef(name="intake", version="1")
     return for_planning(intake_definition(gateway, MODEL, LIMITS, 10, settings))
 

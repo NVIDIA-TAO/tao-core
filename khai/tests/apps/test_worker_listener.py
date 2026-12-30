@@ -23,7 +23,6 @@ from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.apps.bootstrap.factory import ApplicationFactory
 from khai.apps.cli.main import main
 from khai.apps.config.app import AppConfig
-from khai.apps.config.cv import BUILTIN_CV_CONFIG
 from khai.apps.config.llm import DeftModelSettings, LLMSettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.gateway.app import create_app
@@ -175,7 +174,7 @@ class WorkerListenerCompositionTests(TemporaryDirectoryMixin, unittest.TestCase)
     def site(self):
         """The CV settings of a gateway whose working folder has a site file."""
         write_site(self.directory)
-        return KhaiCvToolSettings(config_path=BUILTIN_CV_CONFIG, work_dir=self.directory)
+        return KhaiCvToolSettings(work_dir=self.directory)
 
     def test_the_listener_knows_the_jobs_that_the_gateway_sends(self):
         config = dataclasses.replace(

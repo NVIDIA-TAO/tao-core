@@ -52,8 +52,15 @@ def test_the_site_file_declares_its_stores(tmp_path):
         json.dumps({"bindings": [], "stores": {"data": local("d"), "models": local("m"), "sources": {}}})
     )
     assert load_site(site).stores == Stores(tmp_path / "d", tmp_path / "m", {})
-    site.write_text(json.dumps({"bindings": []}))
-    assert load_site(site).stores is None
+    site.write_text(json.dumps({"stores": {"data": local("d")}}))
+    assert load_site(site).stores == Stores(tmp_path / "d", tmp_path / "models", {})
+
+
+def test_a_site_that_names_no_stores_has_them_beside_its_site_file(tmp_path):
+    site, stores = tmp_path / "site.json", Stores(tmp_path / "data", tmp_path / "models", {})
+    assert load_site(site).stores == stores  # there is no file
+    site.write_text("{}")
+    assert load_site(site).stores == stores
 
 
 def test_the_retired_key_settings_load_only_when_they_name_the_gateways_variables(tmp_path):

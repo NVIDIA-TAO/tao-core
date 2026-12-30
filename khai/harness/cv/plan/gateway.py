@@ -368,16 +368,9 @@ def plan_paths(config: CvConfig) -> dict[str, str]:
 
 
 def _checked(config: CvConfig) -> tuple[Stores, SiteDefaults]:
-    """The folders and the task defaults of the site. ``ValidationError`` for a site without folders, and for
-    a setting that would have no effect."""
+    """The folders and the task defaults of the site. ``ValidationError`` for a wrong site file, and for a
+    setting that would have no effect."""
     stores = site_stores(config.site)
-    if stores is None:
-        raise ValidationError(
-            "compute_mounts_need_stores",
-            f"The containers of a plan see the site's data and model folders. Name them in {config.site}, as"
-            " its stores",
-            {"path": str(config.site)},
-        )
     defaults = SiteDefaults.load(config.defaults) if config.defaults else SiteDefaults()
     if defaults.teacher_wall_clock_s is not None:
         raise ValidationError(
@@ -386,6 +379,9 @@ def _checked(config: CvConfig) -> tuple[Stores, SiteDefaults]:
             " budget.wall_clock_s",
             {"path": str(config.defaults)},
         )
+    for store in (stores.data, stores.models):
+        if store.parent == config.site.parent.resolve():  # in the working folder, which is the gateway's own
+            store.mkdir(parents=True, exist_ok=True)
     return stores, defaults
 
 

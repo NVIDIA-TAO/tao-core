@@ -4,26 +4,16 @@
 """AppConfig and its ServerConfig, DatabaseConfig children, validated at the environment boundary."""
 
 import io
-import json
 import logging
-import tempfile
 import unittest
-from fnmatch import fnmatch
 from pathlib import Path
 from unittest import mock
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    tomllib = None
-
 from khai.core.errors import ValidationError
 from khai.harness.agents.intake import INTAKE_AGENT
-from khai.harness.cv.site import CvConfig
 
 from khai.apps.bootstrap.logs import ACCESS_LOGGER, PollAccessFilter, configure_logging
 from khai.apps.config.app import DEFAULT_EXEC_IMAGE, DUMMY_USER_ID, AppConfig
-from khai.apps.config.cv import BUILTIN_CV_CONFIG
 from khai.apps.config.database import DEFAULT_DATABASE_PATH, DatabaseConfig
 from khai.apps.config.llm import LLMSettings
 from khai.apps.config.logs import LogFormat, LogSettings
@@ -257,7 +247,7 @@ class AgentLimitSettingsTests(unittest.TestCase):
 
     def test_the_built_in_config_resolves_against_the_working_folder(self):
         config = AppConfig.from_environment(self.cv())
-        self.assertEqual((config.cv.config_path, config.cv.work_dir), (BUILTIN_CV_CONFIG, Path("/x/work")))
+        self.assertEqual(config.cv.work_dir, Path("/x/work"))
         # scripts/lib/common.sh writes the gateway's logs there; a diagnosis searches them
         self.assertEqual(config.cv.log_dir, Path("/x/work/logs/gateway"))
         self.assertIsNone(AppConfig.from_environment(self.MODEL).cv)  # no working folder: no CV tools
@@ -322,31 +312,3 @@ class AgentLimitSettingsTests(unittest.TestCase):
         ):
             with self.subTest(extra=extra), self.assertRaises(ValidationError):
                 AppConfig.from_environment(self.cv(**extra))
-
-
-class BuiltInCvConfigTests(unittest.TestCase):
-    """apps/config/khai-cv.json: its files are in the working folder, and it names no image."""
-
-    def test_every_path_is_in_the_working_folder_and_it_names_no_image(self):
-        with tempfile.TemporaryDirectory() as folder:
-            work = Path(folder)
-            config = CvConfig.load(BUILTIN_CV_CONFIG, work)
-        for path in (config.db, config.workspace, config.site, config.data_gear_root):
-            self.assertTrue(path.is_relative_to(work), path)
-        self.assertNotIn("images", BUILTIN_CV_CONFIG.read_text(encoding="utf-8"))  # the master skills do
-        self.assertIsNone(config.gear_execution.container_user)  # per machine: the working folder's site.json sets it
-
-    def test_the_working_folders_site_file_sets_this_machines_values(self):
-        with tempfile.TemporaryDirectory() as folder:
-            work = Path(folder)
-            site = {"bindings": [], "data_gear": {"execution": {"container_user": "1000:1001"}}}
-            (work / "site.json").write_text(json.dumps(site), encoding="utf-8")
-            config = CvConfig.load(BUILTIN_CV_CONFIG, work)
-        self.assertEqual(config.gear_execution.container_user, "1000:1001")
-        self.assertEqual(config.gear_execution.shm_size, "8g")  # the built-in value stays
-
-    @unittest.skipIf(tomllib is None, "reading pyproject.toml needs Python 3.11")
-    def test_the_package_ships_it(self):
-        pyproject = tomllib.loads((Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8"))
-        patterns = pyproject["tool"]["setuptools"]["package-data"]["khai.apps"]
-        self.assertTrue(any(fnmatch(f"config/{BUILTIN_CV_CONFIG.name}", pattern) for pattern in patterns), patterns)

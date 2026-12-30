@@ -42,7 +42,7 @@ rule: workers dial in through a forward.
 
 ## Folders mounted from the host
 
-- **`KHAI_WORK_DIR`**, read-write at the same path: the site (`site.json`), the `data/` and `models/`
+- **`KHAI_WORK_DIR`**, read-write at the same path: the optional `site.json`, the `data/` and `models/`
   stores, the plans (`state/`), what their steps make (`gears/`) and the gateway's logs
   (`logs/gateway/`) ([working folder](Architecture.md#working-folder)). With a GPU worker on this machine it is the
   worker's `<KHAI_TARGET_ROOT>/data` folder, so the gateway and the worker share files directly.

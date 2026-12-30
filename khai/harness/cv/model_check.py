@@ -20,7 +20,6 @@ from typing import Any, NoReturn
 
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import GpuInfo, OutdatedWorker, WorkerRegistration
-from khai.core.cv.validation import atomic_json
 from khai.core.cv.vocab import ErrorCode, Operation, Role
 from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.core.workflow.references import references
@@ -40,7 +39,7 @@ from khai.harness.cv.plan.models import TASK_OPTIONS
 from khai.harness.cv.plan.spec import EXTRA_GEARS
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.registries.bindings import HostBinding, starting_checkpoint
-from khai.harness.cv.site import CvConfig
+from khai.harness.cv.site import SITE_FILE, CvConfig
 from khai.harness.cv.site_models import Answer, read_answer
 from khai.harness.cv.site_skills import SiteSkills
 from khai.harness.cv.task import ONE_GPU_MODEL
@@ -282,9 +281,6 @@ def _plans(
     the image of the model says, when the site does not need to know it."""
     for name in (*_STORES, *(f"data/{role}" for role in _ROLES)):
         (folder / name).mkdir()
-    site = folder / "site.json"
-    stores = {name: {"backend": "local", "root": str(folder / name)} for name in _STORES}
-    atomic_json(site, {"stores": stores})
     if answer is not None:
         skills = skills.with_model(model_id, _DESCRIBED, f"{_DESCRIBED}@sha256:{'0' * 64}")
     elif skills.models:  # what their images have said is in the database of the gateway
@@ -293,7 +289,7 @@ def _plans(
         config,
         db=folder / config.db.name,
         workspace=folder / "work",
-        site=site,
+        site=folder / SITE_FILE,
         data_gear_root=folder / "gears",
     )
     plans = CvPlans(

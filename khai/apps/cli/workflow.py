@@ -17,7 +17,6 @@ from khai.harness.cv.model_check import check_model
 from khai.harness.cv.site import CvConfig
 from khai.harness.cv.skill_check import check_skills
 
-from khai.apps.config.cv import BUILTIN_CV_CONFIG
 from khai.apps.config.dotenv import load_settings_file
 from khai.apps.config.workspace import workspace_directory
 
@@ -58,7 +57,7 @@ def run(arguments: argparse.Namespace, environment: Mapping[str, str], out: Text
         raise ValidationError("invalid_arguments", "--description needs --model: which model of it to check")
     logging.getLogger("khai").addHandler(logging.NullHandler())  # the answer says all that a log would
     work = workspace_directory({**load_settings_file(environment), **environment})
-    config = CvConfig.load(BUILTIN_CV_CONFIG, work)
+    config = CvConfig.load(work)
     if arguments.model is None:
         found = check_skills(config, arguments.folder)
     else:

@@ -20,7 +20,7 @@ import worker_image
 from agent_support import Models, ScriptSandbox
 from container_support import STORAGE_URL, Machine
 from cv_bench_support import CvBench
-from cv_plan_support import FILES, SITE_CONFIG, drop, endpoint, inner, step_lists, workflow_file
+from cv_plan_support import FILES, drop, endpoint, inner, step_lists, workflow_file
 from cv_request_support import cv_request
 from plan_support import ANNA, PlanBench
 from script_support import Script, call
@@ -106,20 +106,18 @@ class _Plans(CvPlans):
 def site_config(
     folder: Path,
     *,
-    stores: bool = True,
     servers: Mapping[str, Any] | None = None,
     **data_gear: Any,
 ) -> CvConfig:
     """KHAI's own configuration for a site in ``folder``, with the site file as an admin writes it.
-    ``stores``: it names the folders for data and models. ``servers``: those that the steps of the site call.
+    It names the folders for data and models. ``servers``: those that the steps of the site call.
     ``data_gear``: that section of the file."""
-    site: dict[str, Any] = {"data_gear": data_gear}
-    if stores:
-        site["stores"] = {name: {"backend": "local", "root": str(folder / name)} for name in STORES}
+    stores = {name: {"backend": "local", "root": str(folder / name)} for name in STORES}
+    site: dict[str, Any] = {"data_gear": data_gear, "stores": stores}
     if servers:
         site["servers"] = dict(servers)
     (folder / "site.json").write_text(json.dumps(site))
-    return CvConfig.load(SITE_CONFIG, folder)
+    return CvConfig.load(folder)
 
 
 class GatewayBench(CvBench):

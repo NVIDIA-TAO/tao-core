@@ -111,7 +111,7 @@ There is no command that deletes a sandbox: closing or cancelling the Project do
 
 - **GPUs** are given by their numbers (`cdi_devices`). To let CUDA start, the launcher leaves a script `/dev` and `/proc` to write to. OpenShell's own policy still limits what it can do there.
 - **CPU and memory** are those of the card (`cpus`, `memory`). Without them a sandbox gets at most 8 CPUs and 32 GiB.
-- **The user** of the scripts is the site's `container_user` when there is one, as numbers (`1000:1000`). OpenShell takes no names. Otherwise it is the gateway's user when the worker has the gateway's folders, and the worker's own when the files came over object storage.
+- **The user** of the scripts is the `container_user` of the site (without one in the site file: the gateway's user) when the worker has the gateway's folders, and the worker's own when the files were sent to it. A `container_user` in the site file must be numbers (`1000:1000`), because OpenShell takes no names.
 - **Only the time that scripts run counts as GPU time**, for all GPUs of the step. The GPUs stay booked while the agent thinks.
 - **When the worker service restarts**, it first deletes the sandboxes that the one before has left. The step fails with `worker_lost`, and is tried again when its card says so (`retry: {on: [worker_lost]}`).
 - **When the worker loses the gateway** for 15 minutes, it ends all its containers and their sandboxes.
