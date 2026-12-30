@@ -11,59 +11,44 @@ from start to end ([how it works](docs/harness/cv-workflow-plans.md)). The old w
 
 - The CV service and its actions, the workflow segments, the gear sessions and their runner, and the scripted demo.
 - The skills `deft-loop`, `workflow`, `next-teacher` and `run-report`.
-- The settings `"plans": "segments"` and `data_gear.gpus` of the site file, and `KHAI_GPU_SMOKE_DIR`. The gateway does not
-  start with one of them, and says what to do.
+- The setting `data_gear.gpus` of the site file, and `KHAI_GPU_SMOKE_DIR`. The gateway does not start with one of them, and says
+  what to do.
+- The list of images in `khai/apps/config/khai-cv.json`, and which operation runs in which of them.
 
 **What to do when you update a site:**
 
 1. Let the plans that run now end, or stop them. A plan that has not ended cannot go on after the update.
-2. Remove `"plans": "segments"` and `data_gear.gpus` from `<KHAI_WORK_DIR>/site.json`, and `KHAI_GPU_SMOKE_DIR` from
-   `.env`.
+2. Remove `data_gear.gpus` from `<KHAI_WORK_DIR>/site.json`, and `KHAI_GPU_SMOKE_DIR` from `.env`.
 3. Update the gateway and all workers together.
 
 **What happens to the old plans:** they can still be read and searched, and their reports stay. They cannot be resumed or
 changed, and no new plan can go on from them. A plan that had not ended is shown as stopped. More in
 [plans of earlier versions](docs/harness/cv-workflow-plans.md#plans-of-earlier-versions).
 
-**Images, skills and pipelines are in `khai/skills` only:**
+**The gears are skills now, in `khai/skills`:**
 
-- The master skills (`data-gear`, `hpo-gear`, `model-gear` and your own) name the images with their address, in the front matter of their
-  `SKILL.md`. A tag such as `:v1.0` is enough. KHAI lets the workers pull the images before the first step of a gear, and keeps the
-  digest for the whole gear ([how](docs/harness/workflow-engine.md#the-images-of-a-run)).
-- The steps of a gear are in the folder of its master skill, and a workflow file names them by both folders: `deft` is now
-  `data-gear`, `deft-mine` is `data-gear/mine`, `model-export` is `model-gear/export`, `hpo` is `hpo-gear` and `hpo-propose` is
-  `hpo-gear/propose` ([where a skill is](khai/skills/README.md#where-a-skill-is)). Change these names in your own workflow files.
-- The user sees the images in the proposal of a plan.
-- There is no pipeline card (`kind: Pipeline`) any more. A pipeline is a master skill: a `SKILL.md` with a `workflow.yaml`, or with
-  `steps:`. KHAI finds the questions for the user in the step cards, so only the others stand under `asks`
-  ([how](docs/harness/add-a-pipeline.md)).
-- Intake and the CV agent can load the master skills too. The answers of the user are still checked in code.
-- `images`, `models` and `skills` in `site.json`, and `data_gear.execution.images` in the config, are gone. The gateway does not
-  start with one of them, and says where it goes now.
-
-**What to do with your own skills, images and models:**
-
-1. Copy the folders of your skills into `khai/skills`.
-2. Write the addresses of their images under `images:` in the front matter of `khai/skills/data-gear/SKILL.md`, and your models under
-   `models:`. A pipeline names its images in its own `SKILL.md`.
-3. For a pipeline: move `asks` from its `skill.yaml` into the front matter of its `SKILL.md`. Without a `workflow.yaml`, also move
-   `uses` there, as `steps`. Then delete this `skill.yaml`.
-4. Remove `images`, `models` and `skills` from `<KHAI_WORK_DIR>/site.json`.
-5. Run `khai workflow check`, build the gateway image again, and start the gateway.
+- Each gear is a master skill: `data-gear` (the DEFT loop), `hpo-gear` and `model-gear`. It has the workflow file, what KHAI has to know
+  about the gear (`gear.py`), and the steps in its folder. A workflow file names a step by both folders, such as `data-gear/mine`
+  ([where a skill is](khai/skills/README.md#where-a-skill-is)).
+- The master skills name the images with their address, in the front matter of their `SKILL.md`. A tag such as `:v1.0` is enough.
+  KHAI lets the workers pull the images before the first step of a gear, and keeps the digest for the whole gear
+  ([how](docs/harness/workflow-engine.md#the-images-of-a-run)). The user sees the images in the proposal of a plan.
+- A site can add its own without a change of KHAI's Python code: [a step](docs/harness/add-your-own.md),
+  [a gear](docs/harness/add-a-gear.md), [a pipeline](docs/harness/add-a-pipeline.md) or [a model](docs/harness/add-a-model.md).
+  `khai workflow check` says what is wrong with it.
+- Intake and the CV agent can load the master skills too. The answers of the user are checked in code.
 
 **Changed for workers:**
 
-- Workers need no login any more. `KHAI_WORKER_TOKEN`, `khai worker token`, `khai worker add` and `khai worker remove` are gone.
-  Every machine that reaches the worker port can register, so keep this port on a trusted network. The files `worker-token` and
-  `worker-keys.json` in `KHAI_WORK_DIR`, and `worker-token` in the folder of a worker, are no longer used: you can delete them.
-- A worker pulls and starts every image that its gateway names. `KHAI_ALLOWED_IMAGES` is gone.
 - The worker service has a version, now `v1.1`. The gateway uses only workers with its own version. `khai worker list` shows
   all workers and says which ones have to be upgraded, and KHAI names them before you approve a plan
   ([how](docs/integrations/compute.md#versions-of-the-worker-service)).
-- A worker sees by itself, each time it starts, whether its machine can run the scripts of agents in OpenShell sandboxes. There is
-  no `KHAI_AGENT_SANDBOXES`. `khai worker list` shows the result and the reason
+- As before, a worker starts every image that its gateway names, and the worker port has no login: every machine that reaches it
+  can register. So keep this port on a trusted network.
+- The channel between the gateway and a worker can be encrypted ([how](docs/integrations/compute.md#encrypted-channel)).
+- A worker sees by itself, each time it starts, whether its machine can run the scripts of agents in OpenShell sandboxes.
+  `khai worker list` shows the result and the reason
   ([how](docs/integrations/code-sandbox.md#turn-it-on-for-a-gpu-worker)).
-- The encrypted channel stays, without keys. `KHAI_HOST_TLS=true` or a certificate chooses it at the setup of a worker.
 
 **New:**
 

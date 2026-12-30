@@ -4,7 +4,8 @@ A plan is made of gears that run one after the other. KHAI has three: the Data G
 training settings (`hpo`) and the Model Gear (small copies, `model`). You can add another one next to them. A gear is a folder
 in `khai/skills/`. No file outside this folder has to change.
 
-Status: implemented. In the tests the example runs in whole plans with a made-up model. It has not run with a real model yet.
+Status: implemented. In the tests the example runs in whole plans with a made-up model. It has also run once with a real model
+(`siglip2-pas`), after one short round of DEFT: `retrieval_map` on the proxy set went from 0.630 to 0.677.
 
 ## When to take a gear
 

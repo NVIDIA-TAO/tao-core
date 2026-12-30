@@ -17,12 +17,12 @@ counts words, so put your own model there.
 | A step that needs thinking | A skill whose card says `type: agent` ([agent steps](agent-steps.md)) | No |
 | A model | The model in an image. This has [a page of its own](add-a-model.md) | No |
 | Work that is no DEFT loop, with steps in an order of your own | A pipeline. This has [a page of its own](add-a-pipeline.md) too | No |
-| A fixed rule inside KHAI (`type: code`) | A Python function | Yes, with a code review |
+| A short decision that must always be the same (`type: code`) | [A skill with a Python function](#a-step-with-a-fixed-rule) in its folder `scripts/`. It needs no image | No |
 
 Two things to know first:
 
-- **Only the admin of the site can add a skill**, because its programs run on the workers. KHAI trusts every skill in
-  `khai/skills`.
+- **Only the admin of the site can add a skill**, because its programs run on the workers, and its rules inside the gateway. KHAI
+  trusts every skill in `khai/skills`.
 - **The user decides whether a plan uses it.** No agent puts such a step into a plan by itself. The user asks for it, sees
   its settings, its image, its GPUs and its servers, and approves them with the plan.
 
@@ -36,7 +36,7 @@ cp -r khai/examples/skills/label-check khai/skills/
 
 ```text
 khai/skills/
-  deft/                  # a master skill of KHAI: the DEFT loop
+  data-gear/             # a master skill of KHAI: the DEFT loop
   …
   label-check/           # your skill
     SKILL.md             # for the plan supervisor: where the step goes, how to read its result
@@ -312,6 +312,24 @@ model would be worth nothing.
   the site".
 - An agent (`type: agent`) cannot be this step yet: KHAI takes only the files that the output of an agent names directly, and
   not those of a data set in it.
+
+## A step with a fixed rule
+
+A rule is a short decision in Python, such as "is the new model better?". It needs no image and no worker: KHAI loads the function from
+the folder of the skill, and calls it in the process of the gateway. The step card names the file and the function:
+
+```yaml
+task:
+  type: code
+  function: scripts/keep_best.py:keep_best
+```
+
+The function gets one argument, a `RuleCall` (`harness/workflow/steps/code.py`): `inputs` and `settings` have the values of the step.
+It returns the outputs of the card by their names. KHAI's own rules are made in the same way. Copy one of them:
+[`keep-best`](../../khai/skills/data-gear/keep-best/) compares two models, and its `stop_if` ends the loop.
+
+- **Keep it short.** KHAI cannot stop a rule that hangs. Long work belongs in a step that runs a program.
+- **Read it like code of KHAI** before you add it: it can do everything that the gateway can.
 
 ## What holds for such a step
 

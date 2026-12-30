@@ -152,7 +152,7 @@ and the containers. It runs KHAI's own code (`scripts/in_image.py`) inside the p
 the three scripts together.
 
 ```
-export DEFT=<skills folder>/deft/scripts/deft.py DEFT_WORK=$PWD/work   # every command reads $DEFT_WORK
+export DEFT=<skills folder>/data-gear/scripts/deft.py DEFT_WORK=$PWD/work   # every command reads $DEFT_WORK
 python3 $DEFT init --data /srv/khai/data --models /srv/khai/models \
   --config '{"model": {"snapshot": "/khai/models/hf/google/siglip2-so400m-patch16-256/<revision>"},
              "gap_options": {"vocab_dir": "/khai/data/pas/vocab"}}' \
