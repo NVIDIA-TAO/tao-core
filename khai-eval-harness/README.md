@@ -31,6 +31,17 @@ file names it as `${EVAL_PAS_HIDDEN}`, and `manifest.json` records the sha256 of
 A trial's folder (`out/<name>/trials/<variant>-<n>/`) holds KHAI's work folder, which contains its credentials in
 `config.yaml`. Do not share it.
 
+## Score one checkpoint on the GPU machine
+
+```bash
+uv run khai-eval score --task tasks/pas-retrieval-01.yaml --run runs/v0.1.yaml \
+  --checkpoint /path/to/model.safetensors --output out/start/predictions
+```
+
+`tools/embed.sh` runs the model in the gear image, without network, on `EVAL_GPU`. To check a new machine first, set
+`EVAL_PAS_HIDDEN` to the PAS proxy folder and score the base SigLIP 2 checkpoint: KHAI's own result there is
+retrieval_map 0.3251, recall_at_1 0.2778 and recall_at_5 0.5199 over 20,970 queries.
+
 ## Grades
 
 `s = (m_agent - m_start) / (m_ref - m_start)`, on the hidden test.

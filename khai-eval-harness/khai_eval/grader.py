@@ -21,6 +21,7 @@ from khai_eval.scorer import METRICS, score
 
 F, W, T = "F", "W", "T"
 PROVISIONAL_NOISE = 0.05  # KHAI's own IMPROVED_BAR, until the task's noise is measured
+STOP_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -49,15 +50,29 @@ def measure(grader: Grader, hidden: HiddenTest, checkpoint: Path, output: Path) 
     log = output.with_name(output.name + ".log")
     try:
         with open(log, "wb") as stream:
-            done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-                                  timeout=grader.timeout_hours * 3600)
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
     except OSError as error:
         raise GraderError(f"the embed command cannot be started: {error}") from None
+    try:
+        code = process.wait(grader.timeout_hours * 3600)
     except subprocess.TimeoutExpired:
         raise GraderError(f"the embed command took more than {grader.timeout_hours:g} hours; see {log}") from None
-    if done.returncode:
-        raise GraderError(f"the embed command failed (exit {done.returncode}); see {log}")
+    finally:
+        _end(process)
+    if code:
+        raise GraderError(f"the embed command failed (exit {code}); see {log}")
     return score_files(Path(hidden.annotations), output / "predictions.jsonl")
+
+
+def _end(process: subprocess.Popen) -> None:
+    """End a command that is still running. It is asked first: it may have a container on the GPU to stop."""
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(STOP_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 def score_files(annotations: Path, predictions: Path) -> dict[str, float]:

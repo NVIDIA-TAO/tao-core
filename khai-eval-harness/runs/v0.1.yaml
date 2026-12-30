@@ -14,8 +14,7 @@ trials: 3
 variants:
   - name: full
 
-# Runs in the gear image's environment. Not tried on a GPU yet (milestone M4).
+# Embeds the hidden test in the gear image (EVAL_GEAR_IMAGE, EVAL_SNAPSHOT, EVAL_GPU). Not tried on a GPU yet.
 grader:
-  embed: [khai-op, inference, --model, siglip2-pas, --checkpoint, "{checkpoint}", --data, "{data}",
-          --images, "{images}", --output, "{output}"]
+  embed: ["${EVAL_HARNESS}/tools/embed.sh", "{checkpoint}", "{data}", "{images}", "{output}"]
   timeout_hours: 6

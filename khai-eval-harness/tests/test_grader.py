@@ -126,3 +126,12 @@ def test_old_predictions_are_never_scored_again(tmp_path, hidden):
     run(tmp_path, hidden, "good")
     with pytest.raises(GraderError, match="already exists"):
         run(tmp_path, hidden, "broken")
+
+
+def test_a_command_over_its_time_is_asked_to_stop(tmp_path, hidden):
+    script = tmp_path / "slow.sh"
+    script.write_text("trap 'touch \"$1\"; kill $!; exit 1' TERM\nsleep 30 & wait $!\n")
+    grader = Grader(["bash", str(script), str(tmp_path / "cleaned")], timeout_hours=0.5 / 3600)
+    with pytest.raises(GraderError, match="took more than"):
+        measure(grader, hidden, tmp_path / "model.pt", tmp_path / "out")
+    assert (tmp_path / "cleaned").exists()
