@@ -25,6 +25,7 @@ khai/skills/
   model-gear/     # small copies of the best model
     compile/  export/  ladder/  measure/  quantize/
   next-gear/  plan-command/  run-code/  workflow-yaml/    # procedures of the agents, for no gear alone
+  gpu-kernels/  model-catalog/  run-report/  workflow/    # reference pages: no agent is given them yet
 ```
 
 Such a skill has the names of both folders, `data-gear/mine`, and its front matter says `mine`. Its files are its own: a
