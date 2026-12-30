@@ -31,7 +31,7 @@ Its pack builds on `khai_pytorch/ops/models/foundation_stereo/`; the network is 
 | `foundation_stereo/geometry.py`, `iterative_refinement.py` | What one refinement update reads and computes |
 | `foundation_stereo/utils.py` | Volumes, upsampling and other helpers |
 
-Settings: `khai/core/cv/config/models/fast_foundation_stereo/`. The widths and `n_gru_layers` are fixed by the
+Settings: `khai_pytorch/config/models/fast_foundation_stereo/`. The widths and `n_gru_layers` are fixed by the
 checkpoint.
 **`max_disparity` is 192 and stays 192**: it is the model's working range. The 14 scenes reach only 92 px, so the
 gates cannot see what a shorter range loses. The resolution is fixed too.

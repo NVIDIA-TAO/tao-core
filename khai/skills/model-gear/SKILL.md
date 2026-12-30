@@ -8,8 +8,8 @@ description: >-
   changed and what is fixed, and the loop for making a model faster. Its other skills teach TensorRT plugins, CUDA
   kernels, platforms, nsys and ncu. Load it first for any work on the speed of a model on a device.
 images:
-  pytorch: ghcr.io/nvidia-tao/khai-pytorch@sha256:68e909ba628be1d0ec50114d04e078b672bd604fac39ea54c9d1664924970e96
-  deploy: ghcr.io/nvidia-tao/khai-deploy@sha256:4b5db637e3f6aa8bb16f6ed45a909b8bcc9f082e1b6e742841dc2307a86596f2
+  pytorch_int8: ghcr.io/nvidia-tao/khai-pytorch@sha256:68e909ba628be1d0ec50114d04e078b672bd604fac39ea54c9d1664924970e96
+  deploy_jetson: ghcr.io/nvidia-tao/khai-deploy@sha256:4b5db637e3f6aa8bb16f6ed45a909b8bcc9f082e1b6e742841dc2307a86596f2
 gear: model
 asks:
   deployment:
@@ -154,8 +154,8 @@ export DATA=<the user's dataset folder>           # /data in the container
 export DEVICE=<ssh name>; REMOTE=khai-runs/<name> # your work folder on the device, below its home folder
 MODEL=<id of khai-op list>; CKPT=/checkpoint/$(basename $CHECKPOINT)
 
-docker image inspect $(sed -n 's/^  pytorch: //p' $SKILL/SKILL.md) --format '{{.Created}}'
-ssh $DEVICE docker image inspect $(sed -n 's/^  deploy: //p' $SKILL/SKILL.md) --format '{{.Created}}'
+docker image inspect $(sed -n 's/^  pytorch_int8: //p' $SKILL/SKILL.md) --format '{{.Created}}'
+ssh $DEVICE docker image inspect $(sed -n 's/^  deploy_jetson: //p' $SKILL/SKILL.md) --format '{{.Created}}'
 ```
 
 The front matter of this file has the exact addresses (`images`), and the two scripts below use the same ones. An
@@ -175,7 +175,7 @@ what to change.** Below `/usr/local/lib/python3.12/dist-packages/`:
 | Path | Holds |
 |---|---|
 | `khai_pytorch/ops/models/<name>/` | One folder per model: `model/` (the network), `scripts/export.py` (what the exported graph contains), `dataloader/` (preprocessing), `pack.py`. A small pack can build on another's folder: read its `pack.py` first |
-| `khai/core/cv/config/models/<name>/` | The model's settings: `model.py` (fields, types), `experiment.yaml` (defaults) |
+| `khai_pytorch/config/models/<name>/`, or `khai/core/cv/config/models/<name>/` | The model's settings: `model.py` (fields, types), `experiment.yaml` (defaults) |
 | `khai/core/cv/catalog/tasks/` | The tasks: row format, metrics, their direction and gate |
 | `khai_pytorch/ops/models/_template/` | A template of a pack, for a new model |
 
@@ -320,10 +320,12 @@ so the agent chooses them.
 - **Wiring.** `graphs` goes from `model-gear/export`, `model-gear/quantize` or `model-gear/edit-graph` to the next one
   or to `model-gear/compile`, `library` from `model-gear/build-plugin` to `model-gear/compile`, and `engine` from
   `model-gear/compile` to the ops that run it.
-- **Where it runs.** `pytorch` steps on any worker with a GPU. `deploy` steps only on a worker with the GPU of the
-  deployment.
-- **The images** in the front matter have these ops: `pytorch` is x86 with INT8 calibration, `deploy` is arm64 for AGX
-  Thor. KHAI wants the same addresses in all gears: change them together. An x86 worker cannot run this `deploy`.
+- **Where it runs.** `pytorch_int8` steps on any x86 worker with a GPU. `deploy_jetson` steps only on a worker with the GPU
+  of the deployment.
+- **The images** in the front matter have these ops: `pytorch_int8` is x86 with INT8 calibration, `deploy_jetson` is arm64
+  for AGX Thor. They have names of their own, because KHAI wants one address for each name in all gears, and the
+  `pytorch` and `deploy` of the other gears are images without these ops.
+- **Plans.** The planner does not put this gear into a plan by itself: it has neither a `gear.py` nor a ready file.
 - **What no card does:** score the outputs of an engine (`model-gear/evaluate` says why), and write scripts and plugin
   sources.
 - Sections 1 and 4 to 6 count here too, above all what is fixed.

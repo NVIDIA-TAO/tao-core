@@ -6,7 +6,7 @@ version: 1.0.0
 description: Give every layer of a model's graphs a precision, FP32, FP16, INT8 or FP8.
 task:
   type: docker
-  image: pytorch
+  image: pytorch_int8
   job:
     operation: quantize
     component: student.quantize

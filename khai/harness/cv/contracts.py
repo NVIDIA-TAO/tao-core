@@ -66,11 +66,41 @@ JOB_COMPONENTS = {
         ComponentKind.QUANTIZER.value,
         Uses((Module.QUANTIZE,)),
     ),
+    ComponentId.GRAPH_EDITOR: (
+        ComponentKind.GRAPH_EDITOR,
+        Operation.EDIT_GRAPH,
+        ComponentKind.GRAPH_EDITOR.value,
+        Uses((Module.EDIT_GRAPH,)),
+    ),
+    ComponentId.PLUGIN_BUILDER: (
+        ComponentKind.PLUGIN_BUILDER,
+        Operation.BUILD_PLUGIN,
+        ComponentKind.PLUGIN_BUILDER.value,
+        Uses((Module.BUILD_PLUGIN,)),
+    ),
     ComponentId.COMPILER: (
         ComponentKind.COMPILER,
         Operation.COMPILE,
         ComponentKind.COMPILER.value,
         Uses((Module.COMPILE,)),
+    ),
+    ComponentId.ENGINE_RUNNER: (
+        ComponentKind.ENGINE_RUNNER,
+        Operation.RUN_ENGINE,
+        ComponentKind.ENGINE_RUNNER.value,
+        Uses((Module.RUN_ENGINE,)),
+    ),
+    ComponentId.ENGINE_PROFILER: (
+        ComponentKind.ENGINE_PROFILER,
+        Operation.PROFILE_ENGINE,
+        ComponentKind.ENGINE_PROFILER.value,
+        Uses((Module.PROFILE_ENGINE,)),
+    ),
+    ComponentId.KERNEL_PROFILER: (
+        ComponentKind.KERNEL_PROFILER,
+        Operation.PROFILE_KERNELS,
+        ComponentKind.KERNEL_PROFILER.value,
+        Uses((Module.PROFILE_KERNELS,)),
     ),
 }
 ANALYZER_USES = Uses((Module.GAP_ANALYSIS,))

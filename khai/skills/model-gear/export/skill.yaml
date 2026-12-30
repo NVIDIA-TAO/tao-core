@@ -6,7 +6,7 @@ version: 1.0.0
 description: Write a model as ONNX graphs.
 task:
   type: docker
-  image: pytorch
+  image: pytorch_int8
   job:
     operation: export
     component: export.${plan.model}

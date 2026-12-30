@@ -6,7 +6,7 @@ version: 1.0.0
 description: Change the ONNX graphs of a model with a script.
 task:
   type: docker
-  image: pytorch
+  image: pytorch_int8
   job:
     operation: edit_graph
     component: student.edit-graph

@@ -6,7 +6,7 @@ version: 1.0.0
 description: Build CUDA sources into a TensorRT plugin library, on the GPU that it will run on.
 task:
   type: docker
-  image: deploy
+  image: deploy_jetson
   job:
     operation: build_plugin
     component: student.build-plugin

@@ -6,7 +6,7 @@ version: 1.0.0
 description: Build a TensorRT engine from each graph of a model, on the GPU that it will run on.
 task:
   type: docker
-  image: deploy
+  image: deploy_jetson
   job:
     operation: compile
     component: student.compile

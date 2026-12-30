@@ -37,6 +37,15 @@ ENGINES = "khai.engine-set"  # the engines that were built from the graphs, one 
 MEASUREMENT = "khai.measurement"  # how fast these engines are, and how much memory they take
 COPY = "khai.deployable"  # a copy that meets everything, with all of the above
 TRIED = "khai.fit-rungs"  # every copy that was tried, with its numbers and with what it misses
+# Stored files of the operations that make a model faster on a device
+DEVICE_FILES = (
+    ArtifactSchema.TRT_PLUGIN_LIBRARY.value,
+    ArtifactSchema.TIMING_CACHE.value,
+    ArtifactSchema.ENGINE_OUTPUTS.value,
+    ArtifactSchema.ENGINE_PROFILE.value,
+    ArtifactSchema.PROFILER_TRACE.value,
+    ArtifactSchema.OPERATION_LOG.value,
+)
 
 _REF = json_schema(Ref)
 
@@ -86,7 +95,7 @@ def formats() -> Mapping[str, Format]:
         measured=numbers,
         misses={"type": "array", "items": _TEXT},
     )
-    files = {CHECKPOINT: Format(), FOLDER_FORMAT: Format(), LEDGER: Format()}
+    files = {name: Format() for name in (CHECKPOINT, FOLDER_FORMAT, LEDGER, *DEVICE_FILES)}
     files[DATASET] = Format({"role": "string"})
     return {
         **files,
@@ -162,6 +171,7 @@ __all__ = [
     "CHECKPOINT",
     "COPY",
     "DATASET",
+    "DEVICE_FILES",
     "ENGINES",
     "EVALUATION",
     "Format",

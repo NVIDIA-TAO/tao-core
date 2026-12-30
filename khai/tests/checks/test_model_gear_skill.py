@@ -68,7 +68,7 @@ def test_every_link_leads_to_a_file_and_none_needs_the_internet():
             assert (page.parent / link).exists(), f"{page}: {link}"
 
 
-@pytest.mark.parametrize("image, script", [("pytorch", "khai-pt"), ("deploy", "khai-deploy")])
+@pytest.mark.parametrize("image, script", [("pytorch_int8", "khai-pt"), ("deploy_jetson", "khai-deploy")])
 def test_the_commands_run_in_the_images_of_the_front_matter(image, script):
     repository, digest = _front_matter(SKILL / "SKILL.md")["images"][image].split("@")
     text = (SKILL / "scripts" / "bin" / script).read_text()

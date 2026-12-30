@@ -193,7 +193,7 @@ def test_an_answer_may_have_null_for_a_field_without_a_value():
         "schema_version": 1,
         "checkpoint": checkpoint,
         "precision": "fp16",
-        "method": "ptq_fp16",
+        "method": "ptq",
         "calibration": None,
         "provenance": {"seed": None},
     }
@@ -203,7 +203,7 @@ def test_an_answer_may_have_null_for_a_field_without_a_value():
     check_json(cleaned, form, "answer")
     assert cleaned == {name: value for name, value in answer.items() if name != "calibration"}
     with pytest.raises(ValidationError):  # a field that every answer has cannot be empty
-        check_json(without_empty({**answer, "checkpoint": None}, form), form, "answer")
+        check_json(without_empty({**answer, "precision": None}, form), form, "answer")
 
 
 def test_the_scores_of_a_model_are_those_of_its_task():

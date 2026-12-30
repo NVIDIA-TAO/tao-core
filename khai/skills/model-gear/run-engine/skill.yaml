@@ -6,7 +6,7 @@ version: 1.0.0
 description: Run an engine on input tensors, and keep its outputs.
 task:
   type: docker
-  image: deploy
+  image: deploy_jetson
   job:
     operation: run_engine
     component: student.run-engine

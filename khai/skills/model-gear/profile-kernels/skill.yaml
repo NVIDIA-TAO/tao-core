@@ -6,7 +6,7 @@ version: 1.0.0
 description: Read the hardware counters of the kernels of chosen layers, and what limits them.
 task:
   type: docker
-  image: deploy
+  image: deploy_jetson
   job:
     operation: profile_kernels
     component: student.profile-kernels

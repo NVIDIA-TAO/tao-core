@@ -6,7 +6,7 @@ version: 1.0.0
 description: Say where the GPU time of an engine goes, per layer and stage.
 task:
   type: docker
-  image: deploy
+  image: deploy_jetson
   job:
     operation: profile_engine
     component: student.profile-engine

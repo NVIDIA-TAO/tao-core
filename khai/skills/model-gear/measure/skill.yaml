@@ -6,7 +6,7 @@ version: 1.0.0
 description: Measure how fast the engines of a model are, and how much memory they take.
 task:
   type: docker
-  image: deploy
+  image: deploy_jetson
   job:
     operation: measure
     component: student.check-deployment

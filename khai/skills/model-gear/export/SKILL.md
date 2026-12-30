@@ -25,7 +25,7 @@ $PT khai-op export --model $MODEL --checkpoint $CKPT --config config.json --outp
 
 | Part | Fields |
 |---|---|
-| `model` | The network's settings. Names, types and defaults: `khai/core/cv/config/models/<name>/{model.py,experiment.yaml}` in the image. Which you may change: section 6 of the [main page](../SKILL.md) |
+| `model` | The network's settings. Names, types and defaults: `khai_pytorch/config/models/<name>/{model.py,experiment.yaml}` in the image, or the same folder below `khai/core/cv`. Which you may change: section 6 of the [main page](../SKILL.md) |
 | `export` | Usually `input_height`, `input_width`, `batch_size` (`-1`: dynamic), `opset_version`. See the same folder and the model's `scripts/export.py` |
 
 ```json
