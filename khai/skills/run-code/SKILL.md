@@ -25,7 +25,11 @@ parsing a result, computing a number.
   dataset folders a request names can be read as they are written. Writing there fails, except in
   the folder the tool description names as one the script may change (`derived` in the working folder): make a
   changed copy of a dataset there, never in place over its source, and never overwrite what is
-  already there. Nothing else of the host can be read, and there are no credentials.
+  already there. A script can be stopped half-way: make the copy as `<name>.part` and rename it
+  when it is complete. Nothing else of the host can be read, and there are no credentials.
+- You can list the files of a plan's test set, but not read them (`Permission denied`). The same
+  holds for the files of the steps that score it, until their plan has ended. No decision may
+  depend on them, so do not look for another way to see them; say so if the user asks.
 
 ## How to work
 
@@ -39,7 +43,8 @@ parsing a result, computing a number.
    need (`head`, `tail`, `grep`, `wc -l`); the file stays for the next script.
 4. The default timeout is 120 s (`timeout_seconds`, at most 600). A script that passes it, or
    prints more than 16 MiB, is stopped (`stopped` says why), and what it printed before is
-   returned. Split long work into steps.
+   returned. Split long work into steps. A program started in the background (`&`, `nohup`) ends
+   with its script, so wait for it there.
 5. When a script fails, read `stderr`, fix the cause and run it again; never rerun it unchanged.
 
 ## Rules

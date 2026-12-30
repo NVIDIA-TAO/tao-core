@@ -8,7 +8,8 @@ import sys
 
 import pytest
 
-from khai.core.errors import CapabilityError, ProviderError
+from khai.core.contracts.worker_channels import gpu_matches
+from khai.core.errors import CapabilityError, ConflictError, ProviderError
 from khai.integrations.preflight import probes
 
 GPU = "GPU-12345678-1234-1234-1234-123456789abc"
@@ -58,6 +59,42 @@ def test_precise_gpu_readiness_failures(devices, output, info, code):
     with pytest.raises((CapabilityError, ProviderError)) as error:
         probes.require_gpu_prerequisites(devices, info, probe=Probe(output))
     assert error.value.code == code
+
+
+OTHER_GPU = "GPU-87654321-1234-1234-1234-123456789abc"
+
+
+@pytest.mark.parametrize(
+    "devices,busy",
+    [
+        ((), None),
+        (("0",), None),
+        ((GPU,), None),
+        (("1",), {"1": 30720}),
+        ((OTHER_GPU,), {"1": 30720}),
+        (("0", "1"), {"1": 30720}),
+        (("2",), None),  # a GPU that does not report its memory
+        (("all",), {"1": 30720}),
+    ],
+)
+def test_a_gpu_with_more_than_an_idle_drivers_memory_in_use_is_not_free(devices, busy):
+    """An idle GPU still shows some memory in use (its driver, a desktop), so a little does not count."""
+    probe = Probe(f"0, {GPU}, 198\n1, {OTHER_GPU}, 30720\n2, GPU-22222222-0000, [N/A]\n")
+    if busy is None:
+        probes.require_free_gpus(devices, probe=probe)
+    else:
+        with pytest.raises(ConflictError) as error:
+            probes.require_free_gpus(devices, probe=probe)
+        assert (error.value.code, error.value.info.retryable) == ("gpu_in_use", True)
+        assert error.value.info.details == {"used_mib": busy}
+        assert "GPU 1 (30.0 GiB)" in error.value.info.message
+    assert len(probe.calls) == (1 if devices else 0)
+
+
+def test_an_unreadable_answer_about_the_gpus_is_not_taken_for_free():
+    with pytest.raises(ProviderError) as error:
+        probes.require_free_gpus(("0",), probe=Probe("driver/private diagnostics"))
+    assert error.value.code == "gpu_inventory_invalid"
     assert "private diagnostics" not in str(error.value)
 
 
@@ -168,7 +205,10 @@ def test_a_jetson_names_its_gpu_after_the_board_when_nvidia_smi_does_not():
         (0, "NVIDIA Jetson AGX Orin Developer Kit", SYSTEM_MIB, True)
     ]
     named = probes.gpu_inventory(smi("0, Orin (nvgpu), [N/A]\n"), board)
-    assert named[0].name == "Orin (nvgpu)"
+    assert named[0].name == "NVIDIA Jetson AGX Orin Developer Kit, Orin (nvgpu)"
+    assert gpu_matches(named[0].name, "Jetson Orin") and gpu_matches(named[0].name, "Orin (nvgpu)")
+    card = probes.gpu_inventory(smi("0, NVIDIA RTX A6000, 48000\n"), board)  # it has memory of its own
+    assert card[0].name == "NVIDIA RTX A6000"
 
 
 @pytest.mark.parametrize(

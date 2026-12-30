@@ -14,7 +14,6 @@ from khai.core.cv.container import (
     JobFailure,
     JobRequest,
     JobState,
-    JobStatus,
     Label,
     ProgressLine,
 )
@@ -112,4 +111,3 @@ def test_every_image_label_is_named_once():
 
 def test_a_job_state_is_terminal_once_it_ended():
     assert [state.value for state in JobState if state.terminal] == ["succeeded", "failed", "cancelled"]
-    assert JobStatus(JobState.RUNNING) == JobStatus(state=JobState.RUNNING, error=None, gpu_seconds=0.0)

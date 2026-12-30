@@ -39,7 +39,7 @@ def leaves(value, path=()):
         # ``methods``: method params are read generically (``defaults.method_params``) and validated against their
         # khai.core model, which rejects unknown keys, so none can be dead. ``distributions`` / ``area_ranges`` are
         # tables read whole.
-        if isinstance(item, dict) and key not in {"budget_splits", "requirements", "methods", "distributions", "area_ranges"}:
+        if isinstance(item, dict) and key not in {"requirements", "methods", "distributions", "area_ranges"}:
             yield from leaves(item, (*path, key))
         else:
             yield (*path, key)

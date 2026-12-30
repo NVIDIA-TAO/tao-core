@@ -77,6 +77,14 @@ class ScaffoldTests(unittest.TestCase):
         self.assertRegex(manifest, r'(?m)^apps = \[.*"khai\[[^\]]*\bs3\b')
         importlib.import_module("boto3")
 
+    def test_the_openshell_sdk_is_optional_and_of_one_version(self):
+        """Who installs it decides that agents run scripts on the host, so nothing else brings it along
+        (`uv sync` installs the dev group). Their sandboxes are made of types that are private to the SDK, so
+        another version may not have them."""
+        manifest = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertRegex(manifest, r'(?m)^sandbox = \["openshell==[0-9.]+; ')
+        self.assertNotRegex(manifest, r"(?m)^[\w-]+ = \[.*khai\[[^\]]*\bsandbox\b")
+
     def test_compaction_does_not_require_a_tokenizer_extra(self):
         """Approximate context counting must remain available in the base gateway install."""
         manifest = (ROOT / "pyproject.toml").read_text(encoding="utf-8")

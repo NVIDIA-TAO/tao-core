@@ -21,6 +21,10 @@ and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one
     budget: {gpu_hours: 20, wall_clock_s: 172800}
     gpu_devices: [0, 1]       # optional: the worker GPUs (host indexes) the gears use; all when left out
     # gpu_count: 2            # ... or how many GPUs of the worker they use (with gpu_devices: as many)
+    gears: {hpo: {trials: 8}, model: {precisions: [fp16]}}   # optional: what the plan may do after its Data
+                              # Gear, by the name of the gear
+    extra_steps:              # optional: steps of the site's own skills, run too (``ExtraStep``)
+      - {uses: label-check, purpose: Check the captions of the mined rows before training}
 
 Your own workflow: put its config (``khai.cv.workflow.v1``) under ``workflow:`` and its settings under a block
 named after its ``id``; it must not reuse a predefined id. Role names other documents use (``validation``,
@@ -37,10 +41,26 @@ import yaml
 from pydantic import Field, model_validator
 
 from khai.core.cv import kpi as M
-from khai.core.cv.schema.common import Document, Object, OpenDocument, RequestBudget, Text
+from khai.core.cv.schema.common import (
+    Document,
+    Object,
+    OpenDocument,
+    RequestBudget,
+    Text,
+    Versioned,
+)
 from khai.core.cv.schema.methods import MethodSpec
 from khai.core.cv.schema.workflow import Deployment
-from khai.core.cv.vocab import ROLE_ALIASES, Answerer, Gear, Module, Orientation, PoolSource, Role, TargetKind
+from khai.core.cv.vocab import (
+    ROLE_ALIASES,
+    Answerer,
+    Gear,
+    Module,
+    Orientation,
+    PoolSource,
+    Role,
+    TargetKind,
+)
 
 _WORKFLOWS_DIR = Path(__file__).resolve().parent.parent / "workflows"
 
@@ -164,6 +184,17 @@ class Decisions(OpenDocument):
     answerer: Answerer = Answerer.AGENT
 
 
+class ExtraStep(Document):
+    """A step of the site's own skills that the plan also runs, because the user asks for it. The user
+    approves it with the plan: what it is for, and every setting. A setting that is left out gets the default
+    of its step card."""
+
+    uses: Text  # its step card: ``label-check``, or ``<skill>/<step>`` when the skill has several
+    # what the user wants it for, and when: "Check the captions of the mined rows before training"
+    purpose: Annotated[str, Field(min_length=1, max_length=500)]
+    settings: Optional[Object] = None
+
+
 class Requirements(Document):
     """What a user asked for so far: every field of a CV request, each optional (a partial request; the
     harness planner's input determination completes it). A settings block named after the workflow (or
@@ -187,17 +218,23 @@ class Requirements(Document):
     deployment: Optional[Deployment] = None  # where the deployable model runs
     # The GPU type the plan runs on: words of the GPU's name (``A100`` for ``NVIDIA A100 80GB PCIe``). A
     # draft refuses one no registered worker has, and gives a request without one the GPU of the first
-    # worker registered with the gateway; the plan's gear sessions run on a worker with a GPU of the type.
+    # worker registered with the gateway; the plan's steps with GPUs run on workers with GPUs of the type.
     gpu_type: Optional[GpuType] = None
     # The GPUs of the plan's worker its gear containers get, by host index (``nvidia-smi``'s: ``[0, 1]``);
     # every GPU when left out. A draft refuses indexes no registered worker has with GPUs of the plan's
     # type; the containers see them as GPUs 0..n-1 and the binding's ``num_gpus``/``gpu_ids`` follow.
     gpu_devices: Optional[GpuDevices] = None
     # How many GPUs of the plan's worker (one instance) its gear containers get: the first ``gpu_count`` of
-    # its type there, chosen when a gear session starts on it; with ``gpu_devices``, as many as it names. A
+    # its type there, chosen when a step starts on it; with ``gpu_devices``, as many as it names. A
     # draft refuses a count no registered worker has of the plan's type. Left out: ``gpu_devices``' count,
     # else every GPU of the worker. The GPU-hour budget counts each of these GPUs (GPUs x hours).
     gpu_count: Optional[GpuCount] = None
+    # What the plan may do after its Data Gear, by the name of the gear, each with the user's answers to its
+    # questions (``{}``: the defaults). ``null``: the user does not want it, although KHAI would add it, such
+    # as the Model Gear for a limit on speed. The plan supervisor looks at the results and decides whether a
+    # gear is worth it. The skill of a gear says what can be asked (``khai.harness.cv.plan.gear``)
+    gears: Optional[dict[Text, Optional[Object]]] = None
+    extra_steps: Optional[list[ExtraStep]] = None  # an empty list: none
     target: Optional[Target] = None
     preferences: Optional[Object] = None
     decisions: Optional[Decisions] = None
@@ -223,13 +260,10 @@ class Requirements(Document):
                 raise ValueError(f"unknown field {key!r} (a settings block must be named after a workflow)")
             if not isinstance(value, dict):
                 raise ValueError(f"settings block {key!r} must be a mapping")
-        if self.gpu_devices is not None and len(set(self.gpu_devices)) != len(self.gpu_devices):
-            raise ValueError("gpu_devices must name each GPU once")
-        named = len(self.gpu_devices) if self.gpu_devices is not None else None
-        if named is not None and self.gpu_count is not None and named != self.gpu_count:
-            raise ValueError(
-                f"gpu_count is {self.gpu_count} but gpu_devices names {named} GPUs: give as many"
-            )
+        _check_gpus(self.gpu_devices, self.gpu_count)
+        steps = [step.uses for step in self.extra_steps or ()]
+        if len(set(steps)) != len(steps):
+            raise ValueError("extra_steps must name each step once")
         for key, value in (self.data or {}).items():
             role = canonical_role(key)
             split_by_source = isinstance(value, dict) and set(value) <= set(PoolSource.values())
@@ -250,6 +284,53 @@ class Request(Requirements):
     workflow: Union[Text, Object]  # checked by the planner
     task: Union[Text, list[Text]]
     data: dict[str, Union[DatasetEntry, Pool]] = Field(min_length=1)
+
+
+class StepPlace(Document):
+    """Where the user wants a step: on one worker (``worker``, its id), or on any worker with this type of GPU
+    (``gpu_type``), or both."""
+
+    worker: Optional[Text] = None
+    gpu_type: Optional[GpuType] = None
+
+    @model_validator(mode="after")
+    def _says_something(self):
+        if self.worker is None and self.gpu_type is None:
+            raise ValueError("name a worker, a gpu_type or both")
+        return self
+
+
+class PipelineRequest(Versioned):
+    """A request for a pipeline that the site has added (``khai.core.workflow.pipelines``). ``values``: the
+    user's answers to the questions of the pipeline, in the groups of its card; the planner checks them.
+    ``budget``: for a pipeline without GPUs, its GPU-hours limit nothing. ``gpu_count``: also how many
+    GPUs the steps of the plan may have at the same time. ``place``: where single steps run, by the name of
+    their step card. It goes before ``gpu_type`` and ``gpu_devices``, which are for all the other steps.
+    """
+
+    pipeline: Text
+    values: Optional[Object] = None
+    budget: Optional[RequestBudget] = None
+    gpu_type: Optional[GpuType] = None
+    gpu_devices: Optional[GpuDevices] = None
+    gpu_count: Optional[GpuCount] = None
+    place: Optional[dict[Text, StepPlace]] = None
+
+    @model_validator(mode="after")
+    def _the_gpus_agree(self):
+        _check_gpus(self.gpu_devices, self.gpu_count)
+        return self
+
+
+def _check_gpus(devices: list[int] | None, count: int | None) -> None:
+    """``ValueError`` for a request that names a GPU twice, or whose count is not that of the GPUs that it
+    names."""
+    if devices is None:
+        return
+    if len(set(devices)) != len(devices):
+        raise ValueError("gpu_devices must name each GPU once")
+    if count is not None and count != len(devices):
+        raise ValueError(f"gpu_count is {count} but gpu_devices names {len(devices)} GPUs: give as many")
 
 
 def workflow_id(request: Mapping[str, Any]) -> str:

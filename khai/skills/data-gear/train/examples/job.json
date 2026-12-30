@@ -1,0 +1,361 @@
+{
+ "operation": "train",
+ "payload_type": "khai.cv.op.v1",
+ "payload": {
+  "checkpoint": "810ddc85ac019e6b2738b9130ae3602e41eb093a848a297a0ad296ca1f39dc67",
+  "config": {
+   "dataset": {
+    "augmentation": {
+     "color_jitter": [
+      0.8,
+      0.32,
+      0.32,
+      "... 2 more, 5 in all"
+     ],
+     "crop": true,
+     "enabled": false,
+     "grayscale": 0.2,
+     "horizontal_flip": 0.0,
+     "scale": [
+      0.4,
+      1.0
+     ]
+    },
+    "pin_memory": true,
+    "seed": 42,
+    "train": {
+     "balance_query_types": false,
+     "batch_size": 64,
+     "dataset_type": "custom",
+     "datasets": [],
+     "include_attribute_metadata": true,
+     "num_workers": 16,
+     "unique_caption_per_batch": false,
+     "wds": {
+      "root_dir": null,
+      "samples_per_shard": 10000,
+      "shard_list_file": null
+     }
+    },
+    "val": {
+     "batch_size": 16,
+     "datasets": [],
+     "metadata_match_eval": true,
+     "metadata_match_mode": "scalar_plus_accessories",
+     "num_workers": 4
+    }
+   },
+   "device": "cuda",
+   "dtype": "float32",
+   "encryption_key": null,
+   "evaluate": {
+    "batch_size": 16,
+    "checkpoint": null,
+    "datasets": [],
+    "gpu_ids": [
+     0
+    ],
+    "num_gpus": 1,
+    "num_nodes": 1,
+    "num_workers": 8,
+    "pas_ground_truth_mode": "paired_caption",
+    "results_dir": null,
+    "text_file": null,
+    "trt_engine": null
+   },
+   "export": {
+    "batch_size": -1,
+    "checkpoint": null,
+    "encoder_type": "combined",
+    "export_format": "onnx",
+    "gpu_id": 0,
+    "image_input": "float32",
+    "input_channel": 3,
+    "input_height": 224,
+    "input_width": 224,
+    "on_cpu": false,
+    "onnx_file": null,
+    "opset_version": 17,
+    "results_dir": null,
+    "verbose": false
+   },
+   "gap_options": {
+    "vocab_dir": "/khai/data/pas-v3.1-light/vocab"
+   },
+   "gen_trt_engine": {
+    "batch_size": -1,
+    "gpu_id": 0,
+    "onnx_file": null,
+    "results_dir": null,
+    "tensorrt": {
+     "data_type": "fp32",
+     "layers_precision": [],
+     "max_batch_size": 16,
+     "min_batch_size": 1,
+     "opt_batch_size": 1,
+     "workspace_size": 1024
+    },
+    "timing_cache": null,
+    "trt_engine": null,
+    "verbose": false
+   },
+   "inference": {
+    "batch_size": 16,
+    "checkpoint": null,
+    "datasets": [],
+    "gpu_ids": [
+     0
+    ],
+    "num_gpus": 1,
+    "num_nodes": 1,
+    "num_workers": 8,
+    "results_dir": null,
+    "text_file": null,
+    "trt_engine": null
+   },
+   "mining": {
+    "prompts": null
+   },
+   "model": {
+    "adaptor_name": null,
+    "canonicalize_text": false,
+    "freeze_text_encoder": false,
+    "freeze_vision_encoder": false,
+    "image_size": 256,
+    "init_logit_bias": null,
+    "init_logit_scale": null,
+    "lora": {
+     "text": {
+      "alpha": 128.0,
+      "rank": 64
+     },
+     "vision": {
+      "alpha": 128.0,
+      "rank": 64
+     }
+    },
+    "snapshot": "/khai/models/hf/google/siglip2-so400m-patch16-256/e8708ab72d125807e45b36fb7d4e0aacbb59f379",
+    "text_max_length": 64,
+    "variant": "siglip2-so400m-patch16-256"
+   },
+   "model_name": "siglip2-pas",
+   "peft": {
+    "enabled": true,
+    "method": "lora",
+    "text": {
+     "alpha": 128,
+     "dropout": 0.009450008726896691,
+     "enabled": null,
+     "mode": "lora",
+     "num_last_blocks": 24,
+     "rank": 64,
+     "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "out_proj"
+     ]
+    },
+    "train_logit_calibration": true,
+    "vision": {
+     "alpha": 128,
+     "dropout": 0.10093809460006695,
+     "enabled": null,
+     "mode": "lora",
+     "num_last_blocks": 24,
+     "rank": 64,
+     "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "out_proj"
+     ]
+    }
+   },
+   "regularization": {
+    "cosine_weight": 0.05,
+    "embedding_mse_weight": 0.05,
+    "enabled": false,
+    "similarity_weight": 0.1
+   },
+   "results_dir": null,
+   "schema_version": 2,
+   "task_options": {
+    "trace_depth": 5
+   },
+   "train": {
+    "accumulation_steps": 8,
+    "checkpoint_interval": 1,
+    "checkpoint_interval_unit": "epoch",
+    "...": "31 more entries, 34 in all"
+   },
+   "wandb": {
+    "enable": false,
+    "entity": "",
+    "group": "",
+    "mode": "offline",
+    "name": "KHAI training experiment",
+    "project": "KHAI",
+    "reinit": false,
+    "run_id": "",
+    "save_code": false,
+    "sync_tensorboard": false,
+    "tags": [
+     "training",
+     "khai"
+    ]
+   }
+  },
+  "contract_version": 1,
+  "model": "siglip2-pas",
+  "op_key": "c697e83ed5171d0d80a3ddc12aa27736b6754004eb42af23572c81945d658f30",
+  "operation": "train",
+  "options": {
+   "binding_digest": "f1a1c0ef1c7781307fdd18f1bdde214b96847d764baa5df991e34834923e9de1",
+   "component": "train.siglip2-pas",
+   "request": {
+    "checkpoint": {
+     "schema": "model-checkpoint",
+     "sha256": "810ddc85ac019e6b2738b9130ae3602e41eb093a848a297a0ad296ca1f39dc67",
+     "uri": "file:///khai/jobs/cas/810ddc85ac019e6b2738b9130ae3602e41eb093a848a297a0ad296ca1f39dc67"
+    },
+    "epochs": 1,
+    "generated": [
+     {
+      "count": 0,
+      "dataset": null,
+      "provenance": {
+       "reason": "no cause is advised generate: every failure goes to mining"
+      },
+      "sample_ids": [],
+      "schema_version": 1
+     },
+     {
+      "count": 0,
+      "dataset": null,
+      "provenance": {
+       "reason": "no cause is advised generate: every failure goes to mining"
+      },
+      "sample_ids": [],
+      "schema_version": 1
+     }
+    ],
+    "pool": {
+     "schema": "khai.dataset.v1",
+     "sha256": "68e89d34717730fca3200d1152b3c1eedb39d423c90ff8aff8b5e3398b472e09",
+     "uri": "file:///khai/jobs/jobs/data-mining-pool/outputs/objects/68e89d34717730fca3200d1152b3c1eedb39d423c90ff8aff8b5e3398b472e09"
+    },
+    "schema_version": 1,
+    "selection": {
+     "count": 11331,
+     "pool": {
+      "schema": "khai.dataset.v1",
+      "sha256": "68e89d34717730fca3200d1152b3c1eedb39d423c90ff8aff8b5e3398b472e09",
+      "uri": "file:///khai/jobs/jobs/data-mining-pool/outputs/objects/68e89d34717730fca3200d1152b3c1eedb39d423c90ff8aff8b5e3398b472e09"
+     },
+     "provenance": {
+      "binding_digest": "f1a1c0ef1c7781307fdd18f1bdde214b96847d764baa5df991e34834923e9de1",
+      "checkpoint": {
+       "schema": "model-checkpoint",
+       "sha256": "7d06d835c9c9eddfcb0a7707e6f183f1ed364f1883f806061dcfd1a6d7a2f443",
+       "uri": "file:///khai/jobs/jobs/round-1-train/outputs/objects/7d06d835c9c9eddfcb0a7707e6f183f1ed364f1883f806061dcfd1a6d7a2f443"
+      },
+      "dataset": {
+       "schema": "khai.dataset.v1",
+       "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+       "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3"
+      },
+      "dataset_role": "proxy",
+      "embedding_space": "siglip2.siglip2-so400m-patch16-256.image_text.v2",
+      "environment": {
+       "schema": "execution-environment.v1",
+       "sha256": "c8cd9aba70ccfe90bf88a39ec7a7999752a358f42014c8e2e39d37808975766f",
+       "uri": "file:///khai/jobs/jobs/round-2-mine/outputs/objects/c8cd9aba70ccfe90bf88a39ec7a7999752a358f42014c8e2e39d37808975766f"
+      },
+      "excluded_sample_ids": [
+       "train-1000098",
+       "train-1000099",
+       "train-1000692",
+       "... 5903 more, 5906 in all"
+      ],
+      "iterations": 2,
+      "log": {
+       "schema": "model-operation.log",
+       "sha256": "fd77b15321a8a152e069054f55d7ed890fdabfabef85a85603af657f90929c66",
+       "uri": "file:///khai/jobs/jobs/round-2-mine/outputs/objects/fd77b15321a8a152e069054f55d7ed890fdabfabef85a85603af657f90929c66"
+      },
+      "method": null,
+      "policy": {
+       "chunk_size": 512,
+       "max_samples": null,
+       "similarity_threshold": -1.0,
+       "top_k": 25
+      },
+      "previous_count": 5906,
+      "query_sample_ids": [
+       "val-query-1003",
+       "val-query-10189",
+       "val-query-10190",
+       "... 611 more, 614 in all"
+      ],
+      "report": {
+       "schema": "json.v1",
+       "sha256": "e1aeadd47f528d8cbda622874c367158b5a51c99d0bb97dc9597ec1cc48afd15",
+       "uri": "file:///khai/jobs/jobs/round-2-mine/outputs/objects/e1aeadd47f528d8cbda622874c367158b5a51c99d0bb97dc9597ec1cc48afd15"
+      },
+      "sample_count": 2240,
+      "selection": {
+       "schema": "json.v1",
+       "sha256": "560f4f162237850327e5631e533ca52bafb95c75fe3b6e745db9f0d2741588ef",
+       "uri": "file:///khai/jobs/jobs/round-2-mine/outputs/objects/560f4f162237850327e5631e533ca52bafb95c75fe3b6e745db9f0d2741588ef"
+      }
+     },
+     "sample_ids": [
+      "train-726687",
+      "train-726688",
+      "train-1129113",
+      "... 11328 more, 11331 in all"
+     ],
+     "schema_version": 1,
+     "training_manifest": {
+      "schema": "training-samples.jsonl",
+      "sha256": "c4dd1eb75e00d20529d7cdd8d2f0cdf814c37bd973c7bf73e34eb44de6ace442",
+      "uri": "file:///khai/jobs/cas/c4dd1eb75e00d20529d7cdd8d2f0cdf814c37bd973c7bf73e34eb44de6ace442"
+     }
+    },
+    "validation": {
+     "schema": "khai.dataset.v1",
+     "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+     "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3"
+    }
+   },
+   "task_profiles": [
+    "embedding.retrieval.v1"
+   ]
+  },
+  "output": ".",
+  "pack": "siglip2-pas"
+ },
+ "plan_id": "deft-82617f16",
+ "project_id": "r1",
+ "run_id": "manual",
+ "step_id": "round-2-train",
+ "stage": "run",
+ "idempotency_key": "c697e83ed5171d0d80a3ddc12aa27736b6754004eb42af23572c81945d658f30",
+ "inputs": [
+  {
+   "sha256": "0001e9a541b2416e4a7d53aa7157eb44edd858c99f84405905cc1d96df68cd14",
+   "schema": "dataset-file"
+  },
+  {
+   "sha256": "0006d3adf841b828f9499492f5d1208fb4bdfc728db9f6a0c150e96e2a4d7932",
+   "schema": "dataset-file"
+  },
+  {
+   "sha256": "00109d147cfa340dfad0b9fabe0c3fc268a663dc2f12690c783b849a372d1aa2",
+   "schema": "dataset-file"
+  },
+  "... 12776 more, 12779 in all"
+ ],
+ "output_namespace": "operations/c697e83ed5171d0d80a3ddc12aa27736b6754004eb42af23572c81945d658f30"
+}

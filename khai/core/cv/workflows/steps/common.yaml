@@ -14,8 +14,8 @@
 #   needs/gives slots (vocab.Slot); "{name}" = the slot the option ``name`` names (omitted when it is null);
 #                 "selection?" = only when data is selection
 #
-# A new step type is one entry in its gear's file plus its request builder in khai.harness
-# (khai.harness/cv/runner/gears/common/steps.py).
+# These files describe a request's workflow when it is planned. What a step runs is in its step card
+# (khai/skills/*/*/skill.yaml).
 
 evaluate:
   kind: evaluator

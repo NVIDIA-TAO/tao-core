@@ -87,7 +87,7 @@ def needed_skills(text: str, loaded: Sequence[str]) -> tuple[str, ...]:
     for line in text[headings[-1].end() :].splitlines():
         head = line.split(":", 1)[0]
         named.update(
-            name for name in loaded if re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", head)
+            name for name in loaded if re.search(rf"(?<![\w/-]){re.escape(name)}(?![\w/-])", head)
         )
     return tuple(name for name in loaded if name in named)
 

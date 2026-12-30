@@ -274,15 +274,15 @@ repository_path() {
 # KHAI_WORK_DIR: the gateway's working folder on this machine. sandbox.sh and container.sh mount it
 # read-write at the same path, and a worker on this machine shares it (it is that worker's
 # KHAI_TARGET_ROOT/data, the only folder the worker lets its containers mount), so a
-# path in it names the same files for the gateway, the worker and the GPU containers. The built-in
-# khai-cv config's relative paths (site.json, the loop database, the gear folders) resolve against it.
+# path in it names the same files for the gateway, the worker and the GPU containers. The gateway keeps
+# its state there, and reads the optional site.json.
 
 # The uid of the gateway image's user (Dockerfile: useradd --uid SANDBOX_UID sandbox): build_image.sh
-# builds the image with this account's uid, and the GPU containers run as it too (site.json
-# container_user). This account, a worker of this machine, the gateway and the containers then write
-# the working folder as one account, so each can change what the others wrote whatever its mode
-# (khai writes some files 0600, SQLite its databases 0644). Root builds uid 1000: OpenShell does not
-# run sandboxes as root.
+# builds the image with this account's uid, and the GPU containers run as the gateway's user with the
+# working folder's group (harness/cv/site.py), unless its site.json names another container_user. This
+# account, a worker of this machine, the gateway and the containers then write the working folder as one
+# account, so each can change what the others wrote whatever its mode (khai writes some files 0600,
+# SQLite its databases 0644). Root builds uid 1000: OpenShell does not run sandboxes as root.
 GATEWAY_UID=$EUID
 [ "$GATEWAY_UID" != 0 ] || GATEWAY_UID=1000
 # The image label that records that uid (Dockerfile).
@@ -319,7 +319,7 @@ check_work_dir() {
 # prepare_work_dir FOLDER: create the working folder, its stores (data/, models/) and the gateway's
 # log folder (logs/gateway/), owned by this account's group, group-writable and setgid, so this
 # account, a local worker, the gateway and the GPU containers (GATEWAY_UID with that group) share
-# them; write site.json when the folder has none.
+# them. A site.json there is optional, and only an admin writes one.
 prepare_work_dir() {
   local folder=$1 group child
   group=$(id -g)
@@ -332,24 +332,6 @@ prepare_work_dir() {
       fail "$child belongs to another account and this account cannot write it"
     fi
   done
-  [ -e "$folder/site.json" ] || write_site_file "$folder/site.json" "$group"
-}
-
-# write_site_file FILE GROUP: the working folder's first site.json: the stores in data/ and models/
-# and the GPU containers as GATEWAY_UID with GROUP. The models are khai's built-in model
-# configurations, not the site's; the model sources' keys are the gateway's (.env: NGC_API_KEY,
-# HF_TOKEN).
-write_site_file() {
-  cat >"$1" <<EOF || fail "cannot write $1"
-{
-  "stores": {
-    "data": {"backend": "local", "root": "data"},
-    "models": {"backend": "local", "root": "models"}
-  },
-  "data_gear": {"execution": {"container_user": "$GATEWAY_UID:$2"}}
-}
-EOF
-  info "Wrote $1 (README, Working folder)."
 }
 
 # render_policy SOURCE DEST FOLDER GROUP: the OpenShell policy SOURCE with FOLDER added to

@@ -4,7 +4,7 @@
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,15 @@ def digest(value: Any) -> str:
     """Stable SHA-256 of a JSON value, independent of key order."""
     canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def by_path(value: Any, path: str = "") -> Iterator[tuple[str, Any]]:
+    """Every value inside nested mappings, by its dotted path: ``model.preset``."""
+    if not isinstance(value, Mapping):
+        yield path, value
+        return
+    for name, child in value.items():
+        yield from by_path(child, f"{path}.{name}" if path else str(name))
 
 
 def merged(defaults: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:

@@ -12,23 +12,16 @@ exists the worker has already registered over its own WebSocket connection.
 import asyncio
 import concurrent.futures
 import ipaddress
-import json
 import logging
-import sqlite3
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import (
-    WorkerRegistration,
-    has_gpu_count,
-    has_gpu_devices,
-    has_gpu_type,
-)
+from khai.core.contracts.worker_channels import OutdatedWorker, WorkerRegistration
 from khai.core.errors import ProviderError, ValidationError
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.backends._base import TransportComputePlugin
@@ -36,6 +29,7 @@ from khai.integrations.compute.connections import HostWorkerListener
 from khai.integrations.compute.controller import ComputeController
 from khai.integrations.compute.journal import JobJournal
 from khai.integrations.compute.projects import ProjectJournal
+from khai.integrations.compute.relay import GatewayFiles
 from khai.integrations.compute.transport import WorkerTransport
 
 JOBS_JOURNAL, PROJECTS_JOURNAL = "jobs.sqlite", "projects.sqlite"  # in the controller's journals folder
@@ -109,49 +103,18 @@ def registered_controller(
     )
 
 
-def journal_job_records(journals: Path, plan_id: str) -> list[dict[str, Any]]:
-    """The Job journal's record of each Job of ``plan_id`` (``journals/jobs.sqlite``), read from the file
-    alone (opened read-only: no controller, worker or write): its ``job_id``, ``project_id`` and
-    ``run_id``, its latest ``state``, ``exit_code`` and ``error``, its ``submission_state`` and when it
-    was ``created_at`` and ``updated_at``, oldest first. The journal keeps a Job's latest snapshot only,
-    not its transitions. Empty when there is no journal or it cannot be read."""
-    path = journals / JOBS_JOURNAL
-    if not path.is_file():
-        return []
-    try:
-        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return []
-    try:
-        rows = db.execute(f"SELECT record FROM compute_jobs WHERE {PLAN_OF_JOB} = ?", (plan_id,)).fetchall()
-    except sqlite3.Error:
-        return []
-    finally:
-        db.close()
-    found = []
-    for (raw,) in rows:
-        try:
-            record = json.loads(raw)
-            execution = record["handle"]["key"]["execution"]
-        except (ValueError, KeyError, TypeError):
-            continue
-        snapshot = record.get("snapshot") or {}
-        shown = ("state", "exit_code", "error", "created_at", "updated_at")
-        found.append(
-            {
-                **{key: execution.get(key) for key in ("job_id", "project_id", "run_id")},
-                **{key: snapshot.get(key) for key in shown},
-                "submission_state": record.get("submission_state"),
-            }
-        )
-    return sorted(found, key=lambda job: str(job.get("created_at") or ""))
-
-
 CALL_SECONDS = 120.0  # one controller call
 # Errors of a lost worker connection: the call is made again once the worker registers again (its accepted
-# operations survive the loss and are never replayed, so a repeated call re-attaches)
+# operations survive the loss and are never replayed, so a repeated call re-attaches). The last two come from
+# a worker service that is about to end: it takes no commands any more, or it lost its count of the GPU time.
 RECONNECT_CODES = frozenset(
-    {"worker_connection_unavailable", "worker_disconnected", "compute_worker_unavailable"}
+    {
+        "worker_connection_unavailable",
+        "worker_disconnected",
+        "compute_worker_unavailable",
+        "worker_unavailable",
+        "worker_accounting_unavailable",
+    }
 )
 # Errors of a worker that is connected but slow: a command got no reply within the request timeout (its
 # outcome is unknown, the worker may still run it), or the host held a command back while the worker still
@@ -178,14 +141,13 @@ class ComputeTimings:
 
 
 class RegisteredCompute:
-    """A registered worker's ComputeController for callers on other threads (the gear sessions).
+    """A registered worker's ComputeController for callers on other threads (the workflow engine).
 
     ``connect`` returns the controller and is awaited once, on first use (``on_listener``: the given
     worker, else the first to register). ``start`` binds the event loop every ``call`` runs on.
     ``timings`` are the callers' waits (Job starts) and the worker wait. ``uploads`` and ``downloads``
     (None: none) move objects between local files and object URLs with this host's credentials, for
-    callers that check the worker's transfers or run its Jobs over S3. ``journals`` is the folder of the
-    controller's journals, which ``job_records`` reads for a diagnosis (None: not known).
+    callers that check the worker's transfers or run its Jobs over S3.
     """
 
     def __init__(
@@ -194,20 +156,11 @@ class RegisteredCompute:
         timings: ComputeTimings = ComputeTimings(),
         uploads: ObjectMoves | None = None,
         downloads: ObjectMoves | None = None,
-        *,
-        journals: Path | None = None,
     ) -> None:
         self.timings, self.uploads, self.downloads, self._connect = timings, uploads, downloads, connect
-        self.journals = journals
         self._loop: asyncio.AbstractEventLoop | None = None
         self._controller: ComputeController | None = None
         self._connecting: asyncio.Lock | None = None
-
-    def job_records(self, plan_id: str) -> list[dict[str, Any]]:
-        """The Job journal's record of each Job of ``plan_id`` (``journal_job_records``), read from its
-        file without the controller or a worker, so a diagnosis has it while no worker is connected;
-        empty when the journals' folder is not known."""
-        return [] if self.journals is None else journal_job_records(self.journals, plan_id)
 
     @classmethod
     def on_listener(
@@ -238,7 +191,7 @@ class RegisteredCompute:
                 ) from None
             return await asyncio.to_thread(registered_controller, listener, registration, journals, telemetry)
 
-        return cls(connect, timings, uploads, downloads, journals=journals)
+        return cls(connect, timings, uploads, downloads)
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -335,23 +288,18 @@ class RegisteredCompute:
 
 
 class WorkerComputes:
-    """The gateway's compute over every worker registered with ``listener``: each plan's gear sessions run
-    on one of them, a worker with a GPU of the plan's type.
+    """The gateway's compute over every worker registered with ``listener``: the engine chooses one for
+    each step.
 
     ``workers`` lists the workers connected now, in the order they registered (the first to register
     first), each with the GPUs it reported when it registered. ``for_worker`` is one worker's
     ``RegisteredCompute`` (its ComputeController, connected on first use and kept), started on the loop
     ``start`` binds; every worker's over the same journals (``journals``: a Job or Project record names its
     worker's target, and a plan's Projects stay on the worker it started on, so a Job journaled before
-    the gateway drove several workers is still found). ``with_gpu_type`` waits up to the worker wait
-    (``timings.worker_wait_seconds``) for a worker with a GPU of a type. ``worker_id`` (``site.json``'s
+    the gateway drove several workers is still found). ``worker_id`` (``site.json``'s
     ``data_gear.execution.worker_id``) pins the gateway to that worker: the only one listed and used.
-
-    ``call`` (on the pinned worker, else the first registered), ``timings``, ``uploads``, ``downloads`` and
-    ``job_records`` serve a caller that drives no worker of its own, as one ``RegisteredCompute`` would.
+    ``relay``: the files that go over the worker channel (the one that ``listener`` has; None: none do).
     """
-
-    ROUTES_WORKERS: ClassVar[bool] = True  # each gear session chooses its worker (harness.cv.gear_session)
 
     def __init__(
         self,
@@ -362,8 +310,10 @@ class WorkerComputes:
         uploads: ObjectMoves | None = None,
         downloads: ObjectMoves | None = None,
         *,
+        relay: GatewayFiles | None = None,
         telemetry: TelemetryRecorder | None = None,
     ) -> None:
+        self.relay = relay
         self.listener, self.journals, self.worker_id = listener, journals, worker_id
         self.timings, self.uploads, self.downloads, self.telemetry = timings, uploads, downloads, telemetry
         self._computes: dict[str, RegisteredCompute] = {}
@@ -385,6 +335,15 @@ class WorkerComputes:
             if self.worker_id is None or worker.worker_id == self.worker_id
         )
 
+    def outdated_workers(self) -> tuple[OutdatedWorker, ...]:
+        """The workers that the listener refused in the last minutes for their version of the worker service
+        (only the pinned one, when pinned). None of them can run anything."""
+        return tuple(
+            worker
+            for worker in self.listener.outdated_workers()
+            if self.worker_id is None or worker.worker_id == self.worker_id
+        )
+
     def for_worker(self, worker_id: str) -> RegisteredCompute:
         """The compute of worker ``worker_id``, made on first use and kept."""
         with self._lock:
@@ -403,43 +362,3 @@ class WorkerComputes:
                     compute.start(self._loop)
                 self._computes[worker_id] = compute
             return compute
-
-    def with_gpu_type(
-        self, gpu_type: str | None, gpu_devices: Sequence[int] | None = None, *, gpu_count: int | None = None
-    ) -> WorkerRegistration | None:
-        """The first worker, in registration order, with a GPU of ``gpu_type`` (``has_gpu_type``; any
-        worker when None) and, with ``gpu_devices``, a GPU at each of those host indexes, each of the type
-        (``has_gpu_devices``), and with ``gpu_count`` at least that many GPUs of the type
-        (``has_gpu_count``), waited for up to ``timings.worker_wait_seconds``; None when none is connected
-        by then. Blocks: call it from a driver thread, never the event loop."""
-        deadline = time.monotonic() + self.timings.worker_wait_seconds
-        while True:
-            found = next(
-                (
-                    worker
-                    for worker in self.workers()
-                    if (gpu_type is None or has_gpu_type(worker, gpu_type))
-                    and (not gpu_devices or has_gpu_devices(worker, gpu_devices, gpu_type))
-                    and (not gpu_count or has_gpu_count(worker, gpu_count, gpu_type))
-                ),
-                None,
-            )
-            remaining = deadline - time.monotonic()
-            if found is not None or remaining <= 0:
-                return found
-            time.sleep(min(self.timings.poll_seconds, remaining))
-
-    def call(self, work: Callable[[Any], Awaitable[Any]], timeout_seconds: float = CALL_SECONDS) -> Any:
-        """``work(controller)`` on the pinned worker, else the first registered (``RegisteredCompute.call``);
-        ``compute_worker_unavailable`` when no worker registers within the worker wait."""
-        worker = self.with_gpu_type(None)
-        if worker is None:
-            wait = self.timings.worker_wait_seconds
-            raise ProviderError(
-                "compute_worker_unavailable", f"No worker registered within {wait:g} s", retryable=True
-            )
-        return self.for_worker(worker.worker_id).call(work, timeout_seconds)
-
-    def job_records(self, plan_id: str) -> list[dict[str, Any]]:
-        """The Job journal's record of each Job of ``plan_id`` on any worker (``journal_job_records``)."""
-        return journal_job_records(self.journals, plan_id)

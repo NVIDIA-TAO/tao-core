@@ -14,8 +14,8 @@
 #   needs/gives slots (vocab.Slot); "{name}" = the slot the option ``name`` names (omitted when it is null);
 #                 "selection?" = only when data is selection
 #
-# A new step type is one entry in its gear's file plus its request builder in khai.harness
-# (khai.harness/cv/runner/gears/data_gear/steps.py).
+# These files describe a request's workflow when it is planned. What a step runs is in its step card
+# (khai/skills/*/*/skill.yaml).
 
 check_pool:
   kind: checker
@@ -72,6 +72,18 @@ generate:
   operation: generate
   summary: "Data generation: an installed, qualified synthetic-data operation, when the task manifest permits it."
   needs: [report, routing]
+  gives: [selection]
+
+make_images:
+  kind: enhancer
+  operation: null
+  summary: >-
+    Make synthetic images for groups that the user has named, with the model's synthetic-data method. It needs no
+    evaluation, no gap analysis and no GPU. Of the vocabulary role's data it reads only the vocabulary beside it.
+  options:
+    groups: {type: texts, required: true}
+    vocabulary: {type: role, default: proxy}
+  roles: [vocabulary]
   gives: [selection]
 
 auto_label:

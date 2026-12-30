@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from khai.core.cv.defaults import load as load_defaults
+from khai.core.cv.vocab import Method
 from khai.harness.cv.registries.bindings import BindingCatalog, HostBinding
 from khai.harness.cv.registries.models import ModelRegistry
 from khai.harness.cv.registries.tasks import TaskRegistry, default_tasks
@@ -25,6 +26,16 @@ from khai.harness.cv.stores import Stores
 # OpenAI-compatible base URL and the environment variable holding the API key.
 # The gateway's own endpoints (``CvContext.endpoints``) are these params too, the model being their default.
 ENDPOINT_PARAMS = ("model", "base_url", "api_key_env")
+# The gap analysis methods that ask the vision model and that remember the rounds before, in the root-cause
+# ledger. KHAI treats them alike: it pins the vision model's endpoint into their params, warns when a
+# container cannot reach it, and hands each round the ledger of the one before.
+VLM_GAP_METHODS = (Method.ASTRA_ATTRIBUTE, Method.ASTRA_DISCOVER)
+# KHAI's own servers, by the names that step cards use (``khai.harness.cv.methods`` knows where they are)
+KHAI_SERVERS = VISION_MODEL, IMAGE_GENERATOR, IMAGE_CHECKER = (
+    "vision_model",
+    "image_generator",
+    "image_checker",
+)
 
 
 @dataclass
@@ -40,7 +51,8 @@ class CvContext:
     The gateway supplies the DEFT endpoint for plan inference. Standalone callers can supply
     an endpoint through the older ``llm_endpoint`` argument or use their CV defaults. ``sdg_endpoint``:
     the gateway's synthetic-data services (``/model sdg``: ``{generator, verifier}``, each the synthetic
-    method's endpoint params), None when it has none.
+    method's endpoint params), None when it has none. ``own_servers``: the servers that the site has added for
+    its own steps (``servers`` in the site file), by the name that step cards use.
     """
 
     bindings: BindingCatalog
@@ -51,6 +63,7 @@ class CvContext:
     llm_endpoint: Mapping[str, str] | None = None
     vlm_endpoint: Mapping[str, str] | None = None
     sdg_endpoint: Mapping[str, Any] | None = None
+    own_servers: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     @property
     def models(self) -> ModelRegistry:

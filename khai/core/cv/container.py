@@ -21,16 +21,13 @@ A Job's directory holds its request and everything it reports, so no other chann
 Exit 0 means ``result.json`` and ``manifest.json`` exist and are valid. The CV payload of a request is
 ``schema.PackJob`` (``payloads.OPERATION_TYPE``); the operations are ``vocab.Operation``.
 
-A host runs operation Jobs on a GPU worker through ComputeController (khai.harness
-``runner.operations``). ``ExecutionPort`` (submit / status / result / cancel by id) is what a plan's
-stages run through: the gear sessions.
+A host runs operation Jobs on a GPU worker through ComputeController, as steps of a workflow
+(khai.harness ``cv.jobs``).
 """
 
-from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import datetime
 from enum import IntEnum
-from typing import Any, Literal, Optional, Protocol
+from typing import Literal, Optional
 
 from pydantic import Field, field_validator
 
@@ -39,6 +36,9 @@ from khai.core.cv.schema.packs import WORKER_ENTRYPOINT, JobUsage, WorkerVerb
 from khai.core.cv.vocab import Name
 
 CONTRACT_VERSION = 1
+# In ``Describe.capabilities``: what each model of the image is like, by its id, and what the image was built
+# from, among it the version of the CV contract (``schema.CONTRACT_VERSION``)
+MANIFESTS, VERSIONS, CV_CONTRACT = "manifests", "versions", "cv_contract"
 DOMAIN = "cv"
 ENTRYPOINT = WORKER_ENTRYPOINT  # khai-op
 IMAGE_DIGEST_ENV = "KHAI_IMAGE_DIGEST"  # set by the host when it creates the container: the image's digest
@@ -153,41 +153,8 @@ class JobState(Name):
         return self in (JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED)
 
 
-@dataclass(frozen=True)
-class JobStatus:
-    """A Job's state; ``gpu_seconds`` is the GPU time the backend charged once the Job is terminal;
-    ``error_code``: the stable code of a failed Job's ``error``, when the backend knows it (for a gear
-    session, ``ErrorCode.WORKER_PREFLIGHT_FAILED`` when its worker failed the preflight check);
-    ``error_details``: that error's JSON details, when it has any (the evidence it was raised with and,
-    under ``remediation``, what fixes it)."""
-
-    state: JobState
-    error: Optional[str] = None
-    gpu_seconds: float = 0.0
-    error_code: Optional[str] = None
-    error_details: Optional[Mapping[str, Any]] = None
-
-
-class ExecutionPort(Protocol):
-    """Runs one request per id (a plan stage's gear session). Ids are deterministic, so a host that
-    restarts reconciles with ``status`` instead of submitting again.
-    """
-
-    def submit(self, job_id: str, job: Mapping[str, Any]) -> None:
-        """Start the Job; a Job id the backend already has is left alone."""
-
-    def status(self, job_id: str) -> Optional[JobStatus]:
-        """The Job's state, or ``None`` when the backend has no record of ``job_id``."""
-
-    def result(self, job_id: str) -> Mapping[str, Any]:
-        """The ``result.json`` of an ended Job."""
-
-    def cancel(self, job_id: str) -> None:
-        """Ask the Job to stop; it is cancelled only once ``status`` says so."""
-
-
 class JobRequest(Document):
-    """``job.json``: one CV operation Job, written by the host (``khai.harness.cv.runner.operations``) into
+    """``job.json``: one CV operation Job, written by the host (``khai.harness.cv.jobs``) into
     the Job's directory before ``khai-op run`` is submitted, and read by the worker
     (``khai.op.container``). ``payload`` is a ``schema.PackJob`` (``payload_type``
     ``payloads.OPERATION_TYPE``).
@@ -268,7 +235,9 @@ class CheckResult(Document):
 class Describe(Document):
     """``khai-op describe``: the image's contract, domain, entrypoint and version, the verbs it implements
     and each operation's version; ``capabilities`` holds what a host checks before any Job (the payload
-    type, the models, the khai.core and CV contract versions, exit codes and Job states).
+    type, the models, the khai.core and CV contract versions, exit codes and Job states). Its ``manifests``
+    (``MANIFESTS``) have the whole ``PackManifest`` of each model, with which a host can plan with a model
+    that is not in its own catalog. An image that was built before they came has only the ids, ``models``.
     """
 
     container_contract: Literal[CONTRACT_VERSION]
@@ -297,6 +266,7 @@ def parse_time(value: str) -> datetime:
 __all__ = [
     "CANCEL_FILE",
     "CONTRACT_VERSION",
+    "CV_CONTRACT",
     "DOMAIN",
     "ENTRYPOINT",
     "EXIT_CODES",
@@ -306,19 +276,19 @@ __all__ = [
     "JOB_STATES",
     "JOB_FILE",
     "LOG_FILE",
+    "MANIFESTS",
     "MANIFEST_FILE",
     "OUTPUTS_DIR",
     "PROGRESS_FILE",
     "RESULT_FILE",
     "VERBS",
+    "VERSIONS",
     "CheckResult",
     "Describe",
-    "ExecutionPort",
     "Exit",
     "JobFailure",
     "JobRequest",
     "JobState",
-    "JobStatus",
     "Label",
     "ProgressLine",
     "Root",

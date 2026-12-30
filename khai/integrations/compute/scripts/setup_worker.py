@@ -15,6 +15,7 @@ import pathlib
 import pwd
 import re
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -232,6 +233,7 @@ def readiness_probe(interpreter, configuration):
         "from khai.core.errors import KhaiError\n"
         "from pathlib import Path\nimport sys\nr = None\ntry:\n"
         " c = load_configuration(Path(sys.argv[1]))\n"
+        " if c.host_tls is not None:\n  c.host_tls.context()\n"
         " r = DockerRuntime(c.docker_endpoint)\n"
         " r.check_prerequisites(c.required_gpu_devices)\n"
         "except KhaiError as error:\n print(error.code)\n raise SystemExit(1)\n"
@@ -257,13 +259,43 @@ def readiness_probe(interpreter, configuration):
         fail(code if MAXIMUM_REASON_CODE.fullmatch(code) else "readiness_probe_failed")
 
 
-def atomic_write(path, content):
-    """Replace a group-shared setup file after flushing its complete content."""
+def sandbox_state(interpreter, configuration):
+    """What the installed worker says about running the scripts of agents: the same look at this machine as
+    when its service starts. It only reports: the worker does all its other work without sandboxes too."""
+    probe = (
+        "import asyncio, sys\nfrom pathlib import Path\n"
+        "from khai.integrations.compute.workers.bootstrap import load_configuration\n"
+        "from khai.integrations.compute.workers.docker import DockerRuntime\n"
+        "from khai.integrations.compute.workers.sandboxes import unavailable\n"
+        "r = DockerRuntime(load_configuration(Path(sys.argv[1])).docker_endpoint)\n"
+        "try:\n print(asyncio.run(unavailable(r.info, seconds=0)) or '')\n"
+        "finally:\n r.close()\n"
+    )
+    try:
+        with diagnostic_log() as log:
+            result = subprocess.run(
+                [interpreter, "-c", probe, str(configuration)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=log,
+                timeout=READINESS_TIMEOUT_SECONDS,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        return "not known, see the setup log"
+    if result.returncode:
+        return "not known, see the setup log"
+    why = result.stdout.decode("utf-8", errors="replace").strip()
+    return f"run no scripts here: {why}" if why else "may run scripts here, in OpenShell sandboxes"
+
+
+def atomic_write(path, content, mode=SHARED_FILE_MODE):
+    """Replace a setup file, shared with the root's group by default, after flushing its complete content."""
     if path.is_symlink():
         fail("unsafe_target_path")
     descriptor, temporary = tempfile.mkstemp(prefix=".khai-", dir=path.parent)
     try:
-        os.fchmod(descriptor, SHARED_FILE_MODE)
+        os.fchmod(descriptor, mode)
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(content)
             stream.flush()
@@ -380,35 +412,123 @@ def source_digest(tree):
     return digest.hexdigest()
 
 
+def settings_module():
+    """This checkout's ``khai.integrations.compute.workers.settings``.
+
+    It uses the standard library only, so it imports under whatever interpreter the
+    machine provides, before any environment is built.
+    """
+    # The khai package is this folder, so its parent makes it importable.
+    parent = str(checkout_root().parent)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+    try:
+        import khai.integrations.compute.workers.settings as settings
+    except ImportError:
+        fail("invalid_checkout_sources")
+    return settings
+
+
+def service_version():
+    """The version of the worker service in this checkout."""
+    settings_module()  # makes the checkout importable
+    from khai.core.worker_version import WORKER_SERVICE_VERSION
+
+    return WORKER_SERVICE_VERSION
+
+
+def host_certificate(root, configuration):
+    """The certificate that this worker checks its gateway with: the one in KHAI_HOST_CA_FILE, else the
+    worker's copy from the setup before. None: those that this machine trusts, or a plain channel."""
+    copy = (configuration.get("host_tls") or {}).get("ca_file")
+    if copy is None:
+        return None
+    given = os.environ.get("KHAI_HOST_CA_FILE", "").strip() or copy
+    try:
+        content = pathlib.Path(given).read_bytes()
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=given)
+    except OSError:  # also what the TLS library raises
+        fail("invalid_khai_host_ca_file", f"{given} holds no certificate (PEM)")
+    if b"PRIVATE KEY" in content:
+        fail("invalid_khai_host_ca_file", f"{given} holds a private key, which no worker needs")
+    return content
+
+
+def install_certificate(configuration, certificate):
+    """Write what this worker checks its gateway with, where that is new.
+
+    The service reads the file for each attempt to connect, so another one alone needs no restart, which
+    would stop the containers that the worker runs now.
+    """
+    if certificate is not None:
+        install_when_new(pathlib.Path(configuration["host_tls"]["ca_file"]), certificate, SHARED_FILE_MODE)
+
+
+def install_when_new(path, content, mode):
+    """Write ``content`` to ``path``, unless it is there and open to nobody else already."""
+    try:
+        closed = path.stat().st_mode & 0o777 & ~mode == 0
+        if closed and not path.is_symlink() and path.read_bytes() == content:
+            return
+    except OSError:  # there is none yet, or another account of the group installed it
+        pass
+    atomic_write(path, content, mode)
+
+
+def keep_earlier_settings(environment, root):
+    """Fill in what the environment does not give and the setup before knew: the target ID, whether the
+    channel is encrypted, and how the worker then checks the certificate of its gateway.
+
+    So a worker with the encrypted channel never gets the plain one unless KHAI_HOST_TLS=false asks for it.
+    """
+
+    def missing(name):
+        return not environment.get(name, "").strip()
+
+    previous = root / "worker.json"
+    if previous.is_file() and not previous.is_symlink():
+        earlier = json.loads(previous.read_bytes())
+    else:
+        # The Docker container name includes target_id. Two installs sharing a daemon must
+        # get distinct container names even when both gateways submit the same Project key.
+        earlier = {"target_id": f"{socket.gethostname()}-{pwd.getpwuid(os.getuid()).pw_name}"}
+    if missing("KHAI_TARGET_ID"):
+        environment["KHAI_TARGET_ID"] = earlier["target_id"]
+    tls = earlier.get("host_tls")
+    if tls is None:
+        return
+    if missing("KHAI_HOST_TLS"):
+        environment["KHAI_HOST_TLS"] = "true"
+    if environment["KHAI_HOST_TLS"].strip().lower() in ("0", "false", "no", "off"):
+        return
+    for name, field in (("KHAI_HOST_CA_FILE", "ca_file"), ("KHAI_HOST_CERTIFICATE_NAME", "name")):
+        if missing(name):
+            environment[name] = tls.get(field) or ""
+
+
+def report_ignored_settings():
+    """Say which settings of an earlier version are given and change nothing any more."""
+    for note in settings_module().ignored_settings(os.environ):
+        log_line(note)
+        print(f"Note: {note}", file=sys.stderr)
+    os.environ.pop("KHAI_WORKER_TOKEN", None)  # it may still be a secret of an older gateway
+
+
 def worker_configuration(root):
     """Compose and validate worker settings from the environment.
 
-    ``settings`` uses the standard library only, so it imports under whatever
-    interpreter the machine provides, before any environment is built. The full
-    contract check runs later through the readiness probe, which still happens
-    before any service is installed.
+    The full contract check runs later through the readiness probe, which still happens before any
+    service is installed.
     """
     checkout = checkout_root()
+    settings = settings_module()
     try:
-        # The khai package is this folder, so its parent makes it importable.
-        sys.path.insert(0, str(checkout.parent))
-        try:
-            from khai.integrations.compute.workers.settings import worker_document
-        except ImportError:
-            fail("invalid_checkout_sources")
         environment = dict(os.environ)
         environment["KHAI_TARGET_ROOT"] = str(root)
-        # The Docker container name includes target_id. Two installs sharing a daemon must
-        # get distinct container names even when both gateways submit the same Project key.
-        if not environment.get("KHAI_TARGET_ID"):
-            previous = root / "worker.json"
-            if previous.is_file() and not previous.is_symlink():
-                environment["KHAI_TARGET_ID"] = json.loads(previous.read_bytes())["target_id"]
-            else:
-                environment["KHAI_TARGET_ID"] = f"{socket.gethostname()}-{pwd.getpwuid(os.getuid()).pw_name}"
-        configuration = worker_document(environment, hostname=socket.gethostname())
-    except SystemExit:
-        raise
+        keep_earlier_settings(environment, root)
+        configuration = settings.worker_document(environment, hostname=socket.gethostname())
+    except settings.SettingsError as error:  # it names the setting at fault
+        fail("invalid_worker_settings", str(error))
     except Exception as error:  # noqa: BLE001 - reported as a setup code, never as a stack
         log_setup_exception(error)
         fail("invalid_worker_settings")
@@ -513,8 +633,11 @@ def install_environment(root, checkout, python_executable):
     interpreter = str(virtualenv / "bin/python")
     pip = [interpreter, "-m", "pip", "install", "--disable-pip-version-check", "--no-input"]
     # Workers move objects over presigned URLs with requests (compute extra), so they need
-    # no S3 SDK.
-    command([*pip, str(checkout) + "[compute]"])
+    # no S3 SDK. The OpenShell SDK (sandbox extra) runs the scripts of agents. Pip leaves it out for an older
+    # Python; where it cannot be installed for another reason, the worker does its other work without it.
+    if command([*pip, f"{checkout}[compute,sandbox]"], check=False):
+        log_line("could not install khai[compute,sandbox]; trying without the OpenShell SDK")
+        command([*pip, f"{checkout}[compute]"])
     # A source checkout can retain its package version while its contents change.
     # Resolve dependencies above, then reinstall exactly this tree without letting
     # the resolver substitute another KHAI release.
@@ -559,14 +682,22 @@ def install_service(root, configuration, interpreter):
     command(["sudo", "-n", "systemctl", "daemon-reload"])
 
 
-def report_ready(root, configuration):
-    """Print an operator-facing summary of the installed deployment."""
+def report_ready(root, configuration, started=True):
+    """Print an operator-facing summary of the installed deployment. ``started``: the service started just
+    now, so it has seen the same machine as this report."""
     name = service_name()
+    agents = sandbox_state(str(root / "venv/bin/python"), root / "worker.json")
+    if not started:
+        agents += f" (a change since the service started counts after: sudo systemctl restart {name})"
     print("KHAI worker ready.")
     print(f"  service     {name}")
+    print(f"  version     {service_version()}")
     print(f"  worker id   {configuration['worker_id']}")
     print(f"  target root {root}")
     print(f"  host        {configuration['host']}:{configuration['host_port']}")
+    encrypted = "host_tls" in configuration
+    print(f"  channel     {'encrypted' if encrypted else 'plain text, only for a trusted network'}")
+    print(f"  agents      {agents}")
     print(f"  status      systemctl status {name}")
     print(f"  logs        journalctl -u {name} -f")
 
@@ -576,7 +707,9 @@ def install_deployment(root, python_executable):
     unit = service_name()
     checkout = checkout_root()
     require_entry_point(checkout)
+    report_ignored_settings()
     configuration = worker_configuration(root)
+    certificate = host_certificate(root, configuration)
     require_docker_socket(configuration["docker_endpoint"])
     configuration_bytes = json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode()
     receipt_path = root / ".deployment.json"
@@ -596,8 +729,9 @@ def install_deployment(root, python_executable):
     )
     if service_state(unit) == "active":
         if unchanged:
+            install_certificate(configuration, certificate)
             readiness_probe(str(root / "venv/bin/python"), root / "worker.json")
-            report_ready(root, configuration)
+            report_ready(root, configuration, started=False)
             return
         # Upgrading replaces the code this service is running. Stop it first, and
         # drop the receipt before anything mutates, so an interrupted upgrade
@@ -605,6 +739,7 @@ def install_deployment(root, python_executable):
         command(["sudo", "-n", "systemctl", "stop", unit])
     receipt_path.unlink(missing_ok=True)
 
+    install_certificate(configuration, certificate)
     for name, content in installed.items():
         atomic_write(root / name, content)
     interpreter = install_environment(root, checkout, python_executable)

@@ -4,12 +4,12 @@
 """Fixtures shared by the harness suites (their helpers are on the pytest ``pythonpath``)."""
 
 import contextlib
-from pathlib import Path
 
 import pytest
-from harness_support import Harness
+from harness_support import site
 
 from khai.core.cv.config import ConfigSpec, installed
+from khai.harness.cv.context import CvContext
 
 # The default tier declares the tiny fixture models for the harness suites: the catalog-driven
 # registries see the same ids the tests name beside khai's built-in model. The declaration
@@ -23,8 +23,9 @@ _COLLECTION_MODELS.enter_context(installed(_FIXTURE))
 
 
 @pytest.fixture
-def harness(tmp_path: Path) -> Harness:
-    return Harness(tmp_path)
+def context() -> CvContext:
+    """The fixture site, which requests are planned on."""
+    return site()
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:

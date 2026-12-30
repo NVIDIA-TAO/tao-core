@@ -6,8 +6,7 @@ A plan is revision 1 (the full base: its ``goal`` and ``agreement``) plus later 
 their ``decision`` and the agreement fields they change (``changes``), linked to the revision before them;
 ``agreement_at`` merges one plan's revisions into the agreement in force at a revision. A ``RunSpec`` is one
 revision's pinned run: everything one runner needs to run its own loop (one gear on one model), with every
-input pinned. The CV agent's fine-tune loop owns the plan and its revisions and runs one revision at a time,
-as a gear session on the harness host (``khai.harness.cv.runner``).
+input pinned.
 """
 
 from collections.abc import Mapping, Sequence

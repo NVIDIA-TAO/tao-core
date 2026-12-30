@@ -11,7 +11,7 @@ It runs its own event loop on its own thread. ``submit`` (called by the plan sch
 2. every ``poll_seconds`` ``PlanBackend.status`` with ``lease`` advances the plan (for CV it
    reconciles the gears) and renews the lease, and the plan agent is woken: for a pending plan
    command (the user commanded a change or a stop of the plan) first, then for ``next``
-   ``decide`` (a gear stage ended). Its report is stored with the plan (``record_run``, which
+   ``decide`` (a gear ended). Its report is stored with the plan (``record_run``, which
    marks the plan command handled) and its private history in the chat database
    (``ChatHost.store_agent_run`` on the chat thread);
 3. when the plan has ended, or another executor holds its lease, the execution ends and

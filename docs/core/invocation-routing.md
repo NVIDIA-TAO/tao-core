@@ -39,7 +39,7 @@ AgentTask is a generic named task and finite JSON carrier. Shared CV contracts, 
 
 - Intake produces structured Intent. Existing-plan/history queries go to Feedback; CV knowledge questions can return an answer without creating a Plan.
 - CV validates/enriches Intent and selects candidates deterministically. It produces TaskSpec for Intake to confirm with the user before deterministic compilation produces PlanSpec.
-- PlanManager delegates projects to ProjectSupervisor. Preflight checks readiness before execution; the run control bridge manages start/watch/cancel/resume, and the coded run supervisor evaluates stop rules without an LLM.
+- PlanManager delegates projects to ProjectSupervisor. Preflight checks readiness before execution; the workflow engine starts, watches, stops and resumes the steps, and evaluates the stop rules in code, without an LLM.
 - DEFT orchestration stays host-side; ExecutionController/ComputePort deliver GPU jobs to the execution worker. StorageController uses storage plugins; datasets and outputs travel by ArtifactRef, not in model history.
 - Machine-readable progress/command/result availability uses StatusCallback directly to the application. Conversational results pass through Feedback → Intake. Callback status alone does not prove job termination; reconcile against authoritative execution state.
 

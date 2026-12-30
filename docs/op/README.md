@@ -8,7 +8,8 @@ The runtime is the shared framework plus three interim stack folders — `_model
 objectives, model methods, the built-in models), `_data/` (dataset services, mining, data methods, importers) and
 `_deploy/` (compile/measure methods) — which move out to the gear repositories (`ops/`) later. A stack plugs in
 through a `khai.stacks` entry point that names its `plugin.py`: a `StackPlugin` declares the operations the stack
-runs, its built-in packs root, the sources that enter every binding's identity, and a `register()` that fills the
+runs, its built-in packs root, its package of model configurations (`config`), the sources that enter every binding's
+identity, and a `register()` that fills the
 dispatch tables (native flows, dataset services, Job component providers) — nothing heavy and nothing of its own
 stack outside `register()`. The runtime core never imports a stack; `khai.op/plugins.py` loads the entry
 points and `import-linter` (`lint-imports`, see `pyproject.toml`) keeps that rule.
@@ -16,7 +17,8 @@ points and `import-linter` (`lint-imports`, see `pyproject.toml`) keeps that rul
 `KHAI_STACK` selects which plug-ins run: a comma-separated subset of the installed names (unset or empty: all).
 An operation outside the active plug-ins is refused before any work (`unsupported_operation`); `khai-op describe`
 reports `capabilities.stacks` (each stack's operations and their registered methods) and only the active plug-ins'
-models. Without PyTorch, `describe`/`check`/`probe`/`run` still work — the device question is answered through
+models: their ids (`capabilities.models`) and the whole manifest of each one (`capabilities.manifests`). With that a host can
+plan with a model that it does not know itself ([add a model of your own](../harness/add-a-model.md)). Without PyTorch, `describe`/`check`/`probe`/`run` still work — the device question is answered through
 `nvidia-smi` and a torch-less `check` reports the device as a typed blocker.
 
 ## Install and test
@@ -36,7 +38,7 @@ khai.core is not on a package index: install the completed overlay (`tools/migra
 khai-op idle                                     # the Project container's startup command
 khai-op run --job job.json --inputs ./in --outputs ./out   # one operation Job
 khai-op check                                    # this image: runtime, GPU, each model (exit 0 ready, 40 not)
-khai-op describe                                 # the verbs and operation versions this image implements
+khai-op describe                                 # the verbs, the operation versions and the models of this image
 make image                                       # the shared GPU image (ARCH=arm64 for aarch64 targets)
 ```
 

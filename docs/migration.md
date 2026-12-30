@@ -3,6 +3,11 @@
 The CV parts of this package were written in three repositories and are mapped here and into the
 TAO gear repositories. The code was moved and renamed; behaviour is unchanged.
 
+**This page is history.** Since then the [workflow engine](harness/workflow-engine.md) has taken the place of the gear
+sessions and their runner. `khai/harness/cv/runner/`, `loop/`, `execution/`, the gear sessions and `khai/harness/runs/`
+are deleted. The rules of the gears and of their steps are now in the folders of their skills in `khai/skills/`, beside the step
+cards that describe the steps.
+
 | Source | Commit |
 |---|---|
 | khai-core, `src/khai_core/cv/` | `e01007e` |

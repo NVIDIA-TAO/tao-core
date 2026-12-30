@@ -14,7 +14,7 @@ import signal
 import sqlite3
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal
@@ -38,6 +38,8 @@ from khai.core.contracts.jobs import ResourceRequirements
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import GpuInfo, WorkerRegistration, machine_identity
 from khai.core.errors import KhaiError, ValidationError
+from khai.core.worker_version import WORKER_SERVICE_VERSION
+from khai.integrations.compute.tls import HostTls
 from khai.integrations.compute.transport import validate_timeout
 from khai.integrations.compute.workers.policy import LaunchPolicy
 from khai.integrations.compute.workers.settings import (
@@ -57,11 +59,12 @@ _LOG_FORMAT = "%(levelname)s %(name)s: %(message)s"
 
 @dataclass(frozen=True, kw_only=True)
 class WorkerConfiguration:
-    """Target identity and explicit host endpoint for trusted-network WebSocket traffic.
+    """Target identity and explicit host endpoint for WebSocket traffic.
 
     Every worker uses INET. A same-host worker configures loopback, which the
     plugin can require; any other worker configures an address reachable from its
-    own machine. This channel intentionally uses plaintext without authentication.
+    own machine. ``host_tls``: the channel is encrypted, and how the worker checks the
+    host; without it the channel is plain text.
     ``data_dir`` is where transfers save and read files and what containers mount
     on request; it lies inside an approved mount root. A worker without one runs
     no transfers.
@@ -90,6 +93,7 @@ class WorkerConfiguration:
     forward_job_output: bool = True  # each Job's output is also written to the service's log (the journal)
     # How long the worker journals keep a plan whose Projects have all ended (default three days).
     finished_plan_retention_seconds: float = DEFAULT_FINISHED_PLAN_RETENTION_SECONDS
+    host_tls: HostTls | None = None
 
     def __post_init__(self) -> None:
         resources = ResourceRequirements(gpu_devices=self.required_gpu_devices)
@@ -109,7 +113,9 @@ class WorkerConfiguration:
         if type(self.host_port) is not int or not 1 <= self.host_port <= 65535:
             raise ValidationError("invalid_worker_configuration", "Host port must be 1 to 65535")
         endpoint_values = (self.docker_endpoint,)
-        paths = (self.state_dir,) if self.data_dir is None else (self.state_dir, self.data_dir)
+        ca_file = self.host_tls.ca_file if self.host_tls is not None else None
+        optional = (self.data_dir, ca_file)
+        paths = [self.state_dir, *(item for item in optional if item is not None)]
         for value in endpoint_values:
             if type(value) is not str or not value.strip() or any(c in value for c in "\x00\r\n"):
                 raise ValidationError("invalid_worker_configuration", "Worker endpoint settings are invalid")
@@ -186,8 +192,8 @@ def _access_scope(value: object) -> AccessScope:
         raise ValueError("Scope is invalid") from None
 
 
-class WorkerDocument(BaseModel):
-    """worker.json version 2, with every field typed exactly as JSON stores it.
+class _Document(BaseModel):
+    """What every version of worker.json holds, with every field typed exactly as JSON stores it.
 
     No value is coerced: a number is never read from a string, nor a flag from a number.
     Paths and lists arrive as JSON strings and arrays. Unknown or missing fields are
@@ -197,7 +203,7 @@ class WorkerDocument(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal[2]
+    schema_version: int
     scope: Annotated[AccessScope, PlainValidator(_access_scope)]
     target_id: StrictStr
     worker_id: StrictStr
@@ -253,13 +259,49 @@ class WorkerDocument(BaseModel):
         )
 
 
-class WorkerDocumentV1(WorkerDocument):
-    """worker.json version 1, which also required an allowlist of approved image digests.
+class _HostTlsDocument(BaseModel):
+    """How the worker checks its host on the encrypted channel (``HostTls``)."""
 
-    Version 2 removed the allowlist. It is still required and type-checked here, then
-    discarded, so a worker deployed before the upgrade keeps loading with the restriction
-    lifted.
-    """
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ca_file: Path | None = None
+    name: StrictStr | None = None
+
+
+class WorkerDocument(_Document):
+    """worker.json version 4. ``host_tls`` is there when the channel to the host is encrypted. An earlier
+    setup could switch the scripts of agents on (``agent_sandboxes``): this is type-checked, then dropped."""
+
+    schema_version: Literal[4]
+    host_tls: _HostTlsDocument | None = None
+    agent_sandboxes: StrictBool = False
+
+    def configuration(self) -> WorkerConfiguration:
+        tls = self.host_tls
+        return replace(
+            super().configuration(),
+            host_tls=None if tls is None else HostTls(ca_file=tls.ca_file, name=tls.name),
+        )
+
+
+class WorkerDocumentV3(WorkerDocument):
+    """worker.json version 3. It also named the file with the token that the worker logged in with, and the
+    images that it might start. Both are type-checked here and then dropped."""
+
+    schema_version: Literal[3]
+    token_file: Path
+    allowed_images: tuple[StrictStr, ...] = ()
+
+
+class WorkerDocumentV2(_Document):
+    """worker.json version 2."""
+
+    schema_version: Literal[2]
+
+
+class WorkerDocumentV1(_Document):
+    """worker.json version 1. It required a list of images too, by digest only: the images of an earlier KHAI.
+    The list is type-checked here and then dropped."""
 
     schema_version: Literal[1]
     allowed_images: tuple[StrictStr, ...]
@@ -267,7 +309,7 @@ class WorkerDocumentV1(WorkerDocument):
 
 # Any readable worker.json version. Each model accepts only its own schema_version, so
 # exactly one can match and a newer version matches none.
-_READABLE_DOCUMENT = TypeAdapter(WorkerDocument | WorkerDocumentV1)
+_READABLE_DOCUMENT = TypeAdapter(WorkerDocument | WorkerDocumentV3 | WorkerDocumentV2 | WorkerDocumentV1)
 
 
 def worker_document(environment: Mapping[str, str], *, hostname: str) -> dict:
@@ -373,17 +415,21 @@ async def run_service(configuration: WorkerConfiguration) -> None:
     from khai.integrations.compute.connections import WorkerConnection
     from khai.integrations.compute.workers.docker import DockerRuntime
     from khai.integrations.compute.workers.entrypoint import ExecutionWorker
+    from khai.integrations.compute.workers.sandboxes import WorkerSandboxes, unavailable
     from khai.integrations.compute.workers.service import WorkerService
     from khai.integrations.compute.workers.transfers import WorkerTransfers
+    from khai.integrations.sandbox import openshell
     from khai.integrations.telemetry.resource_monitoring import ResourceMonitoring, SystemHealth
     from khai.integrations.telemetry.store import SQLiteTelemetryStore
 
     _LOGGER.info(
-        "Starting worker %s for target %s; host %s:%d",
+        "Starting worker %s (version %s of the worker service) for target %s; host %s:%d (%s)",
         configuration.worker_id,
+        WORKER_SERVICE_VERSION,
         configuration.target_id,
         configuration.host,
         configuration.host_port,
+        "plain text" if configuration.host_tls is None else "encrypted",
     )
     creation = asyncio.create_task(asyncio.to_thread(DockerRuntime, configuration.docker_endpoint))
     try:
@@ -423,6 +469,9 @@ async def run_service(configuration: WorkerConfiguration) -> None:
         except asyncio.CancelledError:
             await listing
             raise
+        # Where there is an OpenShell, an earlier service of this worker may have left sandboxes in it. They
+        # are deleted also when this one makes none (``sandbox_error`` below).
+        may_have_sandboxes = await asyncio.to_thread(openshell.missing) is None
         data_dir = configuration.data_dir
         transfers = None if data_dir is None else WorkerTransfers(data_dir)
         construction = asyncio.create_task(
@@ -439,6 +488,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                 transfers=transfers,
                 forward_output=configuration.forward_job_output,
                 finished_plan_retention_seconds=configuration.finished_plan_retention_seconds,
+                sandboxes=WorkerSandboxes(configuration.state_dir) if may_have_sandboxes else None,
             )
         )
         try:
@@ -489,6 +539,13 @@ async def run_service(configuration: WorkerConfiguration) -> None:
         else:
             await health.start()
             own_health = health
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, partial(request_stop, sig))
+            registered_signals.append(sig)
+        # Only now, as it can wait for OpenShell: the containers of an earlier service are looked after.
+        sandbox_error = await unavailable(runtime.info, stop=stop)
+        if sandbox_error is None:
+            _LOGGER.info("This worker runs the scripts of agents in OpenShell sandboxes")
         service = WorkerService(worker)
         connection = WorkerConnection(
             WorkerRegistration(
@@ -499,6 +556,7 @@ async def run_service(configuration: WorkerConfiguration) -> None:
                 gpus=gpus,
                 gpu_error=gpu_error,
                 machine_id=machine_identity(),
+                sandbox_error=sandbox_error,
             ),
             configuration.host,
             configuration.host_port,
@@ -511,16 +569,14 @@ async def run_service(configuration: WorkerConfiguration) -> None:
             reconnect_delay_seconds=configuration.reconnect_delay_seconds,
             expected_host_timeout_seconds=configuration.expected_host_timeout_seconds,
             telemetry_store=telemetry_store,
+            tls=configuration.host_tls,
         )
         if transfers is None:
             _LOGGER.warning("worker.json sets no data_dir; this worker refuses transfer Jobs")
         else:
-            transfers.bind(connection.resolve_object_url)
+            transfers.bind(connection.resolve_object_url, connection.move_object_part)
         # A Job's credentials are asked of the host when its operation starts.
         worker.credentials = connection.resolve_credential
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, partial(request_stop, sig))
-            registered_signals.append(sig)
         await service.run(connection, stop)
     finally:
         stop.set()

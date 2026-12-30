@@ -438,6 +438,11 @@ def test_the_summary_names_the_skills_still_needed_from_those_loaded(text, kept)
     assert needed_skills(text, ("alpha", "beta", "gamma")) == kept
 
 
+def test_a_gear_is_not_needed_only_because_one_of_its_steps_is():
+    text = "Skills still needed:\n- data-gear/mine: for the next round"
+    assert needed_skills(text, ("data-gear", "data-gear/mine")) == ("data-gear/mine",)
+
+
 def test_summary_cannot_be_replayed_into_another_invocation_or_scope():
     context = ContextInput(
         definition=definition(gateway=False),

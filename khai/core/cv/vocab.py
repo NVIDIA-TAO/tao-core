@@ -136,9 +136,6 @@ class Comparison(Name):
     LTE = "lte"
 
 
-NUMERIC_COMPARISONS = frozenset({Comparison.GTE, Comparison.LTE})
-
-
 class WorkflowSource(Name):
     """Where a run's workflow comes from (``WorkflowRef.source``): predefined, or a custom config."""
 
@@ -339,10 +336,6 @@ class SearchMethod(Name):
     AGENTIC = "agentic"  # Astra-proposed architecture edits, validated before training (experimental)
 
 
-# Search methods a search space may use only with ``experimental: true``
-EXPERIMENTAL_SEARCH = frozenset({SearchMethod.WEIGHT_SHARING, SearchMethod.AGENTIC})
-
-
 class FitAction(Name):
     """The next rung of the fit ladder (decision point ``next_fit_action``): cheapest first."""
 
@@ -385,15 +378,6 @@ class DecisionSource(Name):
 
     SUPERVISOR = "supervisor"
     USER = "user"
-
-
-class BudgetPart(Name):
-    """The parts of one revision's run a GPU budget is split across."""
-
-    TEACHER = "teacher"  # the data gear: improving the teacher
-    SEARCH = "search"  # the NAS controller's students or the HPO proposer's trials
-    DISTILL = "distill"  # the full distillation of the chosen student
-    RESERVE = "reserve"  # retries and the final benchmark
 
 
 class Measurement(Name):
@@ -601,6 +585,7 @@ class ErrorCode(Name):
     MISSING_DEPLOYMENT = "missing_deployment"
     MODEL_SOURCE_MISSING = "model_source_missing"  # a model needs files no catalog source provides
     MODEL_NOT_IN_IMAGE = "model_not_in_image"
+    MODEL_NOT_READY = "model_not_ready"  # a model of the site's own, whose image has not described it yet
     NO_IMAGES = "no_images"
     NO_MODEL_GEAR = "no_model_gear"
     NOT_AVAILABLE = "not_available"
@@ -641,12 +626,9 @@ class ErrorCode(Name):
 
 
 class IdPrefix(Name):
-    """Prefixes of the ids KHAI makes (``content_id`` and the hosts' id makers: ``<prefix>_<hex>``)."""
+    """Prefixes of the ids made from a content (``content_id``: ``<prefix>_<hex>``). The operation package in
+    tao-data-services uses it."""
 
-    PLAN = "plan"
-    RUN = "run"
-    COMMAND = "cmd"
-    STUDENT = "s"
     FAILURE = "failure"  # a gap report's failure group (content id of its kind and slice)
 
 
@@ -673,9 +655,6 @@ class Retry(Name):
     EXPLICIT_INSPECTION = (
         "explicit_inspection_required"  # an operator inspects it, then retries it explicitly
     )
-
-
-FINAL_BENCHMARK_STEP = "final_benchmark"  # the step id of the one sealed benchmark evaluation
 
 
 class CatalogKind(Name):
@@ -736,10 +715,6 @@ class StepState(Name):
     AWAITING_REVIEW = "awaiting_review"
     CANCELLED = "cancelled"
     SKIPPED = "skipped"  # a stop ended the rounds before it
-
-
-# A receipt may settle these
-INTERRUPTED_STEP_STATES = frozenset({StepState.RUNNING, StepState.FAILED, StepState.UNCERTAIN})
 
 
 class RunResultStatus(Name):
@@ -902,13 +877,6 @@ def event_type(engine_event: EngineEvent | str) -> str:
 def engine_event(event: EventType | str) -> str:
     """The engine name of a contract event type (unknown names pass through unchanged)."""
     return _ENGINE_EVENT.get(str(event), str(event))
-
-
-class FinalCheckpoint(Name):
-    """The two checkpoints the sealed final benchmark scores."""
-
-    BASELINE = "baseline"
-    WINNER = "winner"
 
 
 # ---- packs and reports -------------------------------------------------------------------------------------

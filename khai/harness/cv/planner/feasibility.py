@@ -16,26 +16,29 @@ the image's ``khai-op check``.
 """
 
 import os
-import shlex
 from collections.abc import Collection, Mapping, Sequence
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from khai.core.cv.schema.packs import DATASET_MANIFEST_FILE, IMAGES_DIR
-from khai.core.cv.validation import file_sha256
-from khai.core.cv.vocab import ArtifactSchema, ErrorCode
+from khai.core.cv.vocab import ArtifactSchema, ErrorCode, Operation
 from khai.core.errors import KhaiError
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.errors import fail
-from khai.harness.cv.recipes import staged_role
+from khai.harness.cv.plan.data import staged_role
 from khai.harness.cv.registries.bindings import HostBinding, starting_checkpoint, weight_source
 from khai.harness.cv.registries.workflows import Workflow, resolve_workflow
+from khai.harness.cv.site_files import (
+    FILE_URI_PREFIX,
+    file_digest,
+    folder_problem,
+    into_store,
+    is_readable,
+    local_path,
+)
 
 Issue = dict[str, Any]
 CHECKPOINT_PATH = ["model", "checkpoint"]
-FILE_URI_PREFIX = "file://"
-HASHED_FILES = 32  # how many checkpoint files' digests the process keeps (``_file_digest``)
 
 
 def serving_bindings(context: CvContext, request: Mapping[str, Any]) -> list[HostBinding]:
@@ -66,13 +69,11 @@ def task_issues(context: CvContext, request: Mapping[str, Any]) -> list[Issue]:
     """
     hosts = serving_bindings(context, request)
     if not hosts:
-        return [
-            {
-                "code": ErrorCode.UNKNOWN_MODEL,
-                "path": ["model"],
-                "message": f"No site binding serves {request['task'][0]}",
-            }
-        ]
+        message, waiting = f"No site binding serves {request['task'][0]}", context.models.waiting()
+        if waiting:
+            listed = ", ".join(f"{name} ({reason})" for name, reason in waiting.items())
+            message += f". The site also has models that cannot be used yet: {listed}"
+        return [{"code": ErrorCode.UNKNOWN_MODEL, "path": ["model"], "message": message}]
     issues = checkpoint_issues((request.get("model") or {}).get("checkpoint"), hosts)
     workflow = resolve_workflow(request["workflow"], context.workflows)
     issues += dataset_issues(context, request.get("data") or {}, workflow)
@@ -87,13 +88,6 @@ def task_issues(context: CvContext, request: Mapping[str, Any]) -> list[Issue]:
             }
         )
     return issues
-
-
-def checkpoint_file(location: str) -> Path | None:
-    """The file a request's own checkpoint names: the path itself, or a ``file://`` URI's path (read as a
-    dataset location is); None for a URI of another scheme (a model source such as ``hf://``)."""
-    path = location.removeprefix(FILE_URI_PREFIX)
-    return None if "://" in path else Path(path)
 
 
 def checkpoint_issues(location: Any, hosts: Sequence[HostBinding]) -> list[Issue]:
@@ -122,13 +116,12 @@ def request_checkpoint(request: Mapping[str, Any]) -> dict[str, str] | None:
     location = (request.get("model") or {}).get("checkpoint")
     if not location:
         return None
-    file, issues = checkpoint_file(location), _file_issues(location)
+    file, issues = local_path(location), _file_issues(location)
     if issues or file is None:  # no file: a source URI, which _file_issues refuses
         fail(issues[0]["code"], issues[0]["message"])
-    stat = file.stat()
     return {
         "uri": file.as_uri(),
-        "sha256": _file_digest(str(file), stat.st_size, stat.st_mtime_ns, stat.st_ino),
+        "sha256": file_digest(file),
         "schema": ArtifactSchema.CHECKPOINT.value,
     }
 
@@ -136,7 +129,7 @@ def request_checkpoint(request: Mapping[str, Any]) -> dict[str, str] | None:
 def _file_issues(location: str) -> list[Issue]:
     """Why a checkpoint location cannot be read: a model source's URI (not supported yet), not an absolute
     path or ``file:///`` URI, or not a nonempty file the gateway can read on its machine."""
-    file = checkpoint_file(location)
+    file = local_path(location)
     if file is None:
         message = (
             "A request's checkpoint can only be a local file for now (an absolute path or a file:/// URI),"
@@ -146,11 +139,7 @@ def _file_issues(location: str) -> list[Issue]:
     if not file.is_absolute():
         message = f"The checkpoint {location} is not an absolute path or a file:/// URI"
         return [_checkpoint_issue(ErrorCode.INVALID_CHECKPOINT, message)]
-    try:
-        readable = file.is_file() and file.stat().st_size > 0 and os.access(file, os.R_OK)
-    except OSError:  # a folder on the way the gateway may not search
-        readable = False
-    if not readable:
+    if not is_readable(file):
         message = f"The checkpoint {file} is not a nonempty file the gateway can read on its machine"
         return [_checkpoint_issue(ErrorCode.INVALID_CHECKPOINT, message)]
     return []
@@ -160,22 +149,14 @@ def _checkpoint_issue(code: ErrorCode, message: str) -> Issue:
     return {"code": code, "path": list(CHECKPOINT_PATH), "message": message}
 
 
-@lru_cache(maxsize=HASHED_FILES)
-def _file_digest(path: str, size: int, modified_ns: int, inode: int) -> str:
-    """A file's sha256, hashed again only once its size, modification time or inode changed (a draft and
-    the plan it becomes each pin the checkpoint)."""
-    return file_sha256(path)
-
-
 def teacher_issues(context: CvContext, key: str, request: Mapping[str, Any]) -> list[Issue]:
     """Why site binding ``key`` cannot be the normalized request's teacher, without staging anything:
-    unknown or changed since it was registered, another task, no starting checkpoint, or the request's
-    workflow needs an operation the binding does not permit.
+    unknown, not ready yet or changed since it was registered, another task, no starting checkpoint, or the
+    request's workflow needs an operation the binding does not permit.
     """
     if key not in context.bindings:
-        return [
-            {"code": ErrorCode.UNKNOWN_MODEL, "path": ["model"], "message": f"No site binding {key}"}
-        ]
+        code, message = context.models.missing(key)
+        return [{"code": code, "path": ["model"], "message": message}]
     host = context.host(key)
     try:
         context.check_fresh(host)
@@ -201,12 +182,17 @@ def teacher_issues(context: CvContext, key: str, request: Mapping[str, Any]) -> 
         )
     issues.extend(_source_issues(context, host, request))
     workflow = resolve_workflow(request["workflow"], context.workflows)
-    if not set(workflow.operations) <= set(host.operations):
+    needed, able = set(workflow.operations), set(host.operations)
+    if any(step["step"] == Operation.MINE for step in workflow.steps()):  # it is not among the ``operations``
+        needed.add(Operation.MINE.value)
+        able |= {Operation.MINE.value} & set(host.binding.spec.manifest["operations"])
+    if missing := sorted(needed - able):
         issues.append(
             {
                 "code": ErrorCode.UNSUPPORTED_OPERATION,
                 "path": ["workflow"],
-                "message": f"{key} does not permit every operation {workflow.id} needs",
+                "message": f"{key} does not permit every operation {workflow.id} needs: it has no"
+                f" {', '.join(missing)}",
             }
         )
     return issues
@@ -249,7 +235,7 @@ def dataset_folder_issues(data: Mapping[str, Any], workflow: Workflow | None = N
     folder holds is staging's check (``runner.staging``), as before.
 
     With ``workflow``, only the roles a Data Gear session of it stages are checked
-    (``recipes.staged_role``); every role without. An ``if_present`` role is left out (staging leaves it
+    (``plan.data.staged_role``); every role without. An ``if_present`` role is left out (staging leaves it
     out when it is not there), and so is a location the gateway cannot look at: a relative path or a URI
     of another scheme than ``file://``. The gateway sees the dataset folders whichever way a worker gets
     them (mounted or transferred), so a folder it cannot read cannot be staged either."""
@@ -324,17 +310,9 @@ def _local_folder(location: str) -> Path | None:
 def _folder_problem(role: str, folder: Path) -> str | None:
     """Why the gateway cannot read ``folder``, the ``role`` dataset; None when it is a folder it can
     list."""
-    try:
-        if not folder.exists():
-            cause = "does not exist on the gateway's machine"
-        elif not folder.is_dir():
-            cause = "is not a folder"
-        elif not os.access(folder, os.R_OK | os.X_OK):
-            cause = "is not readable by the gateway (check its permissions)"
-        else:
-            return None
-    except OSError:  # a folder on the way the gateway may not search
-        cause = "cannot be read by the gateway (a folder on the way denies access)"
+    cause = folder_problem(folder)
+    if cause is None:
+        return None
     layout = f"{DATASET_MANIFEST_FILE} and {IMAGES_DIR}/"
     return f"The {role} dataset folder {folder} {cause}. Give the folder that holds the {role} {layout}"
 
@@ -343,7 +321,7 @@ def dataset_location_issues(
     context: CvContext, data: Mapping[str, Any], left_out: Collection[tuple[str, ...]] = ()
 ) -> list[Issue]:
     """Each dataset outside the site's data store or holding an absolute symlink (none without stores).
-    A dataset outside the store says how to bring it in (``_into_store``): the commands, in the message
+    A dataset outside the store says how to bring it in (``into_store``): the commands, in the message
     and as ``commands``, and the path to use then, ``suggested_location``. The locations at the paths of
     ``left_out`` (within ``data``: the folders ``dataset_folder_issues`` found unreadable) are not
     checked."""
@@ -352,7 +330,7 @@ def dataset_location_issues(
     store = context.stores.data
     locations = [(path, location) for path, location in _locations(data, ()) if tuple(path) not in left_out]
     outside = [location for _, location in locations if not context.stores.holds_dataset(location)]
-    moves = _into_store(outside, store)
+    moves = into_store(outside, store)
     issues = []
     for path, location in locations:
         if not context.stores.holds_dataset(location):
@@ -363,21 +341,13 @@ def dataset_location_issues(
             )
             move = moves.get(location)
             if move is not None:
-                commands, suggested = move
-                message += (
-                    f". Bring it in with `{commands[0]}` (hard links on the same filesystem: no extra space,"
-                    f" the original stays) or `{commands[1]}`, then use {suggested}"
-                    if commands[0].startswith("cp -al")
-                    else f". Bring it in with `{commands[0]}` (a copy: another filesystem) or"
-                    f" `{commands[1]}`, then use {suggested}"
-                )
                 issues.append(
                     {
                         "code": code,
                         "path": ["data", *path],
-                        "message": message,
-                        "commands": list(commands),
-                        "suggested_location": suggested,
+                        "message": f"{message}. {move}",
+                        "commands": list(move.commands),
+                        "suggested_location": move.location,
                     }
                 )
                 continue
@@ -391,56 +361,6 @@ def dataset_location_issues(
             continue
         issues.append({"code": code, "path": ["data", *path], "message": message})
     return issues
-
-
-def _into_store(locations: Sequence[str], store: Path) -> dict[str, tuple[tuple[str, str], str]]:
-    """For each dataset location outside ``store`` (an absolute path or ``file://`` URI), the commands
-    that bring it in, ``(copy, move)``, and the path to use then. Locations under one dataset folder
-    (their common folder, not ``/``, the home folder or one that holds the store) are brought in
-    together, as that folder. The folder goes to ``<store>/<its name>`` (``-2``, ``-3``, ... when taken):
-    ``cp -al`` (hard links, no extra space) on the store's filesystem, else ``cp -a``; or ``mv``. None
-    for a relative location or one whose folder holds the store."""
-    paths = {location: Path(location.removeprefix("file://")) for location in locations}
-    paths = {location: path for location, path in paths.items() if path.is_absolute()}
-    common = None
-    if len(set(paths.values())) > 1:
-        candidate = Path(os.path.commonpath([str(path) for path in paths.values()]))
-        if len(candidate.parts) > 2 and candidate != Path.home() and not store.is_relative_to(candidate):
-            common = candidate
-    sources = {location: common or path for location, path in paths.items()}
-    targets: dict[Path, Path] = {}
-    moves = {}
-    for location, source in sources.items():
-        if store.is_relative_to(source):
-            continue
-        if source not in targets:
-            target, number = store / source.name, 2
-            while target.exists() or target in targets.values():
-                target, number = store / f"{source.name}-{number}", number + 1
-            targets[source] = target
-        target = targets[source]
-        copy = "cp -al" if _same_filesystem(source, store) else "cp -a"
-        commands = (
-            f"{copy} {shlex.quote(str(source))} {shlex.quote(str(target))}",
-            f"mv {shlex.quote(str(source))} {shlex.quote(str(target))}",
-        )
-        moves[location] = (commands, str(target / paths[location].relative_to(source)))
-    return moves
-
-
-def _same_filesystem(source: Path, store: Path) -> bool:
-    """Whether ``source`` and the store (or the nearest existing folder above each) are on one
-    filesystem, so hard links can join them."""
-
-    def device(path: Path) -> int | None:
-        for folder in (path, *path.parents):
-            try:
-                return folder.stat().st_dev
-            except OSError:
-                continue
-        return None
-
-    return device(source) is not None and device(source) == device(store)
 
 
 def _locations(entry: Any, path: tuple[str, ...]) -> list[tuple[list[str], str]]:

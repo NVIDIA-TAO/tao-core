@@ -53,7 +53,9 @@ gap_analysis:
   # gap_analysis.astra_discover reports it too, one failure group per failure type its VLM defines.
   # attribute.confusion: the gap_analysis.deterministic_v2 method's (a low-AP query whose ranking puts an image with
   # another value of an asked attribute above a relevant one).
-  failure_kinds: [retrieval.miss_at_1, retrieval.low_ap, attribute.violation, attribute.confusion]
+  # attribute.weak_group: the gap_analysis.task_metrics method's (a dataset / query type / keyword group whose
+  # queries have the worst measured ranking).
+  failure_kinds: [retrieval.miss_at_1, retrieval.low_ap, attribute.violation, attribute.confusion, attribute.weak_group]
   version: 1.1.0
   options: {minimum_ap: 0.5}
 reference_models:

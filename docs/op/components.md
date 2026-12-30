@@ -12,7 +12,7 @@ jobs/          the Job machinery (invoke, binding, packs, tasks, operations)
 methods/       shared method bases (measure)
 _data/         the data stack's interim folder (methods, importers, components, services, mining)
 _deploy/       the deploy stack's interim folder (methods/compile)
-plugins.py     the stack plug-ins: StackPlugin (operations, packs_root, shared_sources, register()) and the
+plugins.py     the stack plug-ins: StackPlugin (operations, packs_root, config, shared_sources, register()) and the
                khai.stacks entry points that load them; KHAI_STACK selects the active ones
   base.py          ModelPack: the class a pack's pack.py subclasses
   components/      base classes a model subclasses: DataModule, Inferencer, Evaluator, Trainer, DataEnhancer,
@@ -24,7 +24,7 @@ plugins.py     the stack plug-ins: StackPlugin (operations, packs_root, shared_s
   runtime/         what a Job runs: jobs (staged artifacts, binding, component), services (dataset services),
                    operations, mining, pool, tasks, packs
   container.py     the operation container: khai-op run · idle · check · describe (incl. khai.core / CV
-                   contract versions); per-Job folders, progress.jsonl, cooperative cancel and deadline
+                   contract versions and the manifest of every model); per-Job folders, progress.jsonl, cooperative cancel and deadline
   resolved.py      the Job's decision values (options.methods / embedding_space / pool / datasets, scoring): the only
                    place the worker reads them; a missing one fails the Job, there is no default
   cli.py           khai-op · scripts.py: the per-operation command lines every pack shares
@@ -97,7 +97,8 @@ The host (planning, the DEFT loop, decisions) is khai.harness's; WorkerService, 
 ## Stacks plug in, not into the core
 
 Each stack folder carries a `plugin.py` declaring a `StackPlugin`: its `operations`, its `packs_root` (the model
-stack's built-in packs; `None` elsewhere), the `shared_sources` hashed into every binding's identity and a
+stack's built-in packs; `None` elsewhere), its `config` (the package with the configurations of these models;
+`None` when khai has them itself), the `shared_sources` hashed into every binding's identity and a
 `register()` that fills the runtime's dispatch tables — the native flows (`predict`, `evaluate`, `train`,
 `infer`, `export`, `analyze`, `embed`, `mine`, `pseudo_label`), the dataset services (`probe`, `profile`,
 `snapshot`, `check_disjoint`, `check_embeddings`) and the component providers a Job's `options.component` asks.

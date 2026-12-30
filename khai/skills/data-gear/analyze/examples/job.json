@@ -1,0 +1,114 @@
+{
+ "operation": "analyze",
+ "payload_type": "khai.cv.op.v1",
+ "payload": {
+  "checkpoint": "",
+  "config": {},
+  "contract_version": 1,
+  "model": "siglip2-pas",
+  "op_key": "4ca1ff30bde17753e4ab111f740343be5342d27e8a1ba82caed9eadb20d1155b",
+  "operation": "analyze",
+  "options": {
+   "component": "analyze.siglip2-pas.retrieval",
+   "methods": {
+    "gap_analysis": {
+     "name": "astra_attribute",
+     "params": {
+      "advice_max_output_tokens": 6000,
+      "api_key_env": "NVIDIA_API_KEY",
+      "attribute_prior_strength": 0.0,
+      "base_url": "https://<vlm-host>/v1",
+      "candidate_groups": 30,
+      "excluded_attributes": [],
+      "image_side": 512,
+      "max_calls": 800,
+      "max_groups_per_attribute": 0,
+      "max_output_tokens": 1024,
+      "min_confirm": 0.2,
+      "minimum_support": 20,
+      "model": "<vlm-model>",
+      "prior_strength": 5.0,
+      "rows_per_group": 256,
+      "samples_per_group": 20,
+      "selection": "budget",
+      "target_rows": 4096,
+      "timeout_s": 180.0,
+      "verify": false,
+      "weak_group_count": 4,
+      "workers": 8
+     }
+    }
+   },
+   "request": {
+    "context": {
+     "checkpoint": {
+      "schema": "model-checkpoint",
+      "sha256": "7d06d835c9c9eddfcb0a7707e6f183f1ed364f1883f806061dcfd1a6d7a2f443",
+      "uri": "file:///khai/jobs/jobs/round-1-train/outputs/objects/7d06d835c9c9eddfcb0a7707e6f183f1ed364f1883f806061dcfd1a6d7a2f443"
+     },
+     "dataset": {
+      "schema": "dataset-file",
+      "sha256": "2688ce6ad2fb80e983fea3f06f64010f0f64e8b9efe76d985053bd25c2256270",
+      "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/2688ce6ad2fb80e983fea3f06f64010f0f64e8b9efe76d985053bd25c2256270"
+     },
+     "dataset_role": "proxy",
+     "embeddings": {
+      "schema": "model-embeddings",
+      "sha256": "4f5a439cb811d8acc37223926537b5b001422a28ea0c91da5da748543cd82814",
+      "uri": "file:///khai/jobs/jobs/round-1-eval/outputs/objects/4f5a439cb811d8acc37223926537b5b001422a28ea0c91da5da748543cd82814"
+     },
+     "predictions": {
+      "schema": "model-predictions",
+      "sha256": "11374f7a90fc404b1627fe6125d9cff32368446b1a1a93a01b102f0f32accbe3",
+      "uri": "file:///khai/jobs/jobs/round-1-eval/outputs/objects/11374f7a90fc404b1627fe6125d9cff32368446b1a1a93a01b102f0f32accbe3"
+     },
+     "protocol": "khai-retrieval-cosine-map.v2",
+     "snapshot": {
+      "schema": "khai.dataset.v1",
+      "sha256": "d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3",
+      "uri": "file:///khai/jobs/jobs/data-proxy/outputs/objects/d855e7c0ab7f722e7777a84eb21cb53a433bfadb13ae2c571def854fa17f84f3"
+     }
+    },
+    "options": {
+     "pool_used": 0.2987959121724173,
+     "previous_ledger": {
+      "schema": "json.v1",
+      "sha256": "0cd6b142f87899a1f7660d320b7e88ffad660f0dc1a2bcff9ec886b3982070ff",
+      "uri": "file:///khai/jobs/jobs/round-1-gap/outputs/objects/0cd6b142f87899a1f7660d320b7e88ffad660f0dc1a2bcff9ec886b3982070ff"
+     },
+     "round": 2,
+     "vocab_dir": "/khai/data/pas-v3.1-light/vocab"
+    },
+    "schema_version": 1,
+    "task_profile": "embedding.retrieval.v1"
+   },
+   "task_profiles": [
+    "embedding.retrieval.v1"
+   ]
+  },
+  "output": ".",
+  "pack": ""
+ },
+ "plan_id": "deft-82617f16",
+ "project_id": "r1",
+ "run_id": "manual",
+ "step_id": "round-2-gap",
+ "stage": "run",
+ "idempotency_key": "4ca1ff30bde17753e4ab111f740343be5342d27e8a1ba82caed9eadb20d1155b",
+ "inputs": [
+  {
+   "sha256": "0031c22c9fb16fcc363a0cdad7c712746c25ee2c9bab723553094ec88587e036",
+   "schema": "dataset-file"
+  },
+  {
+   "sha256": "01b47fa53ea4b82585822bc8cd5a0c9a8fe47fe26febf36f993fb7e6efab1119",
+   "schema": "dataset-file"
+  },
+  {
+   "sha256": "01f8843ccdf46198ace676c44b4b3ae1aa1a4862cb53811f1bf4e945c47371fa",
+   "schema": "dataset-file"
+  },
+  "... 563 more, 566 in all"
+ ],
+ "output_namespace": "operations/4ca1ff30bde17753e4ab111f740343be5342d27e8a1ba82caed9eadb20d1155b"
+}

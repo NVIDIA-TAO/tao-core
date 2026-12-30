@@ -199,10 +199,17 @@ remote_listener_host() {
   printf '%s' "$address"
 }
 
-# The command that installs the worker on this machine.
-local_worker_command() {
-  printf 'KHAI_TARGET_ROOT=%q KHAI_HOST=%s KHAI_HOST_PORT=%s bash %q' \
-    "$WORKER_ROOT" "$(local_listener_host)" "$(setting KHAI_WORKER_LISTENER_PORT)" "$SETUP_WORKER"
+# Whether the worker channel is encrypted.
+channel_encrypted() {
+  [ -n "${SETTINGS[KHAI_WORKER_LISTENER_CERTIFICATE]:-}" ]
+}
+
+# On an encrypted channel the worker needs the certificate that signed the gateway's: from KHAI_HOST_CA_FILE,
+# or the copy that an earlier setup made. With KHAI_HOST_CERTIFICATE_NAME this machine trusts it already.
+require_host_certificate() {
+  if [ -n "${KHAI_HOST_CA_FILE:-}${KHAI_HOST_CERTIFICATE_NAME:-}" ] || [ -f "$WORKER_ROOT/host-ca.pem" ]; then return 0; fi
+  fail "the worker channel is encrypted, so the worker on this machine needs the certificate that signed the" \
+    "gateway's: run ./onboarding.sh again with KHAI_HOST_CA_FILE=<certificate>"
 }
 
 # Whether a GPU worker runs on this machine too. Then the gateway's working folder is the worker's
@@ -224,10 +231,15 @@ choose_worker() {
 # worker listener. Image-based gateways start after worker setup claims the root. The host
 # gateway claims the root separately so its listener is ready before the worker registers.
 install_worker() {
+  local encrypted=false
   load_settings
   step "Installing the GPU worker"
+  if channel_encrypted; then
+    encrypted=true
+    require_host_certificate
+  fi
   KHAI_TARGET_ROOT="$WORKER_ROOT" KHAI_HOST="$(local_listener_host)" \
-    KHAI_HOST_PORT="$(setting KHAI_WORKER_LISTENER_PORT)" bash "$SETUP_WORKER" \
+    KHAI_HOST_PORT="$(setting KHAI_WORKER_LISTENER_PORT)" KHAI_HOST_TLS="$encrypted" bash "$SETUP_WORKER" \
     || fail "the worker setup stopped (its KHAI_SETUP_ERROR code is above; log: $WORKER_ROOT/setup.log)." \
       "Fix the cause and run ./onboarding.sh again."
   info "The worker is installed in $WORKER_ROOT and registers with the gateway once it runs."
@@ -258,14 +270,23 @@ print_next_steps() {
     info "GPU worker:  installed in $WORKER_ROOT, sharing $work_dir with the gateway."
   else
     info "GPU worker on another machine: clone this repository there and run, from the root of the clone:"
-    info "  KHAI_TARGET_ROOT=\$HOME/khai-worker KHAI_HOST=$(remote_listener_host) KHAI_HOST_PORT=$port" \
-      "bash khai/integrations/compute/scripts/setup_worker.sh"
-    info "  It shares no folder with the gateway: gear files reach it over S3 (transfers_url in the"
-    info "  working folder's site.json; see README, Gear-session Jobs on a worker)."
+    if channel_encrypted; then
+      info "  KHAI_TARGET_ROOT=\$HOME/khai-worker KHAI_HOST=$(remote_listener_host) KHAI_HOST_PORT=$port" \
+        "KHAI_HOST_TLS=true KHAI_HOST_CA_FILE=<certificate>" \
+        "bash khai/integrations/compute/scripts/setup_worker.sh"
+      info "  The worker checks the gateway with a copy of the certificate that signed the gateway's."
+    else
+      info "  KHAI_TARGET_ROOT=\$HOME/khai-worker KHAI_HOST=$(remote_listener_host) KHAI_HOST_PORT=$port" \
+        "bash khai/integrations/compute/scripts/setup_worker.sh"
+    fi
+    info "  Every machine that reaches port $port can register as a worker: use it on a trusted network only."
+    info "  It shares no folder with the gateway: the gateway sends it the files of a plan."
+    info "  For large data S3 is faster: write transfers_url into site.json in the working folder (README, A GPU worker on another machine)."
     if [ "$listener" = 127.0.0.1 ]; then
       warn "the worker listener accepts this machine only (KHAI_WORKER_LISTENER_ADDRESS=127.0.0.1)"
     fi
   fi
+  info "Workers:     $CLI_COMMAND worker list   (which are registered, and which have to be upgraded)"
   info "Smoke test:  $CLI_COMMAND smoke-test gpu \\"
   info "               --s3-endpoint <url> --s3-bucket <bucket> --s3-access-key-id <id> --s3-secret-access-key <key>"
   if [ "$DEPLOY_MODE" = openshell ]; then

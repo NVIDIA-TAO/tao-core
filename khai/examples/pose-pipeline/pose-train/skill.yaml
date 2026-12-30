@@ -1,0 +1,31 @@
+# The step card: what KHAI runs for a step that uses pose-train.
+apiVersion: khai.skill/v1
+name: pose-train
+version: 1.0.0
+description: Fine-tune the two heads of FoundationPose on RGB-D images with known poses.
+task:
+  type: docker
+  image: pytorch  # pose-finetune has its address. The khai-op in it has FoundationPose
+  command:
+    - khai-op
+    - train
+    - --model=foundationpose
+    - --checkpoint=${inputs.checkpoint}
+    - --images=${inputs.images}
+    - --data=${inputs.train_list}
+    - --config=${with.config}
+    - --epochs=${with.epochs}
+    - --output=${step.outputs}
+requirements: {gpu: 1, shm: 8g, network: none}
+inputs:
+  checkpoint: {format: foundationpose-heads}
+  images: {format: folder}
+  train_list: {format: file}
+params:
+  epochs: {type: integer, min: 1, max: 50, default: 5, description: How often the training sees each object}
+  config: {type: object, default: {}, description: "What differs from the model's own settings"}
+outputs:
+  model: {format: foundationpose-heads, path: model.pth}
+  log: {type: json, path: training.json}
+timeout: 12h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

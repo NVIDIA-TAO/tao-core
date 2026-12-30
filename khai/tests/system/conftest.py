@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The system tier needs every gear package installed: the gear repositories' operation plug-ins
-(``khai.stacks``). The gear rules are khai's own (``khai.harness.cv.runner.gears``), so no
-``khai.gears`` entry point is needed or read.
+(``khai.stacks``).
 
 Asked for by path (``pytest tests/system``), a missing gear package stops the run and names the
 missing entry points. In a run of the whole suite (``pytest``), the tier is left out and one line
@@ -20,7 +19,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from compute_jobs import close_all, close_since, open_count
 
 from khai.core.cv.config import installed
 
@@ -31,7 +29,7 @@ GEAR_CONFIG = "khai_pytorch.config"  # the module whose ``CONFIG`` declares tao-
 SYSTEM_DIR = Path(__file__).resolve().parent
 _COLLECTION_MODELS = contextlib.ExitStack()
 
-sys.path.insert(0, str(SYSTEM_DIR))  # cv_support importable as a plain module
+sys.path.insert(0, str(SYSTEM_DIR))  # so that ``support`` can be imported
 
 
 def gear_models() -> contextlib.AbstractContextManager:
@@ -100,17 +98,3 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
         terminalreporter.write_line(
             f"tests/system not collected: missing entry points {', '.join(missing)}", yellow=True
         )
-
-
-@pytest.fixture(autouse=True)
-def _close_compute_jobs():
-    """Cancel the Projects and stop the workers a test started (a class's shared one at session end)."""
-    count = open_count()
-    yield
-    close_since(count)
-
-
-@pytest.fixture(autouse=True, scope="session")
-def _close_every_compute_job():
-    yield
-    close_all()

@@ -18,7 +18,7 @@ This page gets KHAI running. The current limitations are listed in the
 | --- | --- |
 | [Architecture](Architecture.md) | Who takes part, how a plan runs, the kinds of plans, asking about past plans, and the working folder |
 | [OpenShell](OpenShell.md) | The OpenShell sandbox: its network egress allowlist, forwarded ports and mounted folders |
-| [Knowledge](Knowledge.md) | Reference: the dataset layout, development, sessions and chat, inference endpoints, token limits, storage, workers, gear-session Jobs, the GPU smoke test, document knowledge, CI and telemetry |
+| [Knowledge](Knowledge.md) | Reference: the dataset layout, development, sessions and chat, inference endpoints, token limits, storage, workers, how steps run on a worker, the GPU smoke test, document knowledge, CI and telemetry |
 | [Changelog](CHANGELOG.md) | What each release contains, and its known limitations |
 | [docs/](docs/) | Design and component docs, one folder per package; the rules for changing the code are in [khai/AGENTS.md](khai/AGENTS.md) |
 
@@ -27,17 +27,17 @@ This page gets KHAI running. The current limitations are listed in the
 | Image | Where it comes from | What runs in it |
 | --- | --- | --- |
 | `khai-gateway:v1.0` | Built on the gateway machine by `khai/scripts/build_image.sh` from `khai/Dockerfile` | `khai gateway serve`, in the OpenShell sandbox or a plain Docker container. Its user, `sandbox`, gets the uid of the account that builds it. It bundles a pinned CPU embedding model for document knowledge (`--without-rag` leaves it out). |
-| `ghcr.io/nvidia-tao/khai-pytorch` | Pulled by the worker, pinned by digest | The default gear image: train, evaluate, predict, mine, distill, quantize, export, pseudo_label. |
-| `ghcr.io/nvidia-tao/khai-deploy` | Pulled by the worker, pinned by digest | compile, measure. |
-| `ghcr.io/nvidia-tao/khai-data-services` | Pulled by the worker, pinned by digest | analyze, probe, profile, snapshot, check_disjoint, check_embeddings. |
+| `ghcr.io/nvidia-tao/khai-pytorch` | Pulled by the worker | Train, evaluate, predict, mine, distill, quantize, export, pseudo_label. |
+| `ghcr.io/nvidia-tao/khai-deploy` | Pulled by the worker | compile, measure. |
+| `ghcr.io/nvidia-tao/khai-data-services` | Pulled by the worker | analyze, probe, profile, snapshot, check_disjoint, check_embeddings. |
 
-The gear images, their digests and which operation runs in which are in
-[khai/apps/config/khai-cv.json](khai/apps/config/khai-cv.json) (`data_gear.execution`): changing one
-is a commit and a gateway image rebuild. They are public on the GitHub Container Registry, so the
-worker pulls them without a registry login. A gear session opens one long-lived container of each
-image on the worker (`khai-op idle`) and runs each step as a `docker exec` in the container of its
-operation's image. The images run `khai-op`, the CV operation package (`khai/op/`, moving to the TAO
-repositories).
+The addresses of the gear images are in the front matter of the master skills, such as
+[khai/skills/data-gear/SKILL.md](khai/skills/data-gear/SKILL.md) (`images`): changing one is a commit and a
+gateway image rebuild. They are public on the GitHub Container Registry, so the worker pulls them
+without a registry login. Each step of a plan runs in a container of its own, and its step card
+(`khai/skills/*/*/skill.yaml`) says in which image. The images run `khai-op`, the CV operation
+package (`khai/op/`, moving to the TAO repositories). You can
+[add images of your own](docs/harness/add-your-own.md).
 
 ## Onboarding
 
@@ -82,7 +82,7 @@ Run the commands from the `khai/` folder of the clone; `scripts/…` paths are r
 
    ```sh
    systemctl status "khai-worker-$(id -un).service"
-   khai smoke-test gpu                     # waits for the worker, opens each gear image's container, renders on the GPU
+   khai smoke-test gpu                     # waits for the worker, runs a small workflow in each gear image, renders on the GPU
    ```
 
    The smoke test downloads a small public NGC model, so it needs the NGC API key ([GPU smoke test](Knowledge.md#gpu-smoke-test)).
@@ -104,7 +104,7 @@ On a shared server, each account needs its own checkout for its `.env` and a dif
 available ports. For example, one account can use gateway/worker ports `8650/2333` and another
 `8651/2334`. Keep each worker pointed at its own gateway's listener port. The default gateway
 database is in each user's `~/.khai`, and the default local worker root is `~/khai-worker`.
-The gateway and worker APIs are unauthenticated, so use this arrangement with trusted users.
+The gateway's API and its worker port have no login, so use this arrangement with trusted users.
 
 ```sh
 systemctl --user status khai-gateway.service
@@ -164,7 +164,14 @@ bash khai/integrations/compute/scripts/setup_worker.sh
 ```
 
 `KHAI_HOST` and `KHAI_HOST_PORT` must match the gateway's worker listener: nothing checks them at
-install time, and a mismatched worker reconnects forever without registering. Such a worker shares no
-folder with the gateway, so it gets the gear's files over S3: set `transfers_url` in the working
-folder's `site.json` and add the endpoint with `khai storage endpoint add`
-([gear-session Jobs on a worker](Knowledge.md#gear-session-jobs-on-a-worker)).
+install time, and a mismatched worker reconnects forever without registering. There is no login: every
+machine that reaches this port can register as a worker, so use it on a trusted network only
+([more](docs/integrations/compute.md#communication-and-responsibilities)).
+
+`khai worker list` on the gateway machine shows the workers that have connected. It also says when the
+worker service of one is outdated and has to be upgraded.
+
+Such a worker shares no folder with the gateway, so the files of the steps go over its connection to the
+gateway. For large data, S3 is faster: write `transfers_url` into a `site.json` in the working folder
+([the site file](Architecture.md#the-site-file)) and add the endpoint with `khai storage endpoint add`
+([steps on a worker](Knowledge.md#steps-on-a-worker)).
