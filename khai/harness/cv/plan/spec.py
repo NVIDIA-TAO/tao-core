@@ -27,13 +27,12 @@ from khai.harness.cv.registries.workflows import (
 )
 from khai.harness.cv.targets import targets
 
-DATA_GEAR = "data"  # the gear that makes the model better with data. Every plan starts with it
 PATIENCE = "no_gain_patience"  # under ``decisions``: how many rounds in a row may bring no better model
 IMAGES = "images"  # in the limits that the user sees: the address of each image of the work, by its name
 SERVERS = "servers"  # in the limits that the user sees: the servers that the work calls
 TEST_SET_HOURS = "test_set_gpu_hours"  # in their ``budget``: what the score of the test set has on top
-EXTRA_GEARS = "gears"  # in a request, and in the limits: what the plan may do after its Data Gear
-EXTRA_STEPS = "extra_steps"  # the same for steps of the site's own skills in its Data Gears
+EXTRA_GEARS = "gears"  # in a request, and in the limits: the gears that the plan may run besides its own work
+EXTRA_STEPS = "extra_steps"  # the same for steps of the site's own skills in this work
 MINED_ROWS = "mined_rows"  # in the limits, under ``rounds``: an agent may limit the rows (``review``)
 # In the limits of a gear that makes small copies of the best model: at which precisions, and the role of the
 # data for an INT8 copy
@@ -117,7 +116,7 @@ class PlannedWork:
 
     @property
     def is_judged(self) -> bool:
-        """Whether its result is judged against the target: by its own steps, or by a gear after them. Any
+        """Whether its result is judged against the target: by its own steps, or by one of its gears. Any
         other work ends when its steps have run."""
         return self.keeps_best or bool(self.extra_gears)
 
@@ -211,8 +210,8 @@ class PlannedWork:
 
     @property
     def extra_gears(self) -> Mapping[str, Mapping[str, Any]]:
-        """What it may do after its Data Gear, each gear with all of its settings, as the user has seen them
-        (``khai.harness.cv.plan.gear.Gear.shown``)."""
+        """The gears that it may also run, each with all of its settings, as the user has seen them
+        (``khai.harness.cv.plan.gear.Gear.shown``). In which order, the plan supervisor decides."""
         return self.constraints.get(EXTRA_GEARS) or {}
 
     @property
@@ -257,7 +256,6 @@ class PlannedWork:
 
 __all__ = [
     "CALIBRATION",
-    "DATA_GEAR",
     "EXTRA_GEARS",
     "EXTRA_STEPS",
     "IMAGE_GROUPS",

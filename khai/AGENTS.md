@@ -45,7 +45,8 @@ a change in four or more places there. That design was removed on purpose, and t
 | A small program that only this step needs | `scripts/` of the step, with `type: docker` |
 | When to use a step, how to read its result, or what the agent of a step does | `SKILL.md` of the step |
 | What the user is asked, when a gear is offered, its part of the proposal and of the report | `asks:` in the `SKILL.md` of the gear, or its `gear.py` |
-| Which gear is worth its GPU-hours | `skills/next-gear/SKILL.md` |
+| Which gear runs first, which one next, and which is worth its GPU-hours | `skills/next-gear/SKILL.md` |
+| When a gear has something to work with, such as a search that needs rows to train on | `offers()` in its `gear.py` |
 | The address of a Docker image, and which image has a model | `images:` and `models:` in the front matter of the master skill's `SKILL.md` |
 | Approval, budget, time, the closed test set, judged targets, the check of the user's answers | `harness/workflow/` and `harness/cv/plan/`. Never a skill |
 
@@ -59,7 +60,8 @@ a change in four or more places there. That design was removed on purpose, and t
    configuration file of KHAI back: KHAI's own values are in `harness/cv/site.py`.
 4. **Never put a gear, a step or DEFT into the engine.** `harness/workflow/` and `core/workflow/` know no gear and no computer vision.
 5. **Never put the logic of one gear or one step into `harness/cv/`.** No package for a gear, no session or runner for it, and no
-   `if gear == "data"`. When a gear needs another behavior, write a method in its `gear.py`.
+   `if gear == "data"`. When a gear needs another behavior, write a method in its `gear.py`. **And no order of gears**: the
+   harness offers every approved gear that has something to work with, and the plan supervisor chooses.
 6. **Never name a skill in the harness**, except in `_OF_KHAI` in `harness/cv/site_skills.py`, the list of the skills that KHAI brings
    along.
 7. **Never leave a guarantee to a skill or a prompt.** See the last row of the table above.
@@ -140,7 +142,7 @@ Own concrete model providers, state/session/memory/knowledge stores, credentials
 - khai.harness owns generic agent mechanisms, the workflow engine and the CV code that several gears share. A gear itself is a skill. The CV operation package owns standalone GPU-operation implementations without a harness-runtime dependency. khai.integrations implements infrastructure providers, and khai.apps composes and injects host-side implementations.
 - Keep the shared CV code of khai.harness (`harness/cv/`) separate from its reusable runtime, context, tool, session and workflow mechanisms.
 - The agents (Intake, the CV agent, the plan supervisor, Feedback and the agent of a step) are defined within khai.harness and use its tool registry, dispatcher, tool loop and session lifecycle. There is no agent for one gear: what an agent has to know about a gear is in the `SKILL.md` of the gear.
-- Anything that must be guaranteed (one attempt at a time, budgets, stop, saved intent before effects, KPI values only from gear results, judged values equal to extracted values, each judged `met` consistent with its target) is enforced in the plans' service and the engine (`harness/workflow/`, `harness/cv/plan/`), never left to a prompt or to the code of a skill: approval, budget, time, the closed test set, the judged targets, the check of the user's answers, and that a gear runs only once for the same best model. A rule that only one step or one gear needs belongs in the folder of its skill. Every write command takes a caller-chosen request id, unique per plan owner: a repeat returns the first response; reusing it for different arguments is a conflict.
+- Anything that must be guaranteed (one attempt at a time, budgets, stop, saved intent before effects, KPI values only from gear results, judged values equal to extracted values, each judged `met` consistent with its target) is enforced in the plans' service and the engine (`harness/workflow/`, `harness/cv/plan/`), never left to a prompt or to the code of a skill: approval, budget, time, the closed test set, the judged targets and the check of the user's answers. A rule that only one step or one gear needs belongs in the folder of its skill. Every write command takes a caller-chosen request id, unique per plan owner: a repeat returns the first response; reusing it for different arguments is a conflict.
 - Preserve Plan → Project → Run → Job identities and relationships. Shared wire envelopes, ports and reusable validation belong in khai.core and must remain usable by host and worker code without importing khai.harness. Confirm the shared location and versioning of CV-specific payload schemas before adding or relocating them. Host-side CV code that several gears share belongs in khai.harness, code of one gear or step in its skill; GPU-operation implementation belongs in the CV operation package.
 - KHAI configures Intake as the sole conversational user gateway. Route CV/Feedback questions and explanations through Intake; internal agents receive structured Intent/task input rather than the full user conversation. The framework keeps this gateway configurable.
 - A CV agent clarification ends that invocation. Intake gathers the answer, updates the structured Intent and creates a new linked CV invocation; do not reopen the finished invocation or copy its private model/tool history into the new one.

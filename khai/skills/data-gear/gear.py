@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""What KHAI has to know about the gear ``data``, with which every plan starts: the DEFT loop, or one part of
-it that the user has asked for, such as a gap analysis.
+"""What KHAI has to know about the gear ``data``: the DEFT loop, or one part of it that the user has asked
+for, such as a gap analysis.
 
 A request says what this gear does in its own blocks (``workflow``, ``data``, ``methods``), so the gear has no
 questions of its own. ``khai.harness.cv.plan.gear`` explains each method."""
@@ -16,8 +16,9 @@ from khai.harness.cv.plan.changes import same_steps
 from khai.harness.cv.plan.extra_steps import approved_settings, approved_steps, to_add
 from khai.harness.cv.plan.gear import Offer, Standing, Stop, has_test_set
 from khai.harness.cv.plan.models import GearModel
+from khai.harness.cv.plan.results import GearResult
 from khai.harness.cv.plan.review import has_review
-from khai.harness.cv.plan.spec import IMAGE_GROUPS, PATIENCE, ROUNDS, PlannedWork
+from khai.harness.cv.plan.spec import IMAGE_GROUPS, PATIENCE, ROUNDS, PlannedWork, kind_of
 from khai.harness.cv.plan.texts import reaches, why
 from khai.harness.cv.plan.values import TRAINING_STEPS, GearValues
 from khai.harness.cv.report.record import review_reasons
@@ -36,6 +37,7 @@ _NOT_HERE = (Module.QUANTIZE.value, Module.COMPILE.value, Module.MEASURE.value)
 class Gear(general.Gear):
     """The Data Gear. Its second run, ``data-2``, is the same loop with another model."""
 
+    takes_workflow = True
     order = 0
     stops = {
         "no_gain": Stop(
@@ -75,14 +77,23 @@ class Gear(general.Gear):
 
     # ---- the plan runs -------------------------------------------------------------------------------------
     def offers(self, now: Standing) -> Iterator[Offer]:
-        """The DEFT loop with another model, when a better one could help and the site has one."""
+        """The work of the request, once. After that the DEFT loop with another model, when a better one could
+        help and the site has one."""
         work, tried = now.work, now.ran(self.name)
+        if not tried:
+            if now.best is None or not _only_scores(work):  # else another gear has scored the start model
+                yield self.offer(now, f"it does what the user has asked for: {work.workflow.title}")
+            return
         if now.better is None or not (work.is_loop and work.has_target and len(tried) < work.max_models):
             return
         gear = self.next_name(now)
         model = self.site.models.another(work, now.facts, gear, [run.gear for run in tried])
         if model is not None:
             yield Offer(gear, model, None, f"{now.better}, and the plan may also try the model {model}")
+
+    def source(self, best: GearResult | None) -> None:
+        """None: every training begins with the start model of the plan, whatever has run before."""
+        return None
 
     def file(self, work: PlannedWork, facts: PlanFacts, offer: Offer) -> dict[str, Any]:
         """The ready file for this work, without the steps that the plan has no use for."""
@@ -185,8 +196,9 @@ class Gear(general.Gear):
 
     # ---- the report ----------------------------------------------------------------------------------------
     def section(self, record: Mapping[str, Any], rounds: Mapping[str, Mapping[str, Any]]) -> list[str]:
-        """The tables of the rounds."""
-        return section(record, rounds)
+        """The tables of the rounds; nothing for a plan that has run only other gears."""
+        ran = [kind_of(one["gear"]) for one in record.get("gears") or ()]
+        return section(record, rounds) if rounds or not ran or self.name in ran else []
 
     def next_step(self, stop: str, rounds: Sequence[Mapping[str, Any]]) -> str:
         """For a failure without a rule: what a person has to look at."""
@@ -194,6 +206,11 @@ class Gear(general.Gear):
             return super().next_step(stop, rounds)
         look = "; ".join(review_reasons(rounds)) or "a kind of failure that no rule covers"
         return f"look at the failures in the gap report: {look}"
+
+
+def _only_scores(work: PlannedWork) -> bool:
+    """Whether the work is nothing but the score of the start model."""
+    return {step["step"] for step in work.workflow.steps()} == {"evaluate"}
 
 
 def _with_detector(

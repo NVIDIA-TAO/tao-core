@@ -3,10 +3,12 @@
 """Which gears a CV plan may run next, on which model, and why.
 
 KHAI offers, the plan supervisor decides. Each gear says itself whether there is something for it to do now
-(``khai.harness.cv.plan.gear.Gear.offers``). This module asks them, and makes sure of what no gear may decide:
-a plan starts with its Data Gear, runs only gears that the user has approved, and tries no more models than
-that. It runs any other gear only once for each best model, so no plan goes round in circles. Whether a gear
-is worth its GPU-hours is no question here: the skill ``next-gear`` is about that.
+(``khai.harness.cv.plan.gear.Gear.offers``). This module asks them, before the first gear of a plan and after
+each one. It makes sure only of what the user has approved: a plan runs no other gears, and tries no more
+models than that.
+
+It knows no first gear and no order of the gears. Which one runs first, which one comes after it and whether
+it is worth its GPU-hours is what the skill ``next-gear`` tells the plan supervisor.
 
 A gear that makes a model better has something to do as long as a better one could help: the best model misses
 a target, or every small copy of it does. A copy loses some accuracy, so in the second case the gear has to
@@ -26,7 +28,7 @@ from khai.harness.cv.plan.results import (
     missed,
     tried_copies,
 )
-from khai.harness.cv.plan.spec import DATA_GEAR, PlannedWork, kind_of
+from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.cv.targets import own_kpi
 from khai.harness.workflow.plans.domain import PlanFacts
 from khai.harness.workflow.store import RunRecord, WorkflowStore
@@ -45,19 +47,15 @@ class Offers:
         return best_result(self.store, runs, kpi)
 
     def next(self, work: PlannedWork, facts: PlanFacts) -> list[Offer]:
-        """The gears that may run now; none when the plan is done."""
-        if not facts.runs:
-            return [Offer(DATA_GEAR, self.models.first(work), None, "the plan starts with it")]
+        """The gears that may run now, in no order that means anything; none when the plan is done."""
         best = self.best(work, facts.runs)
         now = Standing(work, facts, best, _why_better(work, facts.runs, best))
-        return [offer for gear in self.gears for offer in gear.offers(now) if _may_run(offer, now)]
+        return [offer for gear in self.gears for offer in gear.offers(now) if self._is_approved(offer, now)]
 
     def source(self, work: PlannedWork, facts: PlanFacts, gear: str) -> str | None:
         """The gear whose best model ``gear`` goes on from (``Offer.after``). ``gear`` may have begun
         already."""
-        if kind_of(gear) == DATA_GEAR:
-            return None
-        return self.best(work, _before(facts, gear)).run.gear
+        return self.gears.of(gear).source(self.best(work, _before(facts, gear)))
 
     def beyond_target(self, work: PlannedWork, facts: PlanFacts, gear: str) -> bool:
         """Whether ``gear`` runs only because no small copy of a model meets every target, while the model
@@ -66,6 +64,14 @@ class Offers:
         before = _before(facts, gear)
         best = self.best(work, before)
         return not missed(work.targets, best) and _copies_miss(before, best)
+
+    def _is_approved(self, offer: Offer, now: Standing) -> bool:
+        """Whether the user has approved this, whatever the class of the gear says: the plan has the gear, and
+        its own work runs once for each model that it may try."""
+        gear = self.gears.of(offer.gear)
+        if gear.takes_workflow:
+            return len(now.ran(gear.name)) < now.work.max_models
+        return gear.name in now.work.extra_gears
 
 
 def _before(facts: PlanFacts, gear: str) -> list[RunRecord]:
@@ -85,17 +91,6 @@ def _why_better(work: PlannedWork, runs: Sequence[RunRecord], best: GearResult |
 def _copies_miss(runs: Sequence[RunRecord], best: GearResult | None) -> bool:
     """Whether KHAI has made small copies of the best model, and each of them misses something."""
     return best is not None and best.copy is None and bool(tried_copies(copies_run(runs, best)))
-
-
-def _may_run(offer: Offer, now: Standing) -> bool:
-    """Whether KHAI lets this gear run, whatever its class says. The user has approved it: the plan has it,
-    and it needs no more models than the plan may try. And it has not worked on the best model yet, nor has it
-    made that model."""
-    kind = kind_of(offer.gear)
-    if kind == DATA_GEAR:
-        return len(now.ran(DATA_GEAR)) < now.work.max_models
-    since = now.best.run.number if now.best is not None else 0
-    return kind in now.work.extra_gears and all(run.number < since for run in now.ran(kind))
 
 
 __all__ = ["Offers"]

@@ -229,10 +229,10 @@ class Requirements(Document):
     # draft refuses a count no registered worker has of the plan's type. Left out: ``gpu_devices``' count,
     # else every GPU of the worker. The GPU-hour budget counts each of these GPUs (GPUs x hours).
     gpu_count: Optional[GpuCount] = None
-    # What the plan may do after its Data Gear, by the name of the gear, each with the user's answers to its
+    # What the plan may do besides ``workflow``, by the name of the gear, each with the user's answers to its
     # questions (``{}``: the defaults). ``null``: the user does not want it, although KHAI would add it, such
-    # as the Model Gear for a limit on speed. The plan supervisor looks at the results and decides whether a
-    # gear is worth it. The skill of a gear says what can be asked (``khai.harness.cv.plan.gear``)
+    # as the Model Gear for a limit on speed. The plan supervisor decides which gear runs when, and
+    # whether it is worth it. The skill of a gear says what can be asked (``khai.harness.cv.plan.gear``)
     gears: Optional[dict[Text, Optional[Object]]] = None
     extra_steps: Optional[list[ExtraStep]] = None  # an empty list: none
     target: Optional[Target] = None

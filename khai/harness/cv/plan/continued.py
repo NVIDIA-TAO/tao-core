@@ -112,7 +112,7 @@ def kept_settings(
         else:
             owner = next((gear for gear in gears.extra if gear.owns(card)), None)
             has = owner is None or owner.name in new.extra_gears
-            holds = (owner or gears.first).keeps(card, given, same) if has else {}
+            holds = (owner or gears.main).keeps(card, given, same) if has else {}
         if holds:
             kept[card] = dict(holds)
     return kept

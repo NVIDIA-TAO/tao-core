@@ -83,12 +83,14 @@ class GearChoice:
 class Verdict:
     """How the results of a plan stand. ``status``: what the plan would be if it ended now, and ``reason``
     why, in words. ``run_id``: the run whose result is the best, which is delivered; None: nothing can be
-    delivered yet. ``result``: that result for people and agents."""
+    delivered yet. ``result``: that result for people and agents. ``to_score``: whether the test set is scored
+    with it at the end; not when the run has made nothing that the test set could judge."""
 
     status: PlanStatus
     reason: str
     run_id: str | None = None
     result: Mapping[str, Any] = field(default_factory=dict)
+    to_score: bool = True
 
 
 class PlanRequests(Protocol):

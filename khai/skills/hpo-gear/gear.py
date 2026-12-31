@@ -26,10 +26,9 @@ from khai.harness.cv.plan.gear import (
     Standing,
     Stop,
     has_test_set,
-    read_instead,
 )
 from khai.harness.cv.plan.models import GearModel
-from khai.harness.cv.plan.spec import DATA_GEAR, EXTRA_GEARS, PlannedWork, kind_of
+from khai.harness.cv.plan.spec import EXTRA_GEARS, PlannedWork, kind_of
 from khai.harness.cv.plan.texts import reaches, score_text
 from khai.harness.cv.plan.values import TRAINING_STEPS, GearValues
 from khai.harness.cv.registries.bindings import HostBinding
@@ -209,12 +208,13 @@ class Gear(general.Gear):
 
     # ---- the plan runs -------------------------------------------------------------------------------------
     def offers(self, now: Standing) -> Iterator[Offer]:
-        """For the best model that a Data Gear has given, once, as long as a better one could help."""
+        """For the best model that a Data Gear has given, once, as long as a better one could help. Without a
+        Data Gear before it there are no rows to train on, and no score to beat."""
         best, work = now.best, now.work
         if self.name not in work.extra_gears or now.better is None or best is None or best.evaluation is None:
             return
         source = best.run
-        if kind_of(source.gear) != DATA_GEAR:
+        if now.is_done(self.name) or kind_of(source.gear) != self.own.goes_on_from:
             return
         if work.is_loop and not (source.delivered or {}).get(COLLECTED):
             return  # no round has got any data, so there is nothing to train on
@@ -233,7 +233,7 @@ class Gear(general.Gear):
         return {
             "start_from": READY_FILE if work.is_loop else "workflows/training-set.yaml",
             "leave_out": () if has_test_set(work, facts) else TEST_SET_STEPS,
-            "change": () if offer.after == DATA_GEAR else (read_instead(offer.after),),
+            "change": self.read_instead(offer.after),
         }
 
     def approved(

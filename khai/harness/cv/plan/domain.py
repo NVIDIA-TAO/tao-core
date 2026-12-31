@@ -37,7 +37,7 @@ from khai.harness.cv.plan.offers import Offers
 from khai.harness.cv.plan.prepare import ModelFiles, Preparation, Workers
 from khai.harness.cv.plan.request import Requests
 from khai.harness.cv.plan.results import gear_result, judged_targets, verdict
-from khai.harness.cv.plan.spec import DATA_GEAR, EXTRA_GEARS, EXTRA_STEPS, PlannedWork
+from khai.harness.cv.plan.spec import EXTRA_GEARS, EXTRA_STEPS, PlannedWork
 from khai.harness.cv.plan.values import GearValues
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.report.delivery import PlanReports, stop_name
@@ -106,8 +106,8 @@ class CvDomain:
     # ---- what a request can ask for ------------------------------------------------------------------------
     def catalog(self, task_profile: str | None = None) -> dict[str, Any]:
         """The site's models, all or those for a task, and what a request has to say (``planning``). There,
-        ``gears`` has the gears that a plan can go on with after its Data Gear, each with what it is for and
-        the form of the user's answers, and ``extra_steps`` has the steps of the site's own skills, if it has
+        ``gears`` has the gears that a request can name, each with what it is for and the form of the user's
+        answers, and ``extra_steps`` has the steps of the site's own skills, if it has
         any. ``not_ready``: the models of the site that no plan can use yet, each with the reason. Nobody
         knows their tasks."""
         models = CvModelCatalog(self.context).for_agent(task_profile)
@@ -238,7 +238,7 @@ class CvDomain:
         """What the plan does, on which models and with which methods, and how close the best model so far is
         to its targets."""
         work = self._work(facts)
-        gears = [run.gear for run in facts.runs] or [DATA_GEAR]
+        gears = [run.gear for run in facts.runs] or [self.gears.main.name]
         return {
             "task": work.task["task"],
             "targets": judged_targets(work.targets, self.offers.best(work, facts.runs)),

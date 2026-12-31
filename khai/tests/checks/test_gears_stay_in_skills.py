@@ -30,13 +30,9 @@ NAMED_TODAY = {
     "harness/cv/registries/workflows.py": {"model-gear"},
 }
 KHAIS_OWN = "harness/cv/site_skills.py"  # the list of the skills that KHAI brings along
-# How often a file asks which gear it is: the Data Gear is the first of every plan, and only it has rounds
+# How often a file asks which gear it is: the report shows only the rounds of the Data Gear as DEFT rounds. No
+# code that runs a plan asks this: which gear comes first and which one next is in the skill ``next-gear``
 COMPARED_TODAY = {
-    "harness/cv/plan/gear.py": 4,
-    "harness/cv/plan/gear_work.py": 1,
-    "harness/cv/plan/offers.py": 3,
-    "harness/cv/plan/review.py": 1,
-    "harness/cv/report/delivery.py": 1,
     "harness/cv/report/record.py": 5,
 }
 # The files of a gear outside skills/: the kinds of steps that a request for KHAI's own gears can name

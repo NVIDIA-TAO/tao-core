@@ -186,13 +186,45 @@ def test_the_supervisor_writes_the_file_of_a_gear_and_starts_it(cv_gateway):
     gateway = cv_gateway()
     plan_id = gateway.start(**QUICK)
     run = wake(gateway, writes_the_next_file(plan_id), plan_id)
-    assert run.report == "Nothing had run yet, so I started the Data Gear."
+    assert run.report == "I started the gear data."
     gateway.carry_on(plan_id)
     view = gateway.view(plan_id)
     assert (view["status"], view["targets"]["kpi"]["value"]) == ("completed", 0.5)
     ready = read_yaml(FILES["score-only"].read_text(), "score-only.yaml")
     written = read_yaml(gateway.backend.view.workflow_file(gateway.store.plan(plan_id))["workflow"], "w.yaml")
     assert written["steps"] == ready["steps"]
+
+
+def test_the_supervisor_can_begin_with_the_model_gear_and_needs_no_other_one(cv_gateway):
+    """The user only wants a fast copy of a model. What the status and the skills say is enough to write
+    a file that scores the start model and copies it."""
+    gateway = cv_gateway()
+    limits = [{"task": "system", "metric": "latency_ms", "max": 10}]
+    plan_id = gateway.start(
+        **QUICK,
+        kpi={"objectives": [{"metric": "retrieval_map"}], "guards": limits},
+        deployment={"device": "local", "runtime": "trt"},
+    )
+    wake(gateway, writes_the_next_file(plan_id, "model"), plan_id)
+    gateway.carry_on(plan_id)
+    view = gateway.view(plan_id)
+    assert (view["status"], [one["gear"] for one in view["gears"]]) == ("candidate_found", ["model"])
+    assert view["targets"]["latency"]["met"]
+    written = gateway.written(plan_id)
+    assert inner(written, "original")["inputs"]["checkpoint"] == "${plan.start_checkpoint}"
+    assert "${gears." not in write_yaml(written)
+
+
+def test_the_supervisor_reads_the_order_of_the_gears_in_a_skill():
+    """No code has it, so the skill has to name every gear of KHAI, and what a plan wants of it."""
+    text = SKILLS.skills["next-gear"].instructions
+    first = text.partition("| The plan wants | Run first | Then |")[2].partition("\n\n")[0]
+    rows = [row.split("|")[1:3] for row in first.splitlines()[2:]]
+    assert {wants.split(":")[0].strip(): gear.strip() for wants, gear in rows} == {
+        "A model that is better at its task, or to know how good it is": "`data`",
+        "Only speed, less memory or small copies": "`model`",
+        "Both": "`data`",
+    }
 
 
 def test_the_supervisor_writes_a_file_from_the_step_cards_of_a_site(sign_gateway):
@@ -239,7 +271,7 @@ def test_the_supervisor_starts_the_file_of_the_plan_that_its_own_goes_on_from(cv
 
     second = gateway.start(continues=first)
     run = wake(gateway, writes_the_next_file(second), second)
-    assert run.report == "Nothing had run yet, so I started the Data Gear."
+    assert run.report == "I started the gear data."
     gateway.carry_on(second)
     view = gateway.view(second)
     assert (view["status"], view["taken_over"][0]["plan_id"]) == ("completed", first)

@@ -345,9 +345,10 @@ class RunRounds:
             worked = any(map(whole.last, (Operation.MINE, Operation.TRAIN, Operation.QUANTIZE)))
             return [self._record(run, whole)] if worked else []
         records, searches = [], any(work_of(step) == PROPOSE for step in steps.values())
+        known = {**run.handed, run.gear: _scored_before(tries)}
         for saved in rounds:
             its_tries = [one for one in tries if one.key.round == saved.round]
-            found = _Round(saved.round, its_tries, steps, saved, run.handed)
+            found = _Round(saved.round, its_tries, steps, saved, known)
             if searches and not found.has_trained:
                 continue
             if saved.state != OPEN:
@@ -384,7 +385,8 @@ class RunRounds:
 
 class _Round(Tries):
     """The tries of one round. ``saved``: what the engine says of it; None in a file without a loop.
-    ``handed``: what the gears before have handed on, by gear and name."""
+    ``handed``: what the gears before have handed on, by gear and name, and the scores that its own gear had
+    before the loop."""
 
     def __init__(
         self,
@@ -495,7 +497,7 @@ class _Round(Tries):
         }
 
     def _handed_scores(self) -> list[Mapping[str, Any]]:
-        """The scores of the models that the gears before have handed on."""
+        """The scores of the models that are known before the round."""
         values = [value for gear in self.handed.values() for value in gear.values()]
         return [one for one in values if isinstance(one, Mapping) and one.keys() >= {"metrics", "checkpoint"}]
 
@@ -549,6 +551,12 @@ class _Round(Tries):
             if before != after and before and (one.outputs or {}).get("evaluation") == before
         }
         return sum(one.gpu_seconds for one in self.tries if one.key.step not in scores_start)
+
+
+def _scored_before(tries: Sequence[TryRecord]) -> dict[str, Any]:
+    """The scores that the steps before the loop gave, by step."""
+    outputs = {one.key.step: one.outputs or {} for one in tries if one.key.round == 0}
+    return {step: made["evaluation"] for step, made in outputs.items() if made.get("evaluation")}
 
 
 def _seconds(record: TryRecord | None) -> float | None:

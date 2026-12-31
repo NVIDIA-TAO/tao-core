@@ -69,11 +69,12 @@ A plan runs one of these, by what the user asks:
   on the same data, each time with other settings such as another learning rate. Each such training is a
   **trial**. The plan keeps the best model of all.
 - **Make a small, fast copy of the model** (the Model Gear, when the user limits how fast the model has to be or
-  how much memory it may take, or asks for an engine): it comes last. KHAI makes copies of the best model at a
-  lower precision, FP16 first and then INT8. It scores each copy, builds a TensorRT engine of it and measures
-  the engine on the GPU that the model will run on, so it needs a worker with such a GPU. The first copy that
-  meets every target is the result, and the user gets it with its engines. Without one, they get the trained
-  model. A user who has a good model already needs no training: the plan scores that model and copies it.
+  how much memory it may take, or asks for an engine): it comes after the training, or alone. KHAI makes copies of
+  the best model at a lower precision, FP16 first and then INT8. It scores each copy, builds a TensorRT engine of
+  it and measures the engine on the GPU that the model will run on, so it needs a worker with such a GPU. The first
+  copy that meets every target is the result, and the user gets it with its engines. Without one, they get the
+  trained model. A user who has a good model already, and only wants it fast or small, or only wants to know how
+  fast it is, needs no training and no DEFT loop: the plan scores that model and copies it, and does nothing else.
 
 A site can also have **steps of its own**, such as a check of the captions of the mined rows. A plan runs one
 only when the user asks for it.
@@ -127,7 +128,7 @@ again.
      are for (KHAI reads only the folder `vocab` beside it). `catalog` has the groups that can be made, in
      `planning.image_groups`: write each one as it is there. When the user wants something else, say that it
      cannot be made, and name what comes near. How many images only when the user says it;
-   - only a small copy of a model that the user has: **the model**, **the proxy set** to score it on, and
+   - only a small copy of a model that the user has, or only how fast it is: **the model**, **the proxy set** to score it on, and
      where it runs, which is the GPU that its engine is built for. An INT8 copy also needs some usual images: a
      data set for calibration, a mining pool or a training set;
    - a pipeline of this site: **an answer to each question** of its `asks` that has neither a `default` nor
@@ -172,7 +173,7 @@ again.
    Goes on from: <"none", or the id of the ended plan that the new one goes on from>
    Pipeline: <"none", or the name of the pipeline of this site that the plan is for>
    Answers: <only for a pipeline: each question that the user has answered, by its name, with the answer: "data.images: /data/bop, epochs: 10">
-   Workflow: <"improve to the KPI (DEFT)", or the steps the user asked for, each yes or no: score the model first, analyse where it fails, train on the training set, score the trained model, keep it only if better, mine the pool near the failures (with the failure kinds when named); with the epochs when given. For image generation only: "make synthetic images", with each group as `catalog` names it>
+   Workflow: <"improve to the KPI (DEFT)", or the steps the user asked for, each yes or no: score the model first, analyse where it fails, train on the training set, score the trained model, keep it only if better, mine the pool near the failures (with the failure kinds when named); with the epochs when given. For only a small, fast copy of a model that the user has: "score the model first" and nothing else, never DEFT, with `Small copies:` yes. For image generation only: "make synthetic images", with each group as `catalog` names it>
    Model: <the CV teacher to train or analyse, or the vision task the user named, or "default">; with the checkpoint file to start from (its absolute path) when the user names one
    Data: <one location, or "<role>: <location>" for each role the user gave; name a role only when the user named it ("the proxy set at X"): a folder the user calls the data is one location>
    KPI: <metric> <target>, or "<metric>, no target" / "none" when the user gave no target

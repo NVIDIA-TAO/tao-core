@@ -33,7 +33,7 @@ from khai.core.cv.vocab import Operation
 from khai.core.workflow.names import StepType
 from khai.core.workflow.references import has_reference
 from khai.harness.cv.plan.review import REVIEW_SKILL
-from khai.harness.cv.plan.spec import DATA_GEAR, kind_of
+from khai.harness.cv.plan.spec import kind_of
 from khai.harness.cv.registries.workflows import MAKE_IMAGES
 from khai.harness.cv.report.steps import gave_text
 from khai.harness.cv.report.tables import (
@@ -51,6 +51,9 @@ from khai.harness.workflow.words import how_many
 if TYPE_CHECKING:
     from khai.harness.cv.plan.gear import Gears
 
+# The gear whose rounds the report shows as DEFT rounds. A record from before the workflows names no gear, and
+# all of its rounds are such ones
+DATA_GEAR = "data"
 # v0.3 adds the KPI's absolute and relative change and the outcome; v0.4 drops provenance.decision_provenance
 # (the gear agent's decisions), which readers of an older record ignore; v0.5 adds each DEFT round's choice
 # between mining and generating (an iteration's ``choice``; a generate round's aim and causes' routes); v0.6
@@ -1419,13 +1422,13 @@ def _observed(
     if case == "teachers_tried":
         return f"{budget['teachers_used']} of {budget['max_teachers']} teachers tried; {used}"
     if case in ("max_rounds", "accuracy_met", *gears.stops):
-        first = gears.first
+        main = gears.main
         ran = Counter(gears.of(r["gear"]).name for r in rounds)
         said = [
             how_many(ran[gear.name], gear.round_name)
-            + (f" of {gear.name}" if gear is not first and gear.round_name == first.round_name else "")
+            + (f" of {gear.name}" if gear is not main and gear.round_name == main.round_name else "")
             for gear in gears
-            if gear is first or gear.name in ran
+            if gear.name in ran or (gear is main and not ran)
         ]
         before = sum(bool(r.get("taken_from")) for r in rounds)
         ran_before = f", {before} of them in an earlier plan" if before else ""

@@ -18,12 +18,12 @@
   has), and one that disagrees with `gpu_devices`; a request with a count but no GPU type gets the type
   of the first worker with that many. A request that needs several instances (`train.num_nodes` > 1) is
   refused with the most GPUs one instance has.
-- `gears` (optional) is what the plan may do after its Data Gear. `{"hpo": {}}` adds the search for better training
+- `gears` (optional) is what the plan may do besides its `workflow`. `{"hpo": {}}` adds the search for better training
   settings, and the draft fills in its trials, method, seed and first trial from `planner.gears.hpo`. `{"model": {}}` adds
   small copies of the best model, and the draft fills in their precisions. The draft adds that gear by itself for a limit
   that only an engine shows, such as `latency_ms`, unless the request has `{"model": null}`. Any other
   [gear of the site](add-a-gear.md) stands here by its name, with the answers to its questions; `catalog.planning.gears` lists all
-  gears that a plan can have after the first one. See
+  gears that can stand here. The order in which they run is no part of the request: the plan supervisor decides it. See
   [the plans on the workflow engine](cv-workflow-plans.md#more-than-the-data-gear-the-block-gears).
 - `extra_steps` (optional) names steps of the site's own skills that the user wants, each with its `purpose` and perhaps
   `settings`. The draft fills in the settings that the step card has a default for. `catalog.planning.extra_steps` lists the

@@ -240,7 +240,7 @@ class PlanWork:
         domain = self.parts.domain(plan_id)
         facts = self.parts.facts(plan)
         verdict = domain.verdict(facts)
-        if decision.score and verdict.run_id is not None:
+        if decision.score and verdict.to_score and verdict.run_id is not None:
             if not self._score(plan, verdict.run_id):
                 return
             facts = self.parts.facts(plan)

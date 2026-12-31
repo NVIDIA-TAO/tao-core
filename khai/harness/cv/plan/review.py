@@ -21,7 +21,7 @@ from typing import Any
 
 from khai.core.cv.vocab import Module
 from khai.core.workflow.files import parse_lock
-from khai.harness.cv.plan.spec import DATA_GEAR, PlannedWork
+from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.workflow.plans.domain import PlanFacts
 from khai.harness.workflow.store import WorkflowStore
 
@@ -58,10 +58,11 @@ def may_follow(store: WorkflowStore, before: PlanFacts, work: PlannedWork) -> bo
         return True
     if not is_open({}, before.plan.settings):
         return False
-    run = next((run for run in before.runs if run.gear == DATA_GEAR), None)
-    if run is None:
-        return work.mined_rows is not None
-    return any(step.uses == REVIEW_SKILL for step in parse_lock(store.lock_document(run.run_id)).every_step)
+    for run in before.runs:
+        used = {step.uses for step in parse_lock(store.lock_document(run.run_id)).every_step}
+        if _MINING_CARD in used:  # the first one with such rounds
+            return REVIEW_SKILL in used
+    return work.mined_rows is not None
 
 
 __all__ = [

@@ -160,7 +160,7 @@ def test_a_search_starts_from_the_file_that_reads_the_same_data(desk):
 
 
 HERE = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
-BEST = "${gears.data.best.checkpoint}"
+BEST, START = "${gears.data.best.checkpoint}", "${plan.start_checkpoint}"
 
 
 @pytest.mark.parametrize("test_set", [True, False], ids=["test set", "no test set"])
@@ -199,8 +199,19 @@ BEST = "${gears.data.best.checkpoint}"
             ("pool",),
             (f"Write ${{gears.data.baseline.checkpoint}} for every {BEST}",),
         ),
+        ("score", None, None, ("pool",), (f"Write {START} for every {BEST}",)),
+        ("loop", None, "mining_pool", (), (f"Write {START} for every {BEST}",)),
     ],
-    ids=["the pool", "a trial", "fp16 only", "images of their own", "a training set", "a start model"],
+    ids=[
+        "the pool",
+        "a trial",
+        "fp16 only",
+        "images of their own",
+        "a training set",
+        "a start model",
+        "the first gear",
+        "the first gear of a plan that trains",
+    ],
 )
 def test_the_ready_file_of_small_copies_fits_every_plan(
     desk, name, after, calibration, leave_out, change, test_set
@@ -211,9 +222,12 @@ def test_the_ready_file_of_small_copies_fits_every_plan(
     if calibration == "calibration":
         request["roles"] = ("proxy", "mining_pool", "calibration")
     choice, work = file_of(desk, "model", after=after, test_set=test_set, **request)
+    trained = work.trains and after is not None
+    if after is not None:
+        leave_out = ("original", *leave_out)  # the gear before has scored the start model
     if test_set:
-        # a plan that trains nothing makes copies of the start model, whose score is there already
-        leave_out = leave_out if work.trains else (*leave_out, "trained-on-benchmark")
+        # copies of the start model, whose score on the test set the file has already
+        leave_out = leave_out if trained else (*leave_out, "trained-on-benchmark")
     else:
         leave_out = (
             *leave_out,
@@ -225,17 +239,19 @@ def test_the_ready_file_of_small_copies_fits_every_plan(
     assert choice == {"start_from": "workflow.yaml", "leave_out": leave_out, "change": change}
 
     # the plan supervisor does what it says, and the compile step then takes the file
-    source = f"${{gears.{after}.{'best' if work.trains else 'baseline'}.checkpoint}}"
+    handed = "best" if trained else "baseline"
+    source = START if after is None else f"${{gears.{after}.{handed}.checkpoint}}"
     roles = ("proxy", *([calibration] if calibration else ()))
     plan = copy_plan(
         *precisions,
         roles=(*roles, *(["benchmark"] if test_set else ())),
-        gears={after: {source.split(".")[2]: EVALUATION}},
+        gears={} if after is None else {after: {handed: EVALUATION}},
         narrows={"copied": source},
         skills=KHAIS_CODE.get("model-gear", "gear.py:SKILLS"),
     )
     compiled = plan.compile(follow({"skill": "model-gear", **choice}))
-    assert set(compiled.document["deliver"]) == {"best", "tried"}
+    also = {"baseline"} if after is None else set()
+    assert set(compiled.document["deliver"]) == {"best", "tried", *also}
 
 
 def test_the_later_gears_say_what_they_read_of_the_data_gear(desk):
