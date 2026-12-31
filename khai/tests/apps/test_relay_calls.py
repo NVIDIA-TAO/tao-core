@@ -182,3 +182,42 @@ def test_export_writes_owner_only_files(relay_calls, events, tmp_path):
 def test_export_with_no_match_writes_nothing(relay_calls, events, tmp_path):
     assert relay_calls.main([str(events), "--turn", "missing", "--export", str(tmp_path / "out")]) == 1
     assert not (tmp_path / "out").exists()
+
+
+def scope(uuid, parent, category, **metadata):
+    return {"category": category, "scope_category": "start", "uuid": uuid, "parent_uuid": parent, "metadata": metadata}
+
+
+def test_in_process_calls_take_turn_and_agent_from_the_scopes_around_them(relay_calls, tmp_path, capsys):
+    """KHAI_NEMO_RELAY=true: calls carry no x-khai-* headers; the nearest agent scope names the agent
+    and the chat turn's scope the turn. A plan-supervisor run has no turn. Headers win when sent."""
+    def call(uuid, parent, minute, headers=None):
+        events = call_events(uuid, "sess-1234abcd", minute, [user("Hello")], "Hi", headers)
+        return [{**event, "parent_uuid": parent} for event in events]
+
+    lines = [
+        scope("turn", "stack-root", "agent", session_id="sess-1234abcd", turn_id="turn-aaaa1111"),
+        scope("intake", "turn", "agent", agent_kind="intake"),
+        *call("u1", "intake", 1),
+        scope("tool", "intake", "tool", session_id="sess-1234abcd"),
+        scope("cv", "tool", "agent", agent_kind="khai-cv-agent"),
+        *call("u2", "cv", 2),
+        *call("u3", "intake", 3),
+        scope("supervisor", "other-root", "agent", agent_kind="khai-plan-supervisor", plan_id="plan-1"),
+        *call("u4", "supervisor", 4),
+        *call("u5", "intake", 5, {"x-khai-turn-id": "turn-header", "x-khai-agent": "from-header"}),
+    ]
+    path = tmp_path / "events.jsonl"
+    path.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+
+    calls = relay_calls.index_calls(path)
+    assert [(c["agent"], c["turn"]) for c in calls] == [
+        ("intake", "turn-aaaa1111"),
+        ("khai-cv-agent", "turn-aaaa1111"),
+        ("intake", "turn-aaaa1111"),
+        ("khai-plan-supervisor", "-"),
+        ("from-header", "turn-header"),
+    ]
+    assert calls[2]["previous"] is calls[0]  # the same agent's previous call, not the CV agent's
+    relay_calls.main([str(path), "--turn", "aaaa", "--turns"])
+    assert "1 turns, 3 calls" in capsys.readouterr().out

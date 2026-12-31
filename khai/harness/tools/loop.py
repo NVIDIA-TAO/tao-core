@@ -15,7 +15,8 @@ from khai.core.contracts.llm import FinishReason, LLMRequest, LLMTurn, Message, 
 from khai.core.errors import BudgetExceeded, CapabilityError, KhaiError, ProviderError
 from khai.core.interfaces.llm import LLMPort
 from khai.core.llm.retry import RetryPolicy, with_retries
-from khai.core.telemetry import observe
+from khai.core.telemetry import observe, tracer_of
+from khai.core.tracing import create_child_task
 from khai.harness.context.checkpoints import CheckpointPersistenceError, LoopCheckpoint
 from khai.harness.context.compaction import ContextCompactor
 from khai.harness.context.tool_results import long_result, summarize_result, summary_key
@@ -102,9 +103,22 @@ async def run_tool_loop(
         session_id=tool_context.session.session_id if tool_context.session else None,
     ):
         limits = context.definition.limits
+        ids, _labels = builder.telemetry.context() if builder.telemetry is not None else ({}, {})
+        tracer = tracer_of(builder.telemetry)
+
+        async def traced_run() -> ToolLoopResult:
+            with tracer.agent_scope(
+                context.definition.ref.name,
+                session_id=ids.get("session_id") or ids.get("plan_id"),
+                plan_id=ids.get("plan_id"),
+                invocation_id=tool_context.invocation_id,
+                agent_kind=context.definition.ref.name,
+            ):
+                return await _run(llm, builder, context, tool_context)
+
         try:
             return await asyncio.wait_for(
-                _run(llm, builder, context, tool_context), limits.invocation_timeout_seconds
+                create_child_task(tracer, traced_run()), limits.invocation_timeout_seconds
             )
         except asyncio.TimeoutError:
             raise BudgetExceeded(
@@ -270,8 +284,9 @@ async def _run(
                     if key in made:  # the same call returned the same result earlier in this run
                         log_event(_LOGGER, "context.result_summary_reused", tool=call.name)
                     else:
-                        made[key] = asyncio.create_task(
-                            summarize_result(llm, definition, call, result, builder.retries)
+                        made[key] = create_child_task(
+                            tracer_of(builder.telemetry),
+                            summarize_result(llm, definition, call, result, builder.retries),
                         )
                     summarizing[call.call_id] = made[key]
         raise ProviderError(

@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 from contextlib import closing
 from dataclasses import replace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import worker_image
@@ -466,6 +467,20 @@ def test_the_start_line_names_the_folders_of_workflow_plans(work, caplog):
     }
     with pytest.raises(sqlite3.ProgrammingError):  # the database is closed
         application.cv_plans.store.plans()
+
+
+@pytest.mark.parametrize("credential", ["Basic dGVzdA==", ""])
+def test_the_gateway_gives_a_worker_the_trace_credential_only_when_it_has_one(work, credential):
+    traced = {
+        "KHAI_NEMO_RELAY": "true",
+        "KHAI_NEMO_RELAY_OTLP_ENDPOINT": "http://127.0.0.1:9/v1/traces",
+        "AURA_OTLP_AUTHORIZATION": credential,
+    }
+    with made_up(work), patch.object(factory._RelayTracing, "start", AsyncMock()):
+        application, _ = open_application(settings(work, **traced))
+        asyncio.run(application.close_resources())
+    assert ("AURA_OTLP_AUTHORIZATION" in application.worker_listener.site_credentials) is bool(credential)
+    assert (application.cv_plans._tracing is not None) is bool(credential)
 
 
 def test_a_gateway_without_a_worker_listener_does_not_start(work):

@@ -27,30 +27,24 @@ DEFAULT_HISTORY_MESSAGES = 40
 DEFAULT_CONTEXT_RESERVE_TOKENS = 4096
 DEFAULT_TURN_TIMEOUT_SECONDS = 1200.0
 DEFAULT_LLM_MAX_RETRIES = 5  # khai.core.llm.retry DEFAULT_MAX_RETRIES
-# KHAI_NEMO_RELAY=true: the gateway runs NeMo Relay in front of the harness endpoint (NemoRelaySettings).
-DEFAULT_NEMO_RELAY_BINARY = "nemo-relay"
 DEFAULT_NEMO_RELAY_SERVICE_NAME = "khai"
 
 
 @dataclass(frozen=True, kw_only=True)
 class NemoRelaySettings:
-    """``KHAI_NEMO_RELAY=true``: the gateway starts a NeMo Relay gateway on a loopback port, with the
-    harness endpoint (``KHAI_LLM_BASE_URL``) as its upstream, and sends the harness's model calls
-    through it with their correlation headers (``khai.integrations.llm.relay``).
+    """``KHAI_NEMO_RELAY=true``: the gateway traces its agent runs, tool calls and model calls in process
+    with NeMo Relay's Python API (``khai.integrations.llm.relay_sdk``).
 
-    ``binary`` (``KHAI_NEMO_RELAY_BIN``) is the Relay CLI. ``otlp_endpoint``
-    (``KHAI_NEMO_RELAY_OTLP_ENDPOINT``), when set, makes Relay also export OpenInference spans there,
-    named ``service_name`` (``KHAI_NEMO_RELAY_SERVICE_NAME``), with the ``Authorization`` value Relay
-    reads from ``AURA_OTLP_AUTHORIZATION``. All are read at each start and never saved to config.yaml.
+    ``otlp_endpoint`` (``KHAI_NEMO_RELAY_OTLP_ENDPOINT``), when set, makes Relay also export
+    OpenInference spans there, named ``service_name`` (``KHAI_NEMO_RELAY_SERVICE_NAME``), with the
+    ``Authorization`` value Relay reads from ``AURA_OTLP_AUTHORIZATION``. All are read at each start and
+    never saved to config.yaml.
     """
 
-    binary: str = DEFAULT_NEMO_RELAY_BINARY
     otlp_endpoint: str | None = None
     service_name: str = DEFAULT_NEMO_RELAY_SERVICE_NAME
 
     def __post_init__(self) -> None:
-        if type(self.binary) is not str or not self.binary.strip():
-            raise ValidationError("invalid_llm_setting", "KHAI_NEMO_RELAY_BIN must be non-empty")
         if self.otlp_endpoint is not None and not _is_endpoint(self.otlp_endpoint):
             raise ValidationError(
                 "invalid_llm_setting",
@@ -67,7 +61,6 @@ class NemoRelaySettings:
         if not _optional_flag(environment, "KHAI_NEMO_RELAY"):
             return None
         return cls(
-            binary=environment.get("KHAI_NEMO_RELAY_BIN", "").strip() or DEFAULT_NEMO_RELAY_BINARY,
             otlp_endpoint=environment.get("KHAI_NEMO_RELAY_OTLP_ENDPOINT", "").strip() or None,
             service_name=environment.get("KHAI_NEMO_RELAY_SERVICE_NAME", "").strip() or DEFAULT_NEMO_RELAY_SERVICE_NAME,
         )
@@ -245,10 +238,8 @@ class LLMSettings:
     ``khai.integrations.llm.openai.trace_headers``), for a tracing gateway such as NeMo Relay set as
     the base URL. Read at each start, never saved to config.yaml.
 
-    ``nemo_relay`` (``KHAI_NEMO_RELAY=true``, off by default): the gateway runs NeMo Relay in front of
-    ``base_url`` and sends the harness's model calls through it with their correlation headers, so
-    ``base_url`` stays the real endpoint (``NemoRelaySettings``). The DEFT and SDG profiles call their
-    endpoints directly.
+    ``nemo_relay`` (``KHAI_NEMO_RELAY=true``, off by default): the gateway traces its agent runs, tool
+    calls and model calls in process (``NemoRelaySettings``).
 
     The optional DEFT profile owns inference for plan execution; the optional SDG profile (``sdg``)
     names the services a DEFT round generates synthetic data with.

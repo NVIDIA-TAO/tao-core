@@ -44,7 +44,7 @@ from khai.harness.agents.step_agent import AgentModel
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.defaults import SiteDefaults
 from khai.harness.cv.formats import json_formats
-from khai.harness.cv.jobs import JobTask
+from khai.harness.cv.jobs import JobTask, JobTracing
 from khai.harness.cv.methods import site_servers
 from khai.harness.cv.objects import ObjectStore
 from khai.harness.cv.pipelines.delivery import PipelineReports
@@ -120,7 +120,8 @@ class CvPlans:
     the language model for the agents that do steps of a plan, by its id; None: it has none. ``sandbox``:
     where the scripts of these agents run on the gateway's machine, as far as it is known; None: nowhere.
     ``usage``: what a plan has used of the language model. ``log_dir``: the gateway's log files; None: it
-    keeps none. ``driver``: how often the engine looks at what runs.
+    keeps none. ``driver``: how often the engine looks at what runs. ``tracing``: where the gap analyses
+    export the traces of their vision model calls; None: nowhere.
 
     The attribute ``skills`` has the skills and the images that the plans can use, ``pipelines`` the pipelines
     among them, and ``models`` the models. The ``driver`` also has the images asked that bring models along
@@ -145,10 +146,11 @@ class CvPlans:
         clock: Callable[[], float] = time.time,
         options: PlanOptions | None = None,
         driver: DriverOptions = DriverOptions(),
+        tracing: JobTracing | None = None,
     ) -> None:
         self.stores, self._defaults = _checked(config)
         self._computes, self._settings, self._keys = computes, settings, keys
-        self._servers = config.servers
+        self._servers, self._tracing = config.servers, tracing
         self._agent_model, self._sandbox = agent_model, sandbox
         self.skills, self._machine_id = skills or SiteSkills.of(config), machine_identity()
         # The domains of the plans, by the kind of their work and the servers that they were approved with
@@ -341,7 +343,7 @@ class CvPlans:
         """What runs in the containers, by the word on a step card."""
         return {
             "command": CommandTask(self._exchange, self.skills.folders, self.services),
-            "job": JobTask(self.objects, self.services, self.models),
+            "job": JobTask(self.objects, self.services, self.models, self._tracing),
         }
 
 

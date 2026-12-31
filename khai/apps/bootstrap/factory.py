@@ -5,7 +5,9 @@
 
 import asyncio
 import hashlib
+import importlib.util
 import logging
+import os
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -19,6 +21,7 @@ from khai.core.contracts.scope import AccessScope
 from khai.core.errors import KhaiError, ProviderError, ValidationError
 from khai.core.llm.retry import RetryPolicy
 from khai.core.telemetry import TelemetryRecorder
+from khai.core.tracing import NO_TRACER
 from khai.integrations.compute.job_access import JournaledJobs, SentJobs
 from khai.integrations.compute.relay import GatewayFiles
 from khai.integrations.telemetry.resource_monitoring import SystemHealth
@@ -50,6 +53,7 @@ from khai.harness.agents.tool_support import KhaiCvToolSettings
 from khai.harness.context import EstimatedTokenCounter
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.context.retrieval import RetrievalPorts
+from khai.harness.cv.jobs import JobTracing
 from khai.harness.cv.knowledge import catalog_policy, ingest_catalog
 from khai.harness.cv.plan.gateway import CvPlans, plan_paths
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
@@ -78,7 +82,7 @@ from khai.apps.bootstrap.llm import resolve_llm_settings, vlm_check
 from khai.apps.config.app import AppConfig
 from khai.apps.config.cv import PlanRuntimeSettings
 from khai.apps.config.knowledge import KnowledgeSettings
-from khai.apps.config.llm import LLMSettings
+from khai.apps.config.llm import LLMSettings, NemoRelaySettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
 from khai.apps.config.workspace import RESTART
 from khai.apps.host.gpu_smoke import GpuSmokeRunner
@@ -87,7 +91,6 @@ if TYPE_CHECKING:
     from khai.core.interfaces.sandbox import GatewaySandbox
     from khai.integrations.compute.backends.registered import WorkerComputes
     from khai.integrations.compute.connections import HostWorkerListener
-    from khai.integrations.llm.relay import NemoRelay
 
 _LOGGER = logging.getLogger(__name__)
 JOURNAL_DIR = "journal"  # <execution root>/journal: the compute controller's journal of its Projects and Jobs
@@ -129,8 +132,8 @@ class Application:
     health: SystemHealth | None = None
     # The sandboxes agents run their scripts in (exec_bash, exec_python); None: agents have no sandbox.
     sandbox: "GatewaySandbox | None" = None
-    # The NeMo Relay gateways started for the harness endpoint (KHAI_NEMO_RELAY=true); stopped on close.
-    relay: "NemoRelay | None" = None
+    # The in-process NeMo Relay tracer (KHAI_NEMO_RELAY=true); closed, and its spans flushed, on close.
+    tracing: "_RelayTracing | None" = None
 
     async def close_resources(self) -> None:
         """Close application-owned plans, RAG resources and agents' sandboxes after chat/plan work has
@@ -142,13 +145,15 @@ class Application:
                 await self.knowledge.close()
             if self.sandbox is not None:
                 await self.sandbox.close()
-            if self.relay is not None:
-                await asyncio.to_thread(self.relay.close)
         finally:
             try:
-                self.storage_endpoints.close()
+                if self.tracing is not None:
+                    await self.tracing.close()
             finally:
-                await self._close_telemetry()
+                try:
+                    self.storage_endpoints.close()
+                finally:
+                    await self._close_telemetry()
 
     async def _close_telemetry(self) -> None:
         """Flush diagnostics even when another provider fails during cleanup."""
@@ -215,7 +220,7 @@ class ApplicationFactory:
         chat = None
         sandbox = None
         cv_plans = None
-        relay = _nemo_relay(config)
+        tracing = _RelayTracing(_relay_directory(config), recorder)
         storage_endpoints = S3EndpointRegistry(telemetry=recorder)
         uploads = partial(_move_objects, storage_endpoints, _put_object, telemetry=recorder)
         downloads = partial(_move_objects, storage_endpoints, _get_object, telemetry=recorder)
@@ -295,6 +300,7 @@ class ApplicationFactory:
                 live.profiles.listener = worker_listener if config.cv is not None else None
             async def prepare(llm):
                 nonlocal chat, plans
+                await tracing.start(llm)  # once: a gateway opened with no profile starts with its first
                 cv = config.cv
                 if cv is not None:
                     cv = replace(cv, plans_enabled=llm.deft is not None,
@@ -323,7 +329,7 @@ class ApplicationFactory:
                     return _build_agents(_AgentSettings(
                         llm=model_settings, cv=cv_settings, gateway=config.gateway_agent,
                         knowledge=catalog, rag=config.knowledge, telemetry=recorder,
-                        restart_command=RESTART[live.mode] if live else "", sandbox=sandbox, relay=relay,
+                        restart_command=RESTART[live.mode] if live else "", sandbox=sandbox,
                         plans=cv_plans, supervised=lambda: cv_now().plans_enabled,
                     ), retrieval)
 
@@ -381,27 +387,32 @@ class ApplicationFactory:
                 telemetry=recorder,
                 health=health,
                 sandbox=sandbox,
-                relay=relay,
+                tracing=tracing,
             )
         except BaseException:
             try:
-                if chat is not None:
-                    await chat.close()
-                if sandbox is not None:
-                    await sandbox.close()
-                if cv_plans is not None:
-                    cv_plans.close()
-                await asyncio.to_thread(relay.close)
+                try:
+                    await tracing.close()
+                except Exception as error:  # noqa: BLE001 - keep cleaning up
+                    _LOGGER.warning("NeMo Relay tracing not closed: %s", error)
             finally:
                 try:
-                    if resources is not None:
-                        await resources.close()
+                    if chat is not None:
+                        await chat.close()
+                    if sandbox is not None:
+                        await sandbox.close()
+                    if cv_plans is not None:
+                        cv_plans.close()
                 finally:
                     try:
-                        storage_endpoints.close()
+                        if resources is not None:
+                            await resources.close()
                     finally:
-                        if telemetry_store is not None:
-                            await telemetry_store.close()
+                        try:
+                            storage_endpoints.close()
+                        finally:
+                            if telemetry_store is not None:
+                                await telemetry_store.close()
             raise
 
 
@@ -557,7 +568,8 @@ def _workflow_plans(
             "The steps of plans run on workers. Set KHAI_WORKER_LISTENER_ENABLED to true, or unset KHAI_WORK_DIR"
             " for a gateway that only talks",
         )
-    listener.site_credentials = config.server_keys
+    tracing = _job_tracing(os.environ)
+    listener.site_credentials = config.server_keys | ({tracing.key} if tracing else set())
     recorder = cv.telemetry
     counts = recorder is not None and isinstance(recorder.sink, ModelUsageReader)
     return CvPlans(
@@ -570,7 +582,23 @@ def _workflow_plans(
         sandbox=sandbox,
         usage=partial(recorder.sink.model_usage, recorder.scope) if counts else None,
         log_dir=cv.log_dir,
+        tracing=tracing,
     )
+
+
+def _job_tracing(environment: Mapping[str, str]) -> JobTracing | None:
+    """Where the gap analyses export the traces of their VLM calls: the gateway's own OTLP endpoint and
+    credential (``KHAI_NEMO_RELAY*``, ``AURA_OTLP_AUTHORIZATION``); None unless tracing is on and has both."""
+    from khai.integrations.llm.relay import AUTHORIZATION_ENV
+
+    try:
+        options = NemoRelaySettings.from_environment(environment)
+    except ValidationError as error:  # tracing must never stop KHAI
+        _LOGGER.warning("The gap analyses are not traced: %s", error.message)
+        return None
+    if options is None or options.otlp_endpoint is None or not environment.get(AUTHORIZATION_ENV, "").strip():
+        return None
+    return JobTracing(options.otlp_endpoint, options.service_name, AUTHORIZATION_ENV)
 
 
 async def _move_objects(
@@ -676,33 +704,77 @@ class _AgentSettings:
     sandbox: "GatewaySandbox | None" = None
     plans: CvPlans | None = None
     supervised: Callable[[], bool] = lambda: True
-    relay: "NemoRelay | None" = None
 
 
-def _nemo_relay(config: AppConfig) -> "NemoRelay":
-    """The NeMo Relay gateways for the harness endpoint, kept beside the database (owner-only); none
-    starts until a ``KHAI_NEMO_RELAY=true`` model profile asks for one."""
-    from khai.integrations.llm.relay import NemoRelay
-
+def _relay_directory(config: AppConfig) -> Path:
+    """NeMo Relay's files (plugin configuration and recorded events), beside the database."""
     base = Path(config.database.path).parent if config.database.path else Path.home() / ".khai"
-    return NemoRelay(base / "nemo-relay")
+    return base / "nemo-relay"
 
 
-def _harness_endpoint(llm: LLMSettings, relay: "NemoRelay | None") -> tuple[str, bool | None, bool]:
-    """The harness provider's base URL, HTTP flag and trace-header flag: through NeMo Relay when
-    ``KHAI_NEMO_RELAY`` is on and Relay runs (headers on, so Relay groups each session's calls), else
-    the configured endpoint as it is."""
-    if llm.nemo_relay is not None and relay is not None:
-        options = llm.nemo_relay
-        routed = relay.route(
-            llm.base_url,
-            binary=options.binary,
-            otlp_endpoint=options.otlp_endpoint,
-            service_name=options.service_name,
+class _RelayTracing:
+    """The in-process NeMo Relay tracer (``KHAI_NEMO_RELAY=true``) for the gateway's lifetime: started
+    once at open, or with the first profile, and attached to the telemetry recorder the harness and
+    providers receive; stopped (its spans flushed) at close. KHAI_NEMO_RELAY* settings are read from the
+    environment at each start (ENVIRONMENT_ONLY), so a profile change never changes them. Without a
+    recorder (telemetry off), the nemo-relay package or a working start, KHAI runs without tracing."""
+
+    def __init__(self, directory: Path, recorder: TelemetryRecorder | None) -> None:
+        self._directory = directory
+        self._recorder = recorder
+        self._tracer = None
+        self._tried = False  # one attempt per process
+        self._closed = False
+        self._starting = asyncio.Lock()  # start and close one at a time; a concurrent prepare waits
+
+    @property
+    def active(self) -> bool:
+        return self._tracer is not None
+
+    async def start(self, llm: LLMSettings | None) -> None:
+        options = llm.nemo_relay if llm is not None else None
+        if options is None:
+            return
+        async with self._starting:
+            if self._tried or self._closed:
+                return
+            self._tried = True  # even if cancelled: Relay may be up already; a retry would start it twice
+            try:
+                await self._attempt(options)
+            except Exception as error:  # noqa: BLE001 - tracing must never stop KHAI
+                # The type only: an error's text can quote the credential.
+                _LOGGER.warning("NeMo Relay tracing did not start (%s); KHAI runs without tracing",
+                                type(error).__name__)
+
+    async def _attempt(self, options: NemoRelaySettings) -> None:
+        if self._recorder is None or importlib.util.find_spec("nemo_relay") is None:
+            _LOGGER.warning(
+                "KHAI_NEMO_RELAY=true needs KHAI telemetry on and the nemo-relay package (the relay-sdk extra, "
+                "Python 3.11 or later); KHAI runs without tracing"
+            )
+            return
+        from khai.integrations.llm.relay import write_plugin_configuration
+        from khai.integrations.llm.relay_sdk import RelayTracer
+
+        path = await asyncio.to_thread(
+            write_plugin_configuration, self._directory, options.otlp_endpoint, options.service_name
         )
-        if routed is not None:
-            return routed, True, True
-    return llm.base_url, llm.allow_http, llm.trace_headers
+        if path is None:
+            return
+
+        tracer = RelayTracer()
+        if await tracer.start(path):
+            self._tracer = tracer
+            self._recorder.tracer = tracer
+
+    async def close(self) -> None:
+        async with self._starting:  # after any start in progress
+            self._closed = True
+            tracer, self._tracer = self._tracer, None
+            if self._recorder is not None:
+                self._recorder.tracer = NO_TRACER
+            if tracer is not None:
+                await tracer.stop()
 
 
 def _model_catalog(plans: CvPlans) -> CvModelCatalog:
@@ -745,17 +817,16 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         max_output_tokens=llm.max_output_tokens,
         supports_tools=cv is not None,
     )
-    base_url, allow_http, traced = _harness_endpoint(llm, settings.relay)
     chat_config = OpenAICompatibleConfig(
         model=model,
         capabilities=capabilities,
-        base_url=base_url,
+        base_url=llm.base_url,
         api_key_env_var=None if llm.anonymous else llm.api_key_env_var,
         timeout_seconds=llm.timeout_seconds,
         max_response_bytes=llm.max_response_bytes,
         output_token_parameter=OutputTokenParameter(llm.output_token_parameter),
-        allow_http=allow_http,
-        trace_headers=traced,
+        allow_http=llm.allow_http,
+        trace_headers=llm.trace_headers,
     )
     provider = OpenAICompatibleProvider(chat_config, telemetry=settings.telemetry)
     agent_model = AgentModelConfig(model=model, max_output_tokens=llm.max_output_tokens)
@@ -872,7 +943,6 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     plan_config = replace(
         chat_config, model=plan_model.model, base_url=profile.base_url, allow_http=profile.allow_http,
         api_key_env_var=profile.api_key_env_var if profile.api_key_set else None, use_responses=True,
-        trace_headers=llm.trace_headers,  # KHAI_LLM_TRACE_HEADERS only: KHAI_NEMO_RELAY routes the harness
     )
     plan_provider = OpenAICompatibleProvider(plan_config, telemetry=settings.telemetry)
     definition = plan_supervisor_definition(plan_model, internal, skills, sandbox=settings.sandbox is not None)

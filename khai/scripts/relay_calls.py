@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Show or export the model calls a NeMo Relay gateway recorded in an ATOF events file.
+"""Show or export the model calls NeMo Relay recorded in an ATOF events file.
 
   relay_calls.py EVENTS                       one line per call
   relay_calls.py EVENTS --sessions            one line per session
@@ -19,7 +19,8 @@
 Each request repeats the conversation so far, so a call shows only the messages that differ from
 the same agent's previous call in the session; --all-messages shows them all. The file is read
 line by line and only the chosen calls are loaded whole, so a long session's file stays cheap.
-Any part of an id matches. Turn, agent and KHAI session come from the x-khai-* and
+Any part of an id matches. Turn, agent and KHAI session come from the scopes KHAI records around the
+call (KHAI_NEMO_RELAY=true), or, for a Relay gateway you run yourself, from the x-khai-* and
 x-nemo-relay-session-id headers KHAI sends with KHAI_LLM_TRACE_HEADERS=true.
 """
 
@@ -76,12 +77,22 @@ def response_of(end: dict) -> dict:
     return (end.get("category_profile") or {}).get("annotated_response") or {}
 
 
+def enclosing(scopes: dict[str, tuple], uuid: str | None, key: str) -> str:
+    """``key`` from the nearest scope around a call whose metadata has it; "-" when none does."""
+    while uuid in scopes:
+        uuid, metadata = scopes[uuid]
+        if metadata.get(key):
+            return str(metadata[key])
+    return "-"
+
+
 def index_calls(path: Path) -> list[dict]:
     """One small record per finished LLM call, in start order, with the byte offsets of its events.
 
     Payloads are dropped as each line is read; ``load`` reads a chosen call's events again.
     """
     pending: dict[str, dict] = {}
+    scopes: dict[str, tuple] = {}  # agent and tool scopes: their parent and metadata
     calls = []
     with path.open("rb") as handle:
         offset = 0
@@ -91,9 +102,12 @@ def index_calls(path: Path) -> list[dict]:
                 continue
             event = json.loads(line)
             if event.get("category") != "llm":
+                if event.get("scope_category") == "start":
+                    scopes[event["uuid"]] = (event.get("parent_uuid"), event.get("metadata") or {})
                 continue
             if event.get("scope_category") == "start":
                 headers = (event.get("data") or {}).get("headers") or {}
+                parent = event.get("parent_uuid")
                 asked = [m for m in messages_of(event) if m.get("role") == "user"]
                 pending[event["uuid"]] = {
                     "uuid": event["uuid"],
@@ -101,8 +115,8 @@ def index_calls(path: Path) -> list[dict]:
                     "time": local_time(event.get("timestamp")),
                     "epoch": epoch(event.get("timestamp")),
                     "headers": headers,
-                    "turn": headers.get("x-khai-turn-id", "-"),
-                    "agent": headers.get("x-khai-agent", "-"),
+                    "turn": headers.get("x-khai-turn-id") or enclosing(scopes, parent, "turn_id"),
+                    "agent": headers.get("x-khai-agent") or enclosing(scopes, parent, "agent_kind"),
                     "asked": one_line(text(asked[-1].get("content"))) if asked else "",
                 }
             elif event.get("uuid") in pending:

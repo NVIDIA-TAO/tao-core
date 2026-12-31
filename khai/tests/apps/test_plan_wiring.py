@@ -159,6 +159,34 @@ def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scri
     assert not {"exec_bash", "exec_python"} & tools(FEEDBACK_AGENT)
 
 
+TRACED = {
+    "KHAI_NEMO_RELAY": "true",
+    "KHAI_NEMO_RELAY_OTLP_ENDPOINT": "https://traces.example/v1/traces",
+    "KHAI_NEMO_RELAY_SERVICE_NAME": "khai-test",
+    "AURA_OTLP_AUTHORIZATION": "Basic dGVzdA==",
+}
+
+
+def test_the_gap_analyses_export_their_traces_where_the_gateway_does():
+    tracing = factory._job_tracing(TRACED)
+    assert (tracing.endpoint, tracing.service_name, tracing.key) == (
+        "https://traces.example/v1/traces", "khai-test", "AURA_OTLP_AUTHORIZATION",
+    )
+    assert "dGVzdA" not in repr(tracing)
+
+
+@pytest.mark.parametrize("changes", [
+    {"KHAI_NEMO_RELAY": "false"},
+    {"KHAI_NEMO_RELAY": "perhaps"},
+    {"KHAI_NEMO_RELAY_OTLP_ENDPOINT": ""},
+    {"KHAI_NEMO_RELAY_OTLP_ENDPOINT": "not a url"},
+    {"AURA_OTLP_AUTHORIZATION": " "},
+])
+def test_without_tracing_an_endpoint_or_a_credential_no_job_is_traced(changes):
+    """A Job must not ask for a credential that the gateway does not have: it would fail."""
+    assert factory._job_tracing({**TRACED, **changes}) is None
+
+
 class CodeSandboxTests(unittest.TestCase):
     """``_code_sandbox``: where agents run their scripts, by where the gateway runs."""
 
@@ -358,20 +386,8 @@ def test_trace_headers_reach_both_the_harness_and_the_deft_provider(tmp_path, mo
     assert [(config.use_responses, config.trace_headers) for config in built] == [(False, traced), (True, traced)]
 
 
-class _Relay:
-    def __init__(self, url):
-        self.url, self.calls = url, []
-
-    def route(self, upstream, **options):
-        self.calls.append((upstream, options))
-        return self.url
-
-
-@pytest.mark.parametrize("running", [True, False])
-def test_nemo_relay_routes_the_harness_and_leaves_deft_direct(tmp_path, monkeypatch, running):
-    """KHAI_NEMO_RELAY sends the harness provider to the Relay gateway started for KHAI_LLM_BASE_URL,
-    with the correlation headers; the DEFT provider keeps its own endpoint and no headers. When Relay
-    does not run, the harness calls its endpoint directly."""
+def test_nemo_relay_leaves_every_provider_on_its_own_endpoint(tmp_path, monkeypatch):
+    """KHAI_NEMO_RELAY traces in process: it changes no provider's endpoint and turns on no headers."""
     built = []
     from khai.integrations.llm import openai
 
@@ -386,24 +402,92 @@ def test_nemo_relay_routes_the_harness_and_leaves_deft_direct(tmp_path, monkeypa
     llm = LLMSettings(
         model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512,
         deft=DeftModelSettings(model="vision", base_url="https://deft.example/v1"),
-        nemo_relay=NemoRelaySettings(otlp_endpoint="https://traces.example/v1/traces"),
+        nemo_relay=NemoRelaySettings(),
     )
-    relay = _Relay("http://127.0.0.1:41234/v1" if running else None)
     settings = _AgentSettings(
         llm=llm, cv=KhaiCvToolSettings(work_dir=tmp_path), gateway=make_config(tmp_path).gateway_agent,
         plans=made_up_plans(),
-        relay=relay,
     )
     _build_agents(settings, RetrievalPorts())
-    assert relay.calls == [("https://chat.example/v1", {
-        "binary": "nemo-relay", "otlp_endpoint": "https://traces.example/v1/traces", "service_name": "khai",
-    })]
-    chat, plan = built
-    if running:
-        assert (chat.base_url, chat.allow_http, chat.trace_headers) == ("http://127.0.0.1:41234/v1", True, True)
-    else:
-        assert (chat.base_url, chat.allow_http, chat.trace_headers) == ("https://chat.example/v1", False, False)
-    assert (plan.base_url, plan.trace_headers) == ("https://deft.example/v1", False)
+    assert [(config.base_url, config.trace_headers) for config in built] == [
+        ("https://chat.example/v1", False), ("https://deft.example/v1", False),
+    ]
+
+
+def _traced_llm(**relay):
+    return LLMSettings(
+        model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512,
+        nemo_relay=NemoRelaySettings(**relay),
+    )
+
+
+def test_tracing_starts_once_attaches_the_tracer_and_detaches_it_on_close(tmp_path, monkeypatch):
+    from khai.core.contracts.scope import AccessScope
+    from khai.core.telemetry import TelemetryRecorder
+    from khai.core.tracing import NO_TRACER
+    from khai.integrations.llm import relay_sdk
+
+    events = []
+
+    async def start(self, path):
+        events.append(("start", path))
+        return True
+
+    async def stop(self):
+        events.append(("stop",))
+
+    monkeypatch.setattr(relay_sdk.RelayTracer, "start", start)
+    monkeypatch.setattr(relay_sdk.RelayTracer, "stop", stop)
+    monkeypatch.setattr(factory.importlib.util, "find_spec", lambda name: object())
+    recorder = TelemetryRecorder(None, AccessScope(user_id="u", workspace_id="w"))
+    tracing = factory._RelayTracing(tmp_path / "nemo-relay", recorder)
+
+    async def scenario():
+        await tracing.start(None)  # a gateway opened with no profile starts with its first
+        assert not tracing.active
+        await tracing.start(_traced_llm(service_name="khai-test"))
+        await tracing.start(_traced_llm(service_name="khai-test"))  # a later profile never starts it again
+        assert tracing.active and isinstance(recorder.tracer, relay_sdk.RelayTracer)
+        await tracing.close()
+
+    asyncio.run(scenario())
+    plugins = tmp_path / "nemo-relay" / "plugins.toml"
+    assert events == [("start", plugins), ("stop",)]
+    assert str(tmp_path / "nemo-relay" / "logs") in plugins.read_text()
+    assert not tracing.active and recorder.tracer is NO_TRACER
+
+
+@pytest.mark.parametrize("case", ["off", "no_recorder", "no_package"])
+def test_tracing_stays_off_without_what_it_needs(tmp_path, monkeypatch, caplog, case):
+    from khai.core.contracts.scope import AccessScope
+    from khai.core.telemetry import TelemetryRecorder
+
+    recorder = None if case == "no_recorder" else TelemetryRecorder(None, AccessScope(user_id="u", workspace_id="w"))
+    monkeypatch.setattr(factory.importlib.util, "find_spec", lambda name: None if case == "no_package" else object())
+    tracing = factory._RelayTracing(tmp_path / "nemo-relay", recorder)
+    llm = _traced_llm() if case != "off" else replace(_traced_llm(), nemo_relay=None)
+    asyncio.run(tracing.start(llm))
+    assert not tracing.active and not (tmp_path / "nemo-relay").exists()
+    assert ("KHAI runs without tracing" in caplog.text) == (case != "off")
+
+
+def test_an_unexpected_error_while_tracing_starts_never_stops_khai(tmp_path, monkeypatch, caplog):
+    from khai.core.contracts.scope import AccessScope
+    from khai.core.telemetry import TelemetryRecorder
+    from khai.core.tracing import NO_TRACER
+    from khai.integrations.llm import relay
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("Basic secret-value")
+
+    monkeypatch.setattr(relay, "write_plugin_configuration", broken)
+    monkeypatch.setattr(factory.importlib.util, "find_spec", lambda name: object())
+    recorder = TelemetryRecorder(None, AccessScope(user_id="u", workspace_id="w"))
+    tracing = factory._RelayTracing(tmp_path / "nemo-relay", recorder)
+    asyncio.run(tracing.start(_traced_llm()))
+    assert not tracing.active and recorder.tracer is NO_TRACER
+    assert "RuntimeError" in caplog.text and "KHAI runs without tracing" in caplog.text
+    assert "secret-value" not in caplog.text
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ from khai.core.cv.schema.packs import CONTRACT_VERSION
 from khai.core.cv.validation import file_sha256
 from khai.core.cv.vocab import ArtifactSchema
 from khai.core.workflow.names import Cause
-from khai.harness.cv.jobs import JobTask
+from khai.harness.cv.jobs import JobTask, JobTracing
 from khai.harness.cv.objects import ObjectStore
 from khai.harness.workflow.files import SiteFolder, StepFiles
 from khai.harness.workflow.objects import bare
@@ -48,9 +48,10 @@ def loop():
 class Site:
     """The files of a site, and the Jobs of one compiled workflow file (the loop, unless told otherwise)."""
 
-    def __init__(self, folder, document=None, *, services=SERVERS, machine=None, **plan):
+    def __init__(self, folder, document=None, *, services=SERVERS, machine=None, tracing=None, **plan):
         self.folder, self.objects = folder, ObjectStore(folder / "objects")
-        self.task = JobTask(self.objects, lambda plan_id: Services(services, machine), default_models())
+        servers = Services(services, machine)
+        self.task = JobTask(self.objects, lambda plan_id: servers, default_models(), tracing)
         locked = cv_plan(**plan).compile(document or loop()).workflow
         steps = [*locked.before_loop, *(locked.loop.steps if locked.loop else ()), *locked.final]
         self.steps = {step.id: step for step in steps}
@@ -379,6 +380,49 @@ def test_a_server_whose_key_the_gateway_does_not_have_is_called_without_one(tmp_
     program, _, job = site.program(analysis(site))
     assert program.secrets == ()
     assert job["payload"]["options"]["methods"]["gap_analysis"]["params"]["base_url"] == SERVERS[VISION].url
+
+
+# ---- the trace of the vision model calls -------------------------------------------------------------------
+TRACING = JobTracing("https://traces.example/v1/traces", "khai-test", "TRACE_KEY")
+
+
+def told(program):
+    """What a program is told about tracing."""
+    return {name: value for name, value in program.environment.items() if name.startswith("KHAI_NEMO_RELAY")}
+
+
+def test_a_gap_analysis_exports_the_trace_of_its_vision_model_calls(tmp_path):
+    """As the gateway exports its own. The Job names the key; its value is not in it."""
+    site = Site(tmp_path, chosen=methods("astra_attribute"), tracing=TRACING)
+    program, _, job = site.program(analysis(site))
+    assert told(program) == {
+        "KHAI_NEMO_RELAY": "true",
+        "KHAI_NEMO_RELAY_OTLP_ENDPOINT": "https://traces.example/v1/traces",
+        "KHAI_NEMO_RELAY_SERVICE_NAME": "khai-test",
+        "KHAI_NEMO_RELAY_SESSION_ID": PLAN_ID,
+    }
+    assert "KHAI_IMAGE_DIGEST" in program.environment
+    assert program.secrets == (SERVERS[VISION].key, "TRACE_KEY")
+    untraced = Site(tmp_path / "untraced", chosen=methods("astra_attribute"))
+    assert untraced.job(analysis(untraced)).keys() == job.keys()  # the Job itself says nothing about it
+
+
+def test_no_other_job_is_told_about_tracing(tmp_path):
+    """Not one that scores, and not a gap analysis that calls no model."""
+    site = Site(tmp_path, tracing=TRACING)
+    for call in (site.scoring(), site.training(), site.mining(), analysis(site)):
+        program, _, _ = site.program(call)
+        assert told(program) == {} and program.secrets == ()
+
+
+def test_a_job_that_does_not_reach_the_trace_endpoint_runs_without_a_trace(tmp_path, caplog):
+    tracing = replace(TRACING, endpoint="http://127.0.0.1:4318/v1/traces")
+    site = Site(tmp_path, chosen=methods("astra_attribute"), machine="a" * 64, tracing=tracing)
+    elsewhere, _, _ = site.program(analysis(site))
+    assert told(elsewhere) == {} and elsewhere.secrets == (SERVERS[VISION].key,)
+    assert "does not reach the trace endpoint" in caplog.text
+    here, _, _ = site.program(analysis(site), replace(WORKER, machine_id="a" * 64))
+    assert told(here)["KHAI_NEMO_RELAY_OTLP_ENDPOINT"] == "http://host.docker.internal:4318/v1/traces"
 
 
 # ---- the answer --------------------------------------------------------------------------------------------

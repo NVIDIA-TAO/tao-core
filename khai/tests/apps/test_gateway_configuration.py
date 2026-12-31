@@ -62,7 +62,8 @@ def test_environment_only_settings_are_never_saved(tmp_path):
     store = WorkspaceConfig(tmp_path)
     startup = {
         "KHAI_LLM_ALLOW_HTTP": "false", "KHAI_LLM_TRACE_HEADERS": "true", "KHAI_NEMO_RELAY": "true",
-        "KHAI_NEMO_RELAY_BIN": "/opt/relay/nemo-relay", "KHAI_NEMO_RELAY_OTLP_ENDPOINT": "https://traces.example/v1",
+        "KHAI_NEMO_RELAY_OTLP_ENDPOINT": "https://traces.example/v1",
+        "KHAI_NEMO_RELAY_BIN": "/opt/relay/nemo-relay", "KHAI_NEMO_RELAY_MODE": "sdk",  # retired: ignored
         "KHAI_NEMO_RELAY_SERVICE_NAME": "khai", "AURA_OTLP_AUTHORIZATION": "Basic c2VjcmV0",
     }
     settings = store.migrate(startup, startup)

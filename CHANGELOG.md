@@ -169,13 +169,15 @@ it, run it as gear stages of GPU Jobs on a worker machine. This release covers t
   allowlist and the working folder mounted from the host.
 - **Telemetry**: persistent telemetry, including worker events and per-plan model usage.
   `khai telemetry status|export|delete` exports JSONL, CSV, JSON or HTML reports.
-- **Model-call tracing through NeMo Relay**: point `KHAI_LLM_BASE_URL` and `KHAI_DEFT_BASE_URL` at
-  a NeMo Relay gateway to record the agents' and the gap-analysis VLM's model calls.
-  `KHAI_LLM_TRACE_HEADERS=true` (off by default) adds the session, turn, plan and agent of each
-  call as request headers; the VLM's calls carry none. `khai/scripts/relay_calls.py` lists, shows
-  and exports the recorded calls by session, turn and time, for long sessions too. The Relay guide
-  shows how to send the calls to AURA as OpenInference spans. `KHAI_NEMO_RELAY=true` (off by default)
-  makes the gateway start Relay in front of the harness endpoint itself, with an optional OTLP export.
+- **Tracing through NeMo Relay**: `KHAI_NEMO_RELAY=true` (off by default) makes the gateway record its
+  agent runs, tool calls and model calls in process through Relay's Python API (the optional
+  `relay-sdk` extra, Python 3.11 or later), with an optional OTLP export, for example to AURA: one
+  trace per chat turn and per plan-supervisor run, each span with the session id.
+  `khai/scripts/relay_calls.py` lists, shows and exports the recorded model calls by session, turn and
+  time, for long sessions too. With an OTLP endpoint and its credential, each gap analysis exports the
+  trace of its VLM calls there as well, with the plan id as its session, when its image can.
+  `KHAI_LLM_TRACE_HEADERS=true` (off by default) sends a NeMo Relay gateway you run the session, turn,
+  plan and agent of each KHAI call as request headers.
 
 #### Compute and storage
 
