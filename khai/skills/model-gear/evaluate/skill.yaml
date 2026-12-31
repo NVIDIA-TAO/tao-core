@@ -1,0 +1,42 @@
+# The step card of this skill: what KHAI runs for a step that uses model-gear/evaluate. SKILL.md says
+# what the step means and when to use it.
+#
+# It is a command and not a Job, so a gear and a pipeline can both use it: a pipeline takes no Jobs.
+apiVersion: khai.skill/v1
+name: evaluate
+version: 1.0.0
+description: Score the outputs of an engine against the ground truth, and compare them with the original model.
+task:
+  type: docker
+  image: deploy_jetson
+  command:
+    - python3
+    - ${skill.dir}/scripts/score.py
+    - --engine-outputs=${inputs.outputs}
+    - --files=${step.inputs}
+    - --data=${inputs.data}
+    - --reference=${inputs.reference}
+    - --task=${with.task}
+    - --gates=${with.gates}
+    - --options=${with.options}
+    - --out=${step.outputs}
+# Scoring needs no GPU. But the image is arm64 and KHAI does not compare that with a worker, so the type of the GPU
+# takes the step to the device. It also keeps the step from running beside a measurement there.
+requirements: {gpu: 1, gpu_type: "${plan.deployment.gpu_type}", shm: 8g, network: none}
+inputs:
+  outputs: {format: model-engine-outputs}
+  data: {format: folder}  # rows.jsonl, one row with ground truth for each sample, and images/, where its files are
+  reference: {format: khai.sample-measurements}  # measurements.json of the original checkpoint, on the same rows
+params:
+  task: {type: string, description: "The task whose metrics count, such as depth.stereo.v1"}
+  gates:
+    type: object
+    default: {}
+    description: "How much worse than the reference each metric may be, such as {bad_2px: 0.002}. Empty: the task's own gate"
+  options: {type: object, default: {}, description: "The scoring options of the task, the same as for the reference"}
+outputs:
+  report: {type: json, path: evaluate.json}
+  holds: {type: boolean, path: holds.json}  # whether every gate holds
+  measurements: {format: khai.sample-measurements, path: measurements.json}
+timeout: 1h
+retry: {max_attempts: 2, on: [worker_lost, image_pull_failed]}

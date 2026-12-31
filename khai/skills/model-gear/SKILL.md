@@ -26,6 +26,7 @@ steps:
   - model-gear/compile
   - model-gear/run-engine
   - model-gear/measure
+  - model-gear/evaluate
   - model-gear/profile-engine
   - model-gear/profile-kernels
 ---
@@ -312,22 +313,22 @@ the final engine keeps the accuracy limit against `reference`. Find the values y
 
 ## 7. In KHAI
 
-Nine of the ops have a step card (`skill.yaml`): KHAI runs them as Jobs, with the same methods, params and results as
-the commands on these pages. The front matter of this file lists the cards under `steps` and the images under
-`images`. There is no ready `workflow.yaml`, on purpose: the ops and their order follow from the profile of the model,
-so the agent chooses them.
+Every op has a step card (`skill.yaml`). KHAI runs them as Jobs, with the same methods, params and results as the
+commands on these pages. Only `evaluate` is a command there too, and scores engines, not checkpoints. The front matter
+of this file lists the cards under `steps` and the images under `images`. There is no ready `workflow.yaml`, on
+purpose: the ops and their order follow from the profile of the model, so the agent chooses them.
 
 - **Wiring.** `graphs` goes from `model-gear/export`, `model-gear/quantize` or `model-gear/edit-graph` to the next one
   or to `model-gear/compile`, `library` from `model-gear/build-plugin` to `model-gear/compile`, and `engine` from
-  `model-gear/compile` to the ops that run it.
+  `model-gear/compile` to the ops that run it. `outputs` goes from `model-gear/run-engine` to `model-gear/evaluate`.
 - **Where it runs.** `pytorch_int8` steps on any x86 worker with a GPU. `deploy_jetson` steps only on a worker with the GPU
   of the deployment.
 - **The images** in the front matter have these ops: `pytorch_int8` is x86 with INT8 calibration, `deploy_jetson` is arm64
   for AGX Thor. They have names of their own, because KHAI wants one address for each name in all gears, and the
   `pytorch` and `deploy` of the other gears are images without these ops.
 - **Plans.** The planner does not put this gear into a plan by itself: it has neither a `gear.py` nor a ready file.
-- **What no card does:** score the outputs of an engine (`model-gear/evaluate` says why), and write scripts and plugin
-  sources.
+- **What no card does:** make the reference of the original checkpoint (`model-gear/evaluate` says how to get it), and
+  write scripts and plugin sources.
 - Sections 1 and 4 to 6 count here too, above all what is fixed.
 
 ## 8. The report

@@ -24,6 +24,7 @@ from khai.harness.cv.contracts import check_json
 # Stored files
 CHECKPOINT, DATASET = ArtifactSchema.CHECKPOINT.value, ArtifactSchema.DATASET.value
 LEDGER = "khai.root-cause-ledger"  # what the gap analysis remembers of the rounds before
+MEASUREMENTS = "khai.sample-measurements"  # the score of each sample, which the data set's are made of
 # JSON values
 EVALUATION = "khai.evaluation"  # the score of a model, with the model itself (``checkpoint``)
 GAPS = "khai.gap-analysis"  # where a model fails
@@ -77,7 +78,7 @@ def formats() -> Mapping[str, Format]:
     }
     graphs, engines = _result(ComponentKind.EXPORTER), _result(ComponentKind.COMPILER)
     measurement = _result(ComponentKind.DEPLOYMENT_CHECKER)
-    files = {name: Format() for name in (CHECKPOINT, FOLDER_FORMAT, LEDGER, *DEVICE_FILES)}
+    files = {name: Format() for name in (CHECKPOINT, FOLDER_FORMAT, LEDGER, MEASUREMENTS, *DEVICE_FILES)}
     files[DATASET] = Format({"role": "string"})
     return {
         **files,
@@ -141,6 +142,7 @@ __all__ = [
     "GRAPHS",
     "LEDGER",
     "MEASUREMENT",
+    "MEASUREMENTS",
     "ROUTING",
     "ROWS",
     "SELECTION",

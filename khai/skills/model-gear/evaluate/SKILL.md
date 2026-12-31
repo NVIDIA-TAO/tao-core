@@ -62,8 +62,32 @@ Writes `evaluate.json` (`metrics`, `gates`, `holds`, and in each gate the scene 
 
 ## In KHAI
 
-It has no step card yet. A checkpoint is scored by the card of `data-gear/evaluate`. The outputs of an engine are
-scored by the command form `khai-op evaluate --outputs` alone: it has no Job, so no step of a workflow file can do it.
+The step card `model-gear/evaluate` scores an engine run. It is a `command:` card that runs `khai-op evaluate --outputs`
+with the same numbers as by hand, so a gear and a pipeline can both use it.
+
+```yaml
+- id: score
+  uses: model-gear/evaluate
+  inputs:
+    outputs: ${steps.run.outputs.outputs}     # model-gear/run-engine
+    data: ${plan.data.eval}                   # a folder with rows.jsonl and images/
+    reference: ${plan.data.reference}         # measurements.json of the original checkpoint
+  with: {task: <task id>, gates: {<metric>: <limit>}}
+```
+
+The names under `plan.data` are examples: they are questions of your own plan.
+
+| Output | Is |
+|---|---|
+| `holds` | Whether every gate holds. Read this one to decide |
+| `report` | `evaluate.json`: `metrics`, `reference`, `gates` with the sample that got worst |
+| `measurements` | `measurements.json`, per sample |
+
+- **The reference is required**, so that no engine passes without a comparison. No card makes it: run the checkpoint form
+  above once, and give its `measurements.json` to the plan. `data-gear/evaluate` scores a checkpoint too, but does not hand
+  on the measurements of each sample.
+- Without `gates` the task's own gate counts. A task without one fails: give `gates`.
+- It runs on the device, because the image is for it, and books its GPU for that time.
 
 ## Contracts and checks
 

@@ -75,7 +75,7 @@ those of `data-gear`. It is for KHAI alone.
 
 `model-gear` makes a given model fast enough for a device. Its folder has two kinds of skills:
 
-- **Ops**, one for each `khai-op` command of the gear. All but `evaluate` have a step card.
+- **Ops**, one for each `khai-op` command of the gear. Each has a step card.
 - **Knowledge**, for an agent that writes TensorRT plugins and reads profiles.
 
 It has no `workflow.yaml` and no `gear.py`: the agent chooses the ops and their order from the profile of the model, so the

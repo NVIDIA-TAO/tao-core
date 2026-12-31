@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The CV plug-in's file store: the engine's (``khai.harness.workflow.objects``), which also follows the
-references inside CV's container files (data sets, results, requests and deliveries).
+references inside CV's container files (data sets, results, requests, deliveries and the lists of what engines
+gave out).
 
 The shared data is the Storage Controller's (``ArtifactStore``); this store holds the copies that steps read
 their earlier results from, the objects staged for a Job's inputs and the outputs collected back.
@@ -14,7 +15,13 @@ from khai.core.cv.vocab import ArtifactSchema
 from khai.harness.workflow import objects
 
 CONTAINERS = frozenset(
-    {ArtifactSchema.DATASET, ArtifactSchema.RESULT, ArtifactSchema.REQUEST, ArtifactSchema.DELIVERY}
+    {
+        ArtifactSchema.DATASET,
+        ArtifactSchema.RESULT,
+        ArtifactSchema.REQUEST,
+        ArtifactSchema.DELIVERY,
+        ArtifactSchema.ENGINE_OUTPUTS,
+    }
 )
 
 

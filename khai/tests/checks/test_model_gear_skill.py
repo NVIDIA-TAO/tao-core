@@ -18,6 +18,7 @@ from khai.harness.skills import load_skills
 SKILL = Path(__file__).resolve().parents[2] / "skills" / "model-gear"
 INSIDE = sorted(path.parent.name for path in SKILL.glob("*/SKILL.md"))
 CARDS = {path.parent.name: yaml.safe_load(path.read_text()) for path in sorted(SKILL.glob("*/skill.yaml"))}
+JOBS = [name for name, card in CARDS.items() if "job" in card["task"]]
 KINDS = {
     "export": ComponentKind.EXPORTER,
     "quantize": ComponentKind.QUANTIZER,
@@ -29,6 +30,7 @@ KINDS = {
     "profile_kernels": ComponentKind.KERNEL_PROFILER,
 }
 JSON_FORMATS = {"khai.export.v1", "khai.engine-set", "khai.measurement"}  # results that a step hands on whole
+OTHER_FORMATS = {"folder", "khai.sample-measurements"}  # what a user gives, and what `evaluate` compares with
 
 
 def _front_matter(path):
@@ -77,7 +79,15 @@ def test_the_commands_run_in_the_images_of_the_front_matter(image, script):
     assert f":-{repository}@$digest}}" in text
 
 
-@pytest.mark.parametrize("name", CARDS)
+def test_every_op_has_a_step_card_and_only_the_scorer_is_a_command():
+    """``test_model_gear_score`` runs that one."""
+    table = re.findall(r"^\| \[([a-z-]+)\]", (SKILL / "SKILL.md").read_text(), re.MULTILINE)
+
+    assert set(table) == set(CARDS)
+    assert set(CARDS) - set(JOBS) == {"evaluate"}
+
+
+@pytest.mark.parametrize("name", JOBS)
 def test_a_step_card_fits_the_operation_that_it_runs(name):
     card = CARDS[name]
     job = card["task"]["job"]
@@ -108,5 +118,5 @@ def test_a_step_card_uses_what_it_takes_and_names_formats_that_exist(name):
     formats = {one["format"] for one in values if "format" in one}
 
     assert read == taken
-    assert formats <= JSON_FORMATS | {schema.value for schema in ArtifactSchema}
+    assert formats <= JSON_FORMATS | OTHER_FORMATS | {schema.value for schema in ArtifactSchema}
     assert f"`model-gear/{name}`" in (SKILL / name / "SKILL.md").read_text()

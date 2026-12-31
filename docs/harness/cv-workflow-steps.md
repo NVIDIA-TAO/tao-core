@@ -51,6 +51,7 @@ No real language model has done the review of a round. How plans use the files i
 | `model-gear/compile` | Builds a TensorRT engine from each graph, on the type of GPU that the model will run on | |
 | `model-gear/run-engine` | Runs the engines on given inputs and saves the outputs | |
 | `model-gear/measure` | Measures how fast the engines are and how much memory they take, on the same type of GPU | |
+| `model-gear/evaluate` | Scores these outputs against the ground truth, and says whether they are near enough to those of the original model. A `command:`, not a Job | |
 | `model-gear/profile-engine`, `model-gear/profile-kernels` | Show where the time of an engine goes, with Nsight Systems and Nsight Compute | |
 
 ## The ready files
@@ -149,6 +150,8 @@ the step; exit codes 2 and 3 are `bad_request`; anything else is `program_error`
 | `model-checkpoint` | A model file | |
 | `khai.dataset.v1` | A frozen data set | `role` |
 | `khai.root-cause-ledger` | What the gap analysis remembers of the rounds before | |
+| `khai.sample-measurements` | The score of each sample, from which those of the data set are made | |
+| `model-engine-outputs` | What an engine gave out for each sample: a list, with the tensors in files of their own | |
 | `khai.evaluation` | The score of a model, with the model itself | `checkpoint`, `metrics`, `embeddings` |
 | `khai.gap-analysis` | Where a model fails | `failures`, `provenance` |
 | `khai.routing` | Which failures go where | `status` |
@@ -159,7 +162,7 @@ the step; exit codes 2 and 3 are `bad_request`; anything else is `program_error`
 | `khai.engine-set` | The engine of each graph | `checkpoint` |
 | `khai.measurement` | How fast these engines are, and how much memory they take | `checkpoint`, `holds` |
 
-The first three are stored files. KHAI keeps the others as JSON, and checks them too when a program of another skill
+The first five are stored files. KHAI keeps the others as JSON, and checks them too when a program of another skill
 wrote them.
 
 ## How it is tested
