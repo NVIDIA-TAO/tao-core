@@ -118,7 +118,7 @@ These rules hold whatever a workflow file or an outside skill says (`roles.py`):
 2. Each step reads the data of its own role. Nothing trains on the proxy set, and no model is scored on training rows.
    A model is calibrated for INT8 with the data set `calibration`, the mining pool or a training set, and with no other.
    What a step makes of a data set keeps the role of that data set.
-3. Before rows are picked, or a model is trained or quantized, one `check_disjoint` step has compared all data sets of the file. A
+3. Before rows are picked, or a model is trained or calibrated, one `check_disjoint` step has compared all data sets of the file. A
    plan with a test set always has it in this check.
 4. The test set goes to three places only: this check, the mining step (KHAI connects it) and the scores under
    `final:`. It is never handed on, also not through a value of the loop or a setting that names its folder.

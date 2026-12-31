@@ -230,8 +230,8 @@ def test_a_card_that_mines_or_trains_must_ask_for_the_check(uses, step):
 
 # ---- the data that a model is quantized with ---------------------------------------------------------------
 def quantizing(role, after=("data-gear/data/check_disjoint",), **changes):
-    """The loop with a step in front that quantizes the start model with the data of ``role``, and the plan for
-    it: the card takes a checkpoint and a data set."""
+    """The loop with a step in front that quantizes the start model with the data of ``role``, and the plan
+    for it: the card takes a checkpoint and a data set."""
     request = {
         "checkpoint": "${inputs.model.checkpoint}",
         "calibration": "${inputs.data}",
@@ -279,6 +279,80 @@ def test_a_model_is_quantized_only_after_the_data_sets_were_compared():
     assert plan.problems(document) == [
         "smaller: the card model-gear/quantize must name the check of the data sets in after:"
     ]
+
+
+# A step of a skill that KHAI does not ship: it makes input tensors of a data set
+TENSORS = {
+    "apiVersion": "khai.skill/v1",
+    "name": "make-samples",
+    "version": "1.0.0",
+    "description": "Write the images of a data set as input tensors.",
+    "task": {"type": "docker", "image": "pytorch", "command": ["samples", "${inputs.data}"]},
+    "inputs": {"data": {"format": "khai.dataset.v1", "required": False}},
+    "outputs": {"samples": {"type": "array", "path": "samples.json"}},
+}
+CHECK = "data-gear/data/check_disjoint"
+
+
+def graphs(given=None, after=(CHECK,)):
+    """The loop with KHAI's own card for the graphs of a model in front, and the plan for it. ``given``:
+    the lines of the step that makes its samples; None: it gets none, as for FP16."""
+    document = loop()
+    steps = [
+        {
+            "id": "export",
+            "uses": "model-gear/export",
+            "inputs": {"checkpoint": "${plan.start_checkpoint}"},
+        },
+        {
+            "id": "smaller",
+            "uses": "model-gear/quantize",
+            "inputs": {"graphs": "${steps.export.outputs.graphs}"},
+        },
+    ]
+    if given is not None:
+        steps.insert(0, {"id": "samples", "uses": "make-samples", "inputs": given})
+        steps[-1]["inputs"]["samples"] = "${steps.samples.outputs.samples}"
+    document["steps"][-1:-1] = steps
+    [own] = parse_cards({**TENSORS, "after": list(after)}, "make-samples")
+    site = {"cards": {**CARDS, "make-samples": own}, "fingerprint": lambda skill: "0" * 64}
+    chosen = methods(quantize={"name": "ptq", "params": {}})
+    return document, cv_plan(chosen=chosen, skills=DEFT_SKILLS | {"make-samples"}, offer=site)
+
+
+def test_graphs_that_are_quantized_without_data_need_no_check():
+    document, plan = graphs()
+    assert "disjoint" not in inner(plan.compile(document).document, "smaller")["needs"]
+
+
+def test_graphs_are_calibrated_with_samples_of_the_pool_after_the_check():
+    document, plan = graphs({"data": data("pool")})
+    compiled = plan.compile(document).document
+    assert "samples" in inner(compiled, "smaller")["needs"]
+    assert "disjoint" in inner(compiled, "samples")["needs"]
+
+
+@pytest.mark.parametrize(
+    ("given", "after", "problem"),
+    [
+        (
+            {"data": data("proxy")},
+            (CHECK,),
+            "smaller.samples: takes the calibration set or the mining pool or the training set, but"
+            " ${steps.samples.outputs.samples} is the proxy set",
+        ),
+        ({"data": data("benchmark")}, (CHECK,), f"samples: {CLOSED}"),
+        (
+            {"data": data("pool")},
+            (),
+            "smaller: the card make-samples must name the check of the data sets in after:",
+        ),
+    ],
+    ids=["of the proxy set", "of the test set", "before the check"],
+)
+def test_samples_of_the_wrong_data_or_before_the_check_are_refused(given, after, problem):
+    document, plan = graphs(given, after)
+    assert problem in plan.problems(document)
 
 
 # ---- the other data sets -----------------------------------------------------------------------------------

@@ -9,8 +9,8 @@ from it), ``training`` (a training set of the user), ``calibration`` (to quantiz
 - a folder enters through one ``snapshot`` step, which freezes it, so every step reads the same rows
 - each step gets the data of the role that it is made for: nothing trains on the rows that models are
   compared on, and no quantized model is calibrated with them
-- before rows are picked, a model is trained or quantized, one step has compared all data sets,
-  also the test set
+- before rows are picked, or a model is trained or calibrated, one step has compared all data sets, also the
+  test set. A model that is quantized without data, such as to FP16, needs no such step
 - the test set goes to three places and no other: that comparison, the picking of rows (which leaves out what
   looks like a test image; KHAI itself connects it) and the scores under ``final:``
 """
@@ -44,7 +44,8 @@ _TAKES = {
         "pool": (Role.MINING_POOL.value,),
         "training": (Role.TRAINING.value,),
     },
-    Operation.QUANTIZE: {"calibration": CALIBRATES},
+    # a data set, or tensors that a step has made of one
+    Operation.QUANTIZE: {"calibration": CALIBRATES, "samples": CALIBRATES},
 }
 _NOTHING = "nothing"  # in place of a role: the step before was given no data, so there is none to read
 _CLOSED = 'the test set may not enter this step. Only the "final:" block can score it'
@@ -181,10 +182,10 @@ class _Data:
                 yield f'{step.name}: only a score of the test set can be under "final:"'
 
     def _comparison_problems(self) -> Iterator[str]:
-        """Rows are picked, models are trained and quantized only after one step has compared all
-        data sets."""
-        kinds = (Operation.MINE, Operation.TRAIN, Operation.QUANTIZE)
-        working = [step for step in self.draft.steps if step.operation in kinds]
+        """Rows are picked, and models are trained and calibrated, only after one step has compared all data
+        sets."""
+        kinds = (Operation.MINE, Operation.TRAIN)
+        working = [step for step in self.draft.steps if step.operation in kinds or _calibrates(step)]
         if not working:
             return
         if Role.BENCHMARK in self.folders and self.frozen(Role.BENCHMARK) is None:
@@ -194,8 +195,8 @@ class _Data:
             )
         for step in working:
             # a card that names the check has it before it, or the compile step has said so already
-            if not step.card.body["after"]:
-                yield f"{step.name}: the card {step.card.uses} must name the check of the data sets in after:"
+            for card in [] if step.card.body["after"] else self._unchecked(step):
+                yield f"{step.name}: the card {card} must name the check of the data sets in after:"
             if step.operation == Operation.MINE and self.frozen(Role.BENCHMARK):
                 left_out = [step.connected(one) for one in _request(step).get(HELD_OUT) or ()]
                 if not self._is_test_set(left_out):
@@ -210,6 +211,25 @@ class _Data:
                         f"{step.name}: must compare every data set of the file."
                         f" Add this line:  {name}: {frozen}"
                     )
+
+
+    def _unchecked(self, step: DraftStep) -> list[str]:
+        """The cards that have to name the comparison, for a step whose own card does not: this card, or the
+        cards of the steps that have made its calibration data, when they do not wait for the comparison."""
+        checks = {one.card.uses for one in self.draft.steps if one.operation == Operation.CHECK_DISJOINT}
+        given = [origin for value in _calibrates(step) for origin in self.draft.origins(value)]
+        makers = [self.draft.step(one.path[0]) if one.source == "steps" else None for one in given]
+        if not makers or any(one is None or one.id in self.roles for one in makers):
+            return [step.card.uses]  # it reads a data set itself
+        late = [one.card.uses for one in makers if not checks & set(one.card.body["after"])]
+        return list(dict.fromkeys(late))
+
+
+def _calibrates(step: DraftStep) -> list[Any]:
+    """The data that a step quantizes a model with; empty for any other step, and for one that needs none."""
+    if step.operation != Operation.QUANTIZE:
+        return []
+    return [step.inputs[name] for name in _takes(step) if step.inputs.get(name) is not None]
 
 
 def _request(step: DraftStep) -> Mapping[str, Any]:

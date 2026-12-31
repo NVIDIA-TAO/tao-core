@@ -51,7 +51,8 @@ largest absolute value calibrated for its input.
 
 Step card (`skill.yaml`): `model-gear/quantize`. Inputs: `graphs`, an export; `samples`, the calibration samples as a
 list of `{id, inputs: {<input>: <tensor>}}`, only for INT8 and FP8. It gives `graphs`: the quantized export. The
-precisions are the params of the method `ptq` (the table above).
+precisions are the params of the method `ptq` (the table above). KHAI refuses samples of the proxy or the test set. The
+card of the step that makes the samples of a data set has to name `data-gear/data/check_disjoint` under `after`.
 
 ## Contracts and checks
 
