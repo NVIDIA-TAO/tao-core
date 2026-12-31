@@ -5,7 +5,9 @@ that belongs to it.
 
 KHAI makes all of it from what the workflow engine has saved, so no number in it comes from an agent:
 
-- ``report.json`` and ``report.md``: the report (``khai.harness.cv.report.record``), new after each round
+- ``report.json`` and ``report.md``: the report (``khai.harness.cv.report.record``), new after each round,
+  with the KPI and the cost (GPU-hours, hours, planning-model tokens) of each round
+- ``report.html``: the same report as one page (``khai.harness.cv.report.page``), written with it
 - ``model_card.json``: the model, its targets, its score on the test set, the training settings that a search
   found for it, and the names of the other files
 - ``<model>.model``: the best model, when the plan trains one
@@ -38,10 +40,10 @@ from khai.harness.cv.plan.models import GEARS
 from khai.harness.cv.plan.prepare import MODELS, SKIPPED
 from khai.harness.cv.plan.results import delivered_copy, gear_result, judged_targets
 from khai.harness.cv.plan.spec import DATA_GEAR, PlannedWork, kind_of
-from khai.harness.cv.report import record, root_causes
+from khai.harness.cv.report import page, record, root_causes
 from khai.harness.cv.report.files import DeliveryFiles
 from khai.harness.cv.report.layout import GAP_REPORT_FILE, MODEL_CARD
-from khai.harness.cv.report.rounds import RunRounds, mined_by_kind
+from khai.harness.cv.report.rounds import RunRounds, Usage, mined_by_kind
 from khai.harness.cv.report.steps import Tries, gears_read, in_short, run_steps
 from khai.harness.cv.rules import ROUTE
 from khai.harness.cv.targets import ACCURACY, MEASURED, engine_numbers
@@ -86,7 +88,6 @@ _NOT_SCORED = {
     Reason.USER.value: "the user stopped the plan first",
 }
 
-Usage = Callable[[str], Mapping[str, int] | None]
 
 
 class PlanReports:
@@ -103,7 +104,7 @@ class PlanReports:
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.plans, self.store, self.objects, self.usage, self.clock = plans, store, objects, usage, clock
-        self.rounds = RunRounds(store, objects)
+        self.rounds = RunRounds(store, objects, usage)
 
     def write(self, facts: PlanFacts, work: PlannedWork, verdict: Verdict, gears: "Gears") -> None:
         """Write the report of a plan that goes on. ``verdict``: how its results stand now. ``gears``: what
@@ -166,6 +167,7 @@ class _Delivery:
             "model_size": {"bytes": card["size_bytes"], "text": card["size"]} if card["file"] else None,
             "model_card": str(self.folder / MODEL_CARD),
             "report": str(self.folder / record.REPORT_FILE),
+            "page": str(self.folder / record.PAGE_FILE),
             "record": str(self.folder / record.RECORD_FILE),
             "files": sorted(_names(card)),
             "stop": made["header"]["stop"]["case"],
@@ -194,6 +196,7 @@ class _Delivery:
         made = record.build(self._facts_of(card), state, self.gears)
         self.files.save(record.RECORD_FILE, json.dumps(made, indent=2))
         self.files.save(record.REPORT_FILE, record.render(made, self.gears))
+        self.files.save(record.PAGE_FILE, page.render(made))
         return made
 
     def _facts_of(self, card: Mapping[str, Any] | None) -> dict[str, Any]:

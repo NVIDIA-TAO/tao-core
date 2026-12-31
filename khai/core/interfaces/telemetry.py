@@ -28,7 +28,10 @@ class TelemetrySink(Protocol):
 class ModelUsageReader(Protocol):
     """A collector that can total the planning-model calls recorded for one plan."""
 
-    def model_usage(self, scope: AccessScope, plan_id: str) -> Mapping[str, int]:
+    def model_usage(
+        self, scope: AccessScope, plan_id: str, *, since: float | None = None, until: float | None = None
+    ) -> Mapping[str, int]:
         """``calls``, ``input_tokens`` and ``output_tokens`` of the ``llm.call`` events tagged with
-        ``plan_id``. Blocking: call it off the event loop."""
+        ``plan_id``; with ``since`` or ``until`` (seconds since the epoch), only those that occurred from
+        ``since`` and before ``until``, such as within one round. Blocking: call it off the event loop."""
         ...

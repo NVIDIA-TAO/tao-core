@@ -22,7 +22,12 @@ delivered Data Gear checkpoint (the winner) and the checkpoint it started from (
 sealed benchmark (``final.test``: the KPI metric of both, their change and how many samples it
 averages; ``header.test_set`` says it in words). It is never trained on and never used to choose.
 
-Not in this version: planning-model tokens per plan, and a root cause status outside the model.
+Each round's cost is its GPU-hours, the hours it took and the planning-model calls and tokens tagged with the
+plan while it ran (``iterations``); ``report.md`` puts them beside the KPI in "KPI and cost by round". The
+tokens of models called outside the gateway, such as a gap analysis's VLM in a step's container, are not
+counted.
+
+Not in this version: a root cause status outside the model.
 """
 
 from collections import Counter
@@ -74,11 +79,13 @@ if TYPE_CHECKING:
 # that ended the loop before it did anything about its failures aimed at nothing, and is no attempt of a root
 # cause (whose ``attempts`` can be empty); v0.18 a round can send failure groups to a step of the site that
 # makes rows for them (``OWN_ROUTE``): these rows are among the ``generated`` ones; v0.19 the synthetic images
-# of a plan that only makes images (``outcome.generation`` and ``final.generated``)
-SCHEMA_VERSION = "khai.run-record.v0.19"
+# of a plan that only makes images (``outcome.generation`` and ``final.generated``); v0.20 the hours that each
+# round took and what it used of the planning model (an iteration's ``wall_hours`` and ``planning_model``;
+# None in an older record)
+SCHEMA_VERSION = "khai.run-record.v0.20"
 # the steps a round's router sends failures to
 MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
-RECORD_FILE, REPORT_FILE = "report.json", "report.md"
+RECORD_FILE, REPORT_FILE, PAGE_FILE = "report.json", "report.md", "report.html"
 RUNNING, FINAL = "running", "final"
 IMPROVED_BAR, HURT_BAR = 0.05, -0.05  # placeholders until Applied Science sets them
 PAUSE_AFTER = 2  # attempts without a clear improvement
@@ -697,6 +704,7 @@ def render(record: Mapping[str, Any], gears: "Gears") -> str:
         *_settings_lines(record),
         *_agreed_lines(record),
         *_delivered_lines(final),
+        f"- **Cost so far:** {_cost_text(record)}",
         f"- **Main caveat:** {header['main_caveat']}",
     ]
     actions = record["next_actions"]
@@ -780,6 +788,7 @@ def render(record: Mapping[str, Any], gears: "Gears") -> str:
         f"{fmt(record['cost']['wall_hours'])} hours since the plan started; "
         f"{fmt(record['cost']['images_added'])} samples (rows) added to training; "
         f"{_tokens(record['cost']['planning_model'])}.",
+        *_kpi_cost_lines(record),
         "",
         "## Next steps",
         "",
@@ -1029,6 +1038,8 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
         **changes(before, after),
         "change": effect.get("map_change"),
         "gpu_hours": _hours(record),
+        "wall_hours": (record.get("cost") or {}).get("wall_hours"),
+        "planning_model": (record.get("cost") or {}).get("planning_model"),
         "kept": effect.get("kept"),
         "failed": effect.get("failed"),
         "taken_from": list(record.get("taken_from") or ()),
@@ -1507,6 +1518,69 @@ def _next_actions(
     return [*({"who": "you", "what": one, "from_cause": None} for one in ended), *actions]
 
 
+def first_screen(record: Mapping[str, Any]) -> dict[str, str]:
+    """The texts of the first screen of ``report.md``, for another layout of the same report
+    (``report.html``): the ``title``, the ``kpi`` on the tuning set with its ``target``, ``why_stopped``, the
+    ``model`` to use, the ``cost`` so far, the ``test_set``, the ``main_caveat`` and how to go on
+    (``resume``)."""
+    header = record["header"]
+    headline, stop = header["headline"], header["stop"]
+    return {
+        "title": f"KHAI run {header['run_id']}: {_standing(header)}",
+        "kpi": f"{fmt(headline['start'])} → {fmt(headline['end'])}{change_text(_whole_change(record))}",
+        "target": f"target {_goal(headline)}"
+        + (f", short by {fmt(headline['gap'])}" if headline["gap"] else ""),
+        "why_stopped": f"{stop['case'].replace('_', ' ')} ({stop['rule']}; {stop['observed']})",
+        "model": _model_text(record["final"], stop["case"]),
+        "cost": _cost_text(record),
+        "test_set": header["test_set"],
+        "main_caveat": header["main_caveat"],
+        "resume": _resume_text(record),
+    }
+
+
+def _cost_text(record: Mapping[str, Any]) -> str:
+    """The plan's cost in one line: GPU-hours of its budget, hours since it started, planning-model tokens."""
+    budget, cost = record["constraints"]["budget"], record["cost"]
+    usage = cost.get("planning_model")
+    tokens = (
+        f"{fmt(usage['input_tokens'] + usage['output_tokens'])} planning-model tokens in "
+        f"{fmt(usage['calls'])} calls"
+        if usage
+        else "planning-model tokens not recorded"
+    )
+    return (
+        f"{fmt(budget['spent'])} of {fmt(budget['limit'])} GPU-hours, {fmt(cost.get('wall_hours'))} hours, "
+        f"{tokens}"
+    )
+
+
+def _kpi_cost_lines(record: Mapping[str, Any]) -> list[str]:
+    """A row for each round: the KPI on the tuning set before and after it, beside what the round cost. An
+    older record has no hours and tokens of a round: n/a."""
+    iterations = record["iterations"]
+    if not iterations:
+        return []
+    metric = record["header"]["headline"]["metric"]
+    lines = [
+        "",
+        "### KPI and cost by round",
+        "",
+        f"| Round | Tuning {metric}, before → after | GPU-hours | Hours | Model calls | Input tokens "
+        "| Output tokens |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for key, one in iterations.items():
+        before, after = one["tuning"]
+        usage = one.get("planning_model") or {}
+        lines.append(
+            f"| {key} | {fmt(before)} → {fmt(after)} | {fmt(one['gpu_hours'])} "
+            f"| {fmt(one.get('wall_hours'))} | {fmt(usage.get('calls'))} | {fmt(usage.get('input_tokens'))} "
+            f"| {fmt(usage.get('output_tokens'))} |"
+        )
+    return lines
+
+
 def _tokens(usage: Mapping[str, Any] | None) -> str:
     if usage is None:
         return "planning-model tokens: not recorded"
@@ -1880,6 +1954,7 @@ def model_size(size_bytes: int) -> str:
 
 __all__ = [
     "FINAL",
+    "PAGE_FILE",
     "RECORD_FILE",
     "REPORT_FILE",
     "RUNNING",
@@ -1888,6 +1963,7 @@ __all__ = [
     "changes",
     "check",
     "copies",
+    "first_screen",
     "kpi_change",
     "model_size",
     "render",

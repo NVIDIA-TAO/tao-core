@@ -38,7 +38,7 @@ containers on a GPU, up to its report. No search has run with a real model, and 
 | `report/delivery.py` (`PlanReports`) | The report while the plan runs, and the folder that the user gets |
 | `report/files.py` (`DeliveryFiles`) | How a file gets into that folder: whole, or not at all |
 | `report/rounds.py`, `report/steps.py` | What each round did, read from what the engine has saved |
-| `report/record.py`, `report/root_causes.py` | `report.json` and `report.md`; the report on the root causes |
+| `report/record.py`, `report/page.py`, `report/root_causes.py` | `report.json`, `report.md` and `report.html`; the report on the root causes |
 | `report/plan_index.py` (`PastPlans`), `plan/past_plans.py` | The search over the plans that this gateway ran |
 | `plan/old_plans.py` | The plans that an earlier version of KHAI ran on this site. [They can still be read](#plans-of-earlier-versions) |
 
@@ -512,7 +512,7 @@ makes no model. A plan that goes on from another one and finds no better model t
 
 | File | What |
 | --- | --- |
-| `report.md`, `report.json` | The report. It is new after each round while the plan runs. It says what each gear did (`gears`), what each round changed in the data, which settings each trial had with its score, and what each small copy lost, what was measured of it and which targets it misses |
+| `report.md`, `report.json`, `report.html` | The report, and the same report as one page. It is new after each round while the plan runs. It says the KPI and the cost of each round (GPU-hours, hours, planning-model calls and tokens), what each gear did (`gears`), what each round changed in the data, which settings each trial had with its score, and what each small copy lost, what was measured of it and which targets it misses |
 | `model_card.json` | The model, its targets, its score on the test set, and the names of the other files. When a trial of a search has made the model, also the settings that it had (`training_settings`). For a small copy also its precision, the model that it was made from, and what was measured on which GPU (`copy`) |
 | `<model>.model` | The best model, when the plan trains one |
 | `<model>.<precision>.model` | The small copy of that model, when one meets every target. This is the result then |

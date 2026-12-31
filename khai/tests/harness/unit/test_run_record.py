@@ -183,6 +183,42 @@ def test_a_v0_3_record_with_the_gear_agents_decision_provenance_renders_without_
     assert render(saved) == render(record)
 
 
+def test_each_round_reports_its_kpi_beside_its_gpu_hours_hours_and_planning_model_tokens():
+    first = _round(1, [], 0.5, 0.6)
+    tokens = {"calls": 4, "input_tokens": 12000, "output_tokens": 300}
+    first["cost"] |= {"wall_hours": 0.75, "planning_model": tokens}
+    second = _round(2, [], 0.6, 0.62)  # recorded before v0.20: no hours and tokens of its own
+    record = build(_plan([first, second]), run_record.FINAL)
+
+    one, two = record["iterations"].values()
+    assert (one["gpu_hours"], one["wall_hours"], one["planning_model"]) == (0.5, 0.75, tokens)
+    assert (two["gpu_hours"], two["wall_hours"], two["planning_model"]) == (0.5, None, None)
+    report = render(record).splitlines()
+    cost = "1.200 of 2 GPU-hours, 1.500 hours, 35,977 planning-model tokens in 9 calls"
+    assert f"- **Cost so far:** {cost}" in report
+    table = report[report.index("### KPI and cost by round") :]
+    assert table[2:6] == [
+        "| Round | Tuning retrieval_map, before → after | GPU-hours | Hours | Model calls | Input tokens "
+        "| Output tokens |",
+        "|---|---|---|---|---|---|---|",
+        "| r1 | 0.500 → 0.600 | 0.500 | 0.750 | 4 | 12,000 | 300 |",
+        "| r2 | 0.600 → 0.620 | 0.500 | n/a | n/a | n/a | n/a |",
+    ]
+
+
+def test_a_plan_whose_model_calls_nobody_counts_says_so_in_its_cost():
+    plan = _plan([_round(1, [], 0.5, 0.6)])
+    plan["planning_model"] = None
+    report = render(build(plan, run_record.FINAL))
+    cost = "1.200 of 2 GPU-hours, 1.500 hours, planning-model tokens not recorded"
+    assert f"- **Cost so far:** {cost}" in report
+
+
+def test_a_plan_without_rounds_has_no_table_of_their_cost():
+    report = render(build(_plan([], card=False), run_record.RUNNING))
+    assert "### KPI and cost by round" not in report and "- **Cost so far:** " in report
+
+
 def test_a_cause_keeps_its_id_across_rounds_and_pauses_after_two_unclear_attempts():
     rounds = [
         _round(1, [_group(*GREY, 10, 0.2, 0.32)], 0.60, 0.61),
@@ -967,7 +1003,8 @@ def test_rounds_and_trials_of_a_plan_are_told_apart():
     assert "- **Its training settings:** train.optim.scheduler linear; the others are the plan's" in report
     # the range belongs to the last step from 0.640, and not to the whole way from 0.600
     assert "- **retrieval_map on the tuning set:** 0.600 → 0.700; target ≥ 0.900, short by 0.200" in report
-    [settings, better, failed, cut_off] = [line for line in report if line.startswith("| hpo.r")]
+    gear = report[: report.index("### KPI and cost by round")]  # that table has a row for each round too
+    [settings, better, failed, cut_off] = [line for line in gear if line.startswith("| hpo.r")]
     assert settings.startswith("| hpo.r1 | the settings of the plan | 0.640 → 0.640 ")
     assert better.startswith("| hpo.r2 | train.optim.scheduler linear | 0.640 → 0.700 (+0.060 ± 0.010, ")
     assert failed.startswith("| hpo.r3 | train.optim.vision_lr 0.000123 | n/a → n/a |")
@@ -1233,7 +1270,7 @@ def test_a_small_copy_is_no_round_and_no_trial():
 
     report = render(record).splitlines()
     assert "| model | siglip2-pas | 2 small copies | target met | 0.630 | 0.200 |" in report
-    report = report[report.index("## Small copies") :]
+    report = report[report.index("## Small copies") : report.index("### KPI and cost by round")]
     assert f"measured of its TensorRT engines on {GPU}. The engines themselves were not" in report[2]
     assert [line for line in report if line.startswith(("| Copy", "| model.r"))] == [
         "| Copy | Precision | Made from | Tuning retrieval_map, its model → this copy | latency_ms"

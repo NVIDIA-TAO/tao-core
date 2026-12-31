@@ -45,7 +45,7 @@ STORES = ("data", "models")
 TRAINING = ("proxy", "training", "benchmark")  # the data of a plan that only trains
 NOT_A_NUMBER = {"code": "op_failed", "message": "the loss is not a number"}  # how a training can fail
 # The files that a user gets: from every plan, from one that has made a model, and from a gap analysis
-ALWAYS = frozenset({"model_card.json", "report.json", "report.md", "request_trace.json"})
+ALWAYS = frozenset({"model_card.json", "report.html", "report.json", "report.md", "request_trace.json"})
 MODEL_FILES = frozenset({"siglip2-pas.model", "training/training_log.jsonl"})
 FAILURES = frozenset({"gap_report.json", "root_cause_ledger.json"})
 
@@ -182,7 +182,7 @@ class GatewayBench(CvBench):
             model_store=lambda root, sources: self.files,
             agent_model=lambda plan_id: self.agents(plan_id) if self.agents else None,
             sandbox=lambda: self.sandbox,
-            usage=lambda plan_id: self.used,
+            usage=lambda plan_id, **window: self.used,
             clock=self.clock,
             options=self.plan_options,
             driver=self.options,

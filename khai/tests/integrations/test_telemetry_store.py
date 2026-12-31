@@ -5,6 +5,7 @@
 
 import asyncio
 import sqlite3
+from datetime import datetime, timezone
 from functools import wraps
 
 import pytest
@@ -305,3 +306,33 @@ async def test_model_usage_totals_the_llm_calls_tagged_with_one_plan(tmp_path):
 
     assert totals == {"calls": 2, "input_tokens": 150, "output_tokens": 15}
     assert other == {"calls": 0, "input_tokens": 0, "output_tokens": 0}  # another user's partition
+
+
+@run_async
+async def test_model_usage_of_a_window_counts_only_the_calls_that_occurred_in_it(tmp_path):
+    store = await SQLiteTelemetryStore.open(tmp_path / "telemetry.sqlite")
+    call = dict(
+        event_name="llm.call", category="llm", component="model_provider", job_id=None, plan_id="plan-1"
+    )
+    try:
+        for identity, at, tokens in (
+            ("before", "2026-12-30T09:59:59Z", 1),
+            ("first", "2026-12-30T10:00:00Z", 10),
+            ("last", "2026-12-30T10:59:59Z", 100),
+            ("after", "2026-12-30T11:00:00Z", 1000),
+        ):
+            used = {"input_tokens": tokens, "output_tokens": 1}
+            store.emit(event(identity, occurred_at=at, measurements=used, **call))
+        await store.flush()
+        start = datetime(2026, 12, 30, 10, tzinfo=timezone.utc).timestamp()
+        end = start + 3600
+        round_one = await asyncio.to_thread(store.model_usage, SCOPE, "plan-1", since=start, until=end)
+        since = await asyncio.to_thread(store.model_usage, SCOPE, "plan-1", since=end)
+        until = await asyncio.to_thread(store.model_usage, SCOPE, "plan-1", until=start)
+    finally:
+        await store.close()
+
+    # from the round's start, and before its end
+    assert round_one == {"calls": 2, "input_tokens": 110, "output_tokens": 2}
+    assert since == {"calls": 1, "input_tokens": 1000, "output_tokens": 1}
+    assert until == {"calls": 1, "input_tokens": 1, "output_tokens": 1}

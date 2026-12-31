@@ -253,3 +253,29 @@ def test_the_methods_that_a_run_has_used(cv_site):
     }
     assert used["gap_analysis"]["params"]["model"] == "a-vision-model"
     assert used["mining"]["params"]["top_k"] == 25
+
+
+def test_each_round_counts_the_planning_model_calls_of_its_own_hours(cv_site):
+    site = cv_site()
+    plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"epochs": 3})
+    run = site.drive(plan, workflow_file("data-gear", "review"))
+    asked = []
+
+    def usage(plan_id, *, since=None, until=None):
+        asked.append((plan_id, since, until))
+        return {"calls": len(asked), "input_tokens": 100 * len(asked), "output_tokens": 10}
+
+    first, second = RunRounds(site.store, site.objects, usage).of(run)
+    saved = site.store.rounds(run.run_id)
+    assert asked == [(run.plan_id, one.started_at, one.ended_at) for one in saved[:2]]
+    assert first["cost"]["planning_model"] == {"calls": 1, "input_tokens": 100, "output_tokens": 10}
+    assert second["cost"]["planning_model"] == {"calls": 2, "input_tokens": 200, "output_tokens": 10}
+    for one, its in zip((first, second), saved, strict=False):
+        assert one["cost"]["wall_hours"] == pytest.approx((its.ended_at - its.started_at) / 3600)
+
+
+def test_a_round_has_no_planning_model_calls_when_nobody_counts_them(cv_site):
+    site = cv_site()
+    plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"epochs": 3})
+    first, _ = rounds_of(site, site.drive(plan, workflow_file("data-gear", "review")))
+    assert first["cost"]["planning_model"] is None and first["cost"]["wall_hours"] >= 0

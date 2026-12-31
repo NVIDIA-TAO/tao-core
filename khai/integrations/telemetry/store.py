@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
@@ -165,9 +166,18 @@ class SQLiteTelemetryStore:
             raise ValidationError("invalid_telemetry_batch", "Expected at most 1000 telemetry events")
         await self._call(lambda connection: self._insert(connection, batch, strict=True))
 
-    def model_usage(self, scope: AccessScope, plan_id: str, *, timeout: float = 10) -> dict[str, int]:
+    def model_usage(
+        self,
+        scope: AccessScope,
+        plan_id: str,
+        *,
+        since: float | None = None,
+        until: float | None = None,
+        timeout: float = 10,
+    ) -> dict[str, int]:
         """``calls``, ``input_tokens`` and ``output_tokens`` of the ``llm.call`` events tagged with
-        ``plan_id`` (``ModelUsageReader``). Blocking, on the collector's own thread: call it off the
+        ``plan_id`` (``ModelUsageReader``); with ``since`` or ``until`` (seconds since the epoch), only
+        those that occurred in that window. Blocking, on the collector's own thread: call it off the
         event loop."""
         self._require_scope(scope)
         with self._lock:
@@ -179,7 +189,11 @@ class SQLiteTelemetryStore:
             " COALESCE(SUM(json_extract(payload, '$.measurements.output_tokens')), 0) FROM events"
             " WHERE user_id=? AND workspace_id=? AND event_name='llm.call' AND plan_id=?"
         )
-        values = (scope.user_id, scope.workspace_id, plan_id)
+        values: list[Any] = [scope.user_id, scope.workspace_id, plan_id]
+        for seconds, operator in ((since, ">="), (until, "<")):
+            if seconds is not None:
+                query += " AND occurred_at" + operator + "?"
+                values.append(_timestamp(seconds))
         self._queue.put_nowait(_Command(lambda c: c.execute(query, values).fetchone(), future))
         try:
             calls, inputs, outputs = future.result(timeout)
@@ -649,3 +663,8 @@ class SQLiteTelemetryStore:
                     item.future.set_exception(
                         ProviderError("telemetry_closed", "Telemetry collector stopped")
                     )
+
+
+def _timestamp(seconds: float) -> str:
+    """``seconds`` since the epoch as the collector stores ``occurred_at``."""
+    return normalize_timestamp(datetime.fromtimestamp(seconds, timezone.utc).isoformat())

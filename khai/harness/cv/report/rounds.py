@@ -18,7 +18,7 @@ import random
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Protocol
 
 from khai.core.cv.vocab import ComponentId, Disposition, Operation, RoutingStatus
 from khai.core.workflow.files import LockedStep
@@ -55,6 +55,16 @@ EXAMPLES = 3  # example query ids of each failure group
 BOOTSTRAP_SAMPLES, BOOTSTRAP_SEED = 1000, 0
 
 ReadJson = Callable[[Mapping[str, str]], Any]
+
+
+class Usage(Protocol):
+    """What a plan has used of the planning model (``calls``, ``input_tokens``, ``output_tokens``): all of
+    it, or with ``since`` and ``until`` (seconds since the epoch) only what it used in that window. Blocking.
+    """
+
+    def __call__(
+        self, plan_id: str, *, since: float | None = None, until: float | None = None
+    ) -> Mapping[str, int] | None: ...
 
 
 @dataclass(frozen=True)
@@ -328,8 +338,8 @@ class RunRounds:
     The record of a round that is over does not change any more, so it is made once and kept in memory: the
     bootstrap over many thousand queries takes a while."""
 
-    def __init__(self, store: WorkflowStore, objects: ObjectStore) -> None:
-        self.store, self.objects = store, objects
+    def __init__(self, store: WorkflowStore, objects: ObjectStore, usage: Usage | None = None) -> None:
+        self.store, self.objects, self.usage = store, objects, usage
         self._made: dict[tuple[str, int], dict[str, Any]] = {}
 
     def of(self, run: RunRecord) -> list[dict[str, Any]]:
@@ -378,8 +388,23 @@ class RunRounds:
 
     def _record(self, run: RunRecord, found: "_Round") -> dict[str, Any]:
         before = taken_from(self.store, run.plan_id, found.tries)
-        parts = replace(found.parts(self.objects), taken_from=before)
+        parts = found.parts(self.objects)
+        parts = replace(parts, taken_from=before, cost={**parts.cost, **self._spent(run.plan_id, found)})
         return round_record(parts, lambda one: self.objects.read_json(bare(one)))
+
+    def _spent(self, plan_id: str, found: "_Round") -> dict[str, Any]:
+        """The hours that the round took and what it used of the planning model: the calls tagged with the
+        plan from the round's start to its end (None when nobody counts them). Both None while it goes on."""
+        start, end = found.window
+        ended = start is not None and end is not None
+        return {
+            "wall_hours": (end - start) / SECONDS_PER_HOUR if ended else None,
+            "planning_model": (
+                dict(self.usage(plan_id, since=start, until=end) or {}) or None
+                if ended and self.usage is not None
+                else None
+            ),
+        }
 
 
 class _Round(Tries):
@@ -398,6 +423,9 @@ class _Round(Tries):
         self.number, self.handed = number, handed or {}
         self.stop = None if saved is None else (saved.stop or {}).get("reason")
         self.left_out = saved is not None and saved.state == FAILED_ROUND
+        # when the round began and ended (None: not yet), in seconds since the epoch; without a loop, those of
+        # its tries
+        self.window = _window(tries) if saved is None else (saved.started_at, saved.ended_at)
 
     @property
     def has_trained(self) -> bool:
@@ -551,6 +579,14 @@ class _Round(Tries):
         return sum(one.gpu_seconds for one in self.tries if one.key.step not in scores_start)
 
 
+def _window(tries: Sequence[TryRecord]) -> tuple[float | None, float | None]:
+    """When the first of ``tries`` began and the last ended; the end is None while one goes on."""
+    began = [one.started_at for one in tries if one.started_at is not None]
+    ended = [one.ended_at for one in tries if one.ended_at is not None]
+    going = any(one.started_at is not None and one.ended_at is None for one in tries)
+    return (min(began) if began else None, None if going or not ended else max(ended))
+
+
 def _seconds(record: TryRecord | None) -> float | None:
     """How long a try took; None when it took over the result of an earlier one."""
     if record is None or record.reused_from or record.started_at is None or record.ended_at is None:
@@ -562,6 +598,7 @@ __all__ = [
     "ReadJson",
     "RoundParts",
     "RunRounds",
+    "Usage",
     "mined_by_kind",
     "round_record",
 ]
