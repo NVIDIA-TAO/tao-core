@@ -445,7 +445,7 @@ class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsy
         with self.assertRaises(RuntimeError):
             async with app.router.lifespan_context(app):
                 listener.events.append("serving")
-        self.assertEqual(listener.events, ["start", "serving", "close", "chat.close"])
+        self.assertEqual(listener.events, ["start", "serving", "chat.close", "close"])
 
     async def test_chat_is_closed_when_the_listener_never_starts(self):
         listener = FakeListener(start_failure=ProviderError("worker_listener_unavailable", "no port"))
@@ -468,7 +468,7 @@ class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsy
         with self.assertRaises(KeyError):
             async with app.router.lifespan_context(app):
                 raise KeyError("serving failed")
-        self.assertEqual(listener.events, ["start", "close", "chat.close"])
+        self.assertEqual(listener.events, ["start", "chat.close", "close"])
 
     async def test_the_plan_runtime_runs_inside_the_listener_and_stops_before_chat_closes(self):
         listener = FakeListener()
@@ -483,7 +483,7 @@ class WorkerListenerLifecycleTests(TemporaryDirectoryMixin, unittest.IsolatedAsy
         async with app.router.lifespan_context(app):
             listener.events.append("serving")
         self.assertEqual(
-            listener.events, ["start", "plans.start", "serving", "plans.stop", "close", "chat.close"]
+            listener.events, ["start", "plans.start", "serving", "plans.stop", "chat.close", "close"]
         )
 
     async def test_the_plan_runtime_never_starts_without_its_worker_listener(self):

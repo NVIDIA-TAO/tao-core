@@ -1,10 +1,10 @@
 ---
 name: model-gear
 description: >-
-  Optimize a supplied model on named deployment targets, or write and repair the
-  Model Gear workflow of an approved plan. A plan evaluates lower precision copies
-  of its best model, builds TensorRT engines and measures them on the target GPU.
-  Use to explain which variants met the target or missed a limit.
+  The Model Gear of a plan: small copies of the best model, FP16 first and then INT8. Each copy is scored, built
+  as a TensorRT engine and measured on the GPU that the model will run on. The first copy that meets the target
+  and every limit is the result. Holds the ready workflow file of the gear. Load it to write or repair the
+  workflow file of a gear model, or to explain which copies were tried and what each one missed.
 images:
   pytorch: ghcr.io/nvidia-tao/khai-pytorch@sha256:1f1d345596033b3057e161adb74ae7d1e3eae5895d88f5494a1c1c5d92be5553
   deploy: ghcr.io/nvidia-tao/khai-deploy@sha256:a5afc822b8662b64a299d3a12ae50bdf5fd6573c49727d273c9afa74dceb07a8
@@ -13,60 +13,7 @@ gear: model
 code: gear.py
 ---
 
-# Model Gear
-
-## Optimize a supplied model in Intake
-
-For standalone work, obtain the model and weights, representative inputs, evaluation
-protocol, objective, constraints, requested devices and budget. Deliver a verified choice
-and its evidence for each target. Keep training in its approved CV plan. Script evidence
-cannot certify a plan KPI.
-
-### Choose how to run
-
-Load `run-code` by name. Use its `environments/SKILL.md` to discover available targets and
-profiles with `execution_environments`. Never substitute another device. Check artifact IDs
-with its `artifacts/SKILL.md` and read `approval/SKILL.md` for operator review rules.
-
-- **Direct jobs.** For exploratory work or a custom sequence, Intake follows the guides
-  below. Request review with `exec_python` or `exec_bash` by including `target` and
-  omitting `approval_id`. After approval run the stored job with `exec_bash` and only
-  `approval_id`, or follow `run-code` for an explicit or monitored launch.
-- **Predefined workflow.** When `run_skill_workflow` is offered on registered OpenShell
-  targets and a compatible reviewed Python driver is available, read `execution.yml`.
-  It runs inspect, baseline, compile, verify, benchmark and select-best on one target.
-  Supply `workflow="model-gear"`, a fresh `request_id`, `target`,
-  `environment` and `inputs` containing the `driver`, `model` and `examples` artifact IDs.
-  Confirm the driver's evaluation method and thresholds match the request. The sample
-  ONNX driver checks one batch on CPU. It cannot measure GPU latency or task accuracy.
-  Check status with the same `request_id` alone. Follow `run-code` approval guidance
-  to advance the workflow. Inspect the report and published IDs before accepting a result.
-
-Only run model code on the isolated worker. Check completion, cleanup and published outputs
-after each job. On uncertain submission or cleanup, stop work on the affected route, read
-`recovery/SKILL.md` from `run-code` and give the operator the job ID. Never replay it.
-
-### Decide the next step
-
-Use `skill_load` with `name="model-gear"` and the exact `file` below. Reuse guides already
-in context. For a predefined workflow use the same checks when reviewing each step.
-
-1. Read `inspect/SKILL.md` before inspecting inputs, model semantics and runtime support.
-   Use `references/evidence.md` to track comparable results and budget across devices.
-2. Read `baseline/SKILL.md` before establishing the control on each requested device.
-3. Read `profile/SKILL.md` before choosing a change or reviewing the compilation strategy.
-   Follow only the applicable guides, in the order required by the backend.
-   - Before graph export or rewriting, read `references/export.md`.
-   - Before reducing precision or calibrating, read `references/quantize.md`.
-   - Before replacing a kernel or adding a plugin, read `optimize-kernel/SKILL.md`.
-   - Before building an engine or native library, read `build-candidate/SKILL.md`.
-4. Read `verify/SKILL.md` before testing correctness. Reject failing candidates.
-5. Read `benchmark/SKILL.md` before timing passing candidates against that device's control.
-6. Read `select-best/SKILL.md` before retaining a result, trying another change or stopping.
-   Track total device time and candidates. Reserve budget for final validation. Stop on
-   success, exhaustion of eligible changes or insufficient budget for the next job.
-
-## Build a smaller model in an approved plan
+# The Model Gear: a copy that is small and fast enough
 
 The other gears make a model more accurate. The Model Gear takes the best model and makes a copy of it at a
 lower precision. The copy is smaller and faster, and it loses some accuracy. One copy is one round of the loop:
@@ -83,6 +30,18 @@ every copy with its numbers and with what it misses.
 
 Nothing is trained, so a round costs less than one of the Data Gear: one evaluation, and the time to build and
 measure the engines.
+
+## Match the request to the plan
+
+Use the steps in `workflow.yaml`. Compare against the input checkpoint's score on the same frozen proxy.
+
+- `model-gear/ladder/pick` chooses the precision and `model-gear/quantize` creates the candidate.
+- `data-gear/evaluate` scores that PyTorch checkpoint. Keep the final test set out of selection.
+- `model-gear/export` writes the graphs. `model-gear/compile` builds the engines and `model-gear/measure`
+  benchmarks them on the planned deployment GPU at the approved batch size.
+- `model-gear/ladder/judge` checks the score and measurements together. Use `tried` to explain each decision.
+
+For an exploratory script, follow `run-code` if available. Keep its results separate from the plan's scores.
 
 ## Write the file
 

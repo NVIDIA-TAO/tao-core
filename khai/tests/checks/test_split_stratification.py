@@ -10,7 +10,6 @@ import runpy
 import pytest
 
 from khai.tests.checks.test_data_gear import DRIVER, bundle, canonical, execute, launch, pixel
-from khai.tests.checks.test_data_gear import program as program
 
 
 def _dataset(path, rows):
@@ -21,7 +20,7 @@ def _dataset(path, rows):
     return bundle(path, files.items())
 
 
-def test_multilabel_balance_is_optional_reproducible_and_group_safe(tmp_path, program):
+def test_multilabel_balance_is_optional_reproducible_and_group_safe(tmp_path):
     rows = [
         {"session": i // 2, "tags": ["foreground", i % 2, str(i % 2)], "label": "legacy"} for i in range(80)
     ]
@@ -29,10 +28,10 @@ def test_multilabel_balance_is_optional_reproducible_and_group_safe(tmp_path, pr
     # per session contribute, but repeated label IDs within one frame count once.
     for i, row in enumerate(rows[:12]):
         row["tags"].append(f"scarce{i // 6}")
-    src = _dataset(tmp_path / "dataset.tar", rows)
+    src = _dataset(tmp_path / "dataset", rows)
     args = ("--group-by", "session", "--stratify-by", "tags")
-    result, _ = execute(program, src, tmp_path / "first", *args)
-    rerun, _ = execute(program, src, tmp_path / "again", *args)
+    result, _ = execute(src, tmp_path / "first", *args)
+    rerun, _ = execute(src, tmp_path / "again", *args)
     assert result == rerun
     assert result["counts"] == {"train": 64, "val": 8, "test": 8}
     assert result["stratify_by"] == "tags"
@@ -53,21 +52,21 @@ def test_multilabel_balance_is_optional_reproducible_and_group_safe(tmp_path, pr
         assert hashlib.sha256(data.encode()).hexdigest() == result["annotation_sha256"][role]
     for row in rows:
         row["tags"].reverse()
-    reordered, _ = execute(program, _dataset(tmp_path / "reordered.tar", rows), tmp_path / "new", *args)
+    reordered, _ = execute(_dataset(tmp_path / "reordered", rows), tmp_path / "new", *args)
     assert reordered["assignments"] == result["assignments"]
-    original, _ = execute(program, src, tmp_path / "legacy", "--group-by", "session")
+    original, _ = execute(src, tmp_path / "legacy", "--group-by", "session")
     assert "coverage" not in original and "stratify_by" not in original
     for role, n in original["counts"].items():
         assert original["partitions"][role]["classes"] == {"legacy": n}
 
 
-def test_rare_labels_count_independent_groups_and_report_only_aggregates(tmp_path, program):
+def test_rare_labels_count_independent_groups_and_report_only_aggregates(tmp_path):
     rows = [{"sequence_id": i // 3, "topics": ["private-label"]} for i in range(30)]
     for row in rows[:6]:
         row["topics"].extend(["private-rare", "private-rare"])
     rows[9]["topics"] = []
-    src = _dataset(tmp_path / "dataset.tar", rows)
-    result = launch(program, src, tmp_path / "out", "--stratify-by", "topics")
+    src = _dataset(tmp_path / "dataset", rows)
+    result = launch("split", src, tmp_path / "out", "--stratify-by", "topics")
     assert result.returncode == 0, result.stderr
     assert "private" not in result.stdout
     summary = json.loads(result.stdout)
@@ -87,27 +86,27 @@ def test_rare_labels_count_independent_groups_and_report_only_aggregates(tmp_pat
     "value",
     [None, True, 1, "private", ["  "], [{}], [["nested"]], [False], [None], [3.5], ["v" * 513]],
 )
-def test_invalid_labels_refused_without_dropping_rows(tmp_path, program, value):
+def test_invalid_labels_refused_without_dropping_rows(tmp_path, value):
     rows = [{"topics": [1]}, {"topics": [2]}, {"topics": value}]
-    source = _dataset(tmp_path / "dataset.tar", rows)
-    result = launch(program, source, tmp_path / "out", "--stratify-by", "topics")
+    source = _dataset(tmp_path / "dataset", rows)
+    result = launch("split", source, tmp_path / "out", "--stratify-by", "topics")
     assert result.returncode and "stratification" in result.stderr
-    assert not result.stdout and not list((tmp_path / "out").iterdir())
+    assert not result.stdout and not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize("field", ["topics", "missing", "a.b", "scene_id"])
-def test_unusable_stratification_field_stops(tmp_path, program, field):
+def test_unusable_stratification_field_stops(tmp_path, field):
     rows = [{"topics": [], "scene_id": i} for i in range(10)]
-    source = _dataset(tmp_path / "dataset.tar", rows)
-    result = launch(program, source, tmp_path / "out", "--stratify-by", field)
-    assert result.returncode and not result.stdout and not list((tmp_path / "out").iterdir())
+    source = _dataset(tmp_path / "dataset", rows)
+    result = launch("split", source, tmp_path / "out", "--stratify-by", field)
+    assert result.returncode and not result.stdout and not (tmp_path / "out").exists()
 
 
-def test_stratification_needs_khai_annotations(tmp_path, program):
-    source = bundle(tmp_path / "data.tar", [(f"{i}.ppm", pixel(i)) for i in range(5)])
-    result = launch(program, source, tmp_path / "out", "--stratify-by", "topics")
+def test_stratification_needs_khai_annotations(tmp_path):
+    source = bundle(tmp_path / "data", [(f"{i}.ppm", pixel(i)) for i in range(5)])
+    result = launch("split", source, tmp_path / "out", "--stratify-by", "topics")
     assert result.returncode and "KHAI annotation field" in result.stderr
-    assert not list((tmp_path / "out").iterdir())
+    assert not (tmp_path / "out").exists()
 
 
 def test_stratification_bounds_occurrences_and_distinct_labels():

@@ -12,14 +12,12 @@ import pytest
 import yaml
 
 from khai.core.contracts.agents import AgentRef
-from khai.core.contracts.llm import AgentModelConfig, FinishReason, LLMTurn, ModelCapabilities, ModelRef, Role
+from khai.core.contracts.llm import AgentModelConfig, ModelRef, Role
 from khai.core.contracts.tools import ToolCall, ToolFailureKind
 from khai.core.errors import ValidationError
 from khai.harness.agents.definitions import AgentDefinition, ExecutionLimits
 from khai.harness.agents.instructions import agent_instructions
 from khai.harness.agents.plan_supervisor import PROCEDURES, plan_supervisor_definition
-from khai.harness.context.builder import ContextBuilder, ContextInput
-from khai.harness.skill_workflows import compile_workflows
 from khai.harness.skills import (
     MAX_FILE_BYTES,
     SKILL_LOAD,
@@ -28,7 +26,6 @@ from khai.harness.skills import (
     load_skills,
 )
 from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
-from khai.harness.tools.loop import run_tool_loop
 from khai.harness.tools.registry import ToolContext, ToolEffect, ToolRegistry
 
 PACKAGE = Path(__file__).resolve().parents[3]
@@ -64,15 +61,11 @@ def write_skill(root: Path, name: str, description: str = "Use it when testing."
     return folder
 
 
-def load(skills, *, allowed=None, turn=None, **arguments):
+def load(skills, **arguments):
     """Call ``skill_load`` through the dispatcher, as an agent's tool call does."""
     dispatcher = ToolDispatcher(ToolRegistry((skills.binding(),)))
     context = DispatchContext(
-        allowed_tools=(skills.ref,),
-        tool_timeout_seconds=5,
-        tool_context=turn or ToolContext(
-            owner="owner", allowed_skills=tuple(skills.skills) if allowed is None else allowed
-        ),
+        allowed_tools=(skills.ref,), tool_timeout_seconds=5, tool_context=ToolContext(owner="owner")
     )
     call = ToolCall(call_id="c1", name=SKILL_LOAD, arguments=arguments)
     return asyncio.run(dispatcher.invoke(call, context))
@@ -115,6 +108,35 @@ def test_a_skill_in_the_folder_of_another_has_both_names_and_its_own_files(tmp_p
         load_skills(tmp_path)
 
 
+def test_only_explicit_guides_share_their_parents_grant(tmp_path):
+    outer = write_skill(tmp_path, "manual")
+    front = "name: {}\ndescription: Read me.\nmetadata: {{khai-guide: true}}\n"
+    write_skill(outer, "guide", front=front.format("guide"), files={"notes.md": "Details"})
+    write_skill(outer, "other")
+    write_skill(outer, "step", front=front.format("step"), files={"skill.yaml": "name: step"})
+    write_skill(outer, "plan", front=front.format("plan"), files={"workflow.yaml": "steps: []"})
+    write_skill(outer, "compose", front=front.format("compose") + "steps: [step]\n")
+
+    skills = load_skills(tmp_path)
+    assert set(skills.skills) == {"manual", "manual/other", "manual/step", "manual/plan", "manual/compose"}
+    manual = skills.only(("manual",), "planning")
+    assert load(manual, name="manual", file="guide/notes.md").output["content"] == "Details"
+    assert load(manual, name="manual", file="guide/SKILL.md").ok
+    assert not load(manual, name="manual/guide").ok
+    for name in ("step", "plan", "compose", "other"):
+        assert not load(manual, name=f"manual/{name}").ok
+        assert not load(manual, name="manual", file=f"{name}/SKILL.md").ok
+
+
+def test_guides_must_be_valid_even_when_read_as_files(tmp_path):
+    outer = write_skill(tmp_path, "manual")
+    front = "name: category\ndescription: Guide.\nmetadata: {khai-guide: true}\n"
+    category = write_skill(outer, "category", front=front)
+    write_skill(category, "detail", front="name: wrong\ndescription: Details.\n")
+    with pytest.raises(ValidationError, match="name must be the folder's"):
+        load_skills(tmp_path)
+
+
 def test_the_index_lists_the_named_skills_names_and_descriptions_but_no_instructions(tmp_path):
     write_skill(tmp_path, "mining", "Use it to mine.", "SECRET PROCEDURE")
     write_skill(tmp_path, "export", "Use it to export.")
@@ -136,9 +158,6 @@ def test_add_to_appends_the_index_and_the_skill_load_tool(tmp_path):
 
     assert added.instructions == "Supervise.\n\n" + skills.index(["mining"])
     assert added.allowed_tools == (SKILL_LOAD_REF,)
-    assert added.allowed_skills == ("mining",)
-    dispatcher = ToolDispatcher(ToolRegistry((skills.binding(),)))
-    assert added.fingerprint(dispatcher) != replace(added, allowed_skills=()).fingerprint(dispatcher)
     assert "SECRET PROCEDURE" not in added.instructions
     with pytest.raises(ValidationError) as error:
         skills.add_to(AGENT, ["mining", "export"])
@@ -286,6 +305,11 @@ def test_an_agent_can_read_every_text_of_a_skill_but_not_every_program(tmp_path,
     with pytest.raises(ValidationError, match=f"notes.md is {reason}"):
         load_skills(tmp_path)
 
+    child = write_skill(folder, "child")
+    (folder / "notes.md").replace(child / "SKILL.md")
+    with pytest.raises(ValidationError, match=f"SKILL.md is {reason}"):
+        load_skills(tmp_path)
+
 
 def test_missing_skill_file_and_missing_folder_stop_loading(tmp_path):
     (tmp_path / "mining" / "reference").mkdir(parents=True)
@@ -352,6 +376,28 @@ def test_the_shipped_skills_load_and_the_supervisor_names_only_shipped_skills():
         assert f"`{name}`" in instructions
 
 
+def test_model_catalog_links_to_categories_and_models_under_one_grant():
+    bundle = load_skills()
+    catalog = bundle.only(("model-catalog",), "intake")
+    assert "model-catalog" not in bundle.of_gears()
+    assert not any(name.startswith("model-catalog/") for name in bundle.skills)
+    master = load(catalog, name="model-catalog").output["instructions"]
+    for category, models in {
+        "depth-estimation": ("fast-foundation-stereo", "foundation-stereo"),
+        "image-retrieval": ("dinov3",),
+        "multimodal": ("siglip2", "siglip2-pas"),
+        "pose-estimation": ("foundation-pose",),
+        "segmentation": ("mask-grounding-dino", "oneformer", "segformer"),
+    }.items():
+        category_file = f"{category}/SKILL.md"
+        assert category_file in master
+        guide = load(catalog, name="model-catalog", file=category_file).output["content"]
+        for model in models:
+            path = f"{category}/{model}/SKILL.md"
+            assert path in guide
+            assert load(catalog, name="model-catalog", file=path).ok
+
+
 def test_the_plan_supervisor_sees_its_skills_index_and_summarizes_long_tool_results():
     skills = load_skills()
 
@@ -383,257 +429,3 @@ def test_every_shipped_skill_file_is_packaged():
     }
 
     assert shipped and shipped <= packaged
-
-
-def test_all_references_are_validated_but_only_selected_files_are_served_and_fingerprinted(tmp_path):
-    folder = write_skill(
-        tmp_path, "example",
-        front="name: example\ndescription: d\nmetadata:\n  khai-files: notes.md examples/a.json\n",
-        files={"notes.md": "guide", "examples/a.json": "{}", "scripts/host.py": "print(1)"},
-    )
-    skills = load_skills(tmp_path)
-    assert set(skills.skills["example"].files) == {"notes.md", "examples/a.json"}
-    assert not load(skills, name="example", file="scripts/host.py").ok
-    host = folder / "scripts/host.py"
-    host.write_bytes(b"\xff")
-    with pytest.raises(ValidationError, match="UTF-8"):
-        load_skills(tmp_path)
-    host.write_bytes(b"x" * (MAX_FILE_BYTES + 1))
-    with pytest.raises(ValidationError, match="larger than"):
-        load_skills(tmp_path)
-    host.write_text("print(2)")
-    assert load_skills(tmp_path).digest == skills.digest
-    (folder / "notes.md").write_text("updated")
-    assert load_skills(tmp_path).digest != skills.digest
-    (folder / "notes.md").write_text("x" * (MAX_FILE_BYTES + 1))
-    with pytest.raises(ValidationError, match="larger than"):
-        load_skills(tmp_path)
-
-
-@pytest.mark.parametrize(
-    "metadata", ["[]", "{khai-files: []}", "{khai-files: missing}", "{khai-files: ../a}"]
-)
-def test_invalid_reference_lists_stop_loading(tmp_path, metadata):
-    (tmp_path / "a").write_text("unrelated")
-    write_skill(tmp_path, "example", front=f"name: example\ndescription: d\nmetadata: {metadata}\n")
-    with pytest.raises(ValidationError, match="metadata"):
-        load_skills(tmp_path)
-
-
-@pytest.mark.parametrize(("folder", "name", "description", "body"), [
-    ("resize", "crop", "d", "Do it."),
-    ("bad_name", "bad_name", "d", "Do it."),
-    ("x" * 65, "x" * 65, "d", "Do it."),
-    ("resize", "resize", "x" * 1025, "Do it."),
-    ("resize", "resize", "", "Do it."),
-    ("resize", "resize", "d", ""),
-])
-def test_nested_guide_must_match_its_own_folder_and_format(tmp_path, folder, name, description, body):
-    root = write_skill(tmp_path, "prepare")
-    write_skill(root, folder, body=body, front=f"name: {name}\ndescription: {description}\n")
-    with pytest.raises(ValidationError) as error:
-        load_skills(tmp_path)
-    assert error.value.code == "invalid_skill"
-    assert error.value.detail["path"] == str(root / folder)
-
-
-def write_guide(root, name, body="Read me."):
-    front = f"name: {name}\ndescription: Private operation.\nmetadata: {{khai-guide: true}}\n"
-    return write_skill(root, name, front=front, body=body)
-
-
-def test_operations_are_discovered_through_their_own_workflow_per_invocation(tmp_path):
-    for name in ("first", "second"):
-        root = write_skill(tmp_path, name, body="Read crop/SKILL.md.")
-        write_guide(root, "crop", body=f"Do {name}.")
-    skills = load_skills(tmp_path)
-    assert set(skills.skills) == {"first", "second"}
-    assert "crop" not in skills.index(["first", "second"])
-    turn = ToolContext(owner="o", allowed_skills=("first", "second"))
-    assert not load(skills, name="crop", turn=turn).ok
-    for file in ("crop/SKILL.md", "missing"):
-        refused = load(skills, name="first", file=file, turn=turn)
-        assert refused.failure.kind is ToolFailureKind.INVALID_ARGUMENTS
-        assert "crop" not in refused.failure.message
-    assert load(skills, name="first", turn=turn).output["files"] == ("crop/SKILL.md",)
-    assert "Do first." in load(skills, name="first", file="crop/SKILL.md", turn=turn).output["content"]
-    assert not load(skills, name="second", file="crop/SKILL.md", turn=turn).ok
-    assert not load(skills, name="first", file="crop/SKILL.md").ok
-
-
-@pytest.mark.parametrize(("master", "operations"), [
-    ("run-code", "environments workspace execute approval processes artifacts compare recovery"),
-    ("data-gear", "inspect convert split data-aug data-gen"),
-    ("model-gear", "inspect baseline profile build-candidate "
-                   "optimize-kernel benchmark verify select-best"),
-])
-def test_intake_masters_advertise_each_operation_only_after_loading(master, operations):
-    skills = load_skills(names=("run-code", "model-gear", "data-gear"))
-    turn = ToolContext(owner="owner", allowed_skills=(master,))
-    other = "model-gear" if master == "run-code" else "run-code"
-    assert not load(skills, name=other, turn=turn).ok
-    paths = {f"{name}/SKILL.md" for name in operations.split()}
-    for path in paths:
-        assert not load(skills, name=master, file=path, turn=turn).ok
-    guide = load(skills, name=master, turn=turn)
-    assert paths == {path for path in guide.output["files"] if path.endswith("SKILL.md")}
-    for path in paths:
-        assert path in guide.output["instructions"]
-        assert load(skills, name=master, file=path, turn=turn).ok
-    assert not load(skills, name="optimize", turn=turn).ok
-    assert not load(skills, name=master, file="optimize/SKILL.md", turn=turn).ok
-
-
-@pytest.mark.parametrize("category,model", [
-    ("depth-estimation", "fast-foundation-stereo"),
-    ("depth-estimation", "foundation-stereo"),
-    ("image-retrieval", "dinov3"),
-    ("multimodal", "siglip2"),
-    ("multimodal", "siglip2-pas"),
-    ("pose-estimation", "foundation-pose"),
-    ("segmentation", "mask-grounding-dino"),
-    ("segmentation", "oneformer"),
-    ("segmentation", "segformer"),
-])
-def test_model_catalog_routes_through_task_categories(category, model):
-    bundle = load_skills(names=("model-catalog",))
-    turn = ToolContext(owner="owner", allowed_skills=("model-catalog",))
-    category_path = f"{category}/SKILL.md"
-    model_path = f"{category}/{model}/SKILL.md"
-    for path in (category_path, model_path):
-        assert not load(bundle, name="model-catalog", file=path, turn=turn).ok
-    master = load(bundle, name="model-catalog", turn=turn)
-    assert category_path in master.output["instructions"]
-    task = load(bundle, name="model-catalog", file=category_path, turn=turn)
-    assert model_path in task.output["content"]
-    guide = load(bundle, name="model-catalog", file=model_path, turn=turn)
-    assert guide.ok and "catalog" in guide.output["content"]
-    assert not load(bundle, name=model, turn=turn).ok
-    assert not load(bundle, name=category, turn=turn).ok
-    assert not compile_workflows(bundle)
-
-
-def test_scratch_bundle_checks_and_fingerprints_only_its_selected_skill(tmp_path):
-    write_skill(tmp_path, "run-code")
-    initial = load_skills(tmp_path)
-    write_skill(tmp_path, "supervisor", body="")
-
-    scratch = load_skills(tmp_path, names=("run-code",))
-
-    assert scratch.digest == initial.digest and list(scratch.skills) == ["run-code"]
-    with pytest.raises(ValidationError, match="instructions are empty"):
-        load_skills(tmp_path)
-    with pytest.raises(ValidationError, match="do not exist"):
-        load_skills(tmp_path, names=("missing",))
-
-
-def test_one_loader_enforces_each_agents_index_for_instructions_files_and_errors(tmp_path):
-    write_skill(tmp_path, "run-code")
-    write_skill(tmp_path, "supervisor", body="PRIVATE", files={"notes.md": "PRIVATE"})
-    skills = load_skills(tmp_path)
-
-    assert load(skills, allowed=("run-code",), name="run-code").ok
-    assert load(skills, allowed=("supervisor",), name="supervisor", file="notes.md").ok
-    for arguments in ({"name": "supervisor"}, {"name": "supervisor", "file": "notes.md"}):
-        result = load(skills, allowed=("run-code",), **arguments)
-        assert result.failure.kind is ToolFailureKind.INVALID_ARGUMENTS
-        assert "PRIVATE" not in str(result.to_dict())
-    unknown = load(skills, allowed=("run-code",), name="missing")
-    assert "supervisor" not in unknown.failure.message
-    assert not load(skills, allowed=(), name="run-code").ok
-
-
-def test_each_invocation_uses_the_definition_grants_even_if_the_context_had_others(tmp_path):
-    write_skill(tmp_path, "run-code")
-    write_skill(tmp_path, "supervisor")
-    skills = load_skills(tmp_path)
-    definition = AgentDefinition(
-        ref=AgentRef(name="agent", version="1"),
-        instructions="Calculate.",
-        instruction_role=Role.SYSTEM,
-        model=MODEL,
-        limits=LIMITS,
-    )
-    builder = ContextBuilder(
-        ToolDispatcher(ToolRegistry((skills.binding(),))),
-        ModelCapabilities(max_context_tokens=8192, max_output_tokens=512, supports_tools=True),
-    )
-    inputs = ContextInput(definition=skills.add_to(definition, ["run-code"]), task={"instruction": "go"})
-    turn = ToolContext(owner="s", allowed_skills=("supervisor",))
-    calls = tuple(
-        ToolCall(call_id=name, name=SKILL_LOAD, arguments={"name": name})
-        for name in ("supervisor", "run-code")
-    )
-
-    class Model:
-        async def generate(self, request):
-            if request.messages[-1].role is Role.TOOL:
-                return LLMTurn(text="done", finish_reason=FinishReason.END_TURN)
-            return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE, tool_calls=calls)
-
-    result = asyncio.run(run_tool_loop(Model(), builder, inputs, turn))
-    _, refused, granted = result.exchange
-    assert not refused.tool_result.ok
-    assert granted.tool_result.output["skill"] == "run-code"
-
-
-def test_resumed_invocation_recovers_workflow_reads_only_from_its_exchange(tmp_path):
-    folder = write_skill(tmp_path, "prepare", body="Read crop/SKILL.md.")
-    write_guide(folder, "crop")
-    skills = load_skills(tmp_path)
-    definition = AgentDefinition(
-        ref=AgentRef(name="agent", version="1"), instructions="Prepare.", instruction_role=Role.SYSTEM,
-        model=MODEL, limits=LIMITS,
-    )
-    builder = ContextBuilder(
-        ToolDispatcher(ToolRegistry((skills.binding(),))),
-        ModelCapabilities(max_context_tokens=8192, max_output_tokens=512, supports_tools=True),
-    )
-    inputs = ContextInput(definition=skills.add_to(definition, ["prepare"]), task={"instruction": "go"})
-
-    class Read:
-        def __init__(self, call_id, **arguments):
-            self.call = ToolCall(call_id=call_id, name=SKILL_LOAD, arguments={"name": "prepare", **arguments})
-
-        async def generate(self, request):
-            if request.messages[-1].tool_call_id == self.call.call_id:
-                return LLMTurn(text="done", finish_reason=FinishReason.END_TURN)
-            return LLMTurn(text="", finish_reason=FinishReason.TOOL_USE, tool_calls=(self.call,))
-
-    first = asyncio.run(run_tool_loop(Read("meta"), builder, inputs, ToolContext(owner="s")))
-    resumed = replace(inputs, exchange=first.exchange)
-    turn = ToolContext(owner="s")
-    operation = Read("op", file="crop/SKILL.md")
-    continued = asyncio.run(run_tool_loop(operation, builder, resumed, turn))
-    assert continued.exchange[-1].tool_result.ok
-    fresh = asyncio.run(run_tool_loop(operation, builder, inputs, turn))
-    assert not fresh.exchange[-1].tool_result.ok
-
-
-def test_bulk_load_respects_grants_and_unlocks_guides_only_on_success(tmp_path):
-    first = write_skill(tmp_path, "first", body="Read op/SKILL.md.")
-    write_guide(first, "op")
-    write_skill(tmp_path, "second")
-    skills = load_skills(tmp_path)
-    turn = ToolContext(owner="agent", allowed_skills=("first",))
-    assert not load(skills, names=["first", "second"], turn=turn).ok
-    assert not load(skills, name="first", file="op/SKILL.md", turn=turn).ok
-    assert load(skills, names=["first"], turn=turn).ok
-    assert load(skills, name="first", file="op/SKILL.md", turn=turn).ok
-
-
-def test_native_gear_workflows_coexist_with_direct_commands_without_cross_grants():
-    bundle = load_skills()
-    assert {"deft", "next-teacher"}.isdisjoint(bundle.skills)
-    assert set(bundle.masters()) == {"data-gear", "model-gear", "hpo-gear"}
-    assert "data-gear/train" in bundle.of_gears() and "data-gear/split" not in bundle.of_gears()
-    turn = ToolContext(owner="agent", allowed_skills=("data-gear",))
-    assert load(bundle, name="data-gear", turn=turn).ok
-    assert load(bundle, name="data-gear", file="split/command.yml", turn=turn).ok
-    assert not load(bundle, name="data-gear", file="train/skill.yaml", turn=turn).ok
-    assert not load(bundle, name="data-gear/train", turn=turn).ok
-    flows = compile_workflows(bundle)
-    assert set(flows) == {"data-gear", "data-gear/inspect", "data-gear/convert", "model-gear"}
-    assert [step.uses for step in flows["data-gear"].definition.steps] == ["data-gear/split"]
-    assert flows["data-gear"].definition.delivery == "dataset_split"
-    assert flows["model-gear"].definition.delivery is None

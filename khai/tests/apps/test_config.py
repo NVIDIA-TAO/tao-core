@@ -77,6 +77,14 @@ class AppConfigTests(unittest.TestCase):
             self.assertIn(replacement, caught.exception.info.message)
             self.assertNotIn("anything", caught.exception.info.message)
 
+    def test_worker_scripts_use_only_a_pinned_exec_image_in_every_gateway_deployment(self):
+        pinned = "registry.example/tao-pytorch@sha256:" + "a" * 64
+        for mode in ("host", "docker", "openshell"):
+            env = {**AGENT, "KHAI_DEPLOY_MODE": mode}
+            for value, expected in (("", None), ("tools:1", None), (pinned, pinned)):
+                config = AppConfig.from_environment({**env, "KHAI_EXEC_IMAGE": value})
+                self.assertEqual(config.worker_exec_image, expected)
+
     def test_agents_get_a_code_sandbox_image_only_when_the_gateway_runs_on_the_host(self):
         self.assertEqual(AppConfig.from_environment(AGENT).exec_image, DEFAULT_EXEC_IMAGE)
         chosen = {**AGENT, "KHAI_DEPLOY_MODE": "host", "KHAI_EXEC_IMAGE": " tools:1 "}

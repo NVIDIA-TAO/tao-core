@@ -2,10 +2,6 @@
 
 These contracts describe a Project's persistent container and the operation Jobs executed inside it. They are passive schema-one records; lifecycle implementation, SSH, databases and storage providers belong in integrations. Scientific operation payloads and the DEFT loop are outside these contracts.
 
-[Enrolled worker channels](../integrations/worker-protocol.md#shared-openshell-listener) distinguish
-script and target workers from managed workflow workers. The gateway selects the permitted role before
-dispatch. Only the workflow worker can request the files and credentials of its own managed jobs.
-
 ## Project container lifecycle
 
 - `ProjectKey` contains owner/workspace `AccessScope`, configured `target_id`, `plan_id` and `project_id`. `project_key(JobKey)` preserves these fields while leaving out Run and Job identifiers. Multiple Runs and Jobs in the same Project share its container; different Projects do not.

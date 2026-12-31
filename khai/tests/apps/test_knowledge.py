@@ -633,8 +633,8 @@ def test_gateway_rag_and_worker_resources_close_together_even_on_failure(failure
         assert events[-5:] == [
             "plan_stop",
             "smoke_close",
+            "chat_close",  # release standalone sandboxes while workers are still connected
             "listener_close",
-            "chat_close",
             "rag_close",
         ]
 
@@ -684,7 +684,6 @@ def test_factory_closes_rag_when_worker_composition_fails_before_chat(tmp_path):
 def test_gateway_construction_failure_closes_rag_resources(tmp_path):
     application = SimpleNamespace(
         sessions=SimpleNamespace(),
-        host_inputs=lambda *_: None,
         chat=None,
         plans=None,
         worker_listener=None,

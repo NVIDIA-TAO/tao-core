@@ -45,7 +45,7 @@ from khai.core.errors import KhaiError
 from khai.core.workflow.names import Cause
 from khai.harness.masking import mask_secrets
 from khai.harness.workflow.files import NotMoved, Relay
-from khai.harness.workflow.steps import StepCall, StepDeferred, StepFailed
+from khai.harness.workflow.steps import ScriptCall, StepCall, StepDeferred, StepFailed
 
 # What a container itself runs until its program comes: nothing. Any image has a shell.
 KEEP_OPEN = ("sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done")
@@ -110,7 +110,7 @@ class Computes(Protocol):
         ...
 
 
-def try_name(call: StepCall) -> str:
+def try_name(call: StepCall | ScriptCall) -> str:
     """The name of a try's container, of its program and of its folder. A step that waited may start on
     another worker or on other GPUs without using up a try, so these are part of the name."""
     key, place = call.key, call.placement
@@ -141,7 +141,7 @@ class NotConfirmed(Exception):
 class Container:
     """The container of the try ``call`` on its worker. ``compute``: the gateway's compute for that worker."""
 
-    def __init__(self, compute: Any, call: StepCall) -> None:
+    def __init__(self, compute: Any, call: StepCall | ScriptCall) -> None:
         self.compute, self.call, self.name = compute, call, try_name(call)
         self.worker_id = call.placement.worker_id
         self.poll_seconds = compute.timings.poll_seconds

@@ -23,9 +23,10 @@ from typing import Any
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import OutdatedWorker, WorkerRegistration
 from khai.core.errors import ProviderError, ValidationError
+from khai.core.interfaces.sandbox import INTAKE_SCRIPTS
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.backends._base import TransportComputePlugin
-from khai.integrations.compute.connections import WorkerEndpoint, WorkerView
+from khai.integrations.compute.connections import HostWorkerListener
 from khai.integrations.compute.controller import ComputeController
 from khai.integrations.compute.journal import JobJournal
 from khai.integrations.compute.projects import ProjectJournal
@@ -50,7 +51,7 @@ class RegisteredComputePlugin(TransportComputePlugin):
         scope: AccessScope,
         target_id: str,
         *,
-        listener: WorkerEndpoint | None = None,
+        listener: HostWorkerListener | None = None,
         worker_id: str | None = None,
         transport: WorkerTransport | None = None,
         require_loopback: bool = False,
@@ -82,26 +83,17 @@ class RegisteredComputePlugin(TransportComputePlugin):
 
 
 def registered_controller(
-    listener: WorkerEndpoint,
+    listener: HostWorkerListener,
     registration: WorkerRegistration,
     journals: Path,
     telemetry: TelemetryRecorder | None = None,
-    *,
-    pin_registration: bool = False,
 ) -> ComputeController:
     """A ComputeController for one worker registered with ``listener``: its plugin, and the Job and
     Project journals in ``journals`` (``jobs.sqlite``, ``projects.sqlite``; the folder is created).
-    ``pin_registration`` prevents dispatch after that worker's identity or advertised devices change.
     Blocking file I/O: call it off the event loop."""
-    if pin_registration:
-        plugin = RegisteredComputePlugin(
-            registration.scope, registration.target_id,
-            transport=listener.transport(registration.worker_id, expected=registration),
-        )
-    else:
-        plugin = RegisteredComputePlugin(
-            registration.scope, registration.target_id, listener=listener, worker_id=registration.worker_id
-        )
+    plugin = RegisteredComputePlugin(
+        registration.scope, registration.target_id, listener=listener, worker_id=registration.worker_id
+    )
     journals.mkdir(parents=True, exist_ok=True)
     return ComputeController(
         scope=registration.scope,
@@ -174,7 +166,7 @@ class RegisteredCompute:
     @classmethod
     def on_listener(
         cls,
-        listener: WorkerEndpoint,
+        listener: HostWorkerListener,
         journals: Path,
         worker_id: str | None = None,
         timings: ComputeTimings = ComputeTimings(),
@@ -198,7 +190,28 @@ class RegisteredCompute:
                 raise ProviderError(
                     "compute_worker_unavailable", f"No {worker} registered within {wait:g} s", retryable=True
                 ) from None
-            return await asyncio.to_thread(registered_controller, listener, registration, journals, telemetry)
+            controller = await asyncio.to_thread(
+                registered_controller, listener, registration, journals, telemetry
+            )
+            # Called once under the connection lock, before this gateway starts work on the worker.
+            # A standalone script cannot resume. Release only its orphaned projects, never plan steps.
+            for entry in await asyncio.to_thread(controller.projects.active_entries):
+                key = entry.handle.key
+                if (
+                    key.plan_id == INTAKE_SCRIPTS
+                    and key.scope == registration.scope
+                    and key.target_id == registration.target_id
+                ):
+                    deadline = time.monotonic() + timings.worker_wait_seconds
+                    while not (await controller.get_project(entry.handle)).state.terminal:
+                        if (await controller.cancel_project(entry.handle)).state.terminal:
+                            break
+                        if time.monotonic() >= deadline:
+                            raise ProviderError(
+                                "sandbox_close_unconfirmed", "A previous Intake sandbox has not stopped"
+                            )
+                        await asyncio.sleep(timings.poll_seconds)
+            return controller
 
         return cls(connect, timings, uploads, downloads)
 
@@ -312,7 +325,7 @@ class WorkerComputes:
 
     def __init__(
         self,
-        listener: WorkerEndpoint,
+        listener: HostWorkerListener,
         journals: Path,
         worker_id: str | None = None,
         timings: ComputeTimings = ComputeTimings(),
@@ -323,11 +336,6 @@ class WorkerComputes:
         telemetry: TelemetryRecorder | None = None,
     ) -> None:
         self.relay = relay
-        if isinstance(listener, WorkerView):
-            if listener.runtime != "docker":
-                raise ValidationError("invalid_worker_bindings", "Training requires a workflow worker")
-            if worker_id is not None:
-                listener.binding(worker_id)
         self.listener, self.journals, self.worker_id = listener, journals, worker_id
         self.timings, self.uploads, self.downloads, self.telemetry = timings, uploads, downloads, telemetry
         self._computes: dict[str, RegisteredCompute] = {}
@@ -360,10 +368,6 @@ class WorkerComputes:
 
     def for_worker(self, worker_id: str) -> RegisteredCompute:
         """The compute of worker ``worker_id``, made on first use and kept."""
-        if isinstance(self.listener, WorkerView):
-            self.listener.binding(worker_id)
-            if self.worker_id is not None and worker_id != self.worker_id:
-                raise ValidationError("unknown_worker", "Training is pinned to a different GPU worker")
         with self._lock:
             compute = self._computes.get(worker_id)
             if compute is None:

@@ -56,22 +56,13 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from khai.core.contracts.jobs import BindMount
 from khai.core.contracts.sandboxes import INTERPRETERS
 from khai.core.errors import ProviderError, ValidationError
-from khai.core.interfaces.sandbox import (
-    MAX_READ_BYTES,
-    MAX_SESSION_OUTPUT_BYTES,
-    MAX_SESSION_SCRIPT_BYTES,
-    closed_in,
-)
+from khai.core.interfaces.sandbox import MAX_READ_BYTES, closed_in
 from khai.integrations.sandbox import confine
-
-if TYPE_CHECKING:
-    from khai.integrations.sandbox.session import OpenShellSandboxSettings as SessionSettings
-    from khai.integrations.storage.local_datasets import DirectoryRef
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -80,36 +71,15 @@ WORKSPACE = "default"
 WORKDIR = "/sandbox"
 TIMEOUT_EXIT_CODE = 124  # what OpenShell reports when a command passes its timeout
 HEAD_BYTES = TAIL_BYTES = 4096  # of each output stream
-MAX_SCRIPT_BYTES = MAX_SESSION_SCRIPT_BYTES  # an exec request, stdin included, must stay under about 1 MiB
-MAX_OUTPUT_BYTES = MAX_SESSION_OUTPUT_BYTES  # a script that prints more is stopped
+MAX_SCRIPT_BYTES = 512 * 1024  # an exec request, stdin included, must stay under about 1 MiB
+MAX_OUTPUT_BYTES = 16 * 1024 * 1024  # a script that prints more is stopped
 MAX_RUNNING = 16  # scripts at a time; more wait for one to end
 READ_SECONDS = 60  # for one part of a file
 CLOSE_SECONDS = 35.0  # how long ``close`` waits for a sandbox being made: one call of the SDK takes up to 30
 SYSTEM_READ_ONLY = ("/bin", "/usr", "/lib", "/opt", "/proc", "/dev/urandom", "/etc", "/var/log")
-SESSION_READ_ONLY = (
-    "/bin", "/usr", "/lib", "/lib64", "/proc", "/dev/urandom", "/dev/random", "/dev/zero", "/etc",
-    "/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/pids.max",
-)
 READ_WRITE = ("/tmp", "/dev/null", "/dev/shm")
 CUDA_WRITE = ("/dev", "/proc")  # what CUDA cannot start without, for a script in a sandbox with GPUs
 COMMANDS = {"bash": ("bash", "-s", "--"), "python": ("python3", "-")}
-# Executed before any agent script in a new sandbox. The image must actually run unprivileged
-# with finite CPU, memory and process ceilings, including any descendants.
-PROBE = """\
-import os, pathlib, shutil
-def limit(name):
-    return pathlib.Path('/sys/fs/cgroup', name).read_text().strip()
-cpu, period = map(int, limit('cpu.max').split())
-if not (
-    0 < cpu <= 2 * period
-    and 0 < int(limit('memory.max')) <= 4 * 1024**3
-    and 0 < int(limit('pids.max')) <= 2048
-    and os.getuid() != 0 and os.access('.', os.W_OK) and shutil.which('bash')
-):
-    raise SystemExit(1)
-"""
-
-
 # Print one part of a file, behind a line that sets PATH, OFFSET and SIZE.
 READ_FILE = """
 import os, stat, sys
@@ -169,35 +139,6 @@ class OpenShellSandboxSettings:
     cpu: str = "2"
     memory: str = "4Gi"
     ready_timeout_seconds: float = 300.0
-
-
-def sandbox_spec(
-    settings: OpenShellSandboxSettings | SessionSettings, inputs: tuple[DirectoryRef, ...] = (),
-) -> Any:
-    """Build a CPU, GPU or leased session request without importing the host session provider."""
-    from openshell._proto import openshell_pb2, sandbox_pb2
-
-    read_only_paths = (*settings.read_only, *(path for path, _, _ in inputs))
-    policy = sandbox_pb2.SandboxPolicy(
-        version=1,
-        filesystem=sandbox_pb2.FilesystemPolicy(
-            include_workdir=True,
-            read_only=[*SESSION_READ_ONLY, *read_only_paths],
-            read_write=[*READ_WRITE, *settings.writable],
-        ),
-        landlock=sandbox_pb2.LandlockPolicy(compatibility="best_effort"),
-    )  # no network policy: no egress
-    template = openshell_pb2.SandboxTemplate(image=settings.image)
-    spec = openshell_pb2.SandboxSpec(template=template, policy=policy)
-    spec.template.resources.update({"limits": {"cpu": settings.cpu, "memory": settings.memory}})
-    if read_only_paths or settings.writable:
-        mounts = [
-            {"type": "bind", "source": path, "target": path, "read_only": read_only}
-            for paths, read_only in ((read_only_paths, True), (settings.writable, False))
-            for path in paths
-        ]
-        spec.template.driver_config.update({"docker": {"mounts": mounts}})
-    return spec
 
 
 class OpenShellSandbox:
@@ -484,11 +425,6 @@ class OutputCapture:
     def __init__(self) -> None:
         self.head, self.tail, self.omitted = bytearray(), bytearray(), 0
 
-    @property
-    def size(self) -> int:
-        """Bytes observed, including the middle of a truncated stream."""
-        return len(self.head) + self.omitted + len(self.tail)
-
     def add(self, data: bytes) -> None:
         room = HEAD_BYTES - len(self.head)
         if room > 0:
@@ -500,9 +436,7 @@ class OutputCapture:
             del self.tail[:-TAIL_BYTES]
 
     def text(self) -> str:
-        if not self.omitted:
-            return (self.head + self.tail).decode("utf-8", "replace")
-        middle = f"\n[... {self.omitted} bytes left out ...]\n"
+        middle = f"\n[... {self.omitted} bytes left out ...]\n" if self.omitted else ""
         return self.head.decode("utf-8", "replace") + middle + self.tail.decode("utf-8", "replace")
 
 

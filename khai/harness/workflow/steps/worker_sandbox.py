@@ -21,12 +21,14 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from khai.core.contracts.sandboxes import MAX_PART_BYTES, CodeRun, FilePart
-from khai.core.errors import KhaiError
+from khai.core.errors import KhaiError, ProviderError
 from khai.core.workflow.names import Cause
 from khai.harness.logs import log_event
 from khai.harness.workflow.files import StepFiles, carried
 from khai.harness.workflow.site_containers import SiteContainers
-from khai.harness.workflow.steps import StepCall, StepFailed
+from khai.harness.workflow.steps import ScriptCall, StepCall, StepDeferred, StepFailed
+from khai.harness.workflow.store import StepKey, WorkflowStore
+from khai.harness.workflow.workers import Placement, free_gpus
 
 _LOGGER = logging.getLogger(__name__)
 PAUSE_SECONDS, MAX_PAUSE_SECONDS = 0.2, 2.0  # between two questions about a script
@@ -46,7 +48,7 @@ class WorkerSandbox:
     def __init__(
         self,
         containers: SiteContainers,
-        call: StepCall,
+        call: StepCall | ScriptCall,
         closed: Callable[[], Sequence[str]],
         give_up: Callable[[StepFailed], None],
     ) -> None:
@@ -54,7 +56,7 @@ class WorkerSandbox:
         self._closed, self._give_up = closed, give_up
         self.seconds, self.uncertain = 0.0, False
 
-    def open(self, files: StepFiles) -> None:
+    def open(self, files: StepFiles | None) -> None:
         """Open the container, give the worker the ``files`` that it lacks, and let it make the sandbox. It
         blocks for as long as this takes. ``StepDeferred`` when the worker cannot take the step now,
         ``StepFailed`` when it cannot at all."""
@@ -63,15 +65,16 @@ class WorkerSandbox:
         with self.containers.told(call):
             if container.is_open():  # by a gateway that broke off
                 container.close()
-            way = self.containers.way(worker, container)
-            # files that were carried there belong to the worker's own account, and else to this one's
-            user = None if carried(way) else site.user or _own_user()
-            profile = self.containers.profile(call, way.mounts(files), user)
+            # A standalone script travels in CodeRun. It has no site files or mounts.
+            way = self.containers.way(worker, container) if files is not None else None
+            user = None if way is None or carried(way) else site.user or _own_user()
+            profile = self.containers.profile(call, way.mounts(files) if way else {}, user)
             self.containers.check_ready(container, profile)
             container.open(profile)
-            if carried(way):
-                call.say(f"its files, which go to the worker {worker.worker_id}")
-            way.send(files, container.move)
+            if way is not None:
+                if carried(way):
+                    call.say(f"its files, which go to the worker {worker.worker_id}")
+                way.send(files, container.move)
             call.say(f"its sandbox on the worker {worker.worker_id}")
             container.open_sandbox()
         log_event(
@@ -83,7 +86,7 @@ class WorkerSandbox:
             worker_id=worker.worker_id,
             gpus=list(call.placement.gpus),
             image=profile.image,
-            files=way.KIND,
+            files=way.KIND if way else "none",
         )
 
     async def run(self, owner: str, interpreter: str, script: str, timeout_seconds: int) -> Mapping[str, Any]:
@@ -148,4 +151,59 @@ def _own_user() -> str | None:
     return f"{os.getuid()}:{os.getgid()}" if os.getuid() else None
 
 
-__all__ = ["WorkerSandbox"]
+async def run_worker_script(
+    containers: SiteContainers,
+    image: str,
+    store: WorkflowStore | None,
+    worker: str,
+    device: int | None,
+    interpreter: str,
+    script: str,
+    timeout_seconds: int,
+) -> Mapping[str, Any]:
+    """One Intake call on a named worker, without a plan. The worker enforces GPU exclusivity."""
+    registration = next((w for w in containers.computes.workers() if w.worker_id == worker), None)
+    if registration is None:
+        raise ProviderError("worker_unavailable", f"Worker {worker} is not connected to this site.")
+    if registration.sandbox_error is not None:
+        raise ProviderError("sandbox_unavailable", f"Worker {worker}: {registration.sandbox_error}")
+    booked = (await asyncio.to_thread(store.booked)).get(worker, {}) if store else {}
+    wanted = {"gpu_devices": [device]} if device is not None else {}
+    devices = free_gpus(registration, wanted, booked)
+    if not devices:
+        raise ProviderError("gpu_unavailable", f"Worker {worker} has no matching unbooked GPU.")
+
+    for index in devices:
+        key = StepKey(uuid.uuid4().hex, "script", 0, 1)
+        call = ScriptCall(key, Placement(worker, (index,)), image, timeout_seconds)
+        sandbox = WorkerSandbox(containers, call, tuple, lambda error: None)
+        opening = asyncio.create_task(asyncio.to_thread(sandbox.open, None))
+        try:
+            try:
+                await asyncio.shield(opening)
+            except asyncio.CancelledError:
+                # Closing before the thread finishes opening could leave a late sandbox on the worker.
+                call.stopping.set()
+                await asyncio.gather(opening, return_exceptions=True)
+                raise
+            except StepDeferred as busy:
+                if index != devices[-1]:
+                    continue  # only before sending the script, and only on this worker
+                raise ProviderError("gpu_unavailable", str(busy)) from busy
+            except StepFailed as error:
+                raise ProviderError(error.cause.value, error.message) from error
+
+            result = await sandbox.run(key.run_id, interpreter, script, timeout_seconds)
+            return {**result, "worker": worker, "device": index, "duration_ms": round(sandbox.seconds * 1000)}
+        finally:
+            # Let the controller retry a dropped connection. There is no plan to clean up later.
+            try:
+                await asyncio.to_thread(sandbox.container.close)
+            except (StepFailed, KhaiError) as error:
+                raise ProviderError(
+                    "sandbox_close_unconfirmed",
+                    f"Worker {worker} did not confirm sandbox cleanup. Check GPU {index} before retrying.",
+                ) from error
+
+
+__all__ = ["WorkerSandbox", "run_worker_script"]

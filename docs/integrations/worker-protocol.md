@@ -1,10 +1,5 @@
 # Worker connection protocol
 
-## Worker transport
-
-The default workflow listener and the [enrolled execution listener](#shared-openshell-listener)
-use the same WebSocket protocol. The following defaults describe a standalone workflow listener.
-
 The host listens on an explicit IPv4/IPv6 address and port. WorkerService connects to `ws://host:port`, or to `wss://host:port` when the channel is [encrypted](compute.md#encrypted-channel), for both local and remote targets, and uses one bidirectional WebSocket for registration, commands, replies and application heartbeats. Local composition selects loopback. The worker is installed by an operator on its own machine, then dials the host over this WebSocket; the host never connects to or provisions the worker.
 
 **There is no login.** Every peer that reaches the port can register. `worker_id`, `scope`, `target_id` and `instance_id` are routing/partition identities, not credentials: a peer can take any identity that the listener accepts, a configured one when an allowlist is set, any identity under open enrollment (the default), which also applies no scope or target partitioning to the requests it routes. So the port belongs on a trusted network.
@@ -12,45 +7,7 @@ The host listens on an explicit IPv4/IPv6 address and port. WorkerService connec
 - **Plain channel**: whoever can listen to it can read everything.
 - **Encrypted channel** (TLS 1.3, `compute/tls.py`): the host shows its certificate, and the worker checks it before it sends anything. The host does not check who the worker is.
 
-A listener speaks one of the two, never both, and neither side falls back to plain text. This default workflow listener uses no client certificates.
-
-## Shared OpenShell listener
-
-The [unified gateway](openshell-unified.md) checks the configured worker ID, scope, target ID,
-runtime, GPU map and target images. Each provider receives a view of its permitted workers.
-Only the workflow workers can request plan credentials, signed URLs or transfers for their Jobs.
-
-Use `KHAI_WORKER_TRANSPORT=ws` on loopback or an isolated trusted network. The connection is
-unencrypted and gives no proof of the peer's identity. An inventory restricts routing, but another
-host with access to the listener can impersonate a worker. A unified deployment with a Docker
-workflow worker requires `ws`. Follow the [standard encrypted workflow setup](compute.md#encrypted-channel)
-for a separate TLS workflow listener.
-
-Script-only listeners also accept `mtls` with a CA, key, certificate and matching worker
-certificate fingerprints. Configure the same transport on each peer. Never mix the default
-listener's TLS settings with execution enrollment or silently fall back to plaintext.
-
-The worker service version, local `worker.json` format and registration schema are independent.
-
-| Runtime | Role | Current local format | Registration schema |
-| --- | --- | --- | --- |
-| `docker` | Workflow Projects and training | 4 | 5 |
-| `openshell` | CPU session | 3 | 8 |
-| `openshell-gpu` | GPU experiment | 4 | 9 |
-| `openshell-target` | Dedicated reviewed target | 5 | 10 |
-| `openshell` or `openshell-gpu` with `target_images` | Reviewed targets, with optional sessions | 6 | 11 |
-
-### OpenShell CPU transport
-
-`worker.cpu_stream` exchanges command, input, workspace and output chunks for the active Job.
-The gateway accepts a working copy only after confirmed cleanup. `worker.target_stream` carries
-reviewed jobs and declared artifacts separately, including on a worker with both roles.
-
-### OpenShell GPU transport
-
-A GPU worker reports its assigned indices and physical UUIDs. A reviewed target on the same worker
-requires the exact sorted set of routed image digests in `target_images`. Changing any enrollment
-requires a restart and new approvals.
+A listener speaks one of the two, never both, and neither side falls back to plain text. Client certificates and Unix-domain worker sockets are not part of this transport.
 
 ## Version
 
@@ -62,7 +19,7 @@ Use JSON-RPC 2.0 text messages, one object per WebSocket message. The `websocket
 
 | Direction | Method | Parameters / response |
 | --- | --- | --- |
-| Worker → host | `worker.register` | A versioned `WorkerRegistration` ([schema by runtime](#shared-openshell-listener), version 5 for workflow workers: with the version of its worker service, `service_version`; its GPUs, `gpus`, or why it lists none, `gpu_error`; its machine, `machine_id`, a digest of its `/etc/machine-id`; and why it cannot run the scripts of agents, `sandbox_error`, null when it can; an incompatible registration is refused with `worker_outdated`); response contains the same `registration` and `lease_timeout_seconds`. |
+| Worker → host | `worker.register` | A versioned `WorkerRegistration` (version 5: with the version of its worker service, `service_version`; its GPUs, `gpus`, or why it lists none, `gpu_error`; its machine, `machine_id`, a digest of its `/etc/machine-id`; and why it cannot run the scripts of agents, `sandbox_error`, null when it can; a registration in another version is refused with `worker_outdated`); response contains the same `registration` and `lease_timeout_seconds`. |
 | Worker → host | `worker.heartbeat` | `{"heartbeat_id": N}`, strictly increasing on this connection; response echoes the same integer. |
 | Worker → host | `worker.resolve_object_url` | A versioned `ObjectUrlRequest` (schema version 2, defined in `compute/object_url_messages.py`) for an object a transfer of the Job the worker runs needs; the id equals its `request_id`. The host signs it only for a running Job of this worker that moves the object ([rules](README.md#what-a-worker-may-ask-for)). The response is an `ObjectUrlReply`: a presigned GET/PUT URL with its expiry, or a typed refusal such as `object_not_in_job`, `job_not_running`, `worker_binding_mismatch`, `storage_endpoint_unknown`, `storage_default_endpoint_missing`, `object_urls_unsupported` or `object_url_busy` (more than 16 pending on the connection). Malformed parameters get `-32602`. |
 | Worker → host | `worker.resolve_credential` | A versioned `CredentialRequest` (the worker channel's schema version, defined in `compute/object_url_messages.py`) for the value of one credential of a Job whose operation the worker starts (`ContainerSpec.credentials`); the id equals its `request_id`. The host gives out only the names it was configured with (the gateway's: its LLM API key variable), read from its own environment when asked, and only for a running Job of this worker that names the credential ([rules](README.md#what-a-worker-may-ask-for)). The response is a `CredentialReply`: the value (never logged or persisted) or a typed refusal such as `credential_not_in_job`, `credential_not_served`, `credential_unset`, `job_not_running`, `worker_binding_mismatch` or `credential_busy` (more than 16 pending on the connection). Malformed parameters get `-32602`. |

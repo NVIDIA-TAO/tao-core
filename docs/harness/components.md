@@ -2,11 +2,6 @@
 
 Own agent runtime, context/tools, plan/project coordination, the workflow engine, deterministic supervision and aggregated preflight. Consume core ports; never import concrete CV/integration classes. Do not implement scientific DEFT policy in the generic parts.
 
-For [code execution](code-execution.md), `tools/sandbox.py` binds the command tools, `tools/processes.py`
-tracks running commands within an Intake turn and `tools/target_tools.py` requests and consumes job
-approvals. `skill_workflows.py` validates direct command sequences. `tools/skill_workflows.py` advances
-each sequence through the same reviewed target jobs. Managed plans stay in `workflow/`.
-
 Also own the host-side CV domain: the catalog, the requests and plans, the rules of the gears and the reports (below).
 
 Paths are relative to `khai/harness/`. Component documentation distinguishes implemented APIs from reserved locations.

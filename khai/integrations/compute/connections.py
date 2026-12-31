@@ -3,7 +3,7 @@
 
 """Worker registration and JSON-RPC over WebSockets, plain on a trusted network or encrypted.
 
-The host listens; local and remote workers connect back over INET. An open listener has no login: every
+The host listens; local and remote workers connect back over INET. There is no login: every
 peer that reaches the port can register as a worker, gets the Jobs that the host sends it, and can
 ask for the credentials that those Jobs name. So the port belongs on a trusted network. Without a
 certificate of the host the traffic is plain text; with one the channel is encrypted (``tls``), and a
@@ -23,45 +23,27 @@ and for the value of a credential of a Job whose operation it starts
 that has not ended, and only for what the Job's request names (``job_access``). At a site without
 object storage the files of a Job go over this channel too: the worker asks for each part of a file, or
 brings it (``worker.move_object_part``, ``object_part_messages``).
-
-Enrolled OpenShell workers share a listener on a trusted network or use
-mutual TLS with individually pinned leaf certificates. Never mix these transports.
-An enrolled CPU worker receives only the command or session ticket. It exchanges
-private chunks for a live Job (``worker.cpu_stream``).
-GPU workers require exact device UUIDs and receive no credentials or transfer URLs.
-Registered targets use an ordered, one-use stream on the enrolled connection only.
 """
 
 import asyncio
-import base64
 import errno
-import hashlib
 import ipaddress
 import logging
 import os
 import re
 import socket
 import ssl
-import stat
 import sys
 import time
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from http import HTTPStatus
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from khai.core.contracts.jobs import JobHandle, JobKey, JobSpec
+from khai.core.contracts.jobs import JobHandle, JobSpec
 from khai.core.contracts.scope import AccessScope
-from khai.core.contracts.worker_channels import (
-    OutdatedWorker,
-    WorkerRegistration,
-    outdated_worker,
-    validate_gpu_inventory,
-    validate_target_images,
-)
+from khai.core.contracts.worker_channels import OutdatedWorker, WorkerRegistration, outdated_worker
 from khai.core.contracts.workers import WorkerAction, WorkerReply, WorkerRequest
 from khai.core.errors import (
     CapabilityError,
@@ -82,9 +64,6 @@ from khai.integrations.compute.channel import (
     rpc_request,
     rpc_result,
 )
-from khai.integrations.compute.cpu_jobs import CPU_CREDENTIAL, MAX_PAYLOAD_BYTES
-from khai.integrations.compute.cpu_session import METHOD as CPU_STREAM_METHOD
-from khai.integrations.compute.cpu_session import SessionFrame, SessionReply, SessionTransfer
 from khai.integrations.compute.job_access import MovedObjects, SentJobs, require_credential, require_object
 from khai.integrations.compute.object_part_messages import ObjectPartReply, ObjectPartRequest
 from khai.integrations.compute.object_url_messages import (
@@ -93,8 +72,6 @@ from khai.integrations.compute.object_url_messages import (
     ObjectUrlReply,
     ObjectUrlRequest,
 )
-from khai.integrations.compute.target_session import METHOD as TARGET_STREAM_METHOD
-from khai.integrations.compute.target_session import TargetFrame, TargetReply, TargetTransfer
 from khai.integrations.compute.telemetry_delivery import METHOD as TELEMETRY_METHOD
 from khai.integrations.compute.telemetry_delivery import accept_batch, delivery_consumer, relay
 from khai.integrations.compute.tls import HostCertificate, HostTls
@@ -330,8 +307,6 @@ def _object_part_unavailable() -> ProviderError:
 # What a worker asks its host on its own initiative, by JSON-RPC method: the reply's type, the
 # error code prefix of a rejected or mismatched reply, and the request's name in messages.
 _HOST_REQUESTS = {
-    CPU_STREAM_METHOD: (SessionReply, "cpu_stream", "CPU stream"),
-    TARGET_STREAM_METHOD: (TargetReply, "target_stream", "target stream"),
     OBJECT_URL_METHOD: (ObjectUrlReply, "object_url", "object URL"),
     CREDENTIAL_METHOD: (CredentialReply, "credential", "credential"),
     OBJECT_PART_METHOD: (ObjectPartReply, "object_part", "file part"),
@@ -345,11 +320,7 @@ def _job_name(job: JobHandle) -> str:
     return f"Job {name[:_MAX_LOGGED_NAME_CHARS]!r}"
 
 
-# A target plan remains private after its one-use live transfer has ended.
-_TARGET_PLAN = re.compile(r"target-(?:probe|job)-[0-9a-f]{32}")
-
-
-def _require_request_binding(request: WorkerRequest, scope: AccessScope, target_id: str) -> str | None:
+def _require_request_binding(request: WorkerRequest, scope: AccessScope, target_id: str) -> None:
     if not isinstance(request, WorkerRequest):
         raise ValidationError("invalid_worker_request", "Expected a WorkerRequest")
     if request.action is WorkerAction.PULL_IMAGE:
@@ -360,82 +331,19 @@ def _require_request_binding(request: WorkerRequest, scope: AccessScope, target_
             key = item.key
     if key is None or key.scope != scope or key.target_id != target_id:
         raise ValidationError("worker_binding_mismatch", "Request does not belong to this worker")
-    return key.execution.plan_id if isinstance(key, JobKey) else key.plan_id
-
-
-def _tls(ca: Path, cert: Path, key: Path, *, server: bool) -> ssl.SSLContext:
-    try:
-        details = key.lstat()
-        if not stat.S_ISREG(details.st_mode) or details.st_mode & 0o077:
-            raise ValueError
-        protocol = ssl.PROTOCOL_TLS_SERVER if server else ssl.PROTOCOL_TLS_CLIENT
-        context = ssl.SSLContext(protocol)
-        context.verify_mode = ssl.CERT_REQUIRED
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_verify_locations(cafile=ca)
-        context.load_cert_chain(cert, key, password=b"")
-        return context
-    except (OSError, ValueError):
-        raise ValidationError(
-            "invalid_worker_tls", "Check worker CA, certificate and private key (owner access only)"
-        ) from None
-
-
-def worker_tls(*, ca: Path, cert: Path, key: Path) -> ssl.SSLContext:
-    """Authenticate the gateway by IP subject alternative name and present the worker certificate."""
-    return _tls(ca, cert, key, server=False)
-
-
-def listener_tls(*, ca: Path, cert: Path, key: Path) -> ssl.SSLContext:
-    """Require a certificate signed by the operator's worker CA."""
-    return _tls(ca, cert, key, server=True)
 
 
 @dataclass(frozen=True, kw_only=True)
 class WorkerBinding:
-    """A routing identity for Docker or an enrolled OpenShell worker using trusted ws or a TLS pin."""
+    """A configured identity; this is routing, not authentication."""
 
     worker_id: str
     scope: AccessScope
     target_id: str
-    certificate_sha256: str | None = None
-    gpu_devices: tuple[tuple[str, str], ...] = ()
-    target_worker: bool = False
-    target_images: tuple[str, ...] = ()
-    trusted_ws: bool = False
-    workflow: bool = False
-
-    @property
-    def runtime(self) -> str:
-        """The sole runtime permitted to register with this worker identity."""
-        if self.workflow or (not self.trusted_ws and self.certificate_sha256 is None):
-            return "docker"
-        if self.target_worker:
-            return "openshell-target"
-        return "openshell-gpu" if self.gpu_devices else "openshell"
 
     def __post_init__(self) -> None:
         _text(self.worker_id)
         _text(self.target_id)
-        if type(self.trusted_ws) is not bool or (self.trusted_ws and self.certificate_sha256 is not None):
-            raise ValidationError("invalid_worker_binding", "Trusted WebSocket bindings cannot have TLS pins")
-        if type(self.workflow) is not bool or (self.workflow and not self.trusted_ws):
-            raise ValidationError("invalid_worker_binding", "An enrolled workflow worker requires trusted ws")
-        if self.certificate_sha256 is not None and (
-            not isinstance(self.certificate_sha256, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", self.certificate_sha256)
-        ):
-            raise ValidationError("invalid_worker_binding", "Expected a SHA-256 certificate digest")
-        if self.target_images != ():
-            if self.target_worker or self.runtime == "docker":
-                raise ValidationError("invalid_worker_binding", "Shared workers need CPU or GPU enrollment")
-            validate_target_images(self.target_images)
-        if type(self.target_worker) is not bool or (self.target_worker and self.runtime == "docker"):
-            raise ValidationError("invalid_worker_binding", "Target workers require OpenShell enrollment")
-        if self.gpu_devices:
-            if self.runtime == "docker" or len(dict(self.gpu_devices)) != len(self.gpu_devices):
-                raise ValidationError("invalid_worker_binding", "Expected a pinned GPU inventory")
-            validate_gpu_inventory(dict(self.gpu_devices))
         if not isinstance(self.scope, AccessScope):
             raise ValidationError("invalid_worker_binding", "A validated AccessScope is required")
 
@@ -459,7 +367,6 @@ class _HostConnection:
         self.object_url_answers: set[asyncio.Task] = set()
         self.credential_answers: set[asyncio.Task] = set()
         self.object_part_answers: set[asyncio.Task] = set()
-        self.target_answers: dict[str, asyncio.Task] = {}
         self.telemetry_answers: set[asyncio.Task] = set()
 
     def abandon(self, request: WorkerRequest, future: asyncio.Future) -> None:
@@ -493,29 +400,17 @@ class _HostConnection:
 
 class _RegisteredTransport:
     def __init__(
-        self, listener: "HostWorkerListener", worker_id: str, binding: WorkerBinding | None,
-        expected: WorkerRegistration | None, *, targets_only: bool = False,
+        self, listener: "HostWorkerListener", worker_id: str, binding: WorkerBinding | None
     ) -> None:
-        self._targets_only = targets_only
-        self._listener, self.worker_id, self.binding = listener, worker_id, binding
-        self.expected = expected
+        self.listener, self.worker_id, self.binding = listener, worker_id, binding
 
     async def call(self, request: WorkerRequest) -> WorkerReply:
         if self.binding is not None:
             try:
-                plan_id = _require_request_binding(request, self.binding.scope, self.binding.target_id)
+                _require_request_binding(request, self.binding.scope, self.binding.target_id)
             except ValidationError as error:
                 raise RequestNotSentError(error.code, error.info.message) from None
-            if self._targets_only:
-                if not self._listener._matches_target(self.worker_id, request):
-                    raise RequestNotSentError("worker_binding_mismatch", "No matching target transfer")
-            elif self.binding.target_images:
-                profile = request.project_spec or request.spec
-                if _TARGET_PLAN.fullmatch(plan_id or "") or (
-                    profile and profile.container and "openshell_target" in profile.container.docker_options
-                ):
-                    raise RequestNotSentError("worker_binding_mismatch", "Use the approved target route")
-        return await self._listener._call(self.worker_id, request, self.expected)
+        return await self.listener._call(self.worker_id, request)
 
 
 class HostWorkerListener:
@@ -523,18 +418,15 @@ class HostWorkerListener:
 
     ``workers`` is an optional allowlist. When supplied, only those worker/scope/target
     identities may register, and each request must belong to the addressed worker's binding.
-    When omitted the listener uses open enrollment: any well-formed Docker registration is accepted
+    When omitted the listener uses open enrollment: any well-formed registration is accepted
     and a registered worker is handed whatever request names it, without comparing scope or
-    target. OpenShell requires explicit bindings, disjoint physical GPUs and a single
-    transport for the whole listener. Separate workload views share the same live connections.
-    A workflow worker can join a trusted ws inventory with ``workflow=True``. Only that
-    runtime can request the credentials, signed URLs and file parts of its Jobs.
+    target.
 
     Only workers with this host's version of the worker service may register. ``outdated_workers`` names the
     others.
 
-    ``certificate`` makes the channel encrypted: the listener then speaks TLS only. OpenShell listeners
-    accept a mutual TLS context instead. Without either setting the listener speaks plain text only.
+    ``certificate`` makes the channel encrypted: the listener then speaks TLS only. Without it, it speaks
+    plain text only. It reads the certificate when it starts.
 
     ``bind_host`` may be a wildcard address (``0.0.0.0`` or ``::``) to accept connections
     on every interface. Workers still need one explicit reachable address, so
@@ -578,7 +470,6 @@ class HostWorkerListener:
         certificate: HostCertificate | None = None,
         files: "GatewayFiles | None" = None,
         wall_clock: Callable[[], float] = time.time,
-        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         _address(bind_host, allow_wildcard=True)
         if not isinstance(credentials, tuple) or any(
@@ -587,6 +478,11 @@ class HostWorkerListener:
             raise ValidationError(
                 "invalid_worker_credentials",
                 "Name the credentials workers may ask for by environment variable",
+            )
+        if jobs is None and (object_urls is not None or credentials or files is not None):
+            raise ValidationError(
+                "invalid_worker_listener",
+                "A listener that signs URLs, moves files or gives out credentials needs the Jobs it sent",
             )
         if advertise_host is None:
             advertise_host = None if ipaddress.ip_address(bind_host).is_unspecified else bind_host
@@ -610,44 +506,6 @@ class HostWorkerListener:
                 raise ValidationError(
                     "duplicate_worker_binding", "Worker and target bindings must be unique"
                 )
-        pins = [item.certificate_sha256 for item in workers or () if item.certificate_sha256]
-        trusted_ws = any(item.trusted_ws for item in workers or ())
-        if ssl_context is not None:
-            if (
-                ssl_context.protocol != ssl.PROTOCOL_TLS_SERVER
-                or ssl_context.verify_mode != ssl.CERT_REQUIRED
-                or not workers or len(set(pins)) != len(workers)
-            ):
-                raise ValidationError("invalid_worker_tls", "Expected a dedicated pinned OpenShell listener")
-        elif pins:
-            raise ValidationError("invalid_worker_tls", "Certificate bindings require mutual TLS")
-        elif trusted_ws and not all(item.trusted_ws for item in workers):
-            raise ValidationError("invalid_worker_bindings", "Use trusted ws for every enrolled worker")
-        self._enrolled = trusted_ws or ssl_context is not None
-        if self._enrolled:
-            if certificate is not None:
-                raise ValidationError("invalid_worker_tls", "OpenShell requires its own transport settings")
-            if (credentials or object_urls is not None or files is not None) and not any(
-                item.workflow for item in workers
-            ):
-                raise ValidationError(
-                    "invalid_worker_bindings" if trusted_ws else "invalid_worker_tls",
-                    "OpenShell forbids host credentials and object transfers",
-                )
-            devices = [uuid.lower() for item in workers for _, uuid in item.gpu_devices]
-            if len(set(devices)) != len(devices):
-                raise ValidationError(
-                    "duplicate_worker_binding", "A physical GPU may belong to only one worker"
-                )
-        if jobs is None and (object_urls is not None or credentials or files is not None):
-            raise ValidationError(
-                "invalid_worker_listener",
-                "A listener that signs URLs, moves files or gives out credentials needs the Jobs it sent",
-            )
-        self._ssl_context = ssl_context
-        self._commands: dict[JobHandle, tuple[WorkerRegistration, str]] = {}
-        self._sessions: dict[str, tuple[JobHandle, SessionTransfer]] = {}
-        self._targets: dict[str, tuple[_HostConnection, TargetTransfer]] = {}
         self.bind_host, self.port, self.advertise_host = bind_host, port, advertise_host
         self.heartbeat_timeout_seconds = heartbeat_timeout_seconds
         self.request_timeout_seconds = request_timeout_seconds
@@ -707,31 +565,13 @@ class HostWorkerListener:
         else:
             self.binding(worker_id)
 
-    def for_workers(self, worker_ids: tuple[str, ...]) -> "WorkerView":
-        """Restrict discovery and dispatch to enrolled workers for one workload."""
-        return WorkerView(self, worker_ids)
-
-    def for_targets(self, worker_ids: tuple[str, ...]) -> "WorkerView":
-        """Target streams may use enabled CPU and GPU workers through the same listener."""
-        return WorkerView(self, worker_ids, targets_only=True)
-
-    def _matches_target(self, worker_id: str, request: WorkerRequest) -> bool:
-        connection = self._connections.get(worker_id)
-        return any(
-            owner is connection and transfer.matches(request)
-            for owner, transfer in self._targets.values()
-        )
-
     def _notify_registration_change(self) -> None:
         changed, self._registration_changed = self._registration_changed, asyncio.Event()
         changed.set()
 
-    def transport(
-        self, worker_id: str, *, expected: WorkerRegistration | None = None,
-    ) -> _RegisteredTransport:
-        """Optionally require the exact worker instance and inventory approved for this transport."""
+    def transport(self, worker_id: str) -> _RegisteredTransport:
         self._require_worker(worker_id)
-        return _RegisteredTransport(self, worker_id, self._bindings.get(worker_id), expected)
+        return _RegisteredTransport(self, worker_id, self._bindings.get(worker_id))
 
     def workers(self) -> tuple[WorkerRegistration, ...]:
         """The registrations of the workers connected now, each with the GPUs it reported, in the order
@@ -818,19 +658,12 @@ class HostWorkerListener:
         timeout this waits until a worker registers or the listener closes; a closed
         listener or an expired timeout raises ``worker_connection_unavailable``.
         """
-        return await self._wait_for_any_worker(None, timeout_seconds)
-
-    async def _wait_for_any_worker(
-        self, worker_ids: tuple[str, ...] | None, timeout_seconds: float | None,
-    ) -> WorkerRegistration:
         if timeout_seconds is not None:
             validate_timeout(timeout_seconds)
 
         async def wait() -> WorkerRegistration:
             while not self._closing:
-                for worker_id, connection in self._connections.items():
-                    if worker_ids is not None and worker_id not in worker_ids:
-                        continue
+                for connection in self._connections.values():
                     if connection.ready and connection.channel.active:
                         return connection.registration
                 await self._registration_changed.wait()
@@ -841,59 +674,13 @@ class HostWorkerListener:
         except asyncio.TimeoutError:
             raise _unavailable() from None
 
-    @contextmanager
-    def cpu_command(
-        self, registration: WorkerRegistration, handle: JobHandle, payload: bytes,
-        session: SessionTransfer | None = None,
-    ) -> Iterator[None]:
-        """Keep source out of the journals and serve it only for this live Job and peer."""
-        if (
-            not self._enrolled or registration.runtime != "openshell"
-            or registration not in self.workers() or registration.target_id != handle.key.target_id
-            or registration.scope != handle.key.scope or handle in self._commands
-            or (registration.target_images and _TARGET_PLAN.fullmatch(handle.key.execution.plan_id))
-            or not 0 < len(payload) <= MAX_PAYLOAD_BYTES
-        ):
-            raise ProviderError("sandbox_unavailable", "The enrolled CPU worker is unavailable")
-        digest = hashlib.sha256(payload).hexdigest()
-        if session is not None:
-            if digest in self._sessions:
-                raise ConflictError("cpu_stream_busy", "The CPU session ticket is already in use")
-            self._sessions[digest] = handle, session
-        self._commands[handle] = registration, base64.b64encode(payload).decode("ascii")
-        try:
-            yield
-        finally:
-            self._commands.pop(handle, None)
-            if session is not None:
-                self._sessions.pop(digest, None)
-
-    @contextmanager
-    def target_command(
-        self, registration: WorkerRegistration, handle: JobHandle, transfer: TargetTransfer,
-    ) -> Iterator[None]:
-        """Authorize one target Job for this live connection. Reconnecting never resumes it."""
-        connection = self._connections.get(registration.worker_id)
-        if (
-            not self._enrolled or not registration.supports_targets
-            or connection is None or not connection.ready or not connection.channel.active
-            or connection.registration != registration or self._closing or transfer.digest in self._targets
-        ):
-            raise ProviderError("target_unavailable", "The enrolled target worker is unavailable")
-        transfer.bind(registration, handle)
-        self._targets[transfer.digest] = connection, transfer
-        try:
-            yield
-        finally:
-            self._targets.pop(transfer.digest, None)
-
     async def start(self) -> None:
-        """Start the listener with its configured transport, without downgrading TLS."""
+        """Start the WebSocket listener; composition chooses the interface and the certificate."""
         async with self._lifecycle:
             if self._server is not None or self._closing:
                 raise ConflictError("worker_listener_started", "Listener cannot be started twice")
             _, serve = _library()
-            tls = self._ssl_context
+            tls = None
             if self.certificate is not None:
                 tls = await asyncio.to_thread(self.certificate.context)
 
@@ -937,7 +724,7 @@ class HostWorkerListener:
 
     def _log_no_request(self, websocket: Any) -> None:
         text = "Refused a connection from %s: it sent no WebSocket request"
-        if self.certificate is None and self._ssl_context is None:
+        if self.certificate is None:
             text += (
                 ". A worker that wants an encrypted channel needs KHAI_WORKER_LISTENER_CERTIFICATE on this"
                 " gateway"
@@ -958,7 +745,7 @@ class HostWorkerListener:
         self._refusals_logged = {**recent, kind: now}
         _LOGGER.warning(text, *arguments)
 
-    async def _handshake(self, channel: WorkerChannel, peer: bytes | None = None) -> _HostConnection:
+    async def _handshake(self, channel: WorkerChannel) -> _HostConnection:
         message = await channel.read()
         if message.method != "worker.register" or message.id is None:
             raise RpcProtocolError(-32600, "Register before sending worker traffic")
@@ -967,25 +754,6 @@ class HostWorkerListener:
             # A message of another version can have another layout, so this comes before it is read as ours
             self._refuse_outdated(message.value.get("params"))
             registration = WorkerRegistration.from_dict(message.value.get("params"))
-            if self._enrolled:
-                binding = self.binding(registration.worker_id)
-                if (
-                    registration.runtime != binding.runtime
-                    or registration.target_images != binding.target_images
-                    or (
-                        self._ssl_context is not None
-                        and (not peer or hashlib.sha256(peer).hexdigest() != binding.certificate_sha256)
-                    )
-                    or (
-                        not binding.workflow
-                        and {str(g.index): g.uuid for g in registration.gpus} != dict(binding.gpu_devices)
-                    )
-                ):
-                    raise ValidationError(
-                        "worker_binding_mismatch", "Unrecognized worker certificate or inventory"
-                    )
-            elif registration.runtime != "docker":
-                raise ValidationError("invalid_worker_tls", "OpenShell requires an enrolled listener")
             if self._open_enrollment:
                 _text(registration.worker_id)
             else:
@@ -1065,10 +833,8 @@ class HostWorkerListener:
         self._registering.add(task)
         try:
             try:
-                peer = websocket.transport.get_extra_info("ssl_object") if self._ssl_context else None
                 connection = await asyncio.wait_for(
-                    self._handshake(channel, peer.getpeercert(binary_form=True) if peer else None),
-                    self.registration_timeout_seconds,
+                    self._handshake(channel), self.registration_timeout_seconds
                 )
             finally:
                 self._registering.discard(task)
@@ -1099,7 +865,6 @@ class HostWorkerListener:
                     *connection.object_url_answers,
                     *connection.credential_answers,
                     *connection.object_part_answers,
-                    *connection.target_answers.values(),
                 )
                 for answer in answers:
                     answer.cancel()
@@ -1177,12 +942,6 @@ class HostWorkerListener:
                     continue
                 if message.method == OBJECT_PART_METHOD:
                     self._answer_object_part(connection, message)
-                    continue
-                if message.method == CPU_STREAM_METHOD:
-                    await connection.channel.send(self._session_reply(connection.registration, message))
-                    continue
-                if message.method == TARGET_STREAM_METHOD:
-                    await self._answer_target(connection, message)
                     continue
                 if message.method != "worker.heartbeat":
                     await connection.channel.send(rpc_error(message.id, -32601, "Method not found"))
@@ -1317,7 +1076,7 @@ class HostWorkerListener:
     ) -> ObjectUrlReply:
         """Sign the requested URL for an object of this worker's own Job, or reply with the refusal."""
         try:
-            if self.object_urls is None or registration.runtime != "docker":
+            if self.object_urls is None:
                 raise CapabilityError("object_urls_unsupported", "This host does not sign object URLs")
             require_object(await self._own_job(registration, request.job), request)
             return await self.object_urls.resolve(registration, request)
@@ -1363,7 +1122,7 @@ class HostWorkerListener:
     ) -> ObjectPartReply:
         """Give or take one part of a file that this worker's own Job moves, or reply with the refusal."""
         try:
-            if self.files is None or registration.runtime != "docker":
+            if self.files is None:
                 raise CapabilityError("object_parts_unsupported", "This host moves no files over the channel")
             moved = await self._moved_objects(registration, request.job)
             moved.require(request.url, request.access)
@@ -1389,56 +1148,6 @@ class HostWorkerListener:
             self._known_jobs = known if len(known) < _MAX_KNOWN_JOBS else {}
             self._known_jobs[job] = (now + _JOB_KNOWN_SECONDS, moved)
         return moved
-
-    def _session_reply(self, registration: WorkerRegistration, message: RpcMessage) -> RpcMessage:
-        """Serve a chunk only during the exact Job's lifetime and on its enrolled worker."""
-        try:
-            request = SessionFrame.from_dict(message.value.get("params"))
-            binding = self._sessions.get(request.digest)
-            if (
-                request.request_id != message.id or not self._enrolled
-                or registration.runtime != "openshell" or binding is None
-                or binding[0] not in self._commands or self._commands[binding[0]][0] != registration
-            ):
-                raise CapabilityError("cpu_stream_denied", "No matching session")
-            reply = binding[1].answer(request)
-        except KhaiError:
-            return rpc_error(message.id, -32602, "CPU stream unavailable")
-        return rpc_result(message.id, reply.to_dict())
-
-    async def _answer_target(self, connection: _HostConnection, message: RpcMessage) -> None:
-        """One outstanding chunk per live Job. Disk I/O must not delay heartbeats or stops."""
-        denied = rpc_error(message.id, -32602, "Target stream unavailable")
-        try:
-            request = TargetFrame.from_dict(message.value.get("params"))
-        except KhaiError:
-            await connection.channel.send(denied)
-            return
-        binding = self._targets.get(request.digest)
-        if (
-            request.request_id != message.id or not self._enrolled
-            or not connection.registration.supports_targets
-            or binding is None or binding[0] is not connection or request.digest in connection.target_answers
-        ):
-            await connection.channel.send(denied)
-            return
-
-        async def respond() -> None:
-            response = denied
-            try:
-                reply = await asyncio.to_thread(binding[1].answer, request)
-                if self._targets.get(request.digest) is binding:
-                    response = rpc_result(message.id, reply.to_dict())
-            except KhaiError:
-                pass
-            try:
-                await connection.channel.send(response)
-            except (KhaiError, OSError, ConnectionError, asyncio.TimeoutError):
-                connection.abort()
-            finally:
-                connection.target_answers.pop(request.digest, None)
-
-        connection.target_answers[request.digest] = asyncio.create_task(respond())
 
     def _answer_credential(self, connection: _HostConnection, message: RpcMessage) -> None:
         """Answer a worker's credential request in its own task, so the reader keeps reading."""
@@ -1474,16 +1183,8 @@ class HostWorkerListener:
         """The value of a credential that this worker's own Job names and this host gives out, read from this
         process's environment now; or the refusal. Only names and codes are logged."""
         try:
-            self._require_own(registration, request.job)
-            if registration.runtime in ("openshell-gpu", "openshell-target"):
-                raise CapabilityError("credential_not_served", "This worker cannot request credentials")
-            if registration.runtime == "openshell":
-                pending = self._commands.get(request.job)
-                if request.name != CPU_CREDENTIAL or pending is None or pending[0] != registration:
-                    raise CapabilityError("credential_not_served", "No matching CPU Job in progress")
-                return CredentialReply(request_id=request.request_id, value=pending[1])
             require_credential(await self._own_job(registration, request.job), request.name)
-            if request.name == CPU_CREDENTIAL or request.name not in self.credentials | self.site_credentials:
+            if request.name not in self.credentials | self.site_credentials:
                 raise CapabilityError(
                     "credential_not_served", f"This host gives workers no credential {request.name}"
                 )
@@ -1508,14 +1209,12 @@ class HostWorkerListener:
         )
         return reply
 
-    async def _call(
-        self, worker_id: str, request: WorkerRequest, expected: WorkerRegistration | None = None,
-    ) -> WorkerReply:
+    async def _call(self, worker_id: str, request: WorkerRequest) -> WorkerReply:
         # Log each worker command that took long or failed, as the gateway saw it.
         started = time.monotonic()
         outcome = "cancelled"
         try:
-            reply = await self._call_once(worker_id, request, expected)
+            reply = await self._call_once(worker_id, request)
             outcome = f"failed ({reply.error.code})" if reply.error is not None else "answered"
             return reply
         except KhaiError as error:
@@ -1533,9 +1232,7 @@ class HostWorkerListener:
                     elapsed,
                 )
 
-    async def _call_once(
-        self, worker_id: str, request: WorkerRequest, expected: WorkerRegistration | None = None,
-    ) -> WorkerReply:
+    async def _call_once(self, worker_id: str, request: WorkerRequest) -> WorkerReply:
         message = rpc_request("worker." + request.action.value, request.to_dict(), request.request_id)
         try:
             encode_message(message)
@@ -1546,8 +1243,6 @@ class HostWorkerListener:
             raise RequestNotSentError(
                 "worker_connection_unavailable", "Worker is not connected", retryable=True
             )
-        if expected is not None and connection.registration != expected:
-            raise RequestNotSentError("worker_changed", "The approved worker registration changed")
         if request.request_id in connection.pending or request.request_id in connection.abandoned:
             raise ConflictError("duplicate_worker_request", "Request identity is already pending")
         busy = connection.busy()
@@ -1575,17 +1270,8 @@ class HostWorkerListener:
             sent = True
             return await asyncio.shield(future)
 
-        timeout = self.request_timeout_seconds
-        if (
-            request.action == WorkerAction.CLOSE_PROJECT and (
-                connection.registration.runtime == "openshell-target"
-                or (connection.registration.target_images and self._matches_target(worker_id, request))
-            )
-        ):
-            # The worker returns artifacts only after deletion. Each frame still has its own deadline.
-            timeout = 1800
         try:
-            return await asyncio.wait_for(exchange(), timeout)
+            return await asyncio.wait_for(exchange(), self.request_timeout_seconds)
         except asyncio.CancelledError:
             if queued.is_set():
                 connection.abandon(request, future)
@@ -1595,7 +1281,7 @@ class HostWorkerListener:
             if sent:
                 # The connection stays: the worker may still be running the command.
                 connection.abandon(request, future)
-                raise _reply_timeout(request.action, timeout) from None
+                raise _reply_timeout(request.action, self.request_timeout_seconds) from None
             if queued.is_set():
                 connection.close_reason = "a command could not be sent within the request timeout"
                 connection.abort()
@@ -1636,126 +1322,6 @@ class HostWorkerListener:
                 await self._server.wait_closed()
             self._server = None
             self._bound_port = None
-
-
-@dataclass(frozen=True, slots=True)
-class WorkerView:
-    """A live subset of an enrolled listener for one capability in one access scope.
-
-    Only the gateway manages the socket and enrollment. A view limits all lookups,
-    waiters, private command contexts and transports to the configured worker IDs.
-    """
-
-    _host: HostWorkerListener
-    worker_ids: tuple[str, ...]
-    targets_only: bool = False
-
-    def __post_init__(self) -> None:
-        ids = self.worker_ids
-        if (
-            not self._host._enrolled or not isinstance(ids, tuple) or not ids
-            or not all(type(name) is str for name in ids) or len(set(ids)) != len(ids)
-        ):
-            raise ValidationError("invalid_worker_bindings", "Select distinct enrolled workers")
-        bindings = [self._host.binding(worker_id) for worker_id in ids]
-        first = bindings[0]
-        if type(self.targets_only) is not bool or any(item.scope != first.scope for item in bindings):
-            raise ValidationError("invalid_worker_bindings", "A worker view requires one scope")
-        if self.targets_only:
-            if any(not (item.target_worker or item.target_images) for item in bindings):
-                raise ValidationError("invalid_worker_bindings", "Targets require explicit enrollment")
-        elif any(item.runtime != first.runtime for item in bindings):
-            raise ValidationError("invalid_worker_bindings", "A worker view requires one runtime")
-
-    @property
-    def runtime(self) -> str | None:
-        """The runtime of a homogeneous view. A target view cannot be used for CV placement."""
-        return None if self.targets_only else self.binding(self.worker_ids[0]).runtime
-
-    @property
-    def open_enrollment(self) -> bool:
-        return False
-
-    @property
-    def bind_host(self) -> str:
-        return self._host.bind_host
-
-    @property
-    def is_listening(self) -> bool:
-        return self._host.is_listening
-
-    def binding(self, worker_id: str) -> WorkerBinding:
-        """Return the enrollment only if this workload may use that worker."""
-        if type(worker_id) is not str or worker_id not in self.worker_ids:
-            raise ValidationError("unknown_worker", "Worker is not configured for this workload")
-        return self._host.binding(worker_id)
-
-    def workers(self) -> tuple[WorkerRegistration, ...]:
-        """List connected peers in registration order."""
-        return tuple(worker for worker in self._host.workers() if worker.worker_id in self.worker_ids)
-
-    def outdated_workers(self) -> tuple[OutdatedWorker, ...]:
-        """List only incompatible peers enrolled in this view."""
-        return tuple(w for w in self._host.outdated_workers() if w.worker_id in self.worker_ids)
-
-    def is_connected(self, worker_id: str) -> bool:
-        """Check the requested peer's current connection."""
-        self.binding(worker_id)
-        return self._host.is_connected(worker_id)
-
-    async def wait_for_worker(
-        self, worker_id: str, *, timeout_seconds: float = 30,
-    ) -> WorkerRegistration:
-        """Wait for one enrolled worker without rerouting on timeout."""
-        self.binding(worker_id)
-        return await self._host.wait_for_worker(worker_id, timeout_seconds=timeout_seconds)
-
-    async def wait_for_any_worker(self, *, timeout_seconds: float | None = None) -> WorkerRegistration:
-        """Wait for the earliest connected eligible peer, ignoring unrelated registrations."""
-        return await self._host._wait_for_any_worker(self.worker_ids, timeout_seconds)
-
-    def transport(
-        self, worker_id: str, *, expected: WorkerRegistration | None = None,
-    ) -> _RegisteredTransport:
-        """Pin dispatch to an allowed identity and optionally its exact registration."""
-        binding = self.binding(worker_id)
-        if expected is not None and (
-            expected.worker_id != worker_id or expected.runtime != binding.runtime
-            or expected.target_images != binding.target_images
-            or expected.target_id != binding.target_id or expected.scope != binding.scope
-        ):
-            raise ValidationError("worker_binding_mismatch", "Registration differs from the worker binding")
-        if self.targets_only or binding.target_images:
-            return _RegisteredTransport(
-                self._host, worker_id, binding, expected, targets_only=self.targets_only,
-            )
-        return self._host.transport(worker_id, expected=expected)
-
-    @contextmanager
-    def cpu_command(
-        self, registration: WorkerRegistration, handle: JobHandle, payload: bytes,
-        session: SessionTransfer | None = None,
-    ) -> Iterator[None]:
-        """Authorize a private CPU command within the selected worker set."""
-        self.binding(registration.worker_id)
-        if self.targets_only:
-            raise ValidationError("unknown_worker", "A target route cannot run CPU session commands")
-        with self._host.cpu_command(registration, handle, payload, session):
-            yield
-
-    @contextmanager
-    def target_command(
-        self, registration: WorkerRegistration, handle: JobHandle, transfer: TargetTransfer,
-    ) -> Iterator[None]:
-        """Authorize a private target transfer within the selected worker set."""
-        binding = self.binding(registration.worker_id)
-        if not self.targets_only and not binding.target_worker:
-            raise ValidationError("unknown_worker", "Use the approved target route")
-        with self._host.target_command(registration, handle, transfer):
-            yield
-
-
-WorkerEndpoint = HostWorkerListener | WorkerView
 
 
 class _Uplink:
@@ -1840,27 +1406,11 @@ class WorkerConnection:
         max_inflight_requests: int = _MAX_PENDING_REQUESTS,
         telemetry_store: "SQLiteTelemetryStore | None" = None,
         tls: HostTls | None = None,
-        ssl_context: ssl.SSLContext | None = None,
-        trusted_ws: bool = False,
     ) -> None:
         _address(host)
         _port(port)
         if not isinstance(registration, WorkerRegistration) or not callable(dispatch):
             raise ValidationError("invalid_worker_connection", "Registration and dispatch are required")
-        if tls is not None and (ssl_context is not None or registration.runtime != "docker"):
-            raise ValidationError("invalid_worker_tls", "Host TLS and OpenShell transport cannot be combined")
-        if type(trusted_ws) is not bool or (
-            trusted_ws and (ssl_context is not None or registration.runtime == "docker")
-        ):
-            raise ValidationError("invalid_worker_tls", "Trusted WebSocket mode requires plaintext OpenShell")
-        if registration.runtime != "docker" and ssl_context is None and not trusted_ws:
-            raise ValidationError("invalid_worker_tls", "Select trusted WebSocket or configure mutual TLS")
-        if ssl_context is not None and (
-            ssl_context.protocol != ssl.PROTOCOL_TLS_CLIENT or not ssl_context.check_hostname
-            or ssl_context.verify_mode != ssl.CERT_REQUIRED
-        ):
-            raise ValidationError("invalid_worker_tls", "Worker TLS must verify the gateway identity")
-        self._ssl_context = ssl_context
         for value in (
             heartbeat_interval_seconds,
             connect_timeout_seconds,
@@ -1987,21 +1537,8 @@ class WorkerConnection:
                 continue
         raise unavailable()
 
-    async def session_frame(self, request: SessionFrame) -> SessionReply:
-        """Exchange one chunk exactly once. Connection loss invalidates the pending transfer."""
-        if self.registration.runtime != "openshell" or not self._serving.is_set():
-            raise ProviderError("cpu_stream_unavailable", "The CPU session connection is unavailable")
-        return await asyncio.wait_for(self._host_attempt(CPU_STREAM_METHOD, request), 10)
-
-    async def target_frame(self, request: TargetFrame) -> TargetReply:
-        """Request exactly one target chunk. Never reconnect or retry a lost acknowledgement."""
-        if not self.registration.supports_targets or not self._serving.is_set():
-            raise ProviderError("target_stream_unavailable", "Target connection unavailable")
-        return await asyncio.wait_for(self._host_attempt(TARGET_STREAM_METHOD, request), 10)
-
     async def _host_attempt(
-        self, method: str,
-        request: ObjectUrlRequest | CredentialRequest | ObjectPartRequest | SessionFrame | TargetFrame,
+        self, method: str, request: ObjectUrlRequest | CredentialRequest | ObjectPartRequest
     ) -> Any:
         await self._serving.wait()
         uplink = self._uplink
@@ -2192,9 +1729,6 @@ class WorkerConnection:
                 scheme = "wss"
                 encrypted["ssl"] = await asyncio.to_thread(self._tls.context)
                 encrypted["server_hostname"] = self._tls.name or self.host
-            elif self._ssl_context is not None:
-                scheme = "wss"
-                encrypted["ssl"] = self._ssl_context
             try:
                 websocket = await connect(
                     f"{scheme}://{host}:{self.port}",
@@ -2293,7 +1827,7 @@ class WorkerConnection:
         """What an attempt ends with when the host does not open the channel."""
         from websockets.exceptions import InvalidMessage, InvalidStatus, WebSocketException
 
-        encrypted = self._tls is not None or self._ssl_context is not None
+        encrypted = self._tls is not None
         if isinstance(error, InvalidStatus) and error.response.status_code == HTTPStatus.UNAUTHORIZED:
             return self._explained(
                 "host_outdated",

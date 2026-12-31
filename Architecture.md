@@ -2,10 +2,6 @@
 
 Part of the KHAI docs: [README](README.md) · [Architecture](Architecture.md) · [OpenShell](OpenShell.md) · [Knowledge](Knowledge.md)
 
-[Code execution](docs/harness/code-execution.md) also lets Intake run a standalone script or a
-reviewed series of OpenShell jobs. An approved plan still uses the workflow engine. Intake's private
-workspace, device grants and target approvals stay separate from the inputs of a workflow step.
-
 - [Who takes part](#who-takes-part)
 - [How a plan runs](#how-a-plan-runs)
 - [Kinds of plans](#kinds-of-plans)

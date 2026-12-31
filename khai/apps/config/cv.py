@@ -60,11 +60,8 @@ def plan_runtime_settings(environment: Mapping[str, str]) -> PlanRuntimeSettings
 def cv_tool_settings(environment: Mapping[str, str]) -> KhaiCvToolSettings | None:
     """Read KHAI_WORK_DIR and the KHAI_CV_* variables (the gateway's logs are in KHAI_WORK_DIR's
     ``GATEWAY_LOGS``); return None when KHAI_WORK_DIR is unset (no CV tools)."""
-    enabled = environment.get("KHAI_CV_ENABLED", "true").strip().lower()
-    if enabled not in ("true", "false"):
-        raise ValidationError("invalid_cv_setting", "KHAI_CV_ENABLED must be true or false")
     work_dir = environment.get("KHAI_WORK_DIR", "").strip()
-    if not work_dir or enabled == "false":
+    if not work_dir:
         return None
     if not Path(work_dir).is_absolute():
         raise ValidationError("invalid_cv_setting", "KHAI_WORK_DIR must be an absolute path")

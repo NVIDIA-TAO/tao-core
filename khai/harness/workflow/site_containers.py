@@ -44,7 +44,7 @@ from khai.harness.workflow.files import (
     unshared_reasons,
     written_token,
 )
-from khai.harness.workflow.steps import StepCall, StepFailed
+from khai.harness.workflow.steps import ScriptCall, StepCall, StepFailed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ class SiteContainers:
         self._asked: dict[str, tuple[str, FileRecord]] = {}  # run -> the storage it was asked to use
         self._checking = threading.Lock()  # one check of the folders at a time: they hold one token each
 
-    def of(self, call: StepCall) -> Container:
+    def of(self, call: StepCall | ScriptCall) -> Container:
         """The container of a try."""
         return Container(self.computes.for_worker(call.placement.worker_id), call)
 
@@ -96,7 +96,7 @@ class SiteContainers:
         """Whether the worker is connected now."""
         return any(worker.worker_id == worker_id for worker in self.computes.workers())
 
-    def worker(self, call: StepCall) -> WorkerRegistration:
+    def worker(self, call: StepCall | ScriptCall) -> WorkerRegistration:
         """The worker of a try. ``StepFailed`` (``worker_lost``) when it is not connected."""
         worker_id = call.placement.worker_id
         for worker in self.computes.workers():
@@ -111,7 +111,7 @@ class SiteContainers:
         return pull_image(self.computes.for_worker(worker_id), image)
 
     @contextmanager
-    def told(self, call: StepCall) -> Iterator[None]:
+    def told(self, call: StepCall | ScriptCall) -> Iterator[None]:
         """An error of the compute, as the engine knows it."""
         try:
             yield
@@ -119,10 +119,16 @@ class SiteContainers:
             raise step_error(error, call.placement.worker_id) from error
 
     # ---- before it is opened -----------------------------------------------------------------------------
-    def profile(self, call: StepCall, mounts: Mapping[str, Any], user: str | None) -> ContainerSpec:
+    def profile(
+        self, call: StepCall | ScriptCall, mounts: Mapping[str, Any], user: str | None
+    ) -> ContainerSpec:
         """The container of a try, in which nothing runs yet: only what the card asks for, and few rights.
         ``mounts``: what it sees, as the way of its files gives them. ``user``: who its programs run as."""
-        wanted, gpus = call.step.requirements, call.placement.gpus
+        if isinstance(call, ScriptCall):
+            wanted, image = {}, call.image
+        else:
+            wanted, image = call.step.requirements, call.step.task["image"]
+        gpus = call.placement.gpus
         options: dict[str, Any] = {
             "init": True,
             "cap_drop": ["ALL"],
@@ -141,7 +147,7 @@ class SiteContainers:
             devices = {"CUDA_VISIBLE_DEVICES": ",".join(str(number) for number in range(len(gpus)))}
         cpus, memory = wanted.get("cpus"), wanted.get("memory")
         return ContainerSpec(
-            image=call.step.task["image"],
+            image=image,
             argv=KEEP_OPEN,
             environment=devices,
             resources=ResourceRequirements(
@@ -251,7 +257,7 @@ class SiteContainers:
         return {**unwritable, **errors, **others}
 
     # ---- its end -----------------------------------------------------------------------------------------
-    def let_go(self, call: StepCall, container: Container) -> None:
+    def let_go(self, call: StepCall | ScriptCall, container: Container) -> None:
         """Close the container with all that runs in it. When the worker does not answer, ``close_plan`` does
         it later, or the worker by itself."""
         if not self.connected(container.worker_id):

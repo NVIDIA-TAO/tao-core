@@ -33,45 +33,7 @@ AUTOMATIC_PREFIX = "[automatic]"
 MAX_WIDTH = 100
 SPINNER_FRAMES = "|/-\\"
 SPINNER_SECONDS = 0.1
-WAITING_TEXT = "KHAI is working"
-# Only describe the action the gateway announced. Tool arguments can contain private data.
-_ACTIVITIES = {
-    "skill_load": "Preparing tools",
-    "execution_environments": "Checking the execution environment",
-    # A target call may only request operator review.
-    "exec_python": "Processing a Python request",
-    "exec_bash": "Processing a command",
-    "exec_command": "Running a command",  # Older gateways emit this event for literal argv.
-    "ask_approval": "Requesting execution approval",  # Older gateways send a separate review event.
-    "run_skill_workflow": "Checking a skill workflow",
-    # Older gateways announce background commands and control events separately.
-    "start_process": "Starting a background task",
-    "read_process": "Monitoring a background task",
-    "list_processes": "Checking background tasks",
-    "stop_process": "Stopping a background task",
-    "list_files": "Checking files",
-    "read_file": "Reading a file",
-    "search_files": "Searching files",
-    # Older gateways emit separate events for project changes.
-    "copy_project": "Copying the project",
-    "apply_patch": "Editing the project copy",
-    "workspace_diff": "Reviewing changes",
-    # Older gateways emit dedicated inspection and comparison events.
-    "inspect_reference": "Inspecting the reference",
-    "compare_results": "Comparing results",
-    "catalog": "Checking the model catalog",
-    "cv_agent": "Working with the vision agent",
-    "feedback_agent": "Reviewing the run",
-    "status": "Checking plan status",
-    "plan": "Reviewing the plan",
-    "attempt": "Checking the run attempt",
-    "runs": "Reviewing previous runs",
-    "plan_command": "Sending a plan command",
-    "plan_propose": "Preparing a plan",
-    "plan_proposal": "Checking the proposed plan",
-    "plan_approve": "Approving the plan",
-    "plan_resume": "Resuming the plan",
-}
+WAITING_TEXT = "khai is working"
 LIVE_FRAMES = (
     "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"  # braille dots, on a UTF-8 terminal
 )
@@ -109,11 +71,6 @@ def use_color(stream: TextIO, environment: Mapping[str, str]) -> bool:
     is ``dumb``."""
     isatty = getattr(stream, "isatty", None)
     return bool(isatty and isatty()) and "NO_COLOR" not in environment and environment.get("TERM") != "dumb"
-
-
-def _literal(text: str) -> str:
-    """Render untrusted program text without terminal control sequences or direction overrides."""
-    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in text)
 
 
 class Renderer:
@@ -309,70 +266,7 @@ class Renderer:
         with self.lock:
             self.clear_line()
             arrow = "▸" if self.unicode else ">"
-            print(self.style(f"  {arrow} {_literal(name)}  {_literal(summary)}", "dim"), file=self.out)
-            self.flush()
-
-    def _program_lines(self, text: str) -> None:
-        for line in text.removesuffix("\n").split("\n"):
-            print(self.style("    | " + _literal(line), "code"), file=self.out)
-
-    def command(self, script: str) -> None:
-        """Show the program submitted to the sandbox under its tool line."""
-        with self.lock:
-            self.clear_line()
-            self._program_lines(script)
-            self.flush()
-
-    def command_progress(self, data: Mapping[str, Any]) -> None:
-        """Show the active worker job and a bounded output preview."""
-        with self.lock:
-            self.clear_line()
-            label = f"    GPU  {data.get('job_id', '')}  {data.get('state', '')}"
-            print(self.style(_literal(label), "dim"), file=self.out)
-            if data.get("output"):
-                self._program_lines(data["output"])
-            self.flush()
-
-    def command_result(self, data: Mapping[str, Any]) -> None:
-        """Display the sandbox's result separately from the model's answer."""
-        if data.get("failure"):
-            status = f"tool failed ({data['failure']})"
-        elif data.get("state") in ("running", "unknown", "rejected"):
-            status = data["state"]
-        elif data.get("stopped"):
-            status = f"stopped ({data['stopped']})"
-        elif data.get("exit_code") is not None:
-            status = f"exit {data['exit_code']}"
-        else:
-            status = "exit unconfirmed"
-        parts = [status]
-        if data.get("handle"):
-            parts.append(f"process {data['handle'][-8:]}")
-        if data.get("next_cursor") is not None:
-            parts.append(f"cursor {data['next_cursor']}")
-        if data.get("duration_ms") is not None:
-            parts.append(f"{data['duration_ms']} ms")
-        if data.get("cleanup"):
-            parts.append(f"cleanup {data['cleanup']}")
-        if data.get("unknown"):
-            parts.append("outcome unknown")
-        if data.get("workspace_reset"):
-            parts.append("workspace reset")
-        if data.get("truncated"):
-            parts.append("output truncated")
-        if data.get("provenance_error"):
-            parts.append("history update failed")
-        elif isinstance(data.get("provenance_id"), str):
-            parts.append(f"record {data['provenance_id'][-8:]}")
-        with self.lock:
-            self.clear_line()
-            for stream in ("stdout", "stderr"):
-                if data.get(stream):
-                    print(self.style(f"    {stream}", "dim"), file=self.out)
-                    self._program_lines(data[stream])
-            style = "dim" if status == "exit 0" else "error"
-            separator = "  ·  " if self.unicode else "  -  "
-            print(self.style("    " + _literal(separator.join(parts)), style), file=self.out)
+            print(self.style(f"  {arrow} {name}  {summary}", "dim"), file=self.out)
             self.flush()
 
     def error(self, code: str, message: str) -> None:
@@ -609,15 +503,15 @@ def _clock(stamp: Any) -> str:
 
 
 class Waiting:
-    """One live activity line per turn, cleared before the reply. Plain output gets stage changes."""
+    """``khai is working... 12s`` on the prompt's line while a turn runs (terminals only).
+
+    Use as a context manager; ``stop`` clears the line before the reply is printed.
+    """
 
     def __init__(self, renderer: Renderer) -> None:
         self._renderer = renderer
         self._done = threading.Event()
         self._thread: threading.Thread | None = None
-        self._activity: str | None = None
-        self._start = time.monotonic()
-        self._frame = 0
 
     def __enter__(self) -> "Waiting":
         """Start the timer (on a terminal)."""
@@ -629,18 +523,6 @@ class Waiting:
     def __exit__(self, *_: object) -> None:
         """Stop the timer."""
         self.stop()
-
-    def activity(self, tool: str) -> None:
-        """Show a change immediately, coalescing repeated calls such as process polls."""
-        label = _ACTIVITIES.get(tool, WAITING_TEXT)
-        with self._renderer.lock:
-            if label == self._activity or self._done.is_set():
-                return
-            self._activity = label
-            if self._renderer.color:
-                self._draw()
-            else:
-                self._renderer.info(f"  - {label}")
 
     def stop(self) -> None:
         """Stop the timer and clear its line; safe to call more than once."""
@@ -654,18 +536,12 @@ class Waiting:
             self._renderer.flush()
 
     def _spin(self) -> None:
+        start = time.monotonic()
+        frame = 0
         while not self._done.wait(SPINNER_SECONDS):
+            text = f"{SPINNER_FRAMES[frame % len(SPINNER_FRAMES)]} {WAITING_TEXT}... {int(time.monotonic() - start)}s"
             with self._renderer.lock:
-                self._draw()
-
-    def _draw(self) -> None:
-        renderer = self._renderer
-        frames = LIVE_FRAMES if renderer.unicode else SPINNER_FRAMES
-        elapsed = _duration(time.monotonic() - self._start)
-        text = f"{frames[self._frame % len(frames)]} {self._activity or WAITING_TEXT} ({elapsed} elapsed)"
-        self._frame += 1
-        # Leave the last column free so the next redraw clears the entire status.
-        columns = min(renderer.width, shutil.get_terminal_size((80, 24)).columns)
-        renderer.clear_line()
-        renderer.out.write(renderer.style(text[:max(0, columns - 1)], "dim"))
-        renderer.flush()
+                self._renderer.clear_line()
+                self._renderer.out.write(self._renderer.style(text, "dim"))
+                self._renderer.flush()
+            frame += 1

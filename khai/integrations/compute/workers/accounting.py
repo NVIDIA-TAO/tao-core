@@ -59,7 +59,7 @@ def _accounting_failure(
 
 
 class WorkerAccounting:
-    """One time interval per GPU or standalone target Job, independent of GPU count.
+    """One time interval per GPU Job, independent of allocated GPU count.
 
     A stopped process cannot measure a completion timestamp. Recovery retains
     the interval until an observation bounds it and marks that estimate uncertain.
@@ -219,14 +219,14 @@ class WorkerAccounting:
             db.execute("UPDATE clock SET expired=1 WHERE id=1")
 
     def begin(self, job: str, project: str, now: float) -> None:
-        """Record the first execution interval for a Job."""
+        """Record the first GPU execution interval for a Job."""
         with self._db("begin") as db:
             db.execute(
                 "INSERT OR IGNORE INTO intervals(job,project,started) VALUES(?,?,?)", (job, project, now)
             )
 
     def finish(self, job: str, now: float, *, uncertain: bool = False) -> None:
-        """Close an interval once, preserving uncertain timing evidence."""
+        """Close a GPU interval once, preserving uncertain timing evidence."""
         with self._db("finish") as db:
             db.execute(
                 "UPDATE intervals SET ended=MAX(started,?),uncertain=MAX(uncertain,?) "
@@ -248,7 +248,7 @@ class WorkerAccounting:
         with self._db("require_interval") as db:
             if db.execute("SELECT job FROM intervals WHERE job=?", (job,)).fetchone() is None:
                 raise ProviderError(
-                    "worker_accounting_missing", "Execution interval evidence is missing"
+                    "worker_accounting_missing", "GPU execution interval evidence is missing"
                 )
 
     def totals(self, project: str, now: float) -> tuple[float, bool]:
@@ -268,13 +268,13 @@ class WorkerAccounting:
                 )
                 or uncertain not in (0, 1)
             ):
-                raise ProviderError("worker_accounting_corrupt", "Execution interval evidence is invalid")
+                raise ProviderError("worker_accounting_corrupt", "GPU interval evidence is invalid")
         return sum((max(0.0, (end if end is not None else now) - start) for start, end, _ in rows), 0.0), any(
             bool(uncertain) for _, _, uncertain in rows
         )
 
     def completed_interval(self, job: str) -> tuple[float, bool, float] | None:
-        """Read a closed execution interval for diagnostics without changing its accounting."""
+        """Read a closed GPU execution interval for diagnostics without changing its accounting."""
         with self._db("completed_interval") as db:
             row = db.execute("SELECT started,ended,uncertain FROM intervals WHERE job=?", (job,)).fetchone()
         if row is None or row[1] is None:
@@ -288,5 +288,5 @@ class WorkerAccounting:
             or end < start
             or uncertain not in (0, 1)
         ):
-            raise ProviderError("worker_accounting_corrupt", "Execution interval evidence is invalid")
+            raise ProviderError("worker_accounting_corrupt", "GPU interval evidence is invalid")
         return end - start, bool(uncertain), end

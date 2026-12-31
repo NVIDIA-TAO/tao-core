@@ -19,23 +19,6 @@
 #   export KHAI_HOST_CA_FILE=<the gateway's certificate, or the one that signed it (PEM)>
 #   export KHAI_HOST_CERTIFICATE_NAME=<name>      # only when it does not hold the address KHAI_HOST
 #
-# For an OpenShell CPU worker, also set KHAI_WORKER_RUNTIME=openshell,
-# KHAI_WORKER_IMAGE to the approved digest, and KHAI_WORKER_TRANSPORT=ws on a
-# trusted network only. This transport has no encryption or peer authentication.
-# Existing mTLS installations must keep KHAI_WORKER_TLS_CA, KHAI_WORKER_TLS_CERT
-# and KHAI_WORKER_TLS_KEY. Changing transport requires a fresh target root.
-# For GPU workers use openshell-gpu, the same transport, and KHAI_WORKER_GPU_MAP
-# as a JSON object mapping exact device indices to physical GPU UUIDs. Pair the
-# script image with KHAI_WORKER_GPU_ROOT, or set KHAI_WORKER_IMAGES and
-# KHAI_WORKER_MOUNT_ROOTS as JSON arrays for managed workloads, or enable both.
-# To enable optimization on either profile, set KHAI_WORKER_TARGET_IMAGES to a
-# JSON array of 1 to 64 distinct digest-pinned images. A GPU worker can run
-# optimization alone with its GPU map and transport. A CPU worker still
-# needs KHAI_WORKER_IMAGE. Use a fresh target root when changing this grant.
-# For standalone optimization use openshell-target with the same transport,
-# KHAI_WORKER_IMAGES (JSON array of approved digests), and an optional
-# KHAI_WORKER_GPU_MAP. Leave the map unset for CPU only. No mounts are allowed.
-#
 # This script fetches nothing. The sources it installs are the checkout it lives
 # in (its khai/ folder), so the operator owns cloning and updating. Keep
 # package-install diagnostics out of ordinary output.
@@ -120,11 +103,6 @@ case $KHAI_TARGET_ROOT in
     /?*) ;;
     *) fail khai_target_root_must_be_absolute ;;
 esac
-case ${KHAI_WORKER_RUNTIME-docker} in
-    docker) ;;
-    openshell|openshell-gpu|openshell-target) MIN_PYTHON_VERSION=3.11 ;;
-    *) fail invalid_worker_runtime ;;
-esac
 
 # ---- Machine ----------------------------------------------------------------
 [ "$(id -u)" -ne 0 ] || fail worker_must_use_nonroot_account
@@ -152,13 +130,14 @@ export KHAI_SETUP_LOG
 printf '%s\n' "KHAI_SETUP_LOG:$KHAI_SETUP_LOG" >&2
 log_line "setup started: KHAI_TARGET_ROOT=$KHAI_TARGET_ROOT, KHAI_PYTHON=$KHAI_PYTHON"
 
-# Direct Docker workers must already have an active Docker group and daemon.
-# OpenShell workers need only the service API, checked by the installed SDK.
-if [ "${KHAI_WORKER_RUNTIME-docker}" = docker ]; then
-    getent group docker >/dev/null || fail docker_group_missing
-    check_active_docker_group || fail docker_group_not_active_relogin_required
-    systemctl is-active --quiet docker || fail docker_daemon_not_running
-fi
+# ---- Docker -----------------------------------------------------------------
+# Docker installation is a human decision. Setup only reports readiness, and
+# checks unconditionally: a machine with no docker group must fail here rather
+# than reach the readiness probe. A database membership change is insufficient,
+# so the executing login must already carry the group.
+getent group docker >/dev/null || fail docker_group_missing
+check_active_docker_group || fail docker_group_not_active_relogin_required
+systemctl is-active --quiet docker || fail docker_daemon_not_running
 
 # ---- Checkout ---------------------------------------------------------------
 # The khai folder must hold the project it installs; a partial copy would

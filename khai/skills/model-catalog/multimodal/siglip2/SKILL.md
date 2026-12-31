@@ -24,8 +24,9 @@ analysis, embedding, mining, inference and export.
 
 For a reverse index with multiple relevant images per caption, preserve every
 query-to-image link and the full gallery. If the paired evaluator cannot express
-the mapping, load `run-code` and use a reviewed adapter with the pack's
-`retrieval_metrics` scorer. Confirm the query weights and relevance rules.
+the mapping, load `run-code` for an exploratory script. Check that the sandbox
+has the pack's `retrieval_metrics` scorer and the data before adapting inputs.
+Confirm the query weights and relevance rules.
 
 Check the resolved recipe before running. The bundled recipe assumes PAS
 relevance during evaluation and eight GPUs for training. Verify that those

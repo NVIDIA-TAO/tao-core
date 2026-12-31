@@ -12,6 +12,7 @@ import re
 import threading
 import time
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -22,11 +23,17 @@ from script_support import call
 from workflow_support import FAST, RTX, lock, until
 
 from khai.core.contracts.sandboxes import MAX_CLOSED
+from khai.core.contracts.tools import ToolCall
 from khai.core.errors import ConflictError
 from khai.core.workflow.names import Cause, RunState, StepState, StepType
+from khai.harness.tools.dispatcher import DispatchContext, ToolDispatcher
+from khai.harness.tools.registry import ToolContext, ToolRegistry
+from khai.harness.tools.sandbox import sandbox_bindings
 from khai.harness.workflow import containers
 from khai.harness.workflow.objects import bare
-from khai.harness.workflow.steps import StepFailed, worker_sandbox
+from khai.harness.workflow.steps import ScriptCall, StepFailed, worker_sandbox
+from khai.harness.workflow.store import StepKey
+from khai.harness.workflow.workers import Placement
 from khai.integrations.compute.workers import sandboxes
 from khai.integrations.compute.workers.sandboxes import WorkerSandboxes
 from khai.integrations.sandbox import openshell
@@ -42,6 +49,8 @@ class OpenShellOfAWorker(OpenShellHere):
 
     def exec_stream(self, name, argv, *, stdin, **options):
         paths = {one["target"]: one["source"] for one in self.docker(name).get("mounts", ())}
+        if not paths:
+            return super().exec_stream(name, argv, stdin=stdin, **options)
         inner_first = "|".join(re.escape(path) for path in sorted(paths, key=len, reverse=True))
         mounted = re.compile(rf"(?:{inner_first})(?![\w.-])")
         here = lambda text: mounted.sub(lambda found: paths[found[0]], text)  # noqa: E731
@@ -114,6 +123,89 @@ def bench(tmp_path, shell):
     one = lambda: Machine("w1", RTX, RTX, openshell=shell)  # noqa: E731
     with benches(tmp_path / "bench", AgentBench, one) as make:
         yield lambda *scripts, machines=(), **options: make(*machines, scripts=scripts, **options)
+
+
+def intake_tool(site, name="exec_python", **arguments):
+    """Dispatch without creating a plan. The real worker channel carries the script."""
+    gpu = partial(worker_sandbox.run_worker_script, site.containers, IMAGE, site.store)
+    bindings = sandbox_bindings(None, gpu=gpu)
+    dispatcher = ToolDispatcher(ToolRegistry(bindings))
+    context = DispatchContext(
+        allowed_tools=tuple(tool.ref for tool in bindings), tool_timeout_seconds=30,
+        tool_context=ToolContext(owner="intake"),
+    )
+    return dispatcher.invoke(ToolCall(call_id="one", name=name, arguments=arguments), context)
+
+
+def test_intake_runs_inline_on_only_the_named_worker_without_a_plan(bench, shell):
+    target = Machine("w2", RTX, RTX, shared=False, openshell=shell)
+    site = bench(machines=[Machine("w1", RTX), target])
+    script = 'print("GPU π")\nprint("password=secret-value")'
+    result = asyncio.run(intake_tool(site, worker="w2", device=1, script=script))
+    assert result.ok, result.failure
+    assert result.output["stdout"] == "GPU π\npassword=[redacted]\n"
+    assert (result.output["worker"], result.output["device"]) == ("w2", 1)
+    assert result.output["duration_ms"] >= 0
+    assert not site.docker("w1").profiles
+    [profile] = target.docker.profiles.values()
+    assert profile.image == IMAGE and not profile.mounts
+    assert profile.resources.gpu_devices == ("1",)
+    assert profile.docker_options["network_mode"] == "none"
+    [name] = shell.specs
+    assert shell.docker(name)["cdi_devices"] == ["nvidia.com/gpu=1"]
+    site.nothing_is_left()
+
+
+def test_intake_skips_busy_devices_only_when_no_device_was_requested(bench, shell):
+    site = bench()
+    site.docker().busy_gpus = {"0"}
+    for arguments in ({"worker": "missing"}, {"worker": "w1", "device": 2}, {"worker": "w1", "device": 0}):
+        result = asyncio.run(intake_tool(site, script="print('never')", **arguments))
+        assert not result.ok
+    assert not shell.specs
+    result = asyncio.run(intake_tool(site, "exec_bash", worker="w1", script="echo hello; exit 7"))
+    assert result.ok, result.failure
+    assert result.output["stdout"] == "hello\n" and result.output["exit_code"] == 7
+    assert result.output["device"] == 1
+    site.nothing_is_left()
+
+
+def test_cancelling_an_intake_script_releases_its_gpu(bench, shell):
+    site = bench()
+
+    async def cancel():
+        task = asyncio.create_task(intake_tool(site, "exec_bash", worker="w1", script=WAITS))
+        await asyncio.to_thread(begun, shell)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel())
+    site.nothing_is_left()
+
+
+def test_intake_respects_plan_bookings_and_does_not_share_the_gpu(bench, shell):
+    site = bench()
+    key = StepKey("plan", "train", 0, 1)
+    assert site.store.book(key, "w1", [0])
+    result = asyncio.run(intake_tool(site, worker="w1", script="print(2 + 2)"))
+    assert result.ok and result.output["device"] == 1
+    assert site.store.booked() == {"w1": {0: key}}
+    site.store.release(key)
+    site.nothing_is_left()
+
+
+def test_a_gateway_restart_cleans_up_an_unfinished_script_before_the_next_use(bench, shell):
+    site = bench()
+    call = ScriptCall(StepKey("lost", "script", 0, 1), Placement("w1", (0,)), IMAGE, 60)
+    left = worker_sandbox.WorkerSandbox(site.containers, call, tuple, pytest.fail)
+    left.open(None)
+    assert shell.sandboxes
+    site.restart()
+    result = asyncio.run(intake_tool(site, worker="w1", device=0, script="print(7)"))
+    assert result.ok, result.failure
+    assert result.output["stdout"] == "7\n"
+    site.nothing_is_left()
 
 
 def answers(value=3):

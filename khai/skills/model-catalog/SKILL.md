@@ -35,6 +35,6 @@ says “find the red car”, clarify whether they want ranked images or a mask i
    agree to an alternative.
 4. For a managed task supported at the site, pass the confirmed site ID, goal,
    splits and checkpoint to `cv_agent`. A worker pack alone cannot establish
-   managed support. For standalone optimization of supplied artifacts, use
-   `model-gear` and `run-code` when available. These guides grant no access
-   or execution approval.
+   managed support. For optimization, check that the site offers `model-gear`
+   in its plan. For exploratory scripts, load `run-code` if available. A
+   guide alone grants no file access or permission to run a plan.

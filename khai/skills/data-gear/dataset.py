@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared, offline input checks for the inspection and conversion command cards."""
+"""Inspect, normalize or split a mounted dataset inside the existing script sandbox."""
 
 import argparse
 import csv
+import ctypes
 import hashlib
 import io
 import json
 import os
 import re
+import stat
 import sys
-import tarfile
 import tempfile
 from collections import defaultdict
 from collections.abc import Collection
@@ -78,20 +79,14 @@ def shared_map(value: object) -> bool:
     return True
 
 
-def checksum(stream) -> str:
+def checksum(stream, target=None) -> str:
     """Hash a stream in bounded chunks."""
     result = hashlib.sha256()
     while chunk := stream.read(1024**2):
         result.update(chunk)
+        if target is not None:
+            target.write(chunk)
     return result.hexdigest()
-
-
-class _ArchiveReader(io.BufferedReader):
-    """Limit extended tar header allocations before inspecting each member."""
-
-    def read(self, size=-1):
-        check(0 <= size <= MAX_METADATA, "Invalid archive read size.")
-        return super().read(size)
 
 
 def regular_name(name: str) -> bool:
@@ -103,31 +98,72 @@ def regular_name(name: str) -> bool:
     )
 
 
-def inventory(archive: tarfile.TarFile) -> dict:
-    """Index regular members without extracting or following archive paths."""
-    members, seen, total = {}, set(), 0
-    for item in archive:
-        name = item.name
-        check(
-            regular_name(name) and name not in seen and len(seen) < MAX_ENTRIES,
-            "Unsafe path, duplicate file or too many entries.",
-        )
-        seen.add(name)
-        parts = name.split("/") if item.isdir() else name.split("/")[:-1]
-        check(not PARTITIONS.intersection(p.lower() for p in parts), "Preserve existing partition folders.")
-        if item.isdir():
-            check(item.size == 0, "Invalid directory entry.")
-            continue
-        check(
-            item.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and item.sparse is None,
-            "Only regular files are allowed.",
-        )
-        total += item.size
-        check(0 <= item.size and total <= MAX_BYTES, "Dataset exceeds the input limit.")
-        members[name] = item
+@dataclass(frozen=True)
+class Asset:
+    """A source file whose contents must still match when copied or parsed."""
+
+    path: Path
+    size: int
+    digest: str
+
+    def read(self) -> bytes:
+        """Read previously bounded metadata, rejecting a changed file."""
+        with _open_file(self.path, self.size) as stream:
+            data = stream.read(self.size + 1)
+        check(hashlib.sha256(data).hexdigest() == self.digest, "Metadata changed during preparation.")
+        return data
+
+    def copy(self, destination: Path) -> None:
+        """Copy a regular file into the private staging tree and verify its contents."""
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with _open_file(self.path, self.size) as source, destination.open("xb") as target:
+            check(checksum(source, target) == self.digest, "Data changed during preparation.")
+
+
+def _open_file(path: Path, size: int):
+    # Do not follow a link or block opening a special file substituted after inspection.
+    def opener(name, flags):
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+            os.close(fd)
+            raise Invalid("Expected a single regular file of the original size.")
+        return fd
+
+    return open(path, "rb", opener=opener)
+
+
+def inventory(root: Path) -> dict[str, Asset]:
+    """Read a bounded mounted tree. Never follow links or skip unreadable children."""
+    members, pending = {}, [root]
+    total = count = 0
+    while pending:
+        folder = pending.pop()
+        check(stat.S_ISDIR(folder.lstat().st_mode), "Expected a mounted dataset folder.")
+        for path in folder.iterdir():
+            name = path.relative_to(root).as_posix()
+            count += 1
+            check(regular_name(name) and count <= MAX_ENTRIES, "Unsafe path or too many entries.")
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                check(path.name.lower() not in PARTITIONS, "Preserve existing partition folders.")
+                pending.append(path)
+                continue
+            check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Only regular files are allowed.")
+            total += info.st_size
+            check(total <= MAX_BYTES, "Dataset exceeds the input limit.")
+            with _open_file(path, info.st_size) as stream:
+                members[name] = Asset(path, info.st_size, checksum(stream))
     check(members, "Empty dataset.")
-    check_paths(members.keys())
     return members
+
+
+def fingerprint(members: dict[str, Asset]) -> str:
+    """Identify a folder by the sorted relative paths and SHA-256 of its files."""
+    digest = hashlib.sha256()
+    for name, asset in sorted(members.items()):
+        digest.update(encoded([name, asset.digest]) + b"\n")
+    return digest.hexdigest()
 
 
 def check_paths(names: Collection[str]) -> None:
@@ -136,12 +172,11 @@ def check_paths(names: Collection[str]) -> None:
         check(not any(str(p) in names for p in PurePosixPath(name).parents), "File and directory collision.")
 
 
-def read_index(archive: tarfile.TarFile, member: tarfile.TarInfo) -> object:
+def read_index(member: Asset) -> object:
     """Read a bounded JSON, JSON Lines, CSV or TSV annotation file."""
     check(0 < member.size <= MAX_METADATA, "Empty annotation file or larger than 64 MiB.")
-    with archive.extractfile(member) as stream:
-        text = stream.read().decode("utf-8-sig")
-    suffix = PurePosixPath(member.name).suffix.lower()
+    text = member.read().decode("utf-8-sig")
+    suffix = member.path.suffix.lower()
     if suffix in (".csv", ".tsv"):
         rows = csv.reader(
             io.StringIO(text, newline=""), delimiter="," if suffix == ".csv" else "\t", strict=True
@@ -171,6 +206,14 @@ class Dataset:
     label_map: dict | list | None = None
     exceptions: dict = field(default_factory=dict)
     statistics: dict = field(default_factory=dict)
+    coco: dict | None = None
+    manifest: str | None = None
+    companions: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def group_fields(self) -> set[str]:
+        """Carry each recognized identity field through to split assignment."""
+        return {key for row in self.rows for key in row if key in AUTO_GROUPS}
 
     @property
     def route(self) -> str:
@@ -319,12 +362,12 @@ def reverse_index(images: list[str], data: dict) -> Dataset:
     return result
 
 
-def describe(archive: tarfile.TarFile, members: dict) -> Dataset:
+def describe(members: dict[str, Asset]) -> Dataset:
     """Classify common layouts. Final native validation remains with the split driver."""
     label_map = None
     if "label_map.json" in members:
         check(members["label_map.json"].size <= 4 * 1024**2, "Label map exceeds 4 MiB.")
-        label_map = read_index(archive, members["label_map.json"])
+        label_map = read_index(members["label_map.json"])
         check(isinstance(label_map, (list, dict)), "Invalid label map.")
         check(shared_map(label_map), "Use a dedicated annotation file for image memberships.")
     names = set(members) - {"label_map.json"}
@@ -343,20 +386,22 @@ def describe(archive: tarfile.TarFile, members: dict) -> Dataset:
                     if n.startswith(side + "/")
                 ):
                     return Dataset("unknown", images)
-                pairs = {str(PurePosixPath(n[7:]).with_suffix("")) for n in images}
+                pairs = {PurePosixPath(relative(n)).with_suffix(""): n for n in images}
                 companions = {
-                    str(PurePosixPath(n).relative_to(side).with_suffix(""))
+                    PurePosixPath(n).relative_to(side).with_suffix(""): n
                     for n in names
                     if n.startswith(side + "/")
                 }
                 check(
                     all(n.startswith("images/") for n in images)
-                    and pairs == companions
+                    and pairs.keys() == companions.keys()
                     and len(pairs) == len(images)
                     and len(names) == 2 * len(images),
                     "Invalid image pairs.",
                 )
-                return Dataset(side, images)
+                return Dataset(
+                    side, images, companions={name: companions[key] for key, name in pairs.items()}
+                )
         depths = {relative(n).count("/") for n in images}
         if len({n.startswith("images/") for n in images}) != 1:
             return Dataset("unknown", images)
@@ -366,11 +411,11 @@ def describe(archive: tarfile.TarFile, members: dict) -> Dataset:
     if len(manifests) != 1:
         return Dataset("unknown", images)
     manifest = manifests[0]
-    data = read_index(archive, members[manifest])
+    data = read_index(members[manifest])
     if isinstance(data, dict) and {"images", "categories", "annotations"} <= data.keys():
         for row in data["images"]:
             check_partitions(row)
-        return Dataset("coco", images, data["images"], label_map)
+        return Dataset("coco", images, data["images"], label_map, coco=data, manifest=manifest)
     if (
         manifest == "annotations.jsonl"
         and data
@@ -384,7 +429,7 @@ def describe(archive: tarfile.TarFile, members: dict) -> Dataset:
     ):
         for row in data:
             check_partitions(row)
-        return Dataset("khai", images, data, label_map)
+        return Dataset("khai", images, data, label_map, manifest=manifest)
     if len(images) + 1 != len(names):
         return Dataset("unknown", images)
     if isinstance(data, list):
@@ -411,31 +456,160 @@ def describe(archive: tarfile.TarFile, members: dict) -> Dataset:
     return dataset
 
 
-def run(operation) -> None:
-    """Run only inside the target, with no extraction or imports from the input."""
-    parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--input", type=Path, default=Path("/inputs/dataset.tar"))
-    parser.add_argument("--output", type=Path, default=Path("/work"))
-    args = parser.parse_args()
-    try:
-        check(args.input.is_file() and args.input.stat().st_size <= MAX_BYTES, "Use a plain tar up to 4 GiB.")
-        with args.input.open("rb") as stream:
-            source = checksum(stream)
-        with (
-            _ArchiveReader(io.FileIO(args.input, "rb")) as stream,
-            tarfile.open(fileobj=stream, mode="r:") as archive,
+def _fields(rows):
+    if not rows:
+        return {}, []
+    fields = set(rows[0])
+    for row in rows:
+        fields.intersection_update(row)
+    scalar, labels = {}, []
+    for key in sorted(fields):
+        if key in {"file_name", "sample_id", "image_id", "id", "right_file_name", "parent"}:
+            continue
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", key):
+            continue
+        values = [r[key] for r in rows]
+        if all(type(v) in (str, int) and str(v).strip() and len(str(v)) <= 512 for v in values):
+            size = len(set(map(str, values)))
+            if 1 < size < len(rows):
+                scalar[key] = size
+        elif (
+            all(
+                isinstance(v, list)
+                and all(type(t) in (str, int) and str(t).strip() and len(str(t)) <= 512 for t in v)
+                for v in values
+            )
+            and any(values)
+            and key not in AUTO_GROUPS
+            and sum(map(len, values)) <= 2_000_000
+            and len({str(t) for v in values for t in v}) <= 100_000
         ):
-            members = inventory(archive)
-            dataset = describe(archive, members)
-            args.output.mkdir(exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=args.output) as tmp:
-                summary = operation(archive, members, dataset, source, Path(tmp))
-                paths = list(Path(tmp).iterdir())
-                check(not any(os.path.lexists(args.output / p.name) for p in paths), "Output already exists.")
-                for path in paths:
-                    path.chmod(0o600)
-                    path.rename(args.output / path.name)
-        print(encoded(summary).decode())
+            labels.append(key)
+    return scalar, labels
+
+
+def inspect_dataset(members: dict[str, Asset], dataset: Dataset, source: str, output: Path) -> dict:
+    """Summarize structure without echoing filenames, identifiers, labels or captions."""
+    fields, labels = _fields(dataset.rows)
+    # A stereo partner or a raster companion cannot create a group of its own.
+    primary = dataset.images
+    if dataset.rows:
+        primary = [r["file_name"] for r in dataset.rows]
+        primary = [n if dataset.layout == "coco" and n in members else "images/" + n for n in primary]
+    parents = {PurePosixPath(n).parent for n in primary}
+    if len(parents) > 1 and all(p.parts for p in parents):
+        fields["parent"] = len(parents)
+    report = {
+        "schema": "khai.dataset-inspection.v2",
+        "dataset_sha256": source,
+        "layout": dataset.layout,
+        "next": dataset.route,
+        "files": len(members),
+        "images": len(dataset.images),
+        "samples": len(primary),
+        "rows": len(dataset.rows),
+        "group_candidates": fields,
+        "multilabel_candidates": labels if dataset.layout != "coco" else [],
+        **dataset.statistics,
+    }
+    (output / "inspection.json").write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
+    # The live preview is limited to 4096 characters. Keep the full schema in the private report.
+    report["group_candidates"] = dict(list(fields.items())[:12])
+    report["multilabel_candidates"] = report["multilabel_candidates"][:12]
+    report["more_fields"] = len(fields) > 12 or len(labels) > 12
+    return report
+
+
+def convert(members: dict[str, Asset], dataset: Dataset, source: str, output: Path) -> dict:
+    """Write a complete normalized folder and keep exceptions outside it."""
+    check(dataset.route == "convert", "Use inspection to choose the correct layout.")
+    normalized = output / "normalized"
+    normalized.mkdir()
+    rows = sorted(dataset.rows, key=lambda row: row["file_name"])
+    with (normalized / "annotations.jsonl").open("xb") as manifest:
+        for row in rows:
+            manifest.write(encoded(row) + b"\n")
+            check(manifest.tell() <= MAX_METADATA, "Annotation file too large.")
+    if dataset.label_map is not None:
+        mapping = encoded(dataset.label_map) + b"\n"
+        check(len(mapping) <= 4 * 1024**2, "Label map too large.")
+        (normalized / "label_map.json").write_bytes(mapping)
+    for name in dataset.images:
+        members[name].copy(normalized / "images" / relative(name))
+    summary = {
+        "schema": "khai.dataset-conversion.v2",
+        "dataset_sha256": source,
+        "layout": dataset.layout,
+        "normalized_sha256": fingerprint(inventory(normalized)),
+        "images": len(dataset.images),
+        "rows": len(rows),
+        **dataset.statistics,
+    }
+    (output / "conversion.json").write_bytes(encoded({**summary, "exceptions": dataset.exceptions}) + b"\n")
+    return summary
+
+
+def _publish(stage: Path, output: Path) -> None:
+    # On Linux RENAME_NOREPLACE prevents even a concurrently created empty folder being replaced.
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    if rename(-100, os.fsencode(stage), -100, os.fsencode(output), 1):
+        raise OSError(ctypes.get_errno(), "Cannot publish the prepared folder.")
+
+
+def main() -> None:
+    """Read an existing mount and publish one new folder below a writable sandbox path."""
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action in ("inspect", "convert", "split"):
+        step = actions.add_parser(action, allow_abbrev=False)
+        step.add_argument("--input", type=Path, required=True)
+        step.add_argument("--output", type=Path, required=True)
+        if action == "split":
+            step.add_argument(
+                "--ratios", type=int, nargs=3, default=[80, 10, 10], metavar=("TRAIN", "VAL", "TEST")
+            )
+            step.add_argument("--seed", type=int, default=42)
+            step.add_argument(
+                "--group-by", action="append", help="Repeat for independent grouping constraints."
+            )
+            step.add_argument(
+                "--stratify-by", help="KHAI row field containing a list of label IDs to balance."
+            )
+    args = parser.parse_args()
+    os.umask(0o077)
+    check(not os.path.lexists(args.output), "Choose an unused output folder.")
+    root = args.input.resolve(strict=True)
+    output = args.output.parent.resolve(strict=True) / args.output.name
+    check(root == args.input.absolute(), "Use a direct path without links.")
+    check(not output.is_relative_to(root), "Choose a destination outside the source folder.")
+    members = inventory(root)
+    source = fingerprint(members)
+    dataset = describe(members)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        stage = Path(tmp)
+        if args.action == "inspect":
+            summary = inspect_dataset(members, dataset, source, stage)
+        elif args.action == "convert":
+            summary = convert(members, dataset, source, stage)
+            summary["data_root"] = str(output / "normalized")
+        else:
+            from split.split import Invalid as InvalidSplit
+            from split.split import partition
+
+            check(dataset.route == "split", "Check the layout and convert non-native data before splitting.")
+            try:
+                summary = partition(members, dataset, source, stage, args)
+            except InvalidSplit as error:
+                raise Invalid(str(error)) from None
+            summary["data_root"] = str(output)
+            summary["split_paths"] = {role: str(output / name) for role, name in summary.pop("roles").items()}
+        _publish(stage, output)
+    print(encoded(summary).decode())
+
+
+if __name__ == "__main__":
+    try:
+        main()
     except Invalid as error:
         sys.exit(str(error))
     except (
@@ -447,6 +621,5 @@ def run(operation) -> None:
         OverflowError,
         RecursionError,
         csv.Error,
-        tarfile.TarError,
     ):
-        sys.exit("Check annotation schema, dataset archive and output storage.")
+        sys.exit("Check annotation schema, mounted dataset and writable output storage.")

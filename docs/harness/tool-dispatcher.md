@@ -3,13 +3,6 @@
 `definitions_for(allowed_tools)` resolves exact allowed definitions without invoking handlers;
 the `ContextBuilder` uses it for the tools of each model request.
 
-## Executing code
-
-`BoundTool.private_arguments` hides commands and inputs from general progress messages.
-[Opt-in command events](../integrations/code-sandbox.md#watch-a-script-run) use a separate bounded
-preview. The dispatcher uses the binding's interruption policy when recovering an interrupted
-plan step. An uncertain remote job stays unresolved until its execution record confirms the result.
-
 - `invoke(ToolCall, DispatchContext) → ToolResult` checks the allowlist, exact registered version and input schema before calling an implementation. `DispatchContext` is one agent turn's view: `allowed_tools`, the default `tool_timeout_seconds` and the turn's `ToolContext`.
 - It validates finite object outputs and any output schema. Malformed model arguments produce a correlated `INVALID_ARGUMENTS` result without execution: the safe parse-error code for unparsable JSON, every schema issue (`<path>: <message>`) with `details.code = "schema_violation"` otherwise.
 - Deadlines use the stricter context/binding timeout. Caller cancellation propagates and the handler is awaited for cleanup. There are no automatic retries.

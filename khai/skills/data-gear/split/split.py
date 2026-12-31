@@ -1,42 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Assign a read-only dataset tar to partitions and emit a private manifest for publication."""
+"""Group and balance the validated files of a mounted image dataset before publication."""
 
-import argparse
 import hashlib
 import json
 import math
-import os
 import re
-import sys
-import tarfile
-import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
 
-ROLES = ("train", "val", "test")
-IMAGE = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".ppm"}
-GROUPS = ("identity", "subject_id", "patient_id", "scene_id", "sequence_id", "video_id", "group_id")
-PARTITIONS = {
-    "train",
-    "training",
-    "val",
-    "valid",
-    "validation",
-    "test",
-    "testing",
-    "proxy",
-    "benchmark",
-    "mining_pool",
-    "calibration",
-    "holdout",
-}
-ROLE_KEYS = {"split", "splits", "partition", "partitions", "subset", "subsets", "fold", "folds"}
-MAX_BYTES = 4 * 1024**3
-MAX_METADATA = 64 * 1024**2
+ROLES = {"train": "training", "val": "proxy", "test": "benchmark"}
 MAX_REPORT = 128 * 1024**2
 JSON = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
@@ -56,64 +31,9 @@ def encode(value: object) -> bytes:
     return JSON.encode(value).encode("utf-8")
 
 
-def _unique(pairs: list) -> dict:
-    result = dict(pairs)
-    require(len(result) == len(pairs), "Duplicate JSON key.")
-    return result
-
-
-def _decode(raw: bytes) -> object:
-    value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
-    encode(value)
-    return value
-
-
-def _name(path: str) -> str:
-    require(
-        isinstance(path, str)
-        and 0 < len(path) <= 512
-        and path.count("/") <= 64
-        and all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,254}", part) for part in path.split("/")),
-        "Unsafe or unsupported relative path.",
-    )
-    return path
-
-
 def _id(value: object) -> str:
     require(type(value) in (int, str) and 0 < len(str(value).strip()) <= 512, "Invalid or missing sample ID.")
     return str(value)
-
-
-def _hash(stream: BinaryIO) -> str:
-    digest = hashlib.sha256()
-    while data := stream.read(1024**2):
-        digest.update(data)
-    return digest.hexdigest()
-
-
-def _index(archive: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
-    entries = {}
-    names = set()
-    total = 0
-    for item in archive:
-        name = _name(item.name)
-        require(name not in names and len(names) < 100_000, "Duplicate archive member or too many entries.")
-        names.add(name)
-        parts = name.split("/") if item.isdir() else name.split("/")[:-1]
-        require(not any(p.lower() in PARTITIONS for p in parts), "Existing partition detected. Preserve it.")
-        if item.isdir():
-            continue
-        require(
-            item.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and item.sparse is None,
-            "Only regular dataset files are supported.",
-        )
-        total += item.size
-        require(item.size >= 0 and total <= MAX_BYTES, "Dataset exceeds the input limit.")
-        entries[name] = item
-    require(entries, "Empty input dataset.")
-    for name in entries:
-        require(not any(str(p) in entries for p in PurePosixPath(name).parents), "File/directory collision.")
-    return entries
 
 
 @dataclass
@@ -127,48 +47,10 @@ class Sample:
     row: dict | None = None
 
 
-def _folders(names: set[str]) -> tuple[str, list[Sample]]:
-    sides = [side for side in ("labels", "masks") if any(n.startswith(side + "/") for n in names)]
-    require(len(sides) <= 1, "Ambiguous companion layout.")
-    images = sorted(n for n in names if n.startswith("images/"))
-    if sides:
-        side = sides[0]
-        pairs = {}
-        for path in sorted(n for n in names if n.startswith(side + "/")):
-            relative = PurePosixPath(path.split("/", 1)[1])
-            suffixes = {".txt"} if side == "labels" else {".png", ".tif", ".tiff"}
-            stem = relative.with_suffix("")
-            require(
-                relative.suffix.lower() in suffixes and stem not in pairs, "Invalid or duplicate companion."
-            )
-            pairs[stem] = path
-        samples = []
-        for image in images:
-            relative = PurePosixPath(image.split("/", 1)[1])
-            companion = pairs.pop(relative.with_suffix(""), None)
-            require(companion and relative.suffix.lower() in IMAGE, "Missing or ambiguous image/label pair.")
-            samples.append(Sample(image, (image,), (companion,)))
-        require(not pairs and samples, "Orphan labels or masks.")
-        return side, samples
-
-    images = images or sorted(names)
-    prefix = "images/" if all(n.startswith("images/") for n in images) else ""
-    levels = {n.removeprefix(prefix).count("/") for n in images}
-    require(levels in ({0}, {1}), "Ambiguous folder structure. Supply an annotated dataset.")
-    samples = []
-    for image in images:
-        require(
-            PurePosixPath(image).suffix.lower() in IMAGE, "Unsupported data. Check the layout and labels."
-        )
-        label = image.removeprefix(prefix).split("/")[0] if levels == {1} else None
-        samples.append(Sample(image, (image,), label=label))
-    return "class-folders" if levels == {1} else "images", samples
-
-
 def _raster_files(value: object):
     if isinstance(value, dict):
         if value.keys() == {"path"}:
-            yield "images/" + _name(value["path"])
+            yield "images/" + value["path"]
         else:
             for item in value.values():
                 yield from _raster_files(item)
@@ -177,19 +59,18 @@ def _raster_files(value: object):
             yield from _raster_files(item)
 
 
-def _khai(raw: bytes) -> list[Sample]:
+def _khai(rows: list[dict]) -> list[Sample]:
     samples = []
-    for line in raw.splitlines():
-        row = _decode(line)
+    for row in rows:
         require(isinstance(row, dict), "Expected one KHAI object per line.")
         key = _id(row.get("sample_id", row.get("image_id")))
-        images = ["images/" + _name(row.get("file_name"))]
+        images = ["images/" + row["file_name"]]
         if "right_file_name" in row:
-            images.append("images/" + _name(row["right_file_name"]))
+            images.append("images/" + row["right_file_name"])
         companions = set(_raster_files({k: v for k, v in row.items() if k != "embedding"}))
         embedding = row.get("embedding")
         if isinstance(embedding, dict) and "path" in embedding:
-            companions.add(_name(embedding["path"]))
+            companions.add(embedding["path"])
         label = row.get("label", row.get("category_id"))
         samples.append(
             Sample(
@@ -222,7 +103,7 @@ def _coco(data: dict, names: set[str]) -> list[Sample]:
     )
     samples = []
     for row in data["images"]:
-        path = _name(row["file_name"])
+        path = row["file_name"]
         matches = {path, "images/" + path} & names
         require(len(matches) == 1, "Missing or ambiguous COCO image.")
         samples.append(Sample(_id(row["id"]), tuple(matches), row=row))
@@ -244,47 +125,24 @@ def _coco(data: dict, names: set[str]) -> list[Sample]:
     return samples
 
 
-def _shared_map(value):
-    """Reject per-image membership lists in definitions copied into every role."""
-    if isinstance(value, list):
-        return all(map(_shared_map, value))
-    if isinstance(value, dict):
-        for key, child in value.items():
-            if isinstance(child, (dict, list)) and key.strip().lower() in ROLE_KEYS | {"image_ids"}:
-                return False
-            if not _shared_map(child):
-                return False
-    return True
-
-
-def _samples(archive, entries):
-    if "label_map.json" in entries:
-        label_map = entries["label_map.json"]
-        require(label_map.size <= 4 * 1024**2, "Label map exceeds 4 MiB.")
-        with archive.extractfile(label_map) as stream:
-            definitions = _decode(stream.read())
-            require(
-                isinstance(definitions, (list, dict)) and _shared_map(definitions),
-                "Invalid label map. Keep image memberships in annotations.",
-            )
+def _samples(entries, dataset):
     names = set(entries) - {"label_map.json"}
-    manifests = sorted(n for n in names if n.lower().endswith((".json", ".jsonl")))
-    require(len(manifests) <= 1, "Ambiguous annotations or existing splits.")
-    manifest, coco = None, None
-    if manifests:
-        manifest = manifests[0]
-        require(entries[manifest].size <= MAX_METADATA, "Annotation file exceeds 64 MiB.")
-        with archive.extractfile(entries[manifest]) as stream:
-            raw = stream.read()
-        if manifest == "annotations.jsonl":
-            layout, samples = "khai", _khai(raw)
-        else:
-            require(manifest.endswith(".json"), "Use annotations.jsonl for KHAI rows.")
-            coco = _decode(raw)
-            layout, samples = "coco", _coco(coco, names)
-        names.remove(manifest)
+    if dataset.layout == "khai":
+        samples = _khai(dataset.rows)
+    elif dataset.layout == "coco":
+        samples = _coco(dataset.coco, names)
     else:
-        layout, samples = _folders(names)
+        samples = [
+            Sample(
+                name,
+                (name,),
+                (dataset.companions[name],) if name in dataset.companions else (),
+                PurePosixPath(name).parent.name if dataset.layout == "class-folders" else None,
+            )
+            for name in dataset.images
+        ]
+    # Every reference must exactly match a safe, validated path from the source inventory.
+    names.discard(dataset.manifest)
     require(
         samples and len(samples) <= 100_000 and len({s.key for s in samples}) == len(samples),
         "Missing samples, duplicate sample IDs or too many samples.",
@@ -292,19 +150,10 @@ def _samples(archive, entries):
     claimed = {name for sample in samples for name in (*sample.images, *sample.companions)}
     require(claimed == names, "Unreferenced assets or missing files. Check the dataset layout.")
     require(
-        all(
-            entries[name].size and PurePosixPath(name).suffix.lower() in IMAGE
-            for s in samples
-            for name in s.images
-        ),
-        "Empty image or unsupported image extension.",
+        {n for sample in samples for n in sample.images} <= set(dataset.images),
+        "Unsupported image reference.",
     )
-    for sample in samples:
-        require(
-            not ROLE_KEYS.intersection(k.strip().lower() for k in (sample.row or {})),
-            "Preassigned samples must keep their existing roles.",
-        )
-    return layout, sorted(samples, key=lambda s: s.key), manifest, coco
+    return sorted(samples, key=lambda s: s.key)
 
 
 def _group_fields(group_by: str | list[str] | None) -> list[str]:
@@ -322,13 +171,11 @@ def _group_fields(group_by: str | list[str] | None) -> list[str]:
     return fields
 
 
-def _cohorts(archive, entries, samples, group_by, layout):
+def _cohorts(entries, samples, group_by, dataset):
     """Join exact primary/stereo duplicates and all user or metadata constraints transitively."""
     parents = list(range(len(samples)))
     seen, hashes = {}, {}
-    fields = {field for field in GROUPS if any(field in (s.row or {}) for s in samples)}
-    fields.update(_group_fields(group_by))
-    fields = sorted(fields)
+    fields = sorted(dataset.group_fields.union(_group_fields(group_by)))
 
     def find(i):
         while i != parents[i]:
@@ -342,9 +189,7 @@ def _cohorts(archive, entries, samples, group_by, layout):
 
     for i, sample in enumerate(samples):
         for name in sample.images:
-            if name not in hashes:
-                with archive.extractfile(entries[name]) as stream:
-                    hashes[name] = _hash(stream)
+            hashes[name] = entries[name].digest
             link(i, "image-bytes", hashes[name])
         for name in (*sample.images, *sample.companions):
             link(i, "shared-asset", name)
@@ -359,7 +204,7 @@ def _cohorts(archive, entries, samples, group_by, layout):
                 value = _id(row.get(field))
             except Invalid:
                 raise Invalid(f"Missing or invalid grouping field '{field}'. Check every sample.") from None
-            if layout == "khai" and field == "group_id":
+            if dataset.layout == "khai" and field == "group_id":
                 require(
                     value == hashes[sample.images[0]], "KHAI group_id must match the primary image SHA-256."
                 )
@@ -535,122 +380,90 @@ def _write_report(path: Path, report: dict) -> None:
         stream.write(b"\n")
 
 
-def _partition(source, report, ratios, seed, group_by, stratify_by=None):
-    require(source.is_file() and source.stat().st_size <= MAX_BYTES, "Use a plain dataset tar up to 4 GiB.")
-    with source.open("rb") as stream:
-        source_hash = _hash(stream)
-    with tarfile.open(source, "r:") as archive:
-        entries = _index(archive)
-        layout, samples, manifest, coco = _samples(archive, entries)
-        groups, hashes, fields = _cohorts(archive, entries, samples, group_by, layout)
-        strata = None
-        if stratify_by is not None:
-            require(
-                layout == "khai"
-                and re.fullmatch("[A-Za-z_][A-Za-z0-9_]{0,63}", stratify_by)
-                and stratify_by not in fields,
-                "Stratification needs a separate KHAI annotation field.",
-            )
-            strata = _Strata(groups, stratify_by)
-        goals, parts, classes = _assign(groups, samples, ratios, seed, strata)
-        cohort = {s.key: k for k, group in enumerate(groups) for s in group}
-        records = []
-        summaries = {}
-        annotations = {}
-        for i, (role, part) in enumerate(zip(ROLES, parts)):
-            part.sort(key=lambda s: s.key)
-            if manifest:
-                annotations[role] = hashlib.sha256(_manifest(part, coco).encode()).hexdigest()
-            summaries[role] = {
-                "samples": len(part),
-                "groups": len({cohort[s.key] for s in part}),
-                "target": goals[i],
-                "fraction": len(part) / len(samples),
-                "classes": classes[i],
-            }
-            records.extend(
-                {
-                    "id": s.key,
-                    "role": role,
-                    "group": cohort[s.key],
-                    "images": list(s.images),
-                    "companions": list(s.companions),
-                    "sha256": [hashes[path] for path in s.images],
-                }
-                for s in part
-            )
-        warnings = []
-        if list(map(len, parts)) != goals:
-            warnings.append("Group boundaries changed the requested counts.")
-        if any(set(c) != set(classes[0]) for c in classes[1:]):
-            warnings.append("Some class labels are absent from one or more splits.")
-        summary = {
-            "schema": "khai.data-split.v1",
-            "layout": layout,
-            "dataset_sha256": source_hash,
-            "ratios": ratios,
-            "seed": seed,
-            "samples": len(samples),
-            "groups": len(groups),
-            "group_fields": fields,
-            "counts": dict(zip(ROLES, map(len, parts))),
-            "warnings": warnings,
-        }
-        if strata:
-            coverage = strata.coverage(classes)
-            summary.update(stratify_by=stratify_by, coverage=coverage)
-            if coverage["rare"]:
-                warnings.append("Some labels occur in fewer than three independent groups.")
-        _write_report(
-            report,
-            {
-                **summary,
-                "partitions": summaries,
-                "assignments": records,
-                "manifest": manifest,
-                "annotation_sha256": annotations,
-            },
+def partition(members: dict, dataset, source_hash: str, output: Path, args) -> dict:
+    """Copy each assigned asset once and write only the rows of its own partition."""
+    ratios, seed, stratify_by = args.ratios, args.seed, args.stratify_by
+    require(all(1 <= n <= 1_000_000 for n in ratios), "Specify three positive integer weights.")
+    require(0 <= seed < 2**64, "Specify an unsigned 64-bit seed.")
+    layout, manifest, coco = dataset.layout, dataset.manifest, dataset.coco
+    samples = _samples(members, dataset)
+    groups, hashes, fields = _cohorts(members, samples, args.group_by, dataset)
+    strata = None
+    if stratify_by is not None:
+        require(
+            layout == "khai"
+            and re.fullmatch("[A-Za-z_][A-Za-z0-9_]{0,63}", stratify_by)
+            and stratify_by not in fields,
+            "Stratification needs a separate KHAI annotation field.",
         )
-        return summary
-
-
-def main() -> None:
-    """Run as the installed default workflow or as a reviewed driver with explicit options."""
-    parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--input", type=Path, default=Path("/inputs/dataset.tar"))
-    parser.add_argument("--output", type=Path, default=Path("/work"))
-    parser.add_argument("--ratios", type=int, nargs=3, default=[80, 10, 10], metavar=("TRAIN", "VAL", "TEST"))
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument(
-        "--group-by", action="append", help="Keep matching values together. Repeat for independent fields."
+        strata = _Strata(groups, stratify_by)
+    goals, parts, classes = _assign(groups, samples, ratios, seed, strata)
+    cohort = {s.key: k for k, group in enumerate(groups) for s in group}
+    records = []
+    summaries = {}
+    annotations = {}
+    for i, (role, part) in enumerate(zip(ROLES, parts)):
+        part.sort(key=lambda s: s.key)
+        folder = output / ROLES[role]
+        folder.mkdir()
+        for name in sorted({name for sample in part for name in (*sample.images, *sample.companions)}):
+            members[name].copy(folder / name)
+        if "label_map.json" in members:
+            members["label_map.json"].copy(folder / "label_map.json")
+        if manifest:
+            content = _manifest(part, coco).encode()
+            target = folder / manifest
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+            annotations[role] = hashlib.sha256(content).hexdigest()
+        summaries[role] = {
+            "samples": len(part),
+            "groups": len({cohort[s.key] for s in part}),
+            "target": goals[i],
+            "fraction": len(part) / len(samples),
+            "classes": classes[i],
+        }
+        records.extend(
+            {
+                "id": s.key,
+                "role": role,
+                "group": cohort[s.key],
+                "images": list(s.images),
+                "companions": list(s.companions),
+                "sha256": [hashes[path] for path in s.images],
+            }
+            for s in part
+        )
+    warnings = []
+    if list(map(len, parts)) != goals:
+        warnings.append("Group boundaries changed the requested counts.")
+    if any(set(c) != set(classes[0]) for c in classes[1:]):
+        warnings.append("Some class labels are absent from one or more splits.")
+    summary = {
+        "schema": "khai.data-split.v2",
+        "layout": layout,
+        "dataset_sha256": source_hash,
+        "ratios": ratios,
+        "seed": seed,
+        "samples": len(samples),
+        "groups": len(groups),
+        "group_fields": fields,
+        "counts": dict(zip(ROLES, map(len, parts))),
+        "warnings": warnings,
+    }
+    if strata:
+        coverage = strata.coverage(classes)
+        summary.update(stratify_by=stratify_by, coverage=coverage)
+        if coverage["rare"]:
+            warnings.append("Some labels occur in fewer than three independent groups.")
+    _write_report(
+        output / "split.json",
+        {
+            **summary,
+            "partitions": summaries,
+            "assignments": records,
+            "manifest": manifest,
+            "annotation_sha256": annotations,
+        },
     )
-    parser.add_argument("--stratify-by", help="KHAI row field containing a list of labels to balance.")
-    args = parser.parse_args()
-    require(all(1 <= n <= 1_000_000 for n in args.ratios), "Specify three positive integer weights.")
-    require(0 <= args.seed < 2**64, "Specify an unsigned 64-bit seed.")
-    args.output.mkdir(exist_ok=True)
-    destination = args.output / "split.json"
-    with tempfile.TemporaryDirectory(dir=args.output) as folder:
-        report = Path(folder) / destination.name
-        summary = _partition(args.input, report, args.ratios, args.seed, args.group_by, args.stratify_by)
-        require(not os.path.lexists(destination), "Refusing to overwrite results.")
-        report.rename(destination)
-    print(encode(summary).decode())
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Invalid as exc:
-        sys.exit(str(exc))
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
-        OverflowError,
-        RecursionError,
-        tarfile.TarError,
-    ):
-        sys.exit("Cannot split dataset. Check the archive, annotation schema and output storage.")
+    return {**summary, "roles": ROLES}

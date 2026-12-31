@@ -7,7 +7,6 @@ import asyncio
 import hashlib
 import logging
 import threading
-from contextlib import AsyncExitStack
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
@@ -47,7 +46,7 @@ from khai.harness.agents.plan_tools import past_plan_facts, plan_tool_bindings
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.agents.step_agent import AgentModel
 from khai.harness.agents.task_agent import SubAgent
-from khai.harness.agents.tool_support import KhaiCvToolSettings
+from khai.harness.agents.tool_support import DEFAULT_CV_MAX_TOOL_CALLS, DEFAULT_CV_MAX_TOOL_ROUNDS, KhaiCvToolSettings
 from khai.harness.context import EstimatedTokenCounter
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.context.retrieval import RetrievalPorts
@@ -55,6 +54,7 @@ from khai.harness.cv.knowledge import catalog_policy, ingest_catalog
 from khai.harness.cv.plan.gateway import CvPlans, plan_paths
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.site import DERIVED_DIR, CvConfig
+from khai.harness.cv.site_skills import DATA_SKILL, REFERENCE_SKILLS
 from khai.harness.logs import log_event
 from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatService
@@ -63,17 +63,15 @@ from khai.harness.sessions.lifecycle import (
     SessionLifecycle,
     SessionStores,
 )
-from khai.harness.skills import load_skills
+from khai.harness.skills import Skills, load_skills
 from khai.harness.tools.dispatcher import ToolDispatcher
 from khai.harness.tools.registry import ToolRegistry
-from khai.harness.tools.sandbox import (
-    SANDBOX_SKILL, SANDBOX_TOOL_REFS, sandbox_bindings,
-)
+from khai.harness.tools.sandbox import SANDBOX_SKILL, SANDBOX_TOOL_REFS, WorkerScript, sandbox_bindings
+from khai.harness.workflow.site_containers import ContainerSite, SiteContainers
+from khai.harness.workflow.steps.worker_sandbox import run_worker_script
 from khai.integrations.storage.s3_endpoints import S3EndpointRegistry
 from khai.integrations.storage.sqlite import SQLiteAgentStore, SQLiteStoreConfig
 
-from khai.apps.bootstrap.agent_execution import IntakeExecution, intake_execution
-from khai.apps.bootstrap.session_inputs import HostSessionInputs
 from khai.apps.bootstrap.knowledge import (
     KnowledgeResources,
     agent_knowledge_policy,
@@ -82,7 +80,6 @@ from khai.apps.bootstrap.knowledge import (
 from khai.apps.bootstrap.llm import resolve_llm_settings, vlm_check
 from khai.apps.config.app import AppConfig
 from khai.apps.config.cv import PlanRuntimeSettings
-from khai.apps.config.execution import ExecutionSettings, WorkerChannel
 from khai.apps.config.knowledge import KnowledgeSettings
 from khai.apps.config.llm import LLMSettings
 from khai.apps.config.worker_listener import WorkerListenerConfig
@@ -90,15 +87,9 @@ from khai.apps.config.workspace import RESTART
 from khai.apps.host.gpu_smoke import GpuSmokeRunner
 
 if TYPE_CHECKING:
-    from ssl import SSLContext
-
-    from khai.core.interfaces.sandbox import CodeSandbox, ScriptProvenanceStore
-    from khai.core.interfaces.targets import TargetExecutor
+    from khai.core.interfaces.sandbox import GatewaySandbox
     from khai.integrations.compute.backends.registered import WorkerComputes
     from khai.integrations.compute.connections import HostWorkerListener
-    from khai.integrations.sandbox.worker_inventory import WorkerInventory
-    from khai.integrations.sandbox.gpu import GpuExecution
-    from khai.core.interfaces.sandbox import GatewaySandbox
     from khai.integrations.llm.relay import NemoRelay
 
 _LOGGER = logging.getLogger(__name__)
@@ -119,9 +110,8 @@ class Application:
     gateway signs object URLs with them and never sends them to workers. ``worker_listener`` is
     built but not started: whoever runs the application starts it inside its event loop and
     closes it on shutdown. It signs the object URLs of its workers' transfer Jobs. ``gpu_smoke``
-    runs smoke tests only on a general compute listener. In unified execution only enrolled
-    workflow workers receive transfer and credential services for their own jobs.
-    ``cv_compute`` runs the containers of the plans' steps on those workers (``WorkerComputes``); it is
+    runs smoke tests on that listener's workers and exists exactly when the listener does.
+    ``cv_compute`` runs plan steps and Intake scripts on registered workers (``WorkerComputes``). It is
     started on the event loop too. ``cv_plans``: the plans, when the gateway has a CV configuration.
     """
 
@@ -131,7 +121,6 @@ class Application:
     storage_endpoints: S3EndpointRegistry
     chat: ChatService | None = None
     worker_listener: "HostWorkerListener | None" = None
-    targets: "TargetExecutor | None" = None
     gpu_smoke: GpuSmokeRunner | None = None
     cv_compute: "WorkerComputes | None" = None
     cv_plans: CvPlans | None = None
@@ -141,83 +130,23 @@ class Application:
     telemetry: TelemetryRecorder | None = None
     # The gateway's system health check (its probe file in the work folder), run by the app's lifespan.
     health: SystemHealth | None = None
+    # The gateway sandbox for local scripts. Intake can separately use a registered worker.
+    sandbox: "GatewaySandbox | None" = None
+    # The NeMo Relay gateways started for the harness endpoint (KHAI_NEMO_RELAY=true); stopped on close.
     relay: "NemoRelay | None" = None
-    # A plan step gets a private sandbox with only its declared inputs. A session may use another provider.
-    plan_sandbox: "GatewaySandbox | None" = None
-    sandbox: "CodeSandbox | None" = None
-    gpu: "GpuExecution | None" = None
-
-    def host_inputs(self, work: Path, *private_files: Path) -> HostSessionInputs | None:
-        """Distinguish private worker snapshots from read-only host mounts."""
-        from khai.integrations.sandbox.targets import TargetExecution
-
-        closed = self.cv_plans.closed_folders if self.cv_plans is not None else tuple
-        unified = self.config.execution.unified
-        store = self.targets.store if isinstance(self.targets, TargetExecution) else None
-        if unified is not None:
-            if self.sandbox is None and self.gpu is None and store is None:
-                return None
-            protected = (
-                *_private_stores(self.config), *private_files, unified.root, *unified.private_files,
-                *((self.gpu.root,) if self.gpu else ()),
-            )
-            return HostSessionInputs(
-                closed=closed, sandbox=self.sandbox, gpu=self.gpu, work=work, protected=protected, target_store=store,
-            )
-        channel = self.config.execution.targets
-        if channel is not None and store is not None:
-            protected = (*_private_stores(self.config), *private_files, *channel.private_files)
-            return HostSessionInputs(closed=closed, sandbox=None, work=work, protected=protected, target_store=store)
-        cpu = self.config.execution.cpu
-        if cpu is not None and cpu.workspace == "session":
-            from khai.integrations.sandbox.cpu import CpuSession
-
-            if not isinstance(self.sandbox, CpuSession):
-                raise ValidationError("invalid_config", "CPU session provider unavailable")
-            protected = (*_private_stores(self.config), *private_files, *cpu.private_files)
-            return HostSessionInputs(closed=closed, sandbox=self.sandbox, work=work, protected=protected)
-        enrollment = self.config.execution.gpu
-        if enrollment is not None and self.gpu is not None:
-            protected = (*_private_stores(self.config), *private_files, *enrollment.private_files, self.gpu.root)
-            return HostSessionInputs(closed=closed, sandbox=None, work=work, protected=protected, gpu=self.gpu)
-        if self.sandbox is None or self.config.execution.mode != "scratch" or self.config.exec_in_place:
-            return None
-        from khai.integrations.sandbox.session import OpenShellSandbox
-
-        if not isinstance(self.sandbox, OpenShellSandbox):
-            return None
-        protected = (*_private_stores(self.config), *private_files)
-        if self.gpu is not None:
-            protected = (*protected, self.gpu.root)
-        return HostSessionInputs(closed=closed, sandbox=self.sandbox, work=work, protected=protected, gpu=self.gpu)
-
-    async def publish_dataset(self, session_id: str, name: str) -> Path:
-        """Publish an explicitly granted, staged dataset on behalf of a trusted application caller."""
-        from khai.apps.bootstrap.cv_sandbox import CvScriptGrants
-        from khai.integrations.sandbox.local_session import LocalSandbox
-
-        if not isinstance(self.sandbox, LocalSandbox) or not isinstance(self.sandbox.inputs, CvScriptGrants):
-            raise ValidationError("dataset_not_granted", "No dataset publication grants are configured")
-        session = await self.sessions.restore(session_id)
-        return await self.sandbox.inputs.publish(self.sandbox, session.key, name)
 
     async def close_resources(self) -> None:
         """Close application-owned plans, RAG resources and agents' sandboxes after chat/plan work has
         stopped."""
         try:
-            async with AsyncExitStack() as stack:
-                if self.relay is not None:
-                    stack.push_async_callback(asyncio.to_thread, self.relay.close)
-                if self.plan_sandbox is not None and self.plan_sandbox is not self.sandbox:
-                    stack.push_async_callback(self.plan_sandbox.close)
-                if self.sandbox is not None:
-                    stack.push_async_callback(self.sandbox.close)
-                if self.gpu is not None:
-                    stack.push_async_callback(self.gpu.close)
-                if self.knowledge is not None:
-                    stack.push_async_callback(self.knowledge.close)
-                if self.cv_plans is not None:
-                    stack.push_async_callback(asyncio.to_thread, self.cv_plans.close)
+            if self.cv_plans is not None:
+                await asyncio.to_thread(self.cv_plans.close)
+            if self.knowledge is not None:
+                await self.knowledge.close()
+            if self.sandbox is not None:
+                await self.sandbox.close()
+            if self.relay is not None:
+                await asyncio.to_thread(self.relay.close)
         finally:
             try:
                 self.storage_endpoints.close()
@@ -282,13 +211,12 @@ class ApplicationFactory:
             exchanges=store.exchanges,
             memory=store.memory,
             coordinator=store.coordinator,
-            provenance=store.provenance,
         )
         binding = SessionBinding(scope=config.scope, gateway=config.gateway_agent)
         sessions = SessionLifecycle(stores, binding, telemetry=recorder)
         resources = None
         chat = None
-        sandbox = gpu = plan_sandbox = None
+        sandbox = None
         cv_plans = None
         relay = _nemo_relay(config)
         storage_endpoints = S3EndpointRegistry(telemetry=recorder)
@@ -299,27 +227,11 @@ class ApplicationFactory:
                 resources = await open_knowledge(config.knowledge, config.scope, telemetry=recorder)
             plans = None
             worker_listener = gpu_smoke = cv_compute = None
-            execution = await asyncio.to_thread(_gear_execution, config.cv) if config.worker_listener else None
+            execution = _gear_execution(config.cv) if config.worker_listener is not None else None
             worker_files = None  # the files that go over the worker channel
             if execution is not None:
                 worker_files = await asyncio.to_thread(GatewayFiles, execution.root / RELAY_DIR)
-            inventory = None
-            if config.execution.unified is not None:
-                from khai.integrations.sandbox.worker_inventory import load_inventory
-
-                inventory = await asyncio.to_thread(load_inventory, config.execution.unified.root)
-                inventory.check_routes(
-                    pytorch=config.execution.gpu_root is not None, training=config.cv is not None,
-                )
-                worker_listener = await asyncio.to_thread(
-                    _build_unified_listener, config, inventory, telemetry_store,
-                    jobs=_sent_jobs(execution), files=worker_files, endpoints=storage_endpoints,
-                )
-            elif config.execution.targets is not None:
-                worker_listener = await asyncio.to_thread(_build_target_listener, config, telemetry_store)
-            elif config.execution.cpu is not None or config.execution.gpu is not None:
-                worker_listener = await asyncio.to_thread(_build_openshell_listener, config, telemetry_store)
-            elif config.worker_listener is not None:
+            if config.worker_listener is not None:
                 if config.worker_listener.certificate is not None:  # files that cannot be used stop the start
                     await asyncio.to_thread(config.worker_listener.certificate.context)
                 # Only gear Jobs in a configured workspace can receive the DEFT credential.
@@ -345,20 +257,20 @@ class ApplicationFactory:
                     vlm_check=vlm_check(config.llm),
                 )
                 config = replace(config, cv=cv)
-            if execution is not None:
+            if worker_listener is not None and (execution is not None or config.worker_exec_image):
                 from khai.integrations.compute.backends.registered import WorkerComputes
 
-                training = worker_listener.for_workers(inventory.select("training")) if inventory else worker_listener
                 cv_compute = WorkerComputes(
-                    training,
-                    execution.root / JOURNAL_DIR,
-                    execution.worker_id,
-                    uploads=uploads,
-                    downloads=downloads,
+                    worker_listener,
+                    (execution.root if execution else config.database.path.parent) / JOURNAL_DIR,
+                    execution.worker_id if execution else None,
+                    uploads=uploads if execution else None,
+                    downloads=downloads if execution else None,
                     relay=worker_files,
                     telemetry=recorder,
                 )
-                config = replace(config, cv=replace(config.cv, compute=cv_compute))
+                if config.cv is not None:
+                    config = replace(config, cv=replace(config.cv, compute=cv_compute))
 
             def cv_now() -> KhaiCvToolSettings:
                 """The CV settings as they are now: the user may change the servers while the gateway runs."""
@@ -375,49 +287,16 @@ class ApplicationFactory:
                 return agents.steps if agents is not None else None
 
             cv_plans = await asyncio.to_thread(
-                _workflow_plans, config.cv, worker_listener, cv_now, step_model, lambda: plan_sandbox
+                _workflow_plans, config.cv, worker_listener, cv_now, step_model, lambda: sandbox
             )
             _log_paths(config, execution)
-            targets = None
-            if config.execution.target_root is not None or (inventory and inventory.targets):
-                from khai.integrations.sandbox.targets import TargetExecution
-
-                registered = inventory is not None or config.execution.targets is not None
-                endpoint = worker_listener.for_targets(inventory.select("targets")) if inventory else worker_listener
-                targets = await asyncio.to_thread(
-                    TargetExecution, inventory.root if inventory else config.execution.target_root,
-                    registered=registered, listener=endpoint if registered else None, inventory=inventory,
-                )
-                log_event(_LOGGER, "gateway.execution.targets", mode=config.execution.mode, approval="per_job")
-            sandbox = await asyncio.to_thread(
-                _code_sandbox, config, cv_plans, worker_listener=worker_listener, inventory=inventory
-            )
-            if cv_plans is not None and config.execution.mode != "off":
-                # Worker sessions have no access to the plan's local inputs. Only the step agent
-                # receives the private child of the workflow sandbox.
-                if callable(getattr(sandbox, "private", None)):
-                    plan_sandbox = sandbox
-                elif config.execution.mode != "auto" or sandbox is not None:
-                    plan_sandbox = await asyncio.to_thread(_plan_sandbox, config, cv_plans, private_only=True)
-            if config.execution.gpu_root is not None and (inventory or sandbox or config.execution.gpu):
-                from khai.integrations.sandbox.gpu import GpuExecution
-
-                endpoint = worker_listener.for_workers(inventory.select("pytorch")) if inventory else worker_listener
-                gpu = await asyncio.to_thread(
-                    GpuExecution, endpoint, config.scope, config.execution.gpu_root, config.execution.gpu_image,
-                    inputs_active=sandbox.has_inputs if sandbox is not None and not inventory else None,
-                    openshell=inventory is not None or config.execution.gpu is not None,
-                    physical_reservations=inventory is not None,
-                )
-            if worker_listener is not None and not (
-                inventory or config.execution.cpu or config.execution.gpu or config.execution.targets
-            ):
+            sandbox = _code_sandbox(config, cv_plans)
+            if worker_listener is not None:
                 gpu_smoke = GpuSmokeRunner(
                     worker_listener, storage_endpoints, cv_plans.smoke_tests if cv_plans else None
                 )
             if live is not None:
                 live.profiles.listener = worker_listener if config.cv is not None else None
-
             async def prepare(llm):
                 nonlocal chat, plans
                 cv = config.cv
@@ -444,14 +323,21 @@ class ApplicationFactory:
                         }
                     )
                 retrieval = RetrievalPorts(memory=store.memory, knowledge=provider)
+                gpu = None
+                if cv_compute is not None and config.worker_exec_image:
+                    containers = cv_plans.containers if cv_plans else await asyncio.to_thread(
+                        SiteContainers, cv_compute, ContainerSite(jobs=config.database.path.parent / JOURNAL_DIR / "jobs")
+                    )
+                    gpu = partial(
+                        run_worker_script, containers, config.worker_exec_image, cv_plans.engine_store if cv_plans else None
+                    )
+
                 def build(model_settings, cv_settings):
                     return _build_agents(_AgentSettings(
-                        llm=model_settings, cv=cv_settings, gateway=config.gateway_agent,
+                        llm=model_settings, cv=cv_settings, gateway=config.gateway_agent, gpu=gpu,
                         knowledge=catalog, rag=config.knowledge, telemetry=recorder,
                         restart_command=RESTART[live.mode] if live else "", sandbox=sandbox, relay=relay,
                         plans=cv_plans, supervised=lambda: cv_now().plans_enabled,
-                        execution=config.execution, gpu=gpu, provenance=store.provenance, targets=targets,
-                        skill_roots=config.skill_roots, protected=_private_stores(config),
                     ), retrieval)
 
                 agents = await asyncio.to_thread(build, llm, cv)
@@ -498,7 +384,6 @@ class ApplicationFactory:
                 sessions=sessions,
                 storage_endpoints=storage_endpoints,
                 worker_listener=worker_listener,
-                targets=targets if inventory or config.execution.targets else None,
                 gpu_smoke=gpu_smoke,
                 cv_compute=cv_compute,
                 cv_plans=cv_plans,
@@ -509,24 +394,17 @@ class ApplicationFactory:
                 telemetry=recorder,
                 health=health,
                 sandbox=sandbox,
-                plan_sandbox=plan_sandbox,
                 relay=relay,
-                gpu=gpu,
             )
         except BaseException:
             try:
-                async with AsyncExitStack() as stack:
-                    stack.push_async_callback(asyncio.to_thread, relay.close)
-                    if cv_plans is not None:
-                        stack.push_async_callback(asyncio.to_thread, cv_plans.close)
-                    if plan_sandbox is not None and plan_sandbox is not sandbox:
-                        stack.push_async_callback(plan_sandbox.close)
-                    if sandbox is not None:
-                        stack.push_async_callback(sandbox.close)
-                    if gpu is not None:
-                        stack.push_async_callback(gpu.close)
-                    if chat is not None:
-                        stack.push_async_callback(chat.close)
+                if chat is not None:
+                    await chat.close()
+                if sandbox is not None:
+                    await sandbox.close()
+                if cv_plans is not None:
+                    cv_plans.close()
+                await asyncio.to_thread(relay.close)
             finally:
                 try:
                     if resources is not None:
@@ -546,97 +424,6 @@ def _sent_jobs(execution: Any) -> SentJobs:
     from khai.integrations.compute.backends.registered import JOBS_JOURNAL
 
     return JournaledJobs(*([] if execution is None else [execution.root / JOURNAL_DIR / JOBS_JOURNAL]))
-
-
-def _listener_context(channel: WorkerChannel) -> "SSLContext | None":
-    """Never fall back to ws if TLS verification or certificate loading fails."""
-    if channel.trusted_ws:
-        return None
-    from khai.integrations.compute.connections import listener_tls
-
-    return listener_tls(ca=channel.ca, cert=channel.cert, key=channel.key)
-
-
-def _build_unified_listener(
-    config: AppConfig, inventory: "WorkerInventory", telemetry_store: SQLiteTelemetryStore | None,
-    *, jobs: SentJobs | None = None, files: GatewayFiles | None = None, endpoints: S3EndpointRegistry | None = None,
-) -> "HostWorkerListener":
-    """Enroll each worker once. Providers receive only their capability's worker view."""
-    from khai.integrations.compute.connections import HostWorkerListener, WorkerBinding
-
-    channel, listener = config.execution.unified, config.worker_listener
-    if channel is None or listener is None or channel.root != inventory.root:
-        raise ValidationError("invalid_config", "Invalid shared worker enrollment")
-    for member in inventory.members:
-        channel.check_pin(member.certificate_sha256)
-    bindings = tuple(
-        WorkerBinding(
-            worker_id=member.worker_id, target_id=member.target_id, scope=config.scope,
-            certificate_sha256=member.certificate_sha256, trusted_ws=channel.trusted_ws, gpu_devices=member.devices,
-            target_worker=member.runtime == "openshell-target", target_images=member.target_images,
-            workflow=member.runtime == "docker",
-        ) for member in inventory.members
-    )
-    workflow = {}
-    if any(binding.workflow for binding in bindings):
-        from khai.integrations.compute.object_urls import ObjectUrlSigner
-
-        workflow = dict(
-            jobs=jobs, files=files, credentials=tuple(_job_credentials(config.llm)) if config.llm else (),
-            object_urls=ObjectUrlSigner(endpoints, expires_seconds=listener.object_url_expiry_seconds)
-            if endpoints is not None else None,
-        )
-    return HostWorkerListener(
-        listener.host, listener.port, workers=bindings, telemetry_store=telemetry_store,
-        ssl_context=_listener_context(channel), **workflow,
-    )
-
-
-def _build_target_listener(
-    config: AppConfig, telemetry_store: SQLiteTelemetryStore | None,
-) -> "HostWorkerListener":
-    """Only enrolled target workers may connect. Aliases share one worker binding."""
-    from khai.integrations.compute.connections import HostWorkerListener, WorkerBinding
-    from khai.integrations.sandbox.target_config import workers
-
-    channel, listener, root = config.execution.targets, config.worker_listener, config.execution.target_root
-    if channel is None or listener is None or root is None:
-        raise ValidationError("invalid_config", "Missing OpenShell target listener configuration")
-    bindings = {}
-    for worker in workers(root).values():
-        if worker.target_id is None:
-            raise ValidationError("invalid_config", "openshell-targets requires a v3 inventory")
-        channel.check_pin(worker.certificate_sha256)
-        bindings[worker.worker_id] = WorkerBinding(
-            worker_id=worker.worker_id, target_id=worker.target_id, scope=config.scope,
-            certificate_sha256=worker.certificate_sha256, trusted_ws=channel.trusted_ws,
-            gpu_devices=worker.gpu_devices, target_worker=True,
-        )
-    return HostWorkerListener(
-        listener.host, listener.port, workers=tuple(bindings.values()), telemetry_store=telemetry_store,
-        ssl_context=_listener_context(channel),
-    )
-
-
-def _build_openshell_listener(
-    config: AppConfig, telemetry_store: SQLiteTelemetryStore | None,
-) -> "HostWorkerListener":
-    """Restrict the listener to one worker without granting access to model or storage credentials."""
-    from khai.integrations.compute.connections import HostWorkerListener, WorkerBinding
-
-    worker = config.execution.cpu or config.execution.gpu
-    listener = config.worker_listener
-    if worker is None or listener is None:
-        raise ValidationError("invalid_config", "Missing OpenShell worker listener configuration")
-    binding = WorkerBinding(
-        worker_id=worker.worker_id, target_id=worker.target_id, scope=config.scope,
-        certificate_sha256=worker.certificate_sha256, trusted_ws=worker.trusted_ws,
-        gpu_devices=config.execution.gpu.devices if config.execution.gpu else (),
-    )
-    return HostWorkerListener(
-        listener.host, listener.port, workers=(binding,), telemetry_store=telemetry_store,
-        ssl_context=_listener_context(worker),
-    )
 
 
 def _build_worker_listener(
@@ -678,18 +465,15 @@ def _job_credentials(llm: LLMSettings) -> dict[str, str]:
     return {**sdg, **({profile.api_key_env_var: profile.base_url} if profile and profile.api_key_set else {})}
 
 
-def _plan_sandbox(
-    config: AppConfig, cv_plans: CvPlans | None = None, *, private_only: bool = False
-) -> "GatewaySandbox | None":
-    """Where agents run their scripts, with plans: the site's datasets and the plans'
-    folders readable, nothing else of the host. What no decision may depend on stays closed in them
+def _code_sandbox(config: AppConfig, cv_plans: CvPlans | None = None) -> "GatewaySandbox | None":
+    """The gateway sandbox has only scratch without CV. With CV it also reads the site's datasets and
+    plan folders and may write derived data. What no decision may depend on stays closed in them
     (``CvPlans.closed_folders``). For a gateway in an OpenShell sandbox
     (``config.exec_in_place``) on a kernel with Landlock, in place, each script narrowed first. For a
     gateway on the host (``config.exec_image``), in OpenShell sandboxes, when the SDK (the extra
     ``sandbox``) and an OpenShell gateway are there; whether it answers is seen when a script runs. What
-    another gateway left is deleted in the background. None otherwise: agents then have no ``exec_bash`` or
-    ``exec_python``."""
-    if config.cv is None or not (config.exec_in_place or config.exec_image):
+    another gateway left is deleted in the background. Intake can use workers independently."""
+    if not (config.exec_in_place or config.exec_image):
         return None
     from khai.integrations.sandbox import confine, local, openshell
 
@@ -698,21 +482,22 @@ def _plan_sandbox(
     else:
         missing = openshell.missing()
     if missing is not None:
-        _LOGGER.warning("Agents run no scripts: %s", missing)
+        _LOGGER.warning("No local script sandbox: %s", missing)
         return None
     try:
-        paths = {} if private_only else _cv_paths(config.cv)
+        paths = _cv_paths(config.cv) if config.cv else {}
     except KhaiError:  # the plans report it where they load their config
         paths = {}
     folders = {
         "read_only": tuple(paths[name] for name in ("datasets", "plans") if name in paths),
         "closed": cv_plans.closed_folders if cv_plans is not None else tuple,
-        "writable": () if private_only else _derived_folder(Path(config.cv.work_dir)),
+        "writable": _derived_folder(Path(config.cv.work_dir)) if config.cv else (),
     }
     if config.exec_in_place:
         sandbox: Any = local.LocalSandbox(local.LocalSandboxSettings(**folders))
     else:
-        site = hashlib.sha256(str(Path(config.cv.work_dir).resolve()).encode()).hexdigest()[:16]
+        root = config.cv.work_dir if config.cv else config.database.path
+        site = hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()[:16]
         settings = openshell.OpenShellSandboxSettings(image=config.exec_image, site=site, **folders)
         sandbox = openshell.OpenShellSandbox(settings)
     threading.Thread(target=_reap_sandboxes, args=(sandbox,), name="sandbox-reaper", daemon=True).start()
@@ -737,160 +522,6 @@ def _reap_sandboxes(sandbox: Any) -> None:
             _LOGGER.info("Deleted %d agents' sandboxes or working folders that earlier gateways left", reaped)
     except Exception as error:  # OpenShell does not answer: so no script can run either, and each says so
         _LOGGER.warning("Could not delete the agents' sandboxes earlier gateways left: %s", error)
-
-
-def _private_stores(config: AppConfig) -> tuple[Path, ...]:
-    paths = [config.database.path, *config.skill_roots]
-    if config.execution.target_root is not None:
-        paths.append(config.execution.target_root)
-    if config.telemetry.enabled:
-        paths.append(config.telemetry.database_path(config.database.path))
-    if config.knowledge is not None:
-        paths.append(config.knowledge.path)
-    return tuple(paths)
-
-
-def _code_sandbox(
-    config: AppConfig, cv_plans: CvPlans | None = None,
-    *, worker_listener: "HostWorkerListener | None" = None, inventory: "WorkerInventory | None" = None,
-) -> "CodeSandbox | None":
-    """Select an execution provider at startup. Run filesystem and launcher checks off the event loop."""
-    policy = config.execution
-
-    def disabled(reason: str, *, warn: bool = True) -> None:
-        if warn:
-            _LOGGER.warning("Agents run no scripts: %s", reason)
-        log_event(_LOGGER, "gateway.execution", mode=policy.mode, backend="none", tools=[], reason=reason)
-
-    def ready(backend: str, **limits: Any) -> None:
-        tools_available = config.llm is not None and config.llm.supports_tools
-        tools = [ref.name for ref in SANDBOX_TOOL_REFS]
-        log_event(
-            _LOGGER, "gateway.execution", mode=policy.mode, backend=backend,
-            tools=tools if tools_available else [],
-            reason=None if tools_available else "waiting for a tool-capable model",
-            max_tool_calls=policy.max_tool_calls if config.cv is None else config.cv.max_tool_calls,
-            **limits,
-        )
-
-    if policy.unified is not None:
-        if inventory is None or worker_listener is None or worker_listener.open_enrollment:
-            raise ValidationError("invalid_config", "Unified OpenShell execution requires enrolled workers")
-        log_event(
-            _LOGGER, "gateway.execution", mode=policy.mode, backend="openshell",
-            workers=len(inventory.members), targets=len(inventory.targets), cpu=inventory.cpu is not None,
-            pytorch=bool(inventory.select("pytorch")), training=bool(inventory.select("training")),
-        )
-        if inventory.cpu is None:
-            return None
-        from khai.integrations.sandbox.cpu import CpuSession
-
-        return CpuSession(
-            worker_listener.for_workers(inventory.select("scratch")), inventory.root / "state" / "cpu-jobs",
-            inventory.cpu.image, unified=True,
-        )
-    if policy.gpu is not None:
-        if worker_listener is None or worker_listener.open_enrollment:
-            raise ValidationError("invalid_config", "OpenShell GPU execution requires its dedicated listener")
-        binding = worker_listener.binding(policy.gpu.worker_id)
-        if (
-            binding.scope != config.scope or binding.target_id != policy.gpu.target_id
-            or binding.trusted_ws != policy.gpu.trusted_ws
-            or binding.certificate_sha256 != policy.gpu.certificate_sha256
-            or binding.gpu_devices != policy.gpu.devices
-        ):
-            raise ValidationError("invalid_config", "GPU listener differs from worker enrollment")
-        log_event(_LOGGER, "gateway.execution", mode=policy.mode, backend="openshell-gpu",
-                  scripts=policy.gpu_root is not None, managed=config.cv is not None)
-        return None
-    if policy.targets is not None:
-        if worker_listener is None or worker_listener.open_enrollment:
-            raise ValidationError("invalid_config", "OpenShell targets require their dedicated listener")
-        return None
-    if policy.mode == "targets":
-        return None
-    if policy.mode == "off":
-        return disabled("disabled by configuration", warn=False)
-    if policy.mode == "auto" and config.cv is None:
-        return disabled("auto requires CV, use scratch for standalone scripts", warn=False)
-    if policy.mode == "auto" and config.cv is not None and policy.cgroup_parent is None:
-        from khai.apps.bootstrap.cv_sandbox import INPUTS_FILE
-
-        # Explicit session grants must never fall back to site-wide access.
-        if not (config.cv.work_dir / INPUTS_FILE).is_symlink() and not (config.cv.work_dir / INPUTS_FILE).exists():
-            return _plan_sandbox(config, cv_plans)
-    if policy.cpu is not None:
-        if worker_listener is None or worker_listener.open_enrollment:
-            raise ValidationError("invalid_config", "OpenShell CPU execution requires its dedicated listener")
-        enrollment = worker_listener.binding(policy.cpu.worker_id)
-        if (
-            enrollment.scope != config.scope or enrollment.target_id != policy.cpu.target_id
-            or enrollment.trusted_ws != policy.cpu.trusted_ws
-            or enrollment.certificate_sha256 != policy.cpu.certificate_sha256
-        ):
-            raise ValidationError("invalid_config", "OpenShell CPU worker enrollment mismatch")
-        from khai.integrations.sandbox.cpu import CpuExecution, CpuSession
-
-        provider = CpuSession if policy.cpu.workspace == "session" else CpuExecution
-        cpu = provider(worker_listener, config.database.path.parent / "cpu-jobs", policy.cpu.image)
-        ready("openshell-cpu", cpu_cores=2, memory_bytes=4 * 1024**3, workspace=policy.cpu.workspace)
-        return cpu
-    if config.llm is not None and not config.llm.supports_tools:
-        return disabled("the configured model does not support tools")
-    if not config.exec_in_place:
-        if config.exec_image is None:
-            return disabled("no execution provider in this deployment", warn=policy.mode == "scratch")
-        if policy.mode != "scratch":
-            return disabled("host-managed OpenShell requires explicit scratch mode", warn=False)
-        if policy.cgroup_parent is not None:
-            return disabled("a local cgroup parent cannot be applied to a host-managed sandbox")
-        from khai.integrations.sandbox.session import MAX_RUNNING, OpenShellSandbox, OpenShellSandboxSettings
-
-        remote = OpenShellSandboxSettings(image=config.exec_image)
-        host = OpenShellSandbox(remote)
-        try:
-            host.preflight()
-        except KhaiError as error:
-            return disabled(f"OpenShell preflight failed ({error.code})")
-        ready(
-            "openshell", max_running=MAX_RUNNING, max_sandboxes=remote.max_sandboxes,
-            cpu_cores=2, memory_bytes=4 * 1024**3, max_processes=2048, disk_quota=False,
-        )
-        return host
-
-    from khai.integrations.sandbox import session_confine as confine
-    from khai.integrations.sandbox.local_session import LocalSandbox, LocalSandboxSettings
-
-    if not confine.supported():
-        return disabled("no Landlock support for script confinement on this kernel or architecture")
-    try:
-        protected = _private_stores(config)
-        if any(path.resolve().is_relative_to(root) for path in protected for root in confine.SYSTEM_READ):
-            return disabled("a private database is in a system directory readable by scripts")
-        confine.check_launcher()
-        grants = None
-        if policy.mode == "auto" and config.cv is not None:
-            from khai.apps.bootstrap.cv_sandbox import cv_script_grants
-
-            grants = cv_script_grants(
-                config.cv, config.scope, protected_paths=protected,
-                closed=cv_plans.closed_folders if cv_plans is not None else tuple,
-            )
-        settings = LocalSandboxSettings(inputs=grants, cgroup_parent=policy.cgroup_parent)
-        sandbox = LocalSandbox(settings)
-        reaped = sandbox.reap()
-    except KhaiError as error:
-        return disabled(f"execution preflight failed ({error.code})")
-    except OSError:
-        return disabled("the confined launcher or private workspace is unavailable")
-
-    ready(
-        "local", max_running=settings.max_running,
-        cpu_seconds=settings.cpu_seconds, memory_bytes=settings.memory_bytes, file_bytes=settings.file_bytes,
-        max_processes=settings.max_processes if settings.cgroup_parent else None,
-        capabilities=sandbox.capabilities(), reaped=reaped,
-    )
-    return sandbox
 
 
 def _log_paths(config: AppConfig, execution: Any) -> None:
@@ -1055,13 +686,8 @@ class _AgentSettings:
     restart_command: str = ""
     rag: KnowledgeSettings | None = None
     telemetry: TelemetryRecorder | None = None
-    sandbox: "CodeSandbox | None" = None
-    execution: ExecutionSettings = ExecutionSettings()
-    skill_roots: tuple[Path, ...] = ()
-    protected: tuple[Path, ...] = ()
-    provenance: "ScriptProvenanceStore | None" = None
-    targets: "TargetExecutor | None" = None
-    gpu: "GpuExecution | None" = None
+    sandbox: "GatewaySandbox | None" = None
+    gpu: WorkerScript | None = None
     plans: CvPlans | None = None
     supervised: Callable[[], bool] = lambda: True
     relay: "NemoRelay | None" = None
@@ -1127,31 +753,16 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
 
     llm, plans = settings.llm, settings.plans
     cv = settings.cv if plans is not None else None  # without plans there is nothing for its tools to do
-    if cv is not None and not llm.supports_tools:
-        raise ValidationError("invalid_llm_setting", "CV requires a tool-capable model or KHAI_CV_ENABLED=false")
-    scripts = (
-        (settings.sandbox is not None or settings.targets is not None or settings.gpu is not None)
-        and llm.supports_tools and settings.execution.mode != "off"
-    )
-    cpu = settings.execution.cpu
-    disposable = cpu is not None and cpu.workspace == "disposable"
-    if cpu is not None and (
-        cv is not None or getattr(settings.sandbox, "disposable", False) is not disposable
-        or (not disposable and getattr(settings.sandbox, "session_workspace", False) is not True)
-        or settings.gpu is not None or settings.targets is not None or settings.provenance is None
-    ):
-        raise ValidationError("invalid_config", "Expected the dedicated OpenShell CPU provider")
-    # Only a workflow sandbox can be shared with the CV agent and supervisor.
-    # Session providers retain private grants and cannot guarantee cleanup on gateway restart.
-    cv_scripts = (
-        cv is not None and scripts and settings.execution.mode == "auto"
-        and callable(getattr(settings.sandbox, "private", None))
-    )
     model = ModelRef(provider=PROVIDER_NAME, name=llm.model_name)
+    place = None if cv is not None else (
+        "your local sandbox with no network or site mounts (load the `run-code` skill first)"
+    )
+    intake_scripts = sandbox_bindings(settings.sandbox, place, gpu=settings.gpu)
+    scripts = bool(intake_scripts)
     capabilities = ModelCapabilities(
         max_context_tokens=llm.max_context_tokens,
         max_output_tokens=llm.max_output_tokens,
-        supports_tools=cv is not None or scripts or bool(settings.skill_roots and llm.supports_tools),
+        supports_tools=cv is not None or scripts,
     )
     base_url, allow_http, traced = _harness_endpoint(llm, settings.relay)
     chat_config = OpenAICompatibleConfig(
@@ -1168,47 +779,6 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     provider = OpenAICompatibleProvider(chat_config, telemetry=settings.telemetry)
     agent_model = AgentModelConfig(model=model, max_output_tokens=llm.max_output_tokens)
     registry = ToolRegistry(plan_tool_bindings(plans, settings.supervised) if plans is not None else ())
-    scripts_index = (SANDBOX_SKILL,) if scripts and not disposable else ()
-    skills = None
-    if cv is not None:
-        questions = {name: pipeline.asks for name, pipeline in plans.pipelines.items()}
-        skills = replace(load_skills(plans.skills.root, extra=settings.skill_roots), questions=questions)
-    elif scripts_index or settings.skill_roots:
-        skills = load_skills(extra=settings.skill_roots)
-    if skills is not None:
-        registry.register(skills.binding())
-    partner_skills = skills.extra_names if skills is not None and llm.supports_tools else ()
-    planning = skills.masters() if cv is not None else ()
-    session = IntakeExecution()
-    if cv_scripts:
-        for binding in sandbox_bindings(settings.sandbox):
-            registry.register(binding)
-    elif scripts:
-        session = intake_execution(
-            settings.execution, skills, sandbox=settings.sandbox, gpu=settings.gpu, targets=settings.targets,
-            provenance=settings.provenance, cv=cv, protected=settings.protected,
-        )
-        for binding in session.tools:
-            registry.register(binding)
-
-    def with_skills(definition: AgentDefinition, *, intake: bool = True) -> AgentDefinition:
-        names = planning
-        if intake:
-            names = (*names, *session.skills, *partner_skills)
-        if not scripts or (not intake and not cv_scripts):
-            return skills.add_to(definition, names) if names else definition
-        if cv_scripts:
-            return skills.add_to(
-                replace(definition, allowed_tools=(*definition.allowed_tools, *SANDBOX_TOOL_REFS)),
-                (*names, *scripts_index),
-            )
-        tools = (*definition.allowed_tools, *(binding.ref for binding in session.tools))
-        definition = replace(
-            definition, allowed_tools=tools, instructions=definition.instructions + session.instructions,
-        )
-        granted = tuple(dict.fromkeys((*scripts_index, *names)))
-        return skills.add_to(definition, granted) if granted else definition
-
     counter = None
     policy = None
     if llm.compaction is not None:
@@ -1224,6 +794,24 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         retries=retries,
     )
     context = (llm.max_context_tokens, llm.context_reserve_tokens, llm.timeout_seconds)
+
+    for binding in intake_scripts:
+        registry.register(binding)
+    if cv is not None and settings.sandbox is not None and settings.gpu is not None:
+        for binding in sandbox_bindings(settings.sandbox):
+            registry.register(binding)
+
+    def intake_tools(definition: AgentDefinition, skills: Skills, names: tuple[str, ...]) -> AgentDefinition:
+        """Only Intake can select a worker outside a plan. CV and step agents retain their own bindings."""
+        if scripts:
+            refs = tuple(binding.ref for binding in intake_scripts)
+            definition = replace(definition, allowed_tools=(*definition.allowed_tools, *refs))
+            names = (*names, SANDBOX_SKILL)
+        readable = (*names, *REFERENCE_SKILLS)
+        bundle = skills.only(readable, "intake")
+        registry.register(bundle.binding())
+        return bundle.add_to(definition, tuple(bundle.skills))
+
     def intake_agent(definition):
         if settings.restart_command:
             instructions = definition.instructions
@@ -1237,10 +825,9 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         return IntakeAgent(definition, provider, builder)
 
     if cv is None:
-        calls = settings.execution.max_tool_calls if scripts or partner_skills else 0
         limits = ExecutionLimits(
-            max_model_turns=calls + 1,
-            max_tool_calls=calls,
+            max_model_turns=DEFAULT_CV_MAX_TOOL_ROUNDS if scripts else 1,
+            max_tool_calls=DEFAULT_CV_MAX_TOOL_CALLS if scripts else 0,
             max_handoffs=0,
             max_context_tokens=llm.max_context_tokens,
             context_reserve_tokens=llm.context_reserve_tokens,
@@ -1256,10 +843,20 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             retrieval=agent_knowledge_policy(settings.rag, None, "text"),
             effort=llm.effort,
         )
+        if scripts:
+            definition = intake_tools(definition, load_skills(), (DATA_SKILL,))
         if policy is not None:
             definition = replace(definition, compaction=policy)
-        return _Agents(intake=intake_agent(with_skills(definition)))
+        return _Agents(intake=intake_agent(definition))
     internal = cv.limits(*context)
+    # khai/skills/: an invalid one stops start-up. The plan supervisor can load all of them. Intake and the
+    # CV agent load the master skills, which say what KHAI can do and what to ask the user
+    questions = {name: pipeline.asks for name, pipeline in plans.pipelines.items()}
+    skills = replace(load_skills(plans.skills.root), questions=questions)
+    readable = skills.masters() + ((SANDBOX_SKILL,) if settings.sandbox is not None else ())
+    for_planning = skills.only(readable, "planning")
+    registry.register(skills.binding())
+    registry.register(for_planning.binding())
     cv_definition = cv_agent_definition(
         agent_model,
         internal,
@@ -1274,17 +871,19 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         agent_knowledge_policy(settings.rag, None, "text"),  # the catalog: its `catalog` tool
         effort=llm.effort,
     )
-    cv_definition, gateway_definition = with_skills(cv_definition, intake=False), with_skills(gateway_definition)
-    definitions = AgentCatalog(
-        definitions=(cv_definition, feedback_agent_definition(agent_model, internal), gateway_definition)
-    )
+    if settings.sandbox is not None:
+        cv_definition = replace(cv_definition, allowed_tools=(*cv_definition.allowed_tools, *SANDBOX_TOOL_REFS))
+    cv_definition = for_planning.add_to(cv_definition, readable)
+    gateway_definition = intake_tools(gateway_definition, skills, skills.masters())
+    feedback = feedback_agent_definition(agent_model, internal)
+    definitions = AgentCatalog(definitions=(cv_definition, feedback, gateway_definition))
     if policy is not None:
         definitions = AgentCatalog(
             definitions=tuple(replace(item, compaction=policy) for item in definitions.definitions)
         )
     registry.register(cv_agent_binding(SubAgent(definitions.resolve(CV_AGENT), provider, builder)))
     # the Feedback agent's observations of past plans, written by the same model: registered before the
-    # agent, whose tools must all be available when its definition is validated.
+    # agent, whose tools must all be
     registry.register(
         plan_observations_binding(
             past_plan_facts(plans),
@@ -1308,7 +907,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         trace_headers=llm.trace_headers,  # KHAI_LLM_TRACE_HEADERS only: KHAI_NEMO_RELAY routes the harness
     )
     plan_provider = OpenAICompatibleProvider(plan_config, telemetry=settings.telemetry)
-    definition = plan_supervisor_definition(plan_model, internal, skills, sandbox=cv_scripts)
+    definition = plan_supervisor_definition(plan_model, internal, skills, sandbox=settings.sandbox is not None)
     if policy is not None:
         definition = replace(definition, compaction=policy)
     supervisor = PlanSupervisor(definition, plan_provider, builder)

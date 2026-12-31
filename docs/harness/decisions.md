@@ -2,12 +2,6 @@
 
 Resolve these details against the affected callers and tests when implementing a component:
 
-## Interactive commands and managed plans
-
-An interactive command and a plan step have different owners and access rights. Intake has the
-session's grants. A step agent gets a private sandbox with the inputs declared by its step. An
-interactive result cannot satisfy a plan KPI or approve another job. See [code execution](code-execution.md).
-
 - Shared schema fields, versioning and synchronous versus async interfaces. Existing CV code expects native helpers and provider APIs; align those contracts before wiring consumers.
 - PlanManager/ProjectSupervisor ordering, concurrency and completion rules, including the distinction between framework projects and native CV experiments.
 - Worker transport, process/container lifecycle, job identity and terminal cancellation confirmation. Separate native local execution from remote/container execution.

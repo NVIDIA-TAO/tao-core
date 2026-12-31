@@ -1,9 +1,5 @@
 # Project compute
 
-The workflow service described here runs approved plans. [Enrolled execution workers](openshell-unified.md)
-also use Projects and Jobs for Intake commands. Their [WebSocket registration](worker-protocol.md#shared-openshell-listener)
-separates CPU sessions, GPU experiments, reviewed targets and workflow workers.
-
 The **KHAI host** runs the application and ComputeController. The **execution target** runs WorkerService and ExecutionWorker outside the CV operation container. A target is any machine where an operator cloned the tao-khai repository and ran the khai.integrations setup script; that machine may be the host itself. The host never installs software on a target and has no channel to one except the worker's own WebSocket connection.
 
 The future **Execution Controller / ExecutionPort** maps named CV operations into these Project/Job requests. This implementation accepts an explicit container profile and operation command; it does not select CV operations or publish artifacts through Storage Controller.

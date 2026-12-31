@@ -19,26 +19,31 @@ code: gear.py
 
 ## Prepare a dataset in Intake
 
-Preserve official partitions and keep held-out data separate. Confirm the intended use
-and what counts as one independent sample. Load each guide with `skill_load` using
-`name="data-gear"` and its relative file before the corresponding operation.
+Preserve official partitions. Confirm the intended use and what counts as an
+independent sample. Read `run-code` and load each guide below with
+`skill_load(name="data-gear", file="…")` before that operation.
 
-1. For unfamiliar data or uncertain grouping read `inspect/SKILL.md`. Run
-   `data-gear/inspect` on the consented folder. Discuss candidate grouping fields
-   and multilabel IDs with the user. Never infer identity from filenames alone.
-2. For non-native layouts read `convert/SKILL.md`. Run `data-gear/convert` for
-   supported tables and reverse indexes, or agree on a reviewed custom conversion.
-   Verify image counts, label associations, exceptions and the output artifact ID.
-3. For evaluation alone, keep the full benchmark intact and pass the verified
-   artifact to the evaluator. For a requested split, read `split/SKILL.md`. Confirm
-   grouping, ratios, seed and any label list to balance before starting `data-gear`.
+1. Read `inspect/SKILL.md` for unfamiliar data or uncertain grouping. Discuss
+   candidate grouping fields and multilabel IDs. Never infer identity from filenames alone.
+2. Read `convert/SKILL.md` for tables or reverse indexes. Verify counts and
+   label associations. For other layouts agree on the mapping first.
+3. For evaluation alone, keep the full benchmark intact. For a requested split,
+   read `split/SKILL.md` and return the three paths, counts and warnings. A training
+   plan requires its own approval. A DEFT mining pool needs separate input.
 
-Each operation needs its own request ID and operator decision.
+Use Intake's `exec_bash` without a worker. Check that the source is already
+readable and use the absolute writable `derived` folder named in the tool
+description for persistent results. Substitute the real paths in the examples.
+If either mount is unavailable, explain what is missing. A path in a message
+does not grant access. Keep temporary inspection results under `work/`.
 
-When `run_skill_workflow` is available, use `execution.yml` for the reviewed OpenShell
-split. It only prepares the dataset. Return the published train, validation and test paths,
-counts and warnings. If a training plan is also requested, submit its proposal separately
-for approval. A DEFT mining pool requires a separate input.
+Use a trusted copy of this skill's `dataset.py` and `split/split.py` (for splitting)
+if already available in a read-only tools folder. Otherwise fetch each needed
+file separately via `skill_load`. Use quoted here-documents in `exec_bash` to
+write their exact contents into a fresh `work/data-gear/` directory, retaining
+the relative paths. Create the `split/` directory first when needed. Never run
+scripts from the dataset. Use Python 3.10+ on Linux. Check the exit code and
+any stop or truncation notice before using a result.
 
 The guides `data-aug/SKILL.md` and `data-gen/SKILL.md` reserve future standalone
 operations. For synthetic examples in an approved DEFT round use the existing generate step.

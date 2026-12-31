@@ -2,11 +2,6 @@
 
 Own shared contracts, ports, pure validation/config/error primitives and reusable LLM helpers. No harness, CV, provider SDK, SQLite connection, controller or orchestration implementation.
 
-[Code execution](../harness/code-execution.md) uses `interfaces/sandbox.py` for the gateway, private
-workflow sandboxes and script sessions. `interfaces/targets.py` defines the reviewed job boundary.
-`contracts/script_provenance.py` records the identity of a run and `contracts/project_patch.py` the
-identity of an exported change. The gateway and workers share these contracts.
-
 Paths are relative to `khai/core/`. The agent-facing and compute contracts marked implemented below are available; other listed modules remain reserved locations. See [agent contracts](agent-contracts.md), [compute contracts](compute-contracts.md) and [storage contracts](storage-contracts.md) for exact supported types.
 
 | Module | Responsibility |

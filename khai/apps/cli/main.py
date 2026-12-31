@@ -13,10 +13,9 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from khai.core.errors import KhaiError, ValidationError
+from khai.core.errors import KhaiError
 
 from khai.apps.cli import knowledge as knowledge_cli
-from khai.apps.cli import target as target_cli
 from khai.apps.cli import telemetry as telemetry_cli
 from khai.apps.cli import worker as worker_cli
 from khai.apps.cli import workflow as workflow_cli
@@ -55,7 +54,6 @@ _HELP = """Commands:
   /hugging_face  update the Hugging Face token
   /ngc_api   update the NGC API key
   /system    view or change gateway system settings
-  /attach PATH  review a local file or folder for this session
   /history   show the whole conversation again
   /exit      leave (also /quit or Ctrl-D)
 Plan updates (a plan was submitted, a gear ended, a decision is late, the plan ended,
@@ -83,64 +81,23 @@ def build_parser() -> argparse.ArgumentParser:
         "new", help="create a session, print its ID and start chatting"
     )
     new.add_argument("--no-chat", action="store_true", help="only create the session")
-    new.add_argument("--gpu-worker", metavar="ID", help="approve PyTorch scripts on this worker")
-    new.add_argument("--gpu-device", type=int, help="approved GPU index on the worker (default 0)")
-    new.add_argument("--gpu-seconds", type=int, help="GPU script time budget for the session (1–3600, default 600)")
-    new.add_argument(
-        "--read-only", type=Path, action="append", default=[], metavar="DIR",
-        help="grant this session read access to an absolute host directory (repeatable, host OpenShell only)",
-    )
-    new.add_argument(
-        "--snapshot", type=Path, action="append", default=[], metavar="DIR",
-        help="copy supported UTF-8 project files to this OpenShell CPU session (repeatable, absolute path)",
-    )
-    execution = groups.add_parser("execution", help="inspect script environments")
-    commands = execution.add_subparsers(dest="command", required=True)
-    target_cli.add_parser(commands)
-    commands.add_parser("list", help="show the configured worker image and local GPU inventory")
-    worker = commands.add_parser("worker", help="run a foreground GPU worker for a trusted loopback gateway")
-    worker.add_argument("--root", type=Path, required=True, help="gateway's KHAI_EXECUTION_GPU_ROOT")
-    worker.add_argument("--port", type=int, required=True, help="gateway's loopback worker listener port")
-    worker.add_argument("--allow-input", type=Path, action="append", default=[], metavar="DIR",
-                        help="allow the gateway to request mounts under DIR (repeat for each input)")
     session.add_parser("list", help="list sessions, newest activity first")
-    session.add_parser("artifacts", help="show retained GPU artifacts and checksums").add_argument("session_id")
-    provenance = session.add_parser("provenance", help="show script execution records as JSON, newest first")
-    provenance.add_argument("session_id", help="ID or unique prefix")
-    provenance.add_argument("--limit", type=int, metavar="N", help="show only the newest N records (default all)")
-    diff = session.add_parser("diff", help="export a private workspace diff to redirected stdout")
-    diff.add_argument("session_id", help="ID or unique prefix")
-    diff.add_argument("record_id", help="full patch export record ID from session provenance")
-    apply = session.add_parser("apply", help="review and approve one exported patch on this host")
-    apply.add_argument(
-        "session_id", help="full ID for offline --status or --recover, unique prefix also accepted for apply",
-    )
-    apply.add_argument("record_id", help="full patch export record ID from session provenance")
-    apply.add_argument("--project", type=Path, required=True, metavar="DIR", help="original absolute directory")
-    action = apply.add_mutually_exclusive_group()
-    action.add_argument("--status", action="store_true", help="show the local receipt without changing files")
-    action.add_argument("--recover", action="store_true", help="review rollback or cleanup after interruption")
-    session.add_parser("cancel", help="stop the active GPU command and revoke GPU access").add_argument("session_id")
     session.add_parser("show", help="show session metadata").add_argument(
         "session_id", help="ID or unique prefix"
     )
+    provenance = session.add_parser("provenance", help="show script execution records as JSON, newest first")
+    provenance.add_argument("session_id", help="ID or unique prefix")
+    provenance.add_argument("--limit", type=int, metavar="N", help="show only the newest N records (default all)")
     resume = session.add_parser(
         "resume", help="show a session's history and continue chatting"
     )
     resume.add_argument("session_id", help="ID or unique prefix")
     resume.add_argument("--no-chat", action="store_true", help="only show the history")
-    for command in (new, resume):
-        command.add_argument(
-            "--show-commands", action="store_true",
-            help="show live Python and Bash scripts, output previews and exit status (may include private data)",
-        )
-    detach = session.add_parser(
-        "detach", help="discard attached files, CPU snapshots and GPU access, retaining chat and exported artifacts"
-    )
     delete = session.add_parser("delete", help="delete a session")
-    for command in (detach, delete):
-        command.add_argument("session_id", help="ID or unique prefix")
-        command.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    delete.add_argument("session_id", help="ID or unique prefix")
+    delete.add_argument(
+        "--yes", action="store_true", help="skip the confirmation prompt"
+    )
 
     storage = groups.add_parser(
         "storage", help="check S3-compatible object storage"
@@ -274,16 +231,6 @@ def main(
     out = stdout or sys.stdout
     err = stderr or sys.stderr
     try:
-        if (arguments.group, arguments.command) == ("execution", "target"):
-            def probe_client() -> GatewayClient:
-                connection = _with_gateway_address_from_env_file(environment)
-                return (client_factory or _default_client)(ServerConfig.from_environment(connection))
-
-            return target_cli.run(arguments, environment, out, probe_client)
-        if (arguments.group, arguments.command) == ("execution", "worker"):
-            from khai.apps.bootstrap.script_worker import serve_worker
-
-            return serve_worker(arguments.root, arguments.port, tuple(arguments.allow_input), environment)
         if arguments.group == "knowledge":
             return knowledge_cli.run(arguments, environment, out)
         if arguments.group == "workflow":
@@ -292,9 +239,9 @@ def main(
             return _serve(environment, err)
         if (arguments.group, arguments.command) == ("storage", "check"):
             return _storage_check(arguments, out, err)
-        connection = _with_gateway_address_from_env_file(environment)
-        settings = ServerConfig.from_environment(connection)
-        arguments.work = Path(connection["KHAI_WORK_DIR"])
+        settings = ServerConfig.from_environment(
+            _with_gateway_address_from_env_file(environment)
+        )
         client = (client_factory or _default_client)(settings)
         arguments.environment, arguments.gateway = environment, settings.base_url
         try:
@@ -330,8 +277,7 @@ def _with_gateway_address_from_env_file(
     """
     dotenv = load_settings_file(environment)
     work_dir = environment.get("KHAI_WORK_DIR") or dotenv.get("KHAI_WORK_DIR", "")
-    directory = workspace_directory({**environment, "KHAI_WORK_DIR": work_dir})
-    active = directory / ".gateway-address.env"
+    active = workspace_directory({**environment, "KHAI_WORK_DIR": work_dir}) / ".gateway-address.env"
     try:
         address = load_dotenv_file(active) if active.is_file() else {}
     except (OSError, KhaiError):  # a workspace this account cannot read: the launcher address
@@ -339,7 +285,6 @@ def _with_gateway_address_from_env_file(
     return {
         **{k: v for k, v in dotenv.items() if k in _CLIENT_ENV_FILE_NAMES},
         **environment,
-        "KHAI_WORK_DIR": str(directory),
         **{k: v for k, v in address.items() if k in _CLIENT_ENV_FILE_NAMES},
     }
 
@@ -356,32 +301,6 @@ def _watch_seconds(environment: Mapping[str, str]) -> float:
 
 def _default_client(settings: ServerConfig) -> GatewayClient:
     return GatewayClient(settings.base_url)
-
-
-def _check_cpu_gateway() -> None:
-    """Reject accidental host launches even if the deployment variable was copied.
-
-    The trusted launcher checks the OpenShell policy. These local checks verify the
-    process restrictions and account of the KHAI gateway image, not remote attestation.
-    """
-    try:
-        import pwd
-
-        status = dict(
-            line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line
-        )
-        uid = os.geteuid()
-        if (
-            uid != 0 and pwd.getpwuid(uid).pw_name == "sandbox"
-            and int(status["NoNewPrivs"]) == 1 and int(status["Seccomp"]) == 2
-            and int(status["CapEff"], 16) == 0
-        ):
-            return
-    except (ImportError, OSError, ValueError, KeyError):
-        pass
-    raise ValidationError(
-        "unconfined_cpu_gateway", "Start the OpenShell gateway with the KHAI sandbox launcher"
-    )
 
 
 def _serve(environment: Mapping[str, str], err: TextIO) -> int:
@@ -413,28 +332,9 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
     def validate(values):
         nonlocal config
         settings = effective(values)
-        requested = startup.get("KHAI_WORKER_TRANSPORT")
-        if requested is not None and requested.strip().lower() != settings["KHAI_WORKER_TRANSPORT"].strip().lower():
-            raise ValidationError("invalid_config", "KHAI_WORKER_TRANSPORT differs from the existing config.yaml")
         if settings.get("KHAI_DEPLOY_MODE") == "openshell":
             settings["KHAI_WORKER_LISTENER_ADDRESS"] = "0.0.0.0"
         config = AppConfig.from_environment(settings)
-        if config.execution.unified:
-            from khai.apps.bootstrap.host_inputs import check_session_workspace
-
-            _check_cpu_gateway()
-            check_session_workspace(store.path.parent)
-            config.execution.check_workspace(store.path.parent, training=config.cv is not None)
-        elif config.execution.cpu or config.execution.gpu or config.execution.targets:
-            _check_cpu_gateway()
-            root = config.execution.gpu_root or config.execution.target_root
-            if root is not None and (root == store.path.parent or not root.is_relative_to(store.path.parent)):
-                purpose = "target" if config.execution.targets else "GPU script"
-                raise ValidationError("invalid_config", f"Choose a {purpose} directory inside KHAI_WORK_DIR")
-            if root is not None or (config.execution.cpu and config.execution.cpu.workspace == "session"):
-                from khai.apps.bootstrap.host_inputs import check_session_workspace
-
-                check_session_workspace(store.path.parent)
 
     config = None
     persisted = store.migrate(startup, dotenv, validate=validate)
@@ -454,40 +354,23 @@ def _serve(environment: Mapping[str, str], err: TextIO) -> int:
         port = (
             str(listener.port) if listener.port else "<free port, see the startup log>"
         )
-        policy = config.execution
-        channel = policy.unified or policy.targets or policy.cpu or policy.gpu
-        access = (
-            "uses plaintext WebSockets for enrolled OpenShell workers on a trusted network only. "
-            "Worker identities are unauthenticated and traffic is unencrypted"
-            if channel and channel.trusted_ws else
-            "requires mutual TLS and the workers enrolled in workers.json"
-            if config.execution.unified is not None else
-            "requires mutual TLS and the enrolled OpenShell CPU worker certificate"
-            if config.execution.cpu is not None else
-            "requires mutual TLS and the enrolled OpenShell GPU worker certificate and inventory"
-            if config.execution.gpu is not None else
-            "requires mutual TLS and the enrolled OpenShell target worker certificates and inventories"
-            if config.execution.targets is not None else
-            ("the channel is encrypted" if listener.certificate else "the channel is not encrypted")
-            + ". Every machine that reaches this port can register as a worker and gets Jobs with their "
-            "credentials: use it on a trusted network only, or set KHAI_WORKER_LISTENER_ENABLED=false"
+        channel = (
+            "the channel is encrypted" if listener.certificate is not None else "the channel is not encrypted"
         )
-        print(f"info: worker listener on {listener.host}:{port}; {access}", file=err)
+        print(
+            f"info: worker listener on {listener.host}:{port}; {channel}. Every machine that reaches this port"
+            " can register as a worker and gets Jobs with their credentials: use it on a trusted network only,"
+            " or set KHAI_WORKER_LISTENER_ENABLED=false",
+            file=err,
+        )
     application = asyncio.run(ApplicationFactory(config, live).open())
     try:
-        env_file = Path(environment.get("KHAI_ENV_FILE", ".env"))
-        private_files = [env_file] if env_file.is_file() else []
-        if credential_file:
-            private_files.append(Path(credential_file))
         app = create_app(
-            SessionService(
-                application.sessions, inputs=application.host_inputs(store.path.parent, *private_files),
-            ),
+            SessionService(application.sessions),
             application.chat,
             application.plans,
             close_resources=application.close_resources,
             worker_listener=application.worker_listener,
-            targets=getattr(application, "targets", None),
             gpu_smoke=application.gpu_smoke,
             storage_endpoints=application.storage_endpoints,
             cv_compute=application.cv_compute,
@@ -556,74 +439,34 @@ def _resolve_session_id(client: GatewayClient, text: str) -> str:
 def _session_new(
     client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
 ) -> int:
-    if not arguments.gpu_worker and (arguments.gpu_device is not None or arguments.gpu_seconds is not None):
-        raise GatewayError("invalid_gpu_grant", "Select --gpu-worker before setting a GPU device or budget")
-    gpu = None
-    if arguments.gpu_worker is not None:
-        from khai.apps.bootstrap.host_inputs import GpuGrant
-
-        gpu = GpuGrant(arguments.gpu_worker, arguments.gpu_device if arguments.gpu_device is not None else 0,
-                       arguments.gpu_seconds if arguments.gpu_seconds is not None else 600)
-    if arguments.snapshot:
-        from khai.apps.bootstrap.host_inputs import request_snapshot
-
-        if arguments.read_only:
-            raise GatewayError("invalid_host_inputs", "Use --snapshot separately from --read-only.")
-        with request_snapshot(
-            arguments.work, tuple(arguments.snapshot), gpu=gpu, report=lambda message: print(message, file=err),
-        ) as token:
-            print("Snapshots go only to the CPU worker. Tool results go to the configured model.", file=err)
-            session = client.create_session(
-                input_grant=token, snapshot=True,
-                **({"gpu_worker": gpu.worker, "gpu_device": gpu.device} if gpu else {}),
-            )
-    elif arguments.read_only or gpu:
-        from khai.apps.bootstrap.host_inputs import request_inputs
-
-        with request_inputs(arguments.work, tuple(arguments.read_only), gpu) as token:
-            if gpu:
-                session = client.create_session(
-                    input_grant=token, gpu_worker=gpu.worker, gpu_device=gpu.device, has_inputs=bool(arguments.read_only),
-                )
-            else:
-                session = client.create_session(input_grant=token)
-    else:
-        session = client.create_session()
-    session_id = session["session_id"]
+    session_id = client.create_session()["session_id"]
     print(session_id, file=out)
     if arguments.no_chat:
         return 0
     renderer = Renderer.for_streams(out, err, arguments.environment)
-    if arguments.gpu_worker:
-        renderer.info(_gpu_notice(session["pytorch"]))
-    if arguments.read_only:
-        renderer.info("Read-only host folders attached. Tool output is sent to the configured model.")
     return _chat_loop(client, session_id, arguments, renderer, [])
 
 
-def _gpu_notice(gpu: Mapping[str, Any]) -> str:
-    status = "available" if gpu["available"] else "unavailable"
-    return (f"PyTorch {status} on {gpu['worker']} GPU {gpu['device']} ({gpu['gpu_name']}). "
-            f"{gpu['seconds_remaining']} seconds remaining. Tool results go to the configured model.")
-
-
-def _execution_list(
+def _session_list(
     client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
 ) -> int:
-    inventory = client.environments()["pytorch"]
-    if inventory is None:
-        print("GPU scripts disabled. Configure a GPU root, a pinned image and a local worker listener.", file=out)
-    else:
-        print(json.dumps(inventory, indent=2), file=out)
-        print("Devices are advertised by workers. A new GPU session verifies the image and CUDA.", file=out)
-    return 0
+    cursor = None
+    while True:
+        page = client.list_sessions(limit=_LIST_PAGE_SIZE, cursor=cursor)
+        for item in page["sessions"]:
+            print(f"{item['session_id']}  updated {item['updated_at']}", file=out)
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return 0
 
 
-def _session_artifacts(
+def _session_show(
     client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
 ) -> int:
-    session_id = _resolve_session_id(client, arguments.session_id)
-    print(json.dumps(client.artifacts(session_id)["artifacts"], indent=2), file=out)
+    session = client.get_session(_resolve_session_id(client, arguments.session_id))
+    print(f"session {session['session_id']}  user {session['user_id']}", file=out)
+    print(f"created {session['created_at']}  updated {session['updated_at']}", file=out)
+    print(f"messages: {session['message_count']}", file=out)
     return 0
 
 
@@ -653,81 +496,6 @@ def _session_provenance(
     return 0
 
 
-def _session_diff(
-    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
-) -> int:
-    if out.isatty():
-        raise GatewayError("redirect_required", "Patch text can contain controls. Redirect stdout to a file.")
-    session_id = _resolve_session_id(client, arguments.session_id)
-    patch = client.workspace_diff(session_id, arguments.record_id)
-    # Bypass locale encodings and newline translation on real stdout.
-    stream = getattr(out, "buffer", out)
-    data = patch if stream is out else patch.encode("utf-8")
-    try:
-        if stream.write(data) != len(data):
-            raise OSError("Incomplete patch write")
-        stream.flush()
-    except (OSError, ValueError):
-        raise GatewayError(
-            "patch_write_failed", "Could not write the complete patch. Discard any partial output."
-        ) from None
-    return 0
-
-
-def _session_apply(
-    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
-) -> int:
-    from khai.apps.cli.project_review import apply_project
-
-    # Recovery must work even after the gateway stops or the session is deleted.
-    session_id = arguments.session_id
-    if not (arguments.status or arguments.recover):
-        session_id = _resolve_session_id(client, session_id)
-    return apply_project(client, arguments, session_id, out, err)
-
-
-def _session_cancel(
-    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
-) -> int:
-    session_id = _resolve_session_id(client, arguments.session_id)
-    client.cancel_script(session_id)
-    print(f"GPU command stopped for {session_id}. GPU access revoked.", file=out)
-    return 0
-
-
-def _session_list(
-    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
-) -> int:
-    cursor = None
-    while True:
-        page = client.list_sessions(limit=_LIST_PAGE_SIZE, cursor=cursor)
-        for item in page["sessions"]:
-            print(f"{item['session_id']}  updated {item['updated_at']}", file=out)
-        cursor = page["next_cursor"]
-        if cursor is None:
-            return 0
-
-
-def _input_notice(session: Mapping[str, Any]) -> str:
-    if session.get("input_kind") == "snapshot":
-        return "Read-only project snapshots attached. Later host edits are excluded."
-    return "Read-only host folders attached."
-
-
-def _session_show(
-    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
-) -> int:
-    session = client.get_session(_resolve_session_id(client, arguments.session_id))
-    print(f"session {session['session_id']}  user {session['user_id']}", file=out)
-    print(f"created {session['created_at']}  updated {session['updated_at']}", file=out)
-    print(f"messages: {session['message_count']}", file=out)
-    if session.get("read_only_inputs"):
-        print(_input_notice(session), file=out)
-    if session.get("pytorch"):
-        print(json.dumps(session["pytorch"], indent=2), file=out)
-    return 0
-
-
 def _session_resume(
     client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
 ) -> int:
@@ -735,12 +503,6 @@ def _session_resume(
     renderer = Renderer.for_streams(out, err, arguments.environment)
     if arguments.no_chat:
         print(f"session {session_id}", file=out)  # the chat's banner names it otherwise
-    else:
-        session = client.get_session(session_id)
-        if session.get("read_only_inputs"):
-            renderer.info(_input_notice(session) + " Tool output is sent to the configured model.")
-        if session.get("pytorch"):
-            renderer.info(_gpu_notice(session["pytorch"]))
     messages = client.list_messages(session_id)["messages"]
     renderer.history(messages)
     return 0 if arguments.no_chat else _chat_loop(client, session_id, arguments, renderer, messages)
@@ -753,12 +515,8 @@ class ChatView:
     printed exactly once.
     """
 
-    def __init__(
-        self, client: GatewayClient, session_id: str, renderer: Renderer, shown: list[Mapping[str, Any]],
-        *, show_commands: bool = False,
-    ) -> None:
+    def __init__(self, client: GatewayClient, session_id: str, renderer: Renderer, shown: list[Mapping[str, Any]]) -> None:
         self.client, self.session_id, self.renderer = client, session_id, renderer
-        self.show_commands = show_commands
         self.shown = {message["message_id"] for message in shown}
         self.progress = renderer.color  # the live status is shown on a terminal only
 
@@ -831,10 +589,8 @@ def _chat_loop(
     The plan updates that arrive while the user is at the prompt are printed too.
     """
     watch_seconds = _watch_seconds(arguments.environment)
-    view = ChatView(client, session_id, renderer, shown, show_commands=arguments.show_commands)
+    view = ChatView(client, session_id, renderer, shown)
     renderer.banner(session_id, arguments.gateway)
-    if view.show_commands:
-        renderer.info("Command previews are on. Scripts and output may contain private data.")
     from khai.apps.cli.configuration import show_registry_status
 
     show_registry_status(client, renderer)
@@ -844,18 +600,15 @@ def _chat_loop(
         if renderer.color:
             threading.Thread(target=renderer.animate, args=(stop,), name="khai-cli-live", daemon=True).start()
     try:
-        return _read_and_send(view, renderer, arguments.work)
+        return _read_and_send(view, renderer)
     finally:
         stop.set()
 
 
-def _read_and_send(view: ChatView, renderer: Renderer, work: Path) -> int:
+def _read_and_send(view: ChatView, renderer: Renderer) -> int:
     """Read lines until the user leaves (``/exit``, ``/quit``, Ctrl-D or Ctrl-C); answer the chat
     commands and send anything else as a turn.
     """
-    from khai.apps.cli.path_consent import PathConsent
-
-    consent = PathConsent(view.client, view.session_id, work, renderer)
     while True:
         try:
             text = renderer.read_line().strip()
@@ -890,19 +643,6 @@ def _read_and_send(view: ChatView, renderer: Renderer, work: Path) -> int:
         elif text == "/history":
             renderer.history(view.fetch())
         elif text:
-            try:
-                text = consent.prepare(text)
-            except (GatewayError, KhaiError) as error:
-                renderer.error(error.code, error.message)
-                if error.code in _FATAL_CHAT_ERRORS:
-                    return 1
-                renderer.info("Message not sent. Earlier attachments remain available.")
-                continue
-            except (EOFError, KeyboardInterrupt):
-                renderer.info("Message cancelled. Earlier attachments remain available.")
-                continue
-            if text is None:
-                continue
             code = _send(view, renderer, text)
             if code is not None:
                 return code
@@ -911,34 +651,13 @@ def _read_and_send(view: ChatView, renderer: Renderer, work: Path) -> int:
 def _send(view: ChatView, renderer: Renderer, text: str) -> int | None:
     """One turn; a fatal error returns the exit code, anything else lets the chat continue."""
     last_id = None
-    tracing = False
-    saw_command = False
     try:
         with Waiting(renderer) as waiting:
-            events = view.client.chat_stream(view.session_id, text, show_commands=view.show_commands)
-            for name, data in events:
-                if name == "accepted" and view.show_commands:
-                    tracing = data.get("show_commands") is True
-                    if not tracing:
-                        renderer.info("This gateway does not support command previews. Check its version.")
-                elif name == "tool":
-                    if tracing:
-                        renderer.tool(data["tool"], data["summary"])
-                    else:
-                        waiting.activity(data["tool"])
-                elif name == "command" and tracing:
-                    saw_command = True
-                    if data.get("environment") == "pytorch":
-                        renderer.info("Running on the approved PyTorch worker")
-                    renderer.command(data["script"])
-                elif name == "command_progress" and tracing:
-                    renderer.command_progress(data)
-                elif name == "command_result" and tracing:
-                    renderer.command_result(data)
+            for name, data in view.client.chat_stream(view.session_id, text):
+                if name == "tool":
+                    renderer.tool(data["tool"], data["summary"])
                 elif name == "message":
                     waiting.stop()
-                    if tracing and not saw_command:
-                        renderer.info("No command preview this turn.")
                     renderer.message("assistant", data["content"])
                 elif name == "error":
                     waiting.stop()
@@ -953,19 +672,6 @@ def _send(view: ChatView, renderer: Renderer, text: str) -> int | None:
         if error.code in _FATAL_CHAT_ERRORS:
             return 1
     return None
-
-
-def _session_detach(
-    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
-) -> int:
-    session_id = _resolve_session_id(client, arguments.session_id)
-    prompt = f"Revoke GPU and folder access and discard CPU snapshots and attached scratch files for {session_id}? [y/N] "
-    if not arguments.yes and not _confirmed(prompt):
-        print("cancelled", file=out)
-        return 1
-    client.detach_inputs(session_id)
-    print(f"No host folders or snapshots attached to {session_id}. GPU access off. Chat and exports retained.", file=out)
-    return 0
 
 
 def _session_delete(
@@ -1125,14 +831,8 @@ _COMMANDS: dict[
     ("session", "new"): _session_new,
     ("session", "list"): _session_list,
     ("session", "show"): _session_show,
-    ("session", "resume"): _session_resume,
-    ("session", "detach"): _session_detach,
-    ("session", "cancel"): _session_cancel,
-    ("session", "artifacts"): _session_artifacts,
     ("session", "provenance"): _session_provenance,
-    ("session", "diff"): _session_diff,
-    ("session", "apply"): _session_apply,
-    ("execution", "list"): _execution_list,
+    ("session", "resume"): _session_resume,
     ("session", "delete"): _session_delete,
     ("plan", "list"): _plan_list,
     ("plan", "show"): _plan_show,

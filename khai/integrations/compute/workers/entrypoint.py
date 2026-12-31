@@ -69,7 +69,7 @@ from khai.core.errors import (
 )
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.delivery import error_from_info
-from khai.integrations.compute.journal import JobEntry, JobJournal, SubmissionState, utc_now
+from khai.integrations.compute.journal import JobEntry, JobJournal, utc_now
 from khai.integrations.compute.object_url_messages import CredentialReply, CredentialRequest
 from khai.integrations.compute.projects import (
     ContainerExitEvidence,
@@ -85,10 +85,6 @@ from khai.integrations.compute.telemetry import (
     project_state,
 )
 from khai.integrations.compute.workers.accounting import WorkerAccounting
-from khai.integrations.compute.workers.gpu_reservations import (
-    check_gpu_reservations,
-    validate_gpu_inventory,
-)
 from khai.integrations.compute.workers.policy import LaunchPolicy
 from khai.integrations.compute.workers.runtime import ContainerObservation, ContainerRuntime
 from khai.integrations.compute.workers.settings import (
@@ -110,8 +106,6 @@ STATE_DIRECTORY_MODE = 0o2770
 STATE_FILE_MODE = 0o660
 # How often a Job's task checks whether its ended container operation has exited.
 _OPERATION_EXIT_POLL_SECONDS = 0.5
-# Bound the idle gap before a disposable Job or after it finishes if its gateway disappears.
-_SANDBOX_IDLE_SECONDS = 120
 _RESOURCE_HOOK_TIMEOUT_SECONDS = 10.0
 _RESOURCE_FINISH_RETRY_SECONDS = 1.0
 _PULL_ANSWER_SECONDS = 2.0  # how long a question about an image waits for a pull that ends soon
@@ -308,9 +302,6 @@ def _engine_unavailable(error: KhaiError) -> bool:
         "docker_outcome_unknown",
         "docker_unavailable",
         "docker_cleanup_pending",
-        "openshell_unavailable",
-        "openshell_outcome_unknown",
-        "openshell_cleanup_pending",
         "project_cleanup_pending",
         "container_logs_unavailable",
     }
@@ -508,27 +499,6 @@ class ExecutionWorker:
         self._pending_resource_finishes: set[str] = set()
         self._resource_finish_retry: asyncio.Task | None = None
         self.runtime = runtime
-        self._requires_confirmed_removal = getattr(runtime, "requires_confirmed_removal", False) is True
-        self._target_worker = getattr(runtime, "target_worker", False) is True
-        self._target_images = getattr(runtime, "target_images", ())
-        if (
-            not isinstance(self._target_images, tuple)
-            or getattr(launch_policy, "target_images", ()) != self._target_images
-            or (self._target_images and (self._target_worker or not self._requires_confirmed_removal))
-        ):
-            raise ValidationError("invalid_target_profile", "Runtime and launch policy must agree on targets")
-        self._gpu_devices = (
-            getattr(runtime, "gpu_devices", None) if self._requires_confirmed_removal else None
-        )
-        if self._target_worker and not isinstance(self._gpu_devices, Mapping):
-            raise ValidationError("invalid_gpu_inventory", "Target workers require a bound inventory")
-        if getattr(launch_policy, "gpu_devices", self._gpu_devices) != self._gpu_devices:
-            raise ValidationError("invalid_gpu_inventory", "GPU runtime and launch policy must agree")
-        if self._gpu_devices is not None:
-            if self._gpu_devices or not self._target_worker:
-                validate_gpu_inventory(self._gpu_devices)
-            self._gpu_devices = dict(self._gpu_devices)
-        self._idle_since: dict[str, float] = {}
         self.launch_policy = launch_policy
         self.transfers = transfers
         self.sandboxes = sandboxes
@@ -658,7 +628,7 @@ class ExecutionWorker:
                     and entry.start_requested
                     and entry.spec
                     and entry.spec.container is not None
-                    and self._metered(entry.spec.container)
+                    and entry.spec.container.resources.gpu_devices
                 ):
                     try:
                         await asyncio.to_thread(self.accounting.require_interval, entry.handle.request_digest)
@@ -690,7 +660,7 @@ class ExecutionWorker:
             self.accounting = None
             self._accounting_error = error
             await self._stop_without_accounting()
-        # Recover actual engine state before accepting new operations. Nothing is
+        # Recover actual Docker state before accepting new operations. Nothing is
         # re-executed merely because its acknowledgement or output was lost.
         recovery_failure = None
         for project in await asyncio.to_thread(self.projects.entries):
@@ -700,7 +670,7 @@ class ExecutionWorker:
                 elif project.stop_kind:
                     await self._stop_project(project.handle, project.stop_kind)
                 else:
-                    await self._get_project(project.handle, recovering=True)
+                    await self._get_project(project.handle)
             except KhaiError as error:
                 # Retry only recognized engine uncertainty. Persistence and
                 # identity failures must not become a successfully started worker.
@@ -715,11 +685,6 @@ class ExecutionWorker:
             raise recovery_failure
         projects = await asyncio.to_thread(self.projects.entries)
         jobs = await asyncio.to_thread(self.journal.entries)
-        if self._requires_confirmed_removal:
-            check_gpu_reservations(
-                self._gpu_devices, (entry for entry in projects if not entry.snapshot.state.terminal),
-                target_worker=self._target_worker, target_images=self._target_images,
-            )
         # Recover the latest committed evidence if a previous process ended
         # between the control-state commit and diagnostic enqueue.
         for entry in projects:
@@ -782,40 +747,18 @@ class ExecutionWorker:
         if self._guard is None or self._closing or self._accounting_error is not None:
             raise ProviderError("worker_unavailable", "Worker service is not accepting commands")
 
-    def _target_command(self, container: ContainerSpec) -> bool:
-        """Route by the admitted profile, even when an ordinary Job uses the same image."""
-        return self._requires_confirmed_removal and "openshell_target" in container.docker_options
-
-    def _metered(self, container: ContainerSpec) -> bool:
-        return self._target_command(container) or bool(container.resources.gpu_devices)
-
-    def _disposable(self, entry: ProjectEntry) -> bool:
-        """CPU sandboxes, isolated GPU scripts and targets belong to a single invocation."""
-        return self._requires_confirmed_removal and (
-            self._gpu_devices is None
-            or self._target_worker
-            or entry.spec is None
-            or entry.spec.container.docker_options.get("isolated_script") is True
-        )
-
     @staticmethod
     def _labels(handle: ProjectHandle) -> dict[str, str]:
         return {"khai.project": project_identity(handle.key), "khai.profile": handle.request_digest}
 
     def _owned(
-        self,
-        handle: ProjectHandle,
-        observation: ContainerObservation,
-        expected_image: str | None = None,
-        expected_id: str | None = None,
+        self, handle: ProjectHandle, observation: ContainerObservation, expected_image: str | None = None
     ) -> None:
         if not isinstance(observation, ContainerObservation):
             raise ProviderError(
                 "invalid_container_observation", "Container runtime returned invalid evidence"
             )
-        if (expected_id is not None and observation.container_id != expected_id) or any(
-            observation.labels.get(k) != v for k, v in self._labels(handle).items()
-        ):
+        if any(observation.labels.get(k) != v for k, v in self._labels(handle).items()):
             raise ConflictError("container_identity_conflict", "Container does not belong to this Project")
         if expected_image is not None and observation.image_reference != expected_image:
             raise ConflictError(
@@ -909,11 +852,6 @@ class ExecutionWorker:
             if len(active) >= self.max_active_projects:
                 raise ConflictError("worker_project_capacity", "Close a Project before preparing another")
             await asyncio.to_thread(self._require_gpus, spec)
-            if self._requires_confirmed_removal:
-                check_gpu_reservations(
-                    self._gpu_devices, active, spec,
-                    target_worker=self._target_worker, target_images=self._target_images,
-                )
         entry = await asyncio.to_thread(self.projects.reserve, spec)
         project_profile(self.telemetry, entry)
         project_state(self.telemetry, entry.snapshot, entry.snapshot.state)
@@ -1002,8 +940,8 @@ class ExecutionWorker:
             observation = await asyncio.to_thread(self.runtime.inspect_container, container_id)
         if observation is None:
             raise ProviderError("project_container_unknown", "Created Project container is not observable")
+        self._owned(entry.handle, observation, spec.container.image)
         current = await asyncio.to_thread(self.projects.load, entry.handle)
-        self._owned(entry.handle, observation, spec.container.image, current.snapshot.container_id)
         if not current.create_verified:
             await self._project_update(entry.handle, ProjectState.UNKNOWN)
             raise ConflictError(
@@ -1035,13 +973,11 @@ class ExecutionWorker:
                 "project_startup_exited",
                 "Configured startup command did not keep the container alive",
             )
-        self._owned(entry.handle, observation, spec.container.image, current.snapshot.container_id)
+        self._owned(entry.handle, observation, spec.container.image)
         await self._project_update(entry.handle, ProjectState.READY, container_id=observation.container_id)
         await asyncio.to_thread(
             self.projects.change, entry.handle, lambda e: replace(e, start_requested=True)
         )
-        if self._disposable(entry):
-            self._idle_since[entry.handle.request_digest] = self.clock()
         return entry.handle
 
     def _require_gpus(self, spec: ProjectSpec) -> None:
@@ -1299,39 +1235,31 @@ class ExecutionWorker:
                 if self._preparing.get(handle.request_digest) is asyncio.current_task():
                     self._preparing.pop(handle.request_digest, None)
 
-    async def _get_project(self, handle: ProjectHandle, *, recovering: bool = False) -> ProjectSnapshot:
+    async def _get_project(self, handle: ProjectHandle) -> ProjectSnapshot:
         entry = await asyncio.to_thread(self.projects.load, handle)
         if entry.snapshot.state.terminal:
             # Status reads remain available while the periodic cleanup retries.
             return entry.snapshot
         if entry.stop_kind:
-            return await self._reconcile_stop(handle, entry.stop_kind)
+            try:
+                return await self._stop_project(handle, entry.stop_kind)
+            except KhaiError as error:
+                if not _engine_unavailable(error):
+                    raise
+                return (await self._stop_pending(handle, error.code)).snapshot
         if handle.request_digest in self._preparing or (
             entry.snapshot.state is ProjectState.PULLING and not entry.create_requested
         ):
             return entry.snapshot
         if entry.snapshot.error and entry.snapshot.error.code == "docker_configuration_warning":
             return entry.snapshot
-        if self._requires_confirmed_removal and not entry.start_requested:
-            # A disposable runtime may start a sandbox during create, then lose
-            # the creation or readiness receipt. Recover it only for cleanup.
-            return await self._protective_stop(handle, "project_preparation_uncertain")
         observation = await asyncio.to_thread(
             self.runtime.inspect_container,
             entry.snapshot.container_id or "khai-project-" + project_identity(handle.key)[:40],
         )
         if observation is not None:
-            self._owned(
-                handle,
-                observation,
-                entry.spec.container.image if entry.spec else None,
-                entry.snapshot.container_id,
-            )
+            self._owned(handle, observation, entry.spec.container.image if entry.spec else None)
         if entry.start_requested and (observation is None or not observation.running):
-            if self._requires_confirmed_removal:
-                # Keep the stop gate closed across restart even if cleanup of a
-                # crashed sandbox takes multiple observation passes.
-                return await self._protective_stop(handle, "container_failed")
             for job in await self._project_jobs(handle.key):
                 if not job.snapshot.state.terminal:
                     await self._get_job(job.handle)
@@ -1360,23 +1288,8 @@ class ExecutionWorker:
             return (await self._project_update(handle, ProjectState.UNKNOWN)).snapshot
         active = False
         for job in await self._project_jobs(handle.key):
-            snapshot = await self._get_job(job.handle)
-            if snapshot.state is JobState.UNKNOWN and snapshot.error:
-                lost = snapshot.error.code == "exec_evidence_lost"
-                # No exec ID means a restart interrupted admission before the worker
-                # could issue a launch. Dispose of the private sandbox without replay.
-                unlaunched = job.exec_id is None and snapshot.error.code == "job_start_uncertain"
-                if lost or (self._requires_confirmed_removal and unlaunched):
-                    return await self._protective_stop(handle, snapshot.error.code)
-            active = active or not snapshot.state.terminal
-        if self._disposable(entry) and not active:
-            # A restarted worker has no live owner for a disposable sandbox.
-            # In a running worker, polling status never renews the idle timer.
-            now = self.clock()
-            idle = now - self._idle_since.setdefault(handle.request_digest, now)
-            if recovering or idle >= _SANDBOX_IDLE_SECONDS:
-                reason = "worker_restarted" if recovering else "idle_timeout"
-                return await self._protective_stop(handle, reason, kind="close")
+            state = (await self._get_job(job.handle)).state
+            active = active or not state.terminal
         await self._account_project(handle)
         ready = await self._project_update(
             handle,
@@ -1428,8 +1341,7 @@ class ExecutionWorker:
     async def _cleanup_container(self, entry: ProjectEntry) -> None:
         """Remove only this journal's stopped container, after preserving Job evidence. Its sandbox goes
         first."""
-        if entry.snapshot.state.terminal:
-            self._cleanup_pending[entry.handle.request_digest] = entry.handle
+        self._cleanup_pending[entry.handle.request_digest] = entry.handle
         if not self._sandbox_gone(entry):
             return  # the next safety pass goes on
         observation = await asyncio.to_thread(
@@ -1439,30 +1351,21 @@ class ExecutionWorker:
         if observation is None:
             await self._container_gone(entry)
             return
-        expected_image = entry.spec.container.image if entry.spec else None
-        self._owned(entry.handle, observation, expected_image, entry.snapshot.container_id)
+        self._owned(entry.handle, observation, entry.spec.container.image if entry.spec else None)
         if observation.running:
             # A terminal durable record must never leave a revived orphan running.
             await asyncio.to_thread(
                 self.runtime.stop_container, observation.container_id, self.stop_timeout_seconds
             )
-            stopped_id = observation.container_id
-            observation = await asyncio.to_thread(self.runtime.inspect_container, stopped_id)
+            observation = await asyncio.to_thread(self.runtime.inspect_container, observation.container_id)
             if observation is None:
                 await self._container_gone(entry)
                 return
-            self._owned(entry.handle, observation, expected_image, stopped_id)
+            self._owned(entry.handle, observation, entry.spec.container.image if entry.spec else None)
             if observation.running:
                 raise ProviderError("project_cleanup_pending", "Owned stale container has not stopped")
         await self._capture_exit(entry, observation)
         await asyncio.to_thread(self.runtime.remove_container, observation.container_id)
-        if self._requires_confirmed_removal:
-            remaining = await asyncio.to_thread(self.runtime.inspect_container, observation.container_id)
-            if remaining is not None:
-                self._owned(entry.handle, remaining, expected_image, observation.container_id)
-                raise ProviderError(
-                    "project_cleanup_pending", "Owned sandbox removal needs confirmation", retryable=True
-                )
         await self._container_gone(entry)
 
     async def _container_gone(self, entry: ProjectEntry) -> None:
@@ -1509,47 +1412,16 @@ class ExecutionWorker:
         """Close an idle Project and preserve its execution evidence."""
         self._scope(getattr(handle, "key", None))
         self._ready()
-        publish = None
         async with self._lock:
             self._ready()
-            states = []
             for entry in await self._project_jobs(handle.key):
-                state = (await self._get_job(entry.handle)).state
-                if not state.terminal:
+                if not (await self._get_job(entry.handle)).state.terminal:
                     raise ConflictError(
                         "project_has_active_job",
                         "Project has an active or uncertain Job; cancel explicitly",
                     )
-                if entry.submission_state is not SubmissionState.REJECTED:
-                    states.append(state)
-            # Only the first explicit close of a successful target can publish.
-            # Never infer permission from a recovered stop, cancellation or retry.
-            if (self._target_worker or self._target_images) and states == [JobState.SUCCEEDED]:
-                project = await asyncio.to_thread(self.projects.load, handle)
-                if (
-                    project.spec is not None
-                    and self._target_command(project.spec.container)
-                    and not project.stop_kind
-                    and not project.snapshot.state.terminal
-                    and not project.snapshot.stop_reason
-                ):
-                    publish = project.snapshot.container_id
             await asyncio.to_thread(self.projects.request_stop, handle, "close")
-            if not publish:
-                return await self._stop_project(handle, "close")
-            await asyncio.to_thread(self.runtime.begin_close, publish)
-            try:
-                snapshot = await self._stop_project(handle, "close")
-            except BaseException:
-                await asyncio.to_thread(self.runtime.discard_project, publish)
-                raise
-            if snapshot.state is not ProjectState.CLOSED or snapshot.stop_reason:
-                await asyncio.to_thread(self.runtime.discard_project, publish)
-                return snapshot
-        # Deletion has been confirmed. Keep slow result transfers outside the
-        # lifecycle lock so the watchdog and unrelated Projects can proceed.
-        await asyncio.to_thread(self.runtime.finish_project, publish)
-        return snapshot
+            return await self._stop_project(handle, "close")
 
     @_accepted
     @observed("worker.project.cancel", component="execution_worker")
@@ -1575,26 +1447,8 @@ class ExecutionWorker:
             ),
         )
 
-    async def _protective_stop(
-        self, handle: ProjectHandle, reason: str, *, kind: str = "cancel"
-    ) -> ProjectSnapshot:
-        """Fence an orphaned or unrecoverable Project before attempting any stop effect."""
-        entry = await asyncio.to_thread(self.projects.request_stop, handle, kind)
-        if not entry.snapshot.stop_reason:
-            await self._project_update(handle, ProjectState.STOP_REQUESTED, stop_reason=reason)
-        return await self._reconcile_stop(handle, kind)
-
-    async def _reconcile_stop(self, handle: ProjectHandle, kind: str) -> ProjectSnapshot:
-        try:
-            return await self._stop_project(handle, kind)
-        except KhaiError as error:
-            if not _engine_unavailable(error):
-                raise
-            return (await self._stop_pending(handle, error.code)).snapshot
-
     async def _stop_project(self, handle: ProjectHandle, kind: str) -> ProjectSnapshot:
         entry = await asyncio.to_thread(self.projects.load, handle)
-        self._idle_since.pop(handle.request_digest, None)
         if entry.snapshot.state.terminal:
             await self._cleanup_container(entry)
             return entry.snapshot
@@ -1634,15 +1488,14 @@ class ExecutionWorker:
             entry.snapshot.container_id or "khai-project-" + project_identity(handle.key)[:40],
         )
         if observation is not None:
-            expected_image = entry.spec.container.image if entry.spec else None
-            self._owned(handle, observation, expected_image, entry.snapshot.container_id)
+            self._owned(handle, observation, entry.spec.container.image if entry.spec else None)
             if observation.running:
                 await asyncio.to_thread(
                     self.runtime.stop_container, observation.container_id, self.stop_timeout_seconds
                 )
             confirmed = await asyncio.to_thread(self.runtime.inspect_container, observation.container_id)
             if confirmed is not None:
-                self._owned(handle, confirmed, expected_image, observation.container_id)
+                self._owned(handle, confirmed, entry.spec.container.image if entry.spec else None)
                 if confirmed.running:
                     if persistence_failure is not None:
                         raise persistence_failure
@@ -1702,23 +1555,11 @@ class ExecutionWorker:
             await self._finish_accounting(job.handle, uncertain=not job.snapshot.state.terminal)
         await self._account_project(handle)
         terminal = ProjectState.CANCELLED if kind == "cancel" else ProjectState.CLOSED
-        if self._requires_confirmed_removal:
-            # Stopped sandboxes still own resources. Keep the Project active
-            # until deletion of the original identity has been confirmed.
-            await self._cleanup_container(entry)
-        if entry.snapshot.stop_reason == "container_failed":
-            completed = await self._project_update(
-                handle,
-                ProjectState.FAILED,
-                error=_error("project_container_exited", "Project container exited or disappeared"),
-            )
-        else:
-            completed = await self._project_update(handle, terminal)
+        completed = await self._project_update(handle, terminal)
         task = self._preparing.get(handle.request_digest)
         if task is not None and task is not asyncio.current_task():
             task.cancel()
-        if not self._requires_confirmed_removal:
-            await self._cleanup_container(completed)
+        await self._cleanup_container(completed)
         return completed.snapshot
 
     @_accepted
@@ -1749,8 +1590,6 @@ class ExecutionWorker:
                     "invalid_container_request",
                     "transfers_unsupported",
                     "credentials_unsupported",
-                    "target_project_used",
-                    "invalid_target_profile",
                     "data_dir_not_configured",
                     "worker_path_not_allowed",
                     "duplicate_transfer_destination",
@@ -1769,7 +1608,6 @@ class ExecutionWorker:
                 decision = await self._reject_submission(spec, error.info)
                 return self._admitted_handle(decision)
             entry = await asyncio.to_thread(self.journal.reserve, spec)
-            self._idle_since.pop(owner.request_digest, None)
             job_state(self.telemetry, entry.snapshot, entry.snapshot.state)
             self._admitted_at[entry.handle.request_digest] = time.monotonic()
             execution = spec.key.execution
@@ -1806,55 +1644,24 @@ class ExecutionWorker:
             raise ConflictError("project_job_busy", "Only one active Job is permitted per Project")
         if current.state is not ProjectState.READY:
             raise ConflictError("project_not_ready", "Project container is not running")
-        target = self._target_command(project.spec.container)
         if spec.container is not None:
             self._check_profile(spec, project.spec)
-            if spec.container.credentials and (
-                target or self.credentials is None or self._gpu_devices is not None
-            ):
+            if spec.container.credentials and self.credentials is None:
                 raise CapabilityError(
                     "credentials_unsupported", "This worker cannot get the values of a Job's credentials"
                 )
-        if target and (spec.input_artifacts or spec.transfers):
-            raise CapabilityError("transfers_unsupported", "Target inputs require a private session")
         if spec.transfers:
             self._check_transfers(spec)
         for prior in await self._project_jobs(owner.key):
-            if target and prior.submission_state is not SubmissionState.REJECTED:
-                raise ConflictError("target_project_used", "A target Project accepts only one Job")
             if not (await self._get_job(prior.handle)).state.terminal:
                 raise ConflictError("project_job_busy", "Only one active Job is permitted per Project")
         if spec.container is not None:
-            await asyncio.to_thread(self.launch_policy.validate_job, spec.container)
-        if self._gpu_devices is not None:
-            await self._require_idle_gpus(project.spec)
+            await asyncio.to_thread(self.launch_policy.validate, spec.container)
         await self._require_fresh_contact()
         return owner
 
-    async def _require_idle_gpus(self, project: ProjectSpec) -> None:
-        """Serialize Jobs across managed images sharing a physical allocation.
-
-        The safeguard pass just reconciled the Job journal. Include submitted
-        and uncertain operations even when the Project still reports READY.
-        The lifecycle lock stays held until this Job has its durable receipt.
-        """
-        devices = set(project.container.resources.gpu_devices)
-        for sibling in await asyncio.to_thread(self.projects.active_entries):
-            if sibling.handle.key == project.key or sibling.spec is None:
-                continue
-            if devices.isdisjoint(sibling.spec.container.resources.gpu_devices):
-                continue
-            if (
-                sibling.stop_kind or not sibling.start_requested
-                or sibling.snapshot.state is ProjectState.UNKNOWN
-                or any(
-                    not job.snapshot.state.terminal for job in await self._project_jobs(sibling.handle.key)
-                )
-            ):
-                raise ConflictError("gpu_busy", "A shared GPU has active or unresolved work")
-
     def _check_transfers(self, spec: JobSpec) -> None:
-        if self.transfers is None or self._gpu_devices is not None:
+        if self.transfers is None:
             raise CapabilityError("transfers_unsupported", "This worker cannot run transfer Jobs")
         self.transfers.check(spec)
 
@@ -1971,7 +1778,7 @@ class ExecutionWorker:
                 return None
             try:
                 await self._require_budget(project.spec)
-                await asyncio.to_thread(self.launch_policy.validate_job, entry.spec.container)
+                await asyncio.to_thread(self.launch_policy.validate, entry.spec.container)
             except (ValidationError, ConflictError) as error:
                 # Admission is already durable; a newly disallowed launch fails
                 # this accepted Job without creating an exec or changing its receipt.
@@ -1984,7 +1791,7 @@ class ExecutionWorker:
             exec_id = await asyncio.to_thread(
                 self.runtime.create_exec, container_id, entry.spec.container, secrets or {}
             )
-            if self._metered(entry.spec.container):
+            if entry.spec.container.resources.gpu_devices:
                 now, _, _ = await asyncio.to_thread(self.accounting.tick, self.clock())
                 await asyncio.to_thread(
                     self.accounting.begin, handle.request_digest, project_identity(owner.key), now
@@ -2026,16 +1833,14 @@ class ExecutionWorker:
             stream = await _settle(self._launch(handle, owner, secrets))
             if stream is None:
                 return
-            # A script result is private to its caller. Keep the bounded Job log for retrieval only.
-            forward = self.forward_output and not container.docker_options.get("isolated_script")
-            await _settle(asyncio.to_thread(self._consume, handle, stream, secrets, forward=forward))
+            await _settle(asyncio.to_thread(self._consume, handle, stream, secrets))
             async with self._lock:
                 await self._get_job(handle)
                 await self._get_project(owner)
         except asyncio.CancelledError:
             await asyncio.to_thread(self.journal.mark_logs_incomplete, handle)
             raise
-        except Exception as error:
+        except Exception:
             # Raw engine errors and command output are never diagnostics. Even
             # unexpected failure may follow an external effect; retain uncertainty.
             await asyncio.to_thread(self.journal.mark_logs_incomplete, handle)
@@ -2047,8 +1852,6 @@ class ExecutionWorker:
                         JobState.UNKNOWN,
                         error=_error("job_execution_uncertain", "Job execution requires reconciliation"),
                     )
-                    if isinstance(error, ProviderError) and error.code == "exec_evidence_lost":
-                        await self._protective_stop(owner, error.code)
         finally:
             stream = self._streams.pop(handle.request_digest, None)
             if stream is not None and hasattr(stream, "close"):
@@ -2172,13 +1975,12 @@ class ExecutionWorker:
             await self._get_project(owner)
 
     def _consume(
-        self, handle: JobHandle, stream: Iterator[bytes], secrets: Mapping[str, str] | None,
-        *, forward: bool,
+        self, handle: JobHandle, stream: Iterator[bytes], secrets: Mapping[str, str] | None = None
     ) -> None:
         """Keep the operation's output with its Job, ``secrets``' values masked (``_masked``), and with
         ``forward_output`` write it to this service's log too (``_forwarded``)."""
         stream = _masked(stream, (secrets or {}).values())
-        if forward:
+        if self.forward_output:
             stream = _forwarded(handle, stream)
         for chunk in stream:
             self.journal.append_logs(handle, chunk)
@@ -2248,7 +2050,7 @@ class ExecutionWorker:
                 **identities(handle),
             )
             accepted = event_id is not None and accepted
-        if interval is not None and devices:
+        if interval is not None:
             seconds, interval_uncertain, ended_at = interval
             event_id = self.telemetry.record(
                 "compute.job.gpu_accounting",
@@ -2442,15 +2244,11 @@ class ExecutionWorker:
         if durable_failure is not None:
             raise durable_failure
         if failure is not None:
-            raise self._safeguard_retry() from None
-
-    def _safeguard_retry(self) -> ProviderError:
-        engine = "Sandbox" if self._requires_confirmed_removal else "Docker"
-        return ProviderError(
-            "worker_safeguard_retryable",
-            f"{engine} safeguard observation will be retried",
-            retryable=True,
-        )
+            raise ProviderError(
+                "worker_safeguard_retryable",
+                "Docker safeguard observation will be retried",
+                retryable=True,
+            ) from None
 
     @_accepted
     async def enforce_safeguards(self) -> None:
@@ -2484,12 +2282,16 @@ class ExecutionWorker:
             if durable_failure is not None:
                 raise durable_failure
             if engine_unavailable:
-                raise self._safeguard_retry()
+                raise ProviderError(
+                    "worker_safeguard_retryable",
+                    "Docker safeguard observation will be retried",
+                    retryable=True,
+                )
 
     @_accepted
     async def prune_finished_plans(self) -> int:
         """Delete from the journals every plan whose Projects all ended more than
-        ``finished_plan_retention_seconds`` ago: its Jobs, the execution intervals of its Projects, then its
+        ``finished_plan_retention_seconds`` ago: its Jobs, the GPU intervals of its Projects, then its
         Projects (in that order, so an interrupted prune is finished by the next one). A plan is kept
         while any of its containers awaits removal or any of its Jobs still has a task here. Returns
         how many plans were pruned.
@@ -2529,11 +2331,6 @@ class ExecutionWorker:
                 )
                 if not count:
                     continue
-                forget_removed = getattr(self.runtime, "forget_removed", None)
-                if self._requires_confirmed_removal and callable(forget_removed):
-                    await asyncio.to_thread(
-                        forget_removed, ["khai-project-" + project_identity(key)[:40] for key in keys]
-                    )
                 pruned += 1
                 _LOGGER.info(
                     "Pruned plan %s from the worker journals: %d Projects and %d Jobs, all ended "
@@ -2611,13 +2408,12 @@ class ExecutionWorker:
             return (await self._job_update(handle, JobState.UNKNOWN, error=interrupted)).snapshot
         try:
             observed = await asyncio.to_thread(self.runtime.inspect_exec, entry.exec_id)
-        except ProviderError as error:
-            code = "exec_evidence_lost" if error.code == "exec_evidence_lost" else "job_completion_unknown"
+        except ProviderError:
             return (
                 await self._job_update(
                     handle,
                     JobState.UNKNOWN,
-                    error=_error(code, "Job completion evidence is unavailable"),
+                    error=_error("job_completion_unknown", "Job completion evidence is unavailable"),
                 )
             ).snapshot
         if observed.container_id != entry.snapshot.container_id:
@@ -2810,7 +2606,7 @@ class ExecutionWorker:
 
     @_accepted
     async def shutdown(self) -> None:
-        """Disconnect readers and retain execution evidence through runtime shutdown."""
+        """Disconnect log readers without stopping Project containers or claiming cancellation."""
         if self._closing and self._guard is None:
             return
         async with self._lock:
@@ -2828,24 +2624,12 @@ class ExecutionWorker:
             for task in pulls:  # Docker may go on with the download; nothing here waits for it
                 task.cancel()
             await asyncio.gather(*pulls, return_exceptions=True)
-            streams = tuple(self._streams.items())
-            interrupted = False
-            if streams and self._requires_confirmed_removal:
-                interrupt = getattr(self.runtime, "interrupt_streams", None)
-                if callable(interrupt):
-                    try:
-                        await asyncio.to_thread(interrupt)
-                        interrupted = True
-                    except Exception:
-                        failed = True
-            for digest, stream in streams:
+            for digest, stream in tuple(self._streams.items()):
                 try:
                     for entry in await asyncio.to_thread(self.journal.entries):
                         if entry.handle.request_digest == digest:
                             await asyncio.to_thread(self.journal.mark_logs_incomplete, entry.handle)
-                    # A synchronous SDK generator cannot be closed while executing.
-                    # After interruption its reader owns close() in _execute's finally.
-                    if not interrupted and hasattr(stream, "close"):
+                    if hasattr(stream, "close"):
                         await asyncio.to_thread(stream.close)
                 except Exception:
                     failed = True

@@ -143,14 +143,7 @@ class LocalSandbox:
     def reap(self) -> int:
         """Delete the working folders an earlier gateway left; how many gateways' folders."""
         root = self._settings.root
-        if not root.is_dir():
-            return 0
-        # A gateway upgrading in place can share this root with leased execution
-        # sessions. Only Workspaces may reap their active, staged or quarantined runs.
-        left = [
-            entry for entry in root.iterdir()
-            if entry.name != self._run and not entry.name.startswith(("run-", ".run-"))
-        ]
+        left = [entry for entry in root.iterdir() if entry.name != self._run] if root.is_dir() else []
         for entry in left:
             shutil.rmtree(entry, ignore_errors=True)
         return len(left)

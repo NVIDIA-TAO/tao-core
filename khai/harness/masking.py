@@ -15,7 +15,9 @@ from typing import Any
 LOG_TAIL_LINES = 12
 LOG_TAIL_CHARS = 1500
 SECRET = re.compile(  # an ``Authorization: Bearer <token>`` header loses its token, not just "Bearer"
-    r"(?i)((?:api[_-]?key|token|secret|password|authorization)[\"']?\s*[=:]\s*)(?:bearer\s+)?\S+|bearer\s+\S+"
+    r"(?i)((?:api[_-]?key|token|secret|password|authorization)[\"']?\s*[=:]\s*"
+    r"|--(?:api[_-]?key|token|secret|password)\s+)"
+    r"""(?:bearer\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)|bearer\s+\S+"""
     r"|sk-[\w-]{8,}|nvapi-[\w-]{8,}|hf_[A-Za-z0-9]{8,}"
 )
 # A URL's query: a signed download URL carries its credentials there (NGC's, Hugging Face's, S3's).

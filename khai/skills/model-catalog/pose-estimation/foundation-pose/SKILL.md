@@ -10,7 +10,7 @@ description: >-
 Use the exact PyTorch pack ID `foundationpose`. It declares `pose.6d.v1`
 and `bop.rgbd` with `train` and `infer` only. The current core has no built-in
 managed task for this profile. Check `catalog` for site support. For standalone
-work, verify the explicit pack on an approved worker before proposing a run.
+work, check the pack on the requested worker before proposing a run.
 
 1. Check the BOP root, CAD models, camera intrinsics, aligned RGB and depth,
    depth scale and object IDs. Verify the paired v1 refiner and scorer checkpoint.

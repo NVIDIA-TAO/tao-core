@@ -40,15 +40,7 @@ class ExecObservation:
 
 
 class ContainerRuntime(Protocol):
-    """Explicit container operations with no mutation retries or CV imports.
-
-    A disposable runtime whose resources remain allocated until deletion sets
-    ``requires_confirmed_removal = True``. The worker then waits for confirmed
-    absence before publishing terminal Project state and closes idle sandboxes
-    at recovery or after two minutes without an active Job.
-    Such a runtime may provide ``interrupt_streams()`` to unblock all active
-    stream readers on shutdown before they close their own iterators.
-    """
+    """Explicit container operations; explicit pulls, no mutation retries or CV imports."""
 
     def check_ready(self, profile: ContainerSpec) -> None:
         """Validate engine prerequisites and image availability without mutation."""
@@ -111,13 +103,7 @@ class ContainerRuntime(Protocol):
         ...
 
     def inspect_exec(self, exec_id: str) -> ExecObservation:
-        """Read execution status without inferring an unobserved outcome.
-
-        Raise ProviderError with code ``exec_evidence_lost`` when the engine
-        cannot recover the operation after losing its only execution stream.
-        This requests Project cancellation. Temporary observation failures
-        must use a different code so the worker can inspect again.
-        """
+        """Read execution status without inferring an unobserved outcome."""
         ...
 
     def close(self) -> None:

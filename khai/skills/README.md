@@ -25,19 +25,13 @@ The procedure.
 khai/skills/
   data-gear/      # the DEFT loop: SKILL.md, workflow.yaml, gear.py
     analyze/  data/  evaluate/  generate/  groups/  keep-best/  mine/  review/  route/  train/
-    inspect/  convert/  split/        # Intake commands for dataset preparation
-    data-aug/  data-gen/              # Intake guides
-  model-catalog/                      # model selection by task
-    depth-estimation/                 # fast-foundation-stereo, foundation-stereo (placeholder)
-    image-retrieval/                  # dinov3
-    multimodal/                       # siglip2, siglip2-pas
-    pose-estimation/                  # foundation-pose (pack ID foundationpose)
-    segmentation/                     # segformer, oneformer, mask-grounding-dino
+    inspect/  convert/  split/  data-aug/  data-gen/    # preparation guides and placeholders
+  model-catalog/  # reference guides grouped by task, then by model
+    depth-estimation/  image-retrieval/  multimodal/  pose-estimation/  segmentation/
   hpo-gear/       # the search for better training settings
     propose/
   model-gear/     # small copies of the best model
     compile/  export/  ladder/  measure/  quantize/
-    inspect/  baseline/  profile/  optimize-kernel/  build-candidate/  verify/  benchmark/  select-best/
   next-gear/  plan-command/  run-code/  workflow-yaml/    # procedures of the agents, for no gear alone
 ```
 
@@ -45,6 +39,11 @@ The steps of a gear are skills in the folder of its master skill. The name of su
 what a workflow file says: `uses: data-gear/mine`, or `uses: data-gear/train/train` when the skill has several steps.
 In the front matter and in the step card, `name` is the last folder alone (`mine`). A gear can use the steps of another
 one: `hpo-gear` and `model-gear` both evaluate with `data-gear/evaluate`. There are no skills further inside.
+
+For a nested guide that belongs to its parent, add `metadata: {khai-guide: true}` to the guide's front matter.
+Link it from the parent by its relative path. For example, ask `skill_load` for `name="model-catalog"`
+and `file="multimodal/SKILL.md"` to find `multimodal/siglip2/SKILL.md` under the same name. Guides have no
+step cards or workflows. Each step keeps its own skill and access rules.
 
 The gateway reads this folder at start-up and refuses to start if a skill is invalid. Files must be
 UTF-8 text of at most 32 KiB, unless only a step reads them. See `../../docs/harness/skills.md`.
@@ -80,23 +79,6 @@ follows, so copy it when you write such a skill yourself.
 `hpo-gear` is the gear that searches for better training settings, with the op skill `hpo-gear/propose`. `model-gear` is the
 gear that makes a small copy of the best model, with the five skills in its folder. Their other steps are those of
 `data-gear`. All of them are for KHAI alone.
-
-## Reviewed OpenShell commands
-
-A plan runs the steps in `workflow.yaml` and their `skill.yaml` cards. For standalone work,
-Intake can also request individual job reviews with `run_skill_workflow` on a registered
-target. The master lists these jobs in `execution.yml`, and each operation stores the exact
-program and artifact paths in `command.yml`. The Data Gear offers a train/validation/test
-split. The Model Gear offers a sequence of six checks and conversions for a supplied model.
-
-An operation with `command.yml` belongs to its parent. For an instruction-only guide,
-set `metadata: {khai-guide: true}` in its front matter to give it the same scope.
-Load the parent first, then read the guide by relative path, for example
-`skill_load(name="data-gear", file="split/SKILL.md")`. A subfolder with a plan step card
-has its own skill name, such as `data-gear/train`, and needs a separate grant.
-
-For deployment and the optional compatibility setting on gateways with CV disabled, see
-[install partner skills](../../docs/apps/partner-skills.md).
 
 ## Your own skills
 

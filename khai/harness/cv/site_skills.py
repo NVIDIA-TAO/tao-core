@@ -54,12 +54,13 @@ _OF_KHAI = frozenset(
     }
 )
 # Every skill that KHAI brings along: also the gears themselves, and those that only explain something
+DATA_SKILL = "data-gear"
 REFERENCE_SKILLS = ("model-catalog",)
 KHAIS_SKILLS = _OF_KHAI | {
-    "data-gear",
+    DATA_SKILL,
+    *REFERENCE_SKILLS,
     "hpo-gear",
     "model-gear",
-    *REFERENCE_SKILLS,
     "next-gear",
     "plan-command",
     "run-code",
@@ -143,4 +144,4 @@ def open_to_agents(folder: Path, config: CvConfig) -> str | None:
     return f"agents' scripts may change what is in {config.derived}. Put the skills into another folder"
 
 
-__all__ = ["KHAIS_SKILLS", "SiteSkills", "gear_problems", "open_to_agents"]
+__all__ = ["DATA_SKILL", "KHAIS_SKILLS", "REFERENCE_SKILLS", "SiteSkills", "gear_problems", "open_to_agents"]

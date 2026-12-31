@@ -3,46 +3,24 @@
 
 """SessionService: transport-independent session operations behind the gateway."""
 
-import asyncio
 import time
 import uuid
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from khai.core.contracts.scope import SessionKey
-from khai.core.contracts.script_provenance import (
-    patch_sha256,
-    project_identity,
-    valid_project_metadata,
-    valid_record_id,
-)
 from khai.core.contracts.sessions import ConversationMessage, SessionQuery, SessionState, SessionSummary
-from khai.core.errors import CapabilityError, ConflictError, NotFoundError, ValidationError
+from khai.core.errors import CapabilityError, ValidationError
+from khai.harness.masking import mask_secrets
 from khai.harness.runtime.engine import API_VERSION
 from khai.harness.sessions.lifecycle import SessionLifecycle
-from khai.harness.tools.registry import execution_owner
+from khai.harness.sessions.script_history import script_history
 
 if TYPE_CHECKING:
-    from khai.apps.bootstrap.factory import HostSessionInputs
     from khai.harness.planning.coordinator import PlanRuntime
-    from khai.integrations.sandbox.gpu import GpuExecution
 
 MAX_PAGE_SIZE = 200
 PLANS_NOT_IMPLEMENTED = "plans_not_implemented"
-
-
-def _work_identity(work: Path) -> str | None:
-    """Return the local workspace binding without exposing paths or following links."""
-    from khai.integrations.storage.local_datasets import DirectoryRef, directory
-
-    try:
-        with directory(work) as fd:
-            return project_identity(*DirectoryRef.of(work, fd))
-    except (OSError, ValueError):
-        return None
 
 
 def _summary_view(summary: SessionSummary) -> dict[str, Any]:
@@ -60,7 +38,7 @@ def _message_view(message: ConversationMessage) -> dict[str, Any]:
         "request_id": message.request_id,
         "task_id": message.task_id,
         "role": message.role.value,
-        "content": message.content,
+        "content": mask_secrets(message.content),
     }
 
 
@@ -78,26 +56,8 @@ def _session_view(state: SessionState) -> dict[str, Any]:
 class SessionService:
     """Serve session CRUD and public history for one configured scope; plans are not implemented."""
 
-    def __init__(self, sessions: SessionLifecycle, *, inputs: "HostSessionInputs | None" = None) -> None:
+    def __init__(self, sessions: SessionLifecycle) -> None:
         self._sessions = sessions
-        self._inputs = inputs
-        self._changing_inputs: set[str] = set()
-
-    @contextmanager
-    def _input_change(self, session_id: str) -> Iterator[None]:
-        """Prevent a late attachment after a concurrent detach or session deletion."""
-        if session_id in self._changing_inputs:
-            raise ConflictError("inputs_busy", "A session input change is already in progress")
-        self._changing_inputs.add(session_id)
-        try:
-            yield
-        finally:
-            self._changing_inputs.discard(session_id)
-
-    @property
-    def gpu(self) -> "GpuExecution | None":
-        """The registered worker service, if configured for local script grants."""
-        return self._inputs.gpu if self._inputs else None
 
     def current_user(self) -> dict[str, Any]:
         """Return the acting user. Placeholder: every request is the one configured user.
@@ -106,120 +66,10 @@ class SessionService:
         """
         return {"api_version": API_VERSION, "user_id": self._sessions.binding.scope.user_id}
 
-    async def create(self, input_grant: str | None = None) -> dict[str, Any]:
-        """Prepare optional read-only inputs before making a new session visible."""
-        key = SessionKey(scope=self._sessions.binding.scope, session_id=str(uuid.uuid4()))
-        if input_grant is not None:
-            if self._inputs is None:
-                raise CapabilityError(
-                    "host_inputs_unavailable",
-                    "Use --read-only with a host OpenShell scratch gateway or --snapshot with a CPU session gateway.",
-                )
-            await self._inputs.prepare(key, input_grant)
-        try:
-            state = await self._sessions.create(key.session_id)
-        except BaseException:
-            if input_grant is not None and self._inputs is not None:
-                await self._inputs.release(key)
-            raise
-        return self._view(state)
-
-    def _view(self, state: SessionState) -> dict[str, Any]:
-        view = {"api_version": API_VERSION, **_session_view(state)}
-        if self._inputs is not None and (options := self._inputs.input_options()):
-            view["input_options"] = list(options)
-            if snapshots := self._inputs.snapshot_ids(state.key):
-                view["snapshot_ids"] = snapshots
-        if self._inputs is not None and self._inputs.active(state.key):
-            view["read_only_inputs"] = True
-            if getattr(self._inputs.sandbox, "session_workspace", False) is True:
-                view["input_kind"] = "snapshot"
-        if self.gpu is not None:
-            owner = execution_owner(state.key)
-            if self.gpu.active(owner):
-                view["pytorch"] = self.gpu.describe(owner)
-        return view
-
-    def environments(self) -> dict[str, Any]:
-        """Show registered local devices, separately from per-session grants and probes."""
-        return {"api_version": API_VERSION, "pytorch": self.gpu.inventory() if self.gpu else None}
-
-    async def artifacts(self, session_id: str) -> dict[str, Any]:
-        """List retained exports for a known session, including after detach."""
-        state = await self._sessions.restore(session_id)
-        files = await self.gpu.artifacts(execution_owner(state.key)) if self.gpu else []
-        return {"api_version": API_VERSION, "session_id": session_id, "artifacts": files}
-
-    async def provenance(
-        self, session_id: str, limit: int = 50, before: str | None = None,
-    ) -> dict[str, Any]:
-        """List private execution records, including after detach or a gateway restart."""
-        if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
-            raise ValidationError("invalid_page_size", f"limit must be between 1 and {MAX_PAGE_SIZE}")
-        state = await self._sessions.restore(session_id)
-        store = self._sessions.stores.provenance
-        if store is None:
-            raise CapabilityError("provenance_unavailable", "Script history is unavailable")
-        records, cursor = await store.list(state.key, limit, before)
-        return {
-            "api_version": API_VERSION, "session_id": session_id,
-            "records": [record.to_dict() for record in records], "next_before": cursor,
-        }
-
-    async def workspace_diff(self, session_id: str, record_id: str) -> dict[str, Any]:
-        """Retrieve one verified private export, independent of sandbox lifetime."""
-        state = await self._sessions.restore(session_id)
-        store = self._sessions.stores.provenance
-        if store is None:
-            raise CapabilityError("provenance_unavailable", "Script history is unavailable")
-        patch = await store.load_patch(state.key, record_id)
-        if patch is None:
-            raise NotFoundError("patch_not_found", "No patch for this execution record")
-        data = {
-            "api_version": API_VERSION, "session_id": session_id, "record_id": record_id,
-            "patch": patch, "patch_sha256": patch_sha256(patch),
-        }
-        if self._inputs is None:
-            return data
-        # A downloadable patch need not be eligible for local application. Only join
-        # immutable, successful attempts from this same session and pinned input.
-        export = await store.get(state.key, record_id)
-        if (not export or export.state != "succeeded" or export.request.get("tool") != "workspace_diff"
-                or export.result.get("patch_sha256") != data["patch_sha256"]
-                or "policy_version" not in export.request
-                or not valid_record_id(export.request.get("base_id"))):
-            return data
-        request = export.request
-        index = request.get("input_index")
-        work_id = request.get("work_id")
-        if type(index) is not int or not 0 <= index < 8 or not work_id:
-            return data
-        base = await store.get(state.key, request["base_id"])
-        if (not base or base.state != "succeeded" or base.request.get("tool") != "copy_project"
-                or type(base.request.get("input_index")) is not int or base.request["input_index"] != index
-                or base.result.get("base_sha256") != request.get("base_sha256")
-                or base.request.get("work_id") != work_id
-                or await asyncio.to_thread(_work_identity, self._inputs.work) != work_id):
-            return data
-        project = {
-            "project_id": base.request.get("project_id"),
-            "work_id": work_id,
-            "base_sha256": request.get("base_sha256"),
-            "workspace_sha256": export.result.get("workspace_sha256"),
-            "policy_version": request["policy_version"],
-            "expires_at": request.get("expires_at"),
-            "verification_exit_code": export.result.get("verification_exit_code"),
-        }
-        if valid_project_metadata(project):
-            data["project"] = project
-        return data
-
-    async def cancel_script(self, session_id: str) -> None:
-        """Wait for terminal worker cleanup without deleting the conversation."""
-        state = await self._sessions.restore(session_id)
-        if self.gpu is None:
-            raise CapabilityError("gpu_unavailable", "GPU scripts are disabled")
-        await self.gpu.cancel(execution_owner(state.key))
+    async def create(self) -> dict[str, Any]:
+        """Create an empty session under a server-generated identifier."""
+        state = await self._sessions.create(str(uuid.uuid4()))
+        return {"api_version": API_VERSION, **_session_view(state)}
 
     async def list(self, limit: int, cursor: str | None) -> dict[str, Any]:
         """Return one page of sessions, newest activity first."""
@@ -237,7 +87,19 @@ class SessionService:
     async def get(self, session_id: str) -> dict[str, Any]:
         """Return session metadata."""
         state = await self._sessions.restore(session_id)
-        return self._view(state)
+        return {"api_version": API_VERSION, **_session_view(state)}
+
+    async def provenance(self, session_id: str, limit: int = 50, before: str | None = None) -> dict[str, Any]:
+        """Read a page of script metadata from the session's existing invocation checkpoints."""
+        if type(limit) is not int or not 0 < limit <= MAX_PAGE_SIZE:
+            raise ValidationError("invalid_page_size", f"limit must be between 1 and {MAX_PAGE_SIZE}")
+        records, cursor = await script_history(self._sessions, session_id, limit, before)
+        return {
+            "api_version": API_VERSION,
+            "session_id": session_id,
+            "records": records,
+            "next_before": cursor,
+        }
 
     async def messages(self, session_id: str) -> dict[str, Any]:
         """Return the public conversation history in transcript order."""
@@ -250,27 +112,8 @@ class SessionService:
 
     async def delete(self, session_id: str) -> None:
         """Delete a session at its current version; the store may refuse to drop retained work."""
-        with self._input_change(session_id):
-            state = await self._sessions.restore(session_id)
-            await self._sessions.delete(state.key, state.version)
-            if self._inputs is not None:
-                await self._inputs.release(state.key)
-
-    async def attach_input(self, session_id: str, token: str) -> dict[str, Any]:
-        """Claim an interactive grant for the selected existing session only."""
-        if self._inputs is None or not self._inputs.input_options():
-            raise CapabilityError("host_inputs_unavailable", "Interactive inputs are not available here")
-        with self._input_change(session_id):
-            state = await self._sessions.restore(session_id)
-            receipt = await self._inputs.attach(state.key, token)
-            return {"api_version": API_VERSION, "session_id": session_id, "input": receipt}
-
-    async def detach_inputs(self, session_id: str) -> None:
-        """Revoke input access without deleting a conversation or its retained invocations."""
-        with self._input_change(session_id):
-            state = await self._sessions.restore(session_id)
-            if self._inputs is not None:
-                await self._inputs.release(state.key)
+        state = await self._sessions.restore(session_id)
+        await self._sessions.delete(state.key, state.version)
 
     async def plans(self, session_id: str) -> dict[str, Any]:
         """Fail explicitly: plans are not implemented, so no list can be reported honestly."""

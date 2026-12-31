@@ -1,26 +1,39 @@
 # Code sandbox
 
-Agents run the scripts they write (the harness `exec_bash` and `exec_python` tools) through the khai.core `CodeSandbox` (`core/interfaces/sandbox.py`). The default workflow configuration uses these three implementations. For standalone
-scripts and enrolled workers see [Choose an execution mode](#choose-an-execution-mode).
+Agents run the scripts they write (the harness `exec_bash` and `exec_python` tools) through the khai.core `CodeSandbox` (`core/interfaces/sandbox.py`). It has three implementations, one for each place where scripts run:
 
 - **For a gateway on the host:** `OpenShellSandbox` (`khai/integrations/sandbox/openshell.py`) creates NVIDIA OpenShell sandboxes with the OpenShell Python SDK. This is an optional part of the install: see [Turn it on](#turn-it-on-for-a-gateway-on-the-host).
 - **For a gateway in an OpenShell sandbox:** `LocalSandbox` (`local.py`) runs each script in place, as a child of the gateway. A gateway in a sandbox may not create sandboxes: the only OpenShell credential that could is an admin bundle able to bind-mount any host path, which would let code in the sandbox escape it. See [In place](#in-place).
-- **On a GPU worker:** `WorkerSandbox` (khai.harness `workflow/steps/worker_sandbox.py`) sends each script to a worker, which runs it in an OpenShell sandbox with GPUs. It is only for the agent of a workflow step whose card says `sandbox: gpu`. This is optional too: see [Turn it on for a GPU worker](#turn-it-on-for-a-gpu-worker) and [On a GPU worker](#on-a-gpu-worker).
+- **On a GPU worker:** `WorkerSandbox` (khai.harness `workflow/steps/worker_sandbox.py`) sends each script to a worker, which runs it in an OpenShell sandbox with GPUs. Intake can name a worker directly. A workflow agent uses the worker chosen by its `sandbox: gpu` step. This is optional too: see [Turn it on for a GPU worker](#turn-it-on-for-a-gpu-worker) and [On a GPU worker](#on-a-gpu-worker).
 
-In these three implementations, the launcher `confine.py` narrows each script before it starts, and ends what it leaves running ([The launcher](#the-launcher)). All of them return the same results (`exit_code`, `stopped`, `stdout`, `stderr`, `truncated`), keep each owner's files between scripts and keep only the start and end of each output stream.
+Wherever it runs, the launcher `confine.py` narrows each script before it starts, and ends what it leaves running ([The launcher](#the-launcher)). All of them return the same results (`exit_code`, `stopped`, `stdout`, `stderr`, `truncated`), keep only the start and end of each output stream.
 
 The agents that talk about plans (Intake, the CV agent and the plan supervisor) share the gateway's sandboxes, one for each owner. The agent of a [workflow step](../harness/agent-steps.md) gets [one of its own](#a-sandbox-for-one-piece-of-work).
 
+## Intake scripts
+
+Intake uses the same two tools with or without a CV workspace. The gateway gives it only the destinations available at the site.
+
+| Request | Where the script runs | Files |
+| --- | --- | --- |
+| `exec_python({"script":"print(2 + 2)"})` | The gateway's CPU sandbox | Owner scratch survives across calls. With a CV workspace, the original read-only and derived folders apply. |
+| `exec_bash({"worker":"gpu-1","device":0,"script":"nvidia-smi -L"})` | A fresh OpenShell sandbox on the named registered worker | The script goes over the existing WebSocket. No host mounts or scratch files accompany it. |
+| An approved workflow step | Its existing placement and execution policy | The workflow handles declared inputs and outputs. |
+
+On a direct GPU call, `device` is an optional host index. Without it KHAI checks available GPUs on the named worker, respecting plan bookings and the worker's exclusive GPU check. There is no fallback to another worker or to the CPU. The worker receives the source in `CodeRun.script`, keyed by a run ID. The gateway polls for the result and closes the project even on cancellation. Before first use after a gateway restart, its controller cancels leftover Intake projects for that worker. Plan projects retain their normal recovery.
+
+Use `khai session provenance SESSION --limit 20` or `GET /v1/sessions/{session_id}/provenance?limit=20` for recent calls. The history reads existing private session checkpoints and reports metadata such as the script hash, invocation time, outcome and returned GPU details. It omits source and output streams. Treat the private checkpoints as sensitive. Redaction of chat and tool output is best effort.
+
 ## Turn it on for a gateway on the host
 
-Without these steps the gateway runs as before, and its agents have no `exec_bash`, `exec_python` or `run-code` skill. It says at start what is missing: `Agents run no scripts: ...`.
+These steps enable the local CPU sandbox. A missing local sandbox leaves configured GPU workers available to Intake. Without a CV workspace, local scripts have only their own scratch folder and no site mounts.
 
 1. Install OpenShell on the gateway's machine, for the account that runs the gateway: `khai/scripts/install_openshell.sh` (release 0.1.6; it needs Docker, and `sudo` for the package).
 2. Let OpenShell mount host folders into sandboxes: write `~/.config/openshell/gateway.toml` exactly as in step 1 of [Steps under OpenShell](../../Knowledge.md#steps-under-openshell) (`allow_driver_config`, `enable_bind_mounts`, and `resource_admission` off). The agents' sandboxes mount the datasets and the plans' folders read-only. OpenShell calls this an unsafe operator override, because every sandbox of that OpenShell gateway may then mount host folders.
 3. Install the SDK, the extra `sandbox`, into the gateway's environment (Python 3.11 or later). In `khai/`: `uv sync --locked --inexact --extra apps --extra sandbox`, or `.venv/bin/python -m pip install -e '.[apps,sandbox]'`.
 4. Restart the gateway.
 
-The factory (`_plan_sandbox`) then builds the sandbox when `KHAI_WORK_DIR` is set, the gateway runs on the host (`KHAI_DEPLOY_MODE` unset or `host`) and this machine has both the SDK and an active OpenShell gateway in `~/.config/openshell` (`openshell.missing()`). Whether OpenShell answers is seen when it is used: a script then fails with `sandbox_unavailable` and the reason, and the gateway runs on.
+The factory (`_code_sandbox`) then builds the sandbox when the gateway runs on the host (`KHAI_DEPLOY_MODE` unset or `host`) and this machine has both the SDK and an active OpenShell gateway in `~/.config/openshell` (`openshell.missing()`). Whether OpenShell answers is seen when it is used: a script then fails with `sandbox_unavailable` and the reason, and the gateway runs on.
 
 The SDK is pinned to one version, that of `scripts/install_openshell.sh`, because KHAI builds each sandbox's spec from types that are private to the SDK. It is in no other extra and not in the `dev` group, which `uv sync` always installs: whoever installs it decides that agents run scripts on the host. The tests in `tests/integrations/unit/test_openshell_sandbox.py` are skipped without it.
 
@@ -38,20 +51,21 @@ The SDK is pinned to one version, that of `scripts/install_openshell.sh`, becaus
 
 It makes no sandbox for this. So it does not see whether CUDA starts in one, and whether OpenShell may mount folders (`gateway.toml`): step 5 below tests that. `khai worker list` shows the result of each worker (`SANDBOX`), with the reason for a `no`. **So whoever installs OpenShell for the account of a worker decides that agents may run scripts there.**
 
-Only an agent step with `sandbox: gpu` on its card needs this. All other steps run on a worker without it, and none of KHAI's own skills needs it so far.
-
-**This was not tried in a real OpenShell sandbox yet.** Step 5 below is that test. What was tried is under [Limitations](#limitations).
+An Intake GPU call needs an OpenShell-capable worker and a digest-pinned sandbox image. The v1.1 worker also requires the NVIDIA Docker runtime and `nvidia-container-cli` for the project's reservation container. OpenShell uses CDI for the sandbox beside it. The standalone sandbox check tests only the latter, so verify an actual worker call as well. A workflow agent uses its own step card's image. Other workflow steps keep their usual requirements.
 
 1. **The machine** has Linux 6.2 or later (Ubuntu 24.04 does), Python 3.11 or 3.12 for the worker (`KHAI_PYTHON`), and Docker 28 or later with NVIDIA's CDI devices: `nvidia-ctk cdi list` must show `nvidia.com/gpu=0` and so on.
 2. **OpenShell**, installed for the account that runs the worker: `khai/scripts/install_openshell.sh`, and `~/.config/openshell/gateway.toml` as in step 1 of [Steps under OpenShell](../../Knowledge.md#steps-under-openshell). When the CDI devices came later than OpenShell, restart it (`systemctl --user restart openshell-gateway`). OpenShell is a service of the user. The worker also runs while nobody is logged in, so OpenShell must too: `loginctl enable-linger`.
-3. **An image** with bash, python3, PyTorch with CUDA, and everything else that the scripts import, because they cannot download anything. Its WORKDIR must be `/`. KHAI's own images do not qualify as they are. An image that only lacks the right WORKDIR needs two lines:
+3. **Build the sandbox image from TAO PyTorch.** The standard image has a root-owned `/opt/khai` working directory. OpenShell checks it before the launcher starts. The [sandbox Dockerfile](../../khai/deploy/openshell/Dockerfile) sets `WORKDIR /` and inherits the installed packages. From the repository root, use the PyTorch base pinned in the master skill.
 
-   ```dockerfile
-   FROM <an image with PyTorch and CUDA>
-   WORKDIR /
+   ```sh
+   base=$(awk '/^  pytorch: / {print $2; exit}' khai/skills/data-gear/SKILL.md)
+   docker build --build-arg BASE="$base" -t localhost/khai-code:local - < khai/deploy/openshell/Dockerfile
+   docker image inspect localhost/khai-code:local --format '{{json .RepoDigests}}'
    ```
 
-   Push it to a registry. Then give it a name under `images` in the front matter of the master skill (see [Say where the image is](../harness/add-your-own.md#5-say-where-the-image-is)).
+   For a fleet, distribute the derived image through your approved registry. Set the existing `KHAI_EXEC_IMAGE=<repository>@sha256:<digest>` in the gateway configuration to the **derived** image and restart it. On an existing workspace check the saved system configuration, which takes precedence over an imported default. Verify that every selected worker can pull that exact digest or already has it locally. A local tag alone cannot identify an image on another machine. Pre-pull large images before calling Intake.
+
+   A gateway running directly on the host also uses that setting for CPU scripts. Without a digest the existing local CPU behavior stays available and Intake does not offer worker selection. A gateway already inside OpenShell runs CPU scripts in place. For an agent step, [name its image in its master skill](../harness/add-your-own.md#5-say-where-the-image-is).
 4. **Restart the worker service** (`sudo systemctl restart "khai-worker-$(id -un).service"`), so that it looks again. A new worker needs only its setup ([Installing a worker](compute.md#installing-a-worker)): at its end, the line `agents` says whether the worker may run scripts, or what is missing.
 5. **Check it**, as the account that runs the worker, with a GPU that nothing uses:
 
@@ -73,7 +87,7 @@ This part is about the sandboxes of a gateway on the host. Those of a worker are
 - **Policy.** No network policy, so no egress. It reads the system folders (`/bin`, `/usr`, `/lib`, `/opt`, `/proc`, `/etc`, ...) and the `read_only` folders, which are bind-mounted read-only at their host paths. It writes only `/sandbox`, `/tmp`, `/dev/shm` and `/dev/null`. Landlock is `best_effort`. Each sandbox is limited to `cpu` (2) and `memory` (4Gi). It has no GPU, also when its image or Docker's setup would give it all of them (`NVIDIA_VISIBLE_DEVICES=void`).
 - **The user.** Scripts run with the user and group number of the gateway (`process.run_as_user`, `run_as_group`), because the gateway keeps many files for itself alone, such as the inputs of a workflow step. OpenShell runs nothing as root, so for a gateway of root the image says who the user is.
 - **The image** must have bash and python3, and a WORKDIR the sandbox user can use: an image whose WORKDIR is a root-owned folder fails with `WorkspaceValidationFailed`. The gear images (`tao-pytorch`, `tao-deploy`, `tao-data-services`) do not qualify as they are.
-- **Labels.** Each sandbox is labelled `app=khai-exec`, its site (`site`, a hash of `KHAI_WORK_DIR`), the gateway's run id (`gateway`) and a hash of its owner (`owner`, never the owner's id itself). At start the gateway deletes, in a background thread, the sandboxes that an earlier gateway of the same site left (`reap`); `close` deletes its own, and one that is still being made as soon as it is there. So several KHAI gateways can share one OpenShell.
+- **Labels.** Each sandbox is labelled `app=khai-exec`, its site (`site`, a hash of `KHAI_WORK_DIR` or the conversation database path), the gateway's run id (`gateway`) and a hash of its owner (`owner`, never the owner's id itself). At start the gateway deletes, in a background thread, the sandboxes that an earlier gateway of the same site left (`reap`); `close` deletes its own, and one that is still being made as soon as it is there. So several KHAI gateways can share one OpenShell.
 - **What it reads.** The read-only folders are the site's datasets and the plans' folders. The SDK finds the active OpenShell gateway, its endpoint and mTLS bundle, in `~/.config/openshell`.
 
 ## Scripts
@@ -93,7 +107,7 @@ This part is about the sandboxes of a gateway on the host. Those of a worker are
 
 ## On a GPU worker
 
-The agent works in the gateway. Only its scripts go to the worker.
+The agent works in the gateway. A direct Intake script uses the container, sandbox and script messages below. The step files, plan approvals and plan accounting apply to workflow steps.
 
 1. **A container holds the place.** The step gets a container on the worker, as a `docker` step does, with the image of its card and the booked GPUs. Nothing runs in it. So the worker checks the image, the folders and the GPUs as always, and nobody else gets these GPUs meanwhile.
 2. **The worker makes the sandbox beside it** (`WorkerSandboxes`, `compute/workers/sandboxes.py`), with the same image, files and GPUs. The files are only to read, also where the container could change them.
@@ -151,113 +165,21 @@ Besides an owner's working folder, scripts may read and change one folder, `<KHA
 
 ## Limitations
 
-- A gateway in a container (`KHAI_DEPLOY_MODE=docker`) has no `exec_bash` or `exec_python`.
-- The OpenShell sandboxes of a gateway on the host were checked with a real OpenShell 0.1.6 before scripts started through the launcher. Since then they are tested with stand-ins only: the launcher and the kill run for real on a Linux machine, but not inside an OpenShell sandbox of that kind, and neither do scripts with the gateway's user number. The launcher itself is verified inside an OpenShell sandbox ([In place](#in-place)).
+- A plain Docker gateway has no local CPU sandbox. Intake can still select a configured GPU worker.
+- Run the worker check above on each new image and platform. A worker registration alone does not verify that CUDA can start inside its sandbox.
 - In place, a script runs as the gateway's user. Landlock on this kernel (ABI 4) cannot stop it signalling the gateway's processes; that needs Landlock's signal scoping (ABI 6, Linux 6.12). Its CPU and disk use are those of the gateway's sandbox, limited only by its timeout.
 - In place, a script cannot list `/` or read anything outside the folders above, so tools that walk the whole file system fail.
 - A closed folder is closed by its path. A test set stays readable where its files also have another name (hard links, or images that it shares with other sets through links), in the `derived` folder, which scripts may change, and for a script that was started before its plan was approved.
-- On the gateway's machine: Python's standard library only. Scripts cannot install packages anywhere (no network).
+- Scripts can import only what their runtime already provides. The default CPU image supplies standard Python. The TAO PyTorch derivative includes its installed libraries.
 - Everything printed before a kill is returned, but a script killed for its output has no exit code.
 - The launcher and the kill find programs through `/proc`. A script runs as the same user as its launcher, so it could kill the launcher. A program that has also left the script's process group then goes on until the sandbox is deleted.
 
 On a GPU worker:
 
-- **Tested with a stand-in for OpenShell**, never in a real one: the messages, the worker's records, restarts and lost connections, with the scripts really running under the launcher. On 2026-12-26 PyTorch 2.16 trained a small model on an RTX PRO 6000 under the launcher's limits, outside of OpenShell.
+- Direct scripts return bounded text and exit metadata. Use a workflow when files must travel with a step or persist as outputs.
 - **`torch.distributed` does not work**, because a script has no network, not even to its own machine. Use one process, with `torch.nn.DataParallel` for several GPUs.
 - **Nobody can choose the size of the shared memory** (`/dev/shm`), and OpenShell does not document it. A card with `shm` is refused. Data loaders with workers need it, so use `num_workers=0` when they fail.
 - A script is at most 512 KiB, counted as JSON, and runs for at most 10 minutes (the limit of the tool).
 - Files come back in parts of 512 KiB, so a model of some GB takes long. Let a `docker` step make large files.
 - At most 256 closed files or folders inside the folders of one step.
 - The time that the worker takes to pull the image counts for nobody, but the agent holds one of the gateway's four places for agents.
-
-## Choose an execution mode
-
-Set `KHAI_EXECUTION_MODE` for the gateway, then restart it. A saved `systemconfig` in
-`KHAI_WORK_DIR/config.yaml` takes precedence over the initial environment. Choose a model
-with tools enabled. `KHAI_DEPLOY_MODE` describes where the gateway is actually running.
-
-| Mode | Where Intake can run code |
-| --- | --- |
-| `auto` (default) | With CV, use the workflow sandboxes described above. Without CV, standalone scripts are disabled. |
-| `scratch` | Private per-owner workspace inside the gateway sandbox or through the host's OpenShell SDK. Optional [local GPU](gpu-scripts.md) on a host gateway. |
-| `openshell` | [Enrolled workers](openshell-unified.md) for CPU workspaces, PyTorch, named targets and optionally managed workflows. |
-| `openshell-cpu`, `openshell-gpu` or `openshell-targets` | One dedicated deployment for [CPU](openshell-cpu.md), [GPU experiments](openshell-gpu.md) or [reviewed targets](openshell-targets.md). Set `KHAI_CV_ENABLED=false`. |
-| `targets` | [Explicit SSH inventory](target-execution.md) for reviewed jobs. |
-| `off` | Disable gateway script tools. |
-
-In `auto`, an in-place gateway with `script-inputs.json` uses [per-session grants](../apps/script-grants.md)
-for narrower access. A requested but unusable grant never falls back to site-wide reads.
-For a standalone test use `KHAI_CV_ENABLED=false` and `KHAI_EXECUTION_MODE=scratch`.
-On a host install the [OpenShell SDK](#turn-it-on-for-a-gateway-on-the-host) first. A failed
-runtime probe disables script access. The providers use `session_confine.py` for leased
-sessions and check Landlock ABI 3, process limits and cleanup before reusing scratch space.
-
-## Read-only host folders
-
-On a single-user host with `scratch` mode, run
-`khai session new --read-only /absolute/folder --show-commands`. Up to eight live directories
-appear at their original paths, listed in order in `KHAI_INPUTS_JSON`. The CLI and gateway
-must share the same private work directory and user. Review the whole tree for secrets first.
-The [chat attachment flow](openshell-unified.md#share-local-files-in-chat) instead grants copies.
-
-### How the gateway checks access
-
-The local CLI authorizes the session request. The provider verifies the granted directory and
-its identity at launch and probes access inside the sandbox. Use `khai session show ID`
-to inspect the grant and `khai session detach ID` to revoke it. When cleanup is uncertain,
-reconcile the affected sandbox before retrying.
-
-## Edit a private project and export a patch
-
-In a supported session ask Intake to import an input with `exec_bash` and
-`{"project":{"input_index":0}}`. Keep the returned `provenance_id` as the base ID.
-Change files under `project/` with Python or Bash and run the project's tests there.
-Export with `{"project":{"base_id":"BASE_ID"}}`. Inspect the resulting patch with
-`khai session diff SESSION_ID EXPORT_ID`. The original directory remains unchanged.
-
-## Apply a reviewed patch to the original
-
-For an eligible local export, run `khai session apply SESSION_ID EXPORT_ID --project /absolute/project`.
-The CLI checks the original tree and the patch before requesting terminal approval.
-Inspect an interrupted application with `--status` before considering `--recover`.
-
-## Choose a run mode and timeout
-
-`exec_python` runs Python. `exec_bash` accepts Bash via `script` or a literal argument list
-via `argv` where the environment supports it. The optional run modes are `balanced`,
-`reproduce` and `optimized`. An explicit `timeout_seconds` of 1–600 overrides automatic
-estimates, subject to the remaining grant and turn limits. A timeout does not imply a retry.
-
-## Manage a process within one turn
-
-Commands normally wait for completion. Where supported, include a unique `request_id`
-and `yield_ms: 0` to get a handle. Use `exec_bash` with `{"process":{"handle":"ID","cursor":0}}`
-to read output, `wait_for_exit: true` to wait, or `stop_request_id` to request a stop.
-Check the final state and cleanup. Handles expire after the turn.
-
-## Inspect a reference before reproducing a result
-
-Use the [comparison templates](../../khai/skills/run-code/compare/SKILL.md) to inspect
-a granted reference with Python. Keep the original inputs unchanged.
-
-## Compare numerical results
-
-Compare the candidate and reference on the same inputs. Report the metric, tolerance,
-runtime configuration and missing evidence. Only workflow evaluation establishes plan KPIs.
-
-### Check measured values against a digest
-
-A script can report `KHAI_METRICS=` followed by a JSON object. Keep the source artifacts
-and their hashes to verify the reported values independently.
-
-## Script provenance
-
-`khai session provenance SESSION_ID --limit 8` shows private launch and outcome records,
-including script digests, settings, available timings and cleanup status. Published files
-appear in `khai session artifacts SESSION_ID`. Preserve referenced programs separately.
-
-## Watch a script run
-
-Start a session with `khai session new --show-commands` and ask Intake to calculate
-`sum(range(11))` in Python. Check for 55, a successful exit and the expected execution
-environment. See [the implementation guide](../harness/code-execution.md) for tool routing.

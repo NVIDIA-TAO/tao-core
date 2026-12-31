@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from khai.core.interfaces.sandbox import INTAKE_SCRIPTS
 from khai.core.workflow.files import LockedStep
 from khai.core.workflow.names import Cause, StepState
 from khai.harness.workflow.store import StepKey
@@ -36,6 +37,22 @@ def progress_of(folder: Path) -> dict[str, Any] | None:
     ``message``: each one only when the program gave it. ``t``: when it said so."""
     file = folder / PROGRESS_FILE
     return json.loads(file.read_text()) if file.is_file() else None
+
+
+@dataclass(frozen=True)
+class ScriptCall:
+    """One standalone project in a reserved scope. There is no saved workflow to resume."""
+
+    key: StepKey
+    placement: Placement
+    image: str
+    limit_seconds: float
+    stopping: threading.Event = field(default_factory=threading.Event, compare=False)
+
+    plan_id = INTAKE_SCRIPTS
+
+    def say(self, waiting_for: str) -> None:
+        """There is no plan progress to update."""
 
 
 @dataclass(frozen=True)
@@ -136,6 +153,7 @@ class StepRunner(Protocol):
 __all__ = [
     "LOG_FILE",
     "PROGRESS_FILE",
+    "ScriptCall",
     "StepCall",
     "StepDeferred",
     "StepFailed",

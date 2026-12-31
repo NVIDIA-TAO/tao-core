@@ -114,3 +114,32 @@ def test_a_script_that_a_restart_cut_off_does_not_run_again_and_does_not_block_i
     sandbox = FakeSandbox()
     result = call(sandbox, name, after_a_restart=True, script="echo half")
     assert (result.call_id, result.failure, sandbox.calls) == ("c1", CUT_OFF, [])
+
+
+def test_script_output_and_failures_reuse_the_harness_secret_mask():
+    sandbox = FakeSandbox({**output("token=sensitive"), "stderr": "password=sensitive"})
+    result = call(sandbox, EXEC_BASH, script="ls")
+    assert result.output["stdout"] == "token=[redacted]"
+    assert result.output["stderr"] == "password=[redacted]"
+    error = ProviderError("sandbox_failed", "password=sensitive")
+    result = call(FakeSandbox(error=error), EXEC_BASH, script="ls")
+    assert result.failure.message == "password=[redacted]"
+
+
+def test_bad_worker_arguments_never_fall_back_to_local_execution():
+    sandbox = FakeSandbox()
+
+    async def unexpected(*args):
+        pytest.fail("A malformed request reached a worker")
+
+    bindings = sandbox_bindings(sandbox, gpu=unexpected)
+    dispatcher = ToolDispatcher(ToolRegistry(bindings))
+    context = DispatchContext(
+        allowed_tools=tuple(binding.ref for binding in bindings), tool_timeout_seconds=5,
+        tool_context=ToolContext(owner="alice"),
+    )
+    for args in ({"device": 0}, {"worker": " "}, {"worker": "gpu", "device": -1}):
+        request = ToolCall(call_id="test", name=EXEC_PYTHON, arguments={"script": "print(3)", **args})
+        result = asyncio.run(dispatcher.invoke(request, context))
+        assert result.failure.kind is ToolFailureKind.INVALID_ARGUMENTS
+    assert not sandbox.calls

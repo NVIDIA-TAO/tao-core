@@ -8,7 +8,6 @@ import json
 import pytest
 
 from khai.tests.checks.test_data_gear import bundle, execute, launch, pixel
-from khai.tests.checks.test_data_gear import program as program
 
 
 def _dataset(tmp_path, rows, *, coco=False):
@@ -21,11 +20,11 @@ def _dataset(tmp_path, rows, *, coco=False):
         files["instances.json"] = json.dumps({"images": rows, "annotations": [], "categories": []}).encode()
     else:
         files["annotations.jsonl"] = b"\n".join(json.dumps(r).encode() for r in rows)
-    return bundle(tmp_path / "dataset.tar", files.items())
+    return bundle(tmp_path / "dataset", files.items())
 
 
 @pytest.mark.parametrize("coco", [False, True])
-def test_multiple_constraints_join_transitively_with_metadata_and_duplicates(tmp_path, program, coco):
+def test_multiple_constraints_join_transitively_with_metadata_and_duplicates(tmp_path, coco):
     rows = [{"site": i, "capture": i, "scene_id": i} for i in range(8)]
     rows[1]["site"] = 0
     rows[2]["capture"] = 1
@@ -34,8 +33,8 @@ def test_multiple_constraints_join_transitively_with_metadata_and_duplicates(tmp
     rows[5]["capture"] = 0
     rows[0]["capture"] = 8
     source = _dataset(tmp_path, rows, coco=coco)
-    a, _ = execute(program, source, tmp_path / "a", "--group-by", "site", "--group-by", "capture")
-    b, _ = execute(program, source, tmp_path / "b", "--group-by", "capture", "--group-by", "site")
+    a, _ = execute(source, tmp_path / "a", "--group-by", "site", "--group-by", "capture")
+    b, _ = execute(source, tmp_path / "b", "--group-by", "capture", "--group-by", "site")
     assert a == b
     assert a["group_fields"] == ["capture", "scene_id", "site"]
     assert a["groups"] == 4
@@ -44,12 +43,12 @@ def test_multiple_constraints_join_transitively_with_metadata_and_duplicates(tmp
 
 
 @pytest.mark.parametrize("value", [None, [], {}, False, "", "   "])
-def test_each_selected_field_requires_a_valid_id_on_every_sample(tmp_path, program, value):
+def test_each_selected_field_requires_a_valid_id_on_every_sample(tmp_path, value):
     rows = [{"site": i, "capture": i} for i in range(8)]
     rows[-1]["capture"] = value
     source = _dataset(tmp_path, rows)
     out = tmp_path / "out"
-    result = launch(program, source, out, "--group-by", "site", "--group-by", "capture")
+    result = launch("split", source, out, "--group-by", "site", "--group-by", "capture")
     assert result.returncode and "capture" in result.stderr
     assert not (out / "split.json").exists()
 
@@ -57,22 +56,22 @@ def test_each_selected_field_requires_a_valid_id_on_every_sample(tmp_path, progr
 @pytest.mark.parametrize(
     "fields", [["site", "site"], ["site", ""], ["site", "../"], [f"f{i}" for i in range(9)]]
 )
-def test_invalid_or_duplicate_constraints_refused(tmp_path, program, fields):
+def test_invalid_or_duplicate_constraints_refused(tmp_path, fields):
     rows = [{f: i for f in fields} for i in range(8)]
     args = [arg for f in fields for arg in ("--group-by", f)]
     out = tmp_path / "out"
-    result = launch(program, _dataset(tmp_path, rows), out, *args)
+    result = launch("split", _dataset(tmp_path, rows), out, *args)
     assert result.returncode and "grouping fields" in result.stderr
     assert not (out / "split.json").exists()
 
 
-def test_combined_constraints_cannot_be_relaxed_to_fill_all_roles(tmp_path, program):
+def test_combined_constraints_cannot_be_relaxed_to_fill_all_roles(tmp_path):
     # Each field allows a split alone. The transitive union connects every row.
     rows = [{"site": i // 2, "capture": (i + 1) // 2} for i in range(8)]
     source = _dataset(tmp_path, rows)
     for field in ("site", "capture"):
-        execute(program, source, tmp_path / field, "--group-by", field)
+        execute(source, tmp_path / field, "--group-by", field)
     out = tmp_path / "out"
-    result = launch(program, source, out, "--group-by", "site", "--group-by", "capture")
+    result = launch("split", source, out, "--group-by", "site", "--group-by", "capture")
     assert result.returncode and "independent" in result.stderr
     assert not (out / "split.json").exists()

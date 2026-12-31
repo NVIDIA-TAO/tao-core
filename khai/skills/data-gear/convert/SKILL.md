@@ -1,5 +1,6 @@
 ---
 name: convert
+metadata: {khai-guide: true}
 description: >-
   Normalize image metadata to KHAI rows for evaluation or splitting. Preserve every
   image, label association and grouping field across model and task formats.
@@ -7,13 +8,13 @@ description: >-
 
 # Convert an image dataset
 
-Read `inspect/SKILL.md` first. Use the same consented source ID. Confirm the
+Read `inspect/SKILL.md` first. Use the same mounted source. Confirm the
 sample definition, metadata interpretation, independent groups and treatment
 of missing labels. Preserve official partitions and held-out benchmarks.
 
-## Installed converter
+## Supported layouts
 
-Read `convert/command.yml`. The worker accepts one metadata file and images.
+The helper accepts one metadata file and images.
 It normalizes the following structures without invoking a model.
 
 - A JSON array, JSON Lines, CSV or TSV table with one row per image. Exactly one
@@ -37,41 +38,30 @@ When a filename starts with an underscore-delimited UUID, the converter offers
 `unknown_uuid_prefix` and confirm this convention before selecting the field.
 Do not use it as evidence of subject identity.
 
-Request `run_skill_workflow` on a registered Python 3.10+ CPU environment.
-Use a fresh request ID and substitute the actual target and input.
+## Convert and verify
 
-```json
-{"workflow":"data-gear/convert","request_id":"convert-01","target":"cpu-export","environment":"export","inputs":{"dataset":"<original folder artifact ID>"}}
+Use `exec_bash` with a fresh destination under the writable `derived` directory.
+
+```bash
+python3 -EsSB work/data-gear/dataset.py convert --input /datasets/source --output /site/derived/converted
 ```
 
-Follow the same operator review and status procedure as inspection. Check
-`state=succeeded`, `last_result.outputs.report` and `last_result.outputs.dataset`.
-Compare the conversion preview's `dataset_sha256` with the original ID and
-`normalized_sha256` with that dataset output. Verify counts and exceptions
-against inspection. Report inconsistencies. Stop on unconfirmed conversion,
-unresolved exceptions or lost associations.
+Check that `dataset_sha256` matches inspection. Verify counts, exceptions
+and label associations. Review the private `conversion.json` beside the
+`normalized/` folder when needed. Inspect the returned `data_root` and check
+its digest against `normalized_sha256`. Stop on unresolved exceptions or
+lost associations.
 
 ## Other layouts
 
-For a different schema, agree on the mapping first. Use a reviewed
-`exec_python` target job under `run-code` with the original artifact bound
-to `dataset.tar`. Never run code in the dataset or extract untrusted paths.
-Read regular members only. Reject duplicates, conflicting paths, existing role
-assignments and missing assets. Produce a fresh internal `normalized.tar` and
-a private `conversion.json` with input/output digests, counts and exceptions.
-Use `split/protocol.md` for limits and the row contract. Keep stereo images,
-masks and other companions attached. Keep per-image metadata out of shared maps.
-Check the converted artifact with `inspect/SKILL.md` and verify associations
-against the source before proceeding. A model-specific loader can require
-additional fields.
+Agree on the mapping before using `exec_python` for a custom conversion.
+See `split/protocol.md` for limits and the row contract. Preserve stereo
+images, masks and related assets. Keep per-image metadata out of shared maps.
+Never execute source files or follow links. Write a new copy under `derived`
+and verify it against the source. Model loaders may require additional fields.
 
 ## Handoff
 
-- For evaluation only, keep all samples and relevance links together. Check
-  the model guide and bind the verified dataset artifact to the evaluation job.
-- For a requested split, read `split/SKILL.md` and use the **verified converted
-  artifact ID** as `inputs.dataset` in a fresh split request. Return the published
-  directories to the user.
-
-The tar is internal. Do not attach a gateway path, start training or treat
-conversion as proof of model compatibility.
+For evaluation alone, keep all images and relevance links together. Check
+the model guide for compatibility. For a requested split, read `split/SKILL.md`
+and pass the verified `data_root` as the next input. Do not start training.

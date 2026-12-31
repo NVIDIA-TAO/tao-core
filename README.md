@@ -17,7 +17,6 @@ This page gets KHAI running. The current limitations are listed in the
 | Document | What it covers |
 | --- | --- |
 | [Architecture](Architecture.md) | Who takes part, how a plan runs, the kinds of plans, asking about past plans, and the working folder |
-| [Code execution](docs/harness/code-execution.md) | How skills, tools and OpenShell workers run scripts, optimize models and train under approved plans |
 | [OpenShell](OpenShell.md) | The OpenShell sandbox: its network egress allowlist, forwarded ports and mounted folders |
 | [Knowledge](Knowledge.md) | Reference: the dataset layout, development, sessions and chat, inference endpoints, token limits, storage, workers, how steps run on a worker, the GPU smoke test, document knowledge, CI and telemetry |
 | [Changelog](CHANGELOG.md) | What each release contains, and its known limitations |
@@ -119,11 +118,6 @@ The unit starts when your systemd user manager starts. To keep it running after 
 the account needs systemd lingering enabled.
 
 ### With OpenShell
-
-The [execution guide](docs/integrations/openshell-unified.md) covers optional CPU sessions,
-GPU experiments and reviewed target jobs. To share a listener with managed plans, register
-a separate workflow worker for training on a trusted network. Existing workflow installations
-can keep their default configuration. Upgrade workers together with the gateway.
 
 Choose `openshell` in onboarding. It offers to install OpenShell when it is missing, then checks that
 the OpenShell gateway allows bind mounts and, after asking, writes its config and restarts it. Before
