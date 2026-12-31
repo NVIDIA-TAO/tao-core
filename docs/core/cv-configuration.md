@@ -227,7 +227,7 @@ release stored with it still loads (`schema.common.Budget` ignores it). A reques
 how many GPUs of one worker its plan gets; with `gpu_devices` it must be their number. The gear
 requests (`data-gear-request.v1`, `model-gear-request.v1`) carry it as an optional field.
 
-A request's `gears` (optional) says what the plan may do after its Data Gear, by the name of the gear. Core only checks this
+A request's `gears` (optional) says what the plan may do besides its `workflow`, by the name of the gear. Core only checks this
 form. What can be said about a gear is in the folder of its skill, so the planner checks it. A site can have
 [gears of its own](../harness/add-a-gear.md). Those of KHAI have these settings, and each one is optional:
 

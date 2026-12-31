@@ -223,8 +223,9 @@ results/<step>.json  each step's result document
 
 - **A search for better training settings (HPO).** In KHAI it is a gear of its own, which can come
   after the loop: the skill `hpo-gear`.
-- **Small copies of the model (the Model Gear).** In KHAI it is a gear of its own, which comes last:
-  the skill `model-gear`. KHAI cannot run `distill` in a plan yet.
+- **Small copies of the model (the Model Gear).** In KHAI it is a gear of its own:
+  the skill `model-gear`. A plan that trains runs it after the training, and a plan that trains nothing
+  can run it alone. KHAI cannot run `distill` in a plan yet.
 - **Ops that DEFT does not use:** `profile`, `check_embeddings`, `embed`, `predict`, `infer` and
   `pseudo_label`.
 - **The KHAI gateway's own guarantees.** These are the run budget, the saved stop intent, and

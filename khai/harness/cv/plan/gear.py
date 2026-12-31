@@ -17,10 +17,13 @@ What protects the user is no part of such a class. KHAI itself makes sure that a
 user has approved (``khai.harness.cv.plan.offers``), keeps to the budget and the time, judges the targets by
 the measured scores, and keeps the test set closed.
 
-A skill without ``code:`` is a gear too. It has the general rules: it is offered after the Data Gear, once for
-each best model. What the user is asked, which step cards its file may use and what it reads all come from its
-workflow file and from the step cards (``khai.harness.cv.plan.gear_work``). KHAI checks the answers against
-these rules.
+A skill without ``code:`` is a gear too. It has the general rules: it is offered as soon as there is what its
+workflow file reads, once for each best model. What the user is asked, which step cards its file may use and
+what it reads all come from its workflow file and from the step cards (``khai.harness.cv.plan.gear_work``).
+KHAI checks the answers against these rules.
+
+**No code here says which gear comes first, or whether a gear is worth its GPU-hours.** A gear only says
+whether it has something to work with. The plan supervisor chooses, and the skill ``next-gear`` tells it how.
 
 ``GearSkills`` loads the classes. ``Gears`` has one object of each for a site as it is now.
 """
@@ -44,7 +47,7 @@ from khai.harness.cv.plan.changes import Difference
 from khai.harness.cv.plan.gear_work import GearWork, flat, gear_work, nested
 from khai.harness.cv.plan.models import GearModel, PlanModels
 from khai.harness.cv.plan.results import GearResult, gear_result, missed
-from khai.harness.cv.plan.spec import DATA_GEAR, EXTRA_GEARS, PlannedWork, kind_of
+from khai.harness.cv.plan.spec import EXTRA_GEARS, PlannedWork, kind_of
 from khai.harness.cv.plan.texts import model_text, reaches, score_text
 from khai.harness.cv.plan.values import GearValues, given_data
 from khai.harness.cv.registries.bindings import HostBinding
@@ -120,14 +123,23 @@ class Standing:
         """The gears of this kind that have run."""
         return [run for run in self.facts.runs if kind_of(run.gear) == kind]
 
+    def is_done(self, kind: str) -> bool:
+        """Whether a gear of this kind has worked on the best model already, or has made it. The same work
+        once more would bring the same."""
+        since = self.best.run.number if self.best is not None else 0
+        return any(run.number >= since for run in self.ran(kind))
+
 
 class Gear:
-    """One gear, on a site as it is now. The methods here are the general rules: the gear runs once, after the
-    Data Gear, with the questions of its skill. ``skill``: its master skill. ``gears``: all gears of the
-    site. ``own``: what its files say of its work, for a gear without ``questions`` in its class."""
+    """One gear, on a site as it is now. The methods here are the general rules: the gear works on the best
+    model so far, once, with the questions of its skill. ``skill``: its master skill. ``gears``: all gears of
+    the site. ``own``: what its files say of its work, for a gear without ``questions`` in its class."""
 
+    # Whether it does the work that a request describes in its block ``workflow``. One gear of a site does. A
+    # request names every other gear in its block ``gears``
+    takes_workflow: ClassVar[bool] = False
     round_name: ClassVar[str] = "round"  # what the user reads for one round of it
-    order: ClassVar[int] = 50  # where KHAI names it among the gears that may run; the lowest comes first
+    order: ClassVar[int] = 50  # its place in a list, the lowest first. Not the order in which gears run
     questions: ClassVar[type[Document] | None] = (
         None  # what a request can say of it; None: ``asks`` of SKILL.md
     )
@@ -165,7 +177,8 @@ class Gear:
         return {**found, "asks": {name: dict(rule) for name, rule in self.own.asks.items()}}
 
     def problems(self, work: PlannedWork) -> list[str]:
-        """Why KHAI cannot run what the blocks of a request ask of the gear that every plan starts with."""
+        """Why KHAI cannot run what the block ``workflow`` asks for. Only asked of the gear that
+        ``takes_workflow``."""
         return []
 
     def skills(self, work: PlannedWork, model: GearModel) -> frozenset[str]:
@@ -219,7 +232,7 @@ class Gear:
         answers = {name: _short(value) for name, value in flat(self.own.asks, settings).items()}
         answers = answers or settings
         said = f" ({settings_text(answers)})" if answers else ""
-        return f"It may go on with the gear {self.name}{said}: {_first_sentence(self.skill.description)}"
+        return f"It may run the gear {self.name}{said}: {_first_sentence(self.skill.description)}"
 
     def absent_text(self, constraints: Mapping[str, Any]) -> str:
         """What the user should know of a plan without this gear. Empty: nothing."""
@@ -236,9 +249,9 @@ class Gear:
         """What is different in a new plan, each with whether the user has to approve it. ``before``,
         ``after``: what ``shown`` gave for the two plans; None for a plan without the gear."""
         if after is None and before is not None:
-            yield False, f"the plan does not go on with the gear {self.name} any more"
+            yield False, f"the plan does not run the gear {self.name} any more"
         elif before is None and after is not None:
-            yield True, f"the plan may go on with the gear {self.name}"
+            yield True, f"the plan may run the gear {self.name}"
         elif before is not None and after is not None:
             for name in sorted(before.keys() | after.keys()):
                 was, now = before.get(name), after.get(name)
@@ -247,7 +260,7 @@ class Gear:
 
     def model_text(self, settings: Mapping[str, Any]) -> str:
         """What the gear can do with a model, for ``khai workflow check``."""
-        return f"a plan can go on with {self.name}"
+        return f"a plan can run {self.name}"
 
     def asked(self, work: PlannedWork) -> Mapping[str, Any]:
         """What the request says of the gear."""
@@ -255,14 +268,24 @@ class Gear:
 
     # ---- the plan runs -------------------------------------------------------------------------------------
     def offers(self, now: Standing) -> Iterator[Offer]:
-        """The gear, when it may run now. KHAI asks only after the first gear of the plan, and leaves out what
-        the user has not approved. Whether it is worth its GPU-hours is no question here: the plan supervisor
-        decides that."""
-        if now.best is None or now.ran(self.name):
+        """The gear, when there is something for it to do: what its file reads is there, and it has not worked
+        on this model yet. KHAI asks before the first gear of the plan and after each one, and leaves out what
+        the user has not approved. Whether the gear should run now, and before which other one, is no question
+        here: the plan supervisor decides that."""
+        if now.is_done(self.name) or (now.best is None and self.own.goes_on_from is not None):
             return
-        source = now.best.run.gear
-        model = self.site.models.of(now.work, now.facts, source)
-        yield Offer(self.next_name(now), model, source, "the user has approved it, and it has not run yet")
+        yield self.offer(now, "the user has approved it, and it has not worked on this model yet")
+
+    def offer(self, now: Standing, why: str) -> Offer:
+        """The gear on offer, for the best model so far, or for the start model of the plan."""
+        after, models = self.source(now.best), self.site.models
+        model = models.first(now.work) if after is None else models.of(now.work, now.facts, after)
+        return Offer(self.next_name(now), model, after, why)
+
+    def source(self, best: GearResult | None) -> str | None:
+        """The gear whose best model it goes on from (``Offer.after``). ``best``: the best result of the gears
+        before it."""
+        return None if best is None else best.run.gear
 
     def next_name(self, now: Standing) -> str:
         """Its name when it runs next: ``data``, then ``data-2``."""
@@ -272,16 +295,20 @@ class Gear:
     def file(self, work: PlannedWork, facts: PlanFacts, offer: Offer) -> dict[str, Any]:
         """Where the workflow file of the gear starts from: ``start_from``, the ready file in the folder of
         its skill; the steps to ``leave_out``; and what else to ``change``, each in one sentence."""
-        change = ()
-        if offer.after not in (None, DATA_GEAR):
-            change = (read_instead(offer.after),)
         roles = frozenset(given_data(work, facts.plan.prepared))
-        leave_out = self.own.without(roles)
         return {
             "start_from": "" if self.skill.is_composed else READY_FILE,
-            "leave_out": leave_out,
-            "change": change,
+            "leave_out": self.own.without(roles),
+            "change": self.read_instead(offer.after),
         }
+
+    def read_instead(self, after: str | None) -> tuple[str, ...]:
+        """The change of its ready file, which can name only one gear to go on from, when that is the gear
+        ``after`` in this plan. Empty: the file is right as it is."""
+        usual = self.own.goes_on_from
+        if None in (after, usual) or after == usual:
+            return ()
+        return (f"Read the gear {after}: write ${{gears.{after}.…}} for every ${{gears.{usual}.…}}",)
 
     def approved(
         self, values: GearValues, gear: str, model: GearModel, after: str | None
@@ -302,7 +329,7 @@ class Gear:
             binding,
             given,
             kinds=own.kinds,
-            gears=values.reads(after) if after is not None else {},
+            gears=values.reads(after),
             skills=frozenset(card.skill for card in own.steps.values()),
             cards=frozenset(own.steps),
             gpus=work.gpus,
@@ -312,7 +339,7 @@ class Gear:
         return approved, CvKit(self.site.context.defaults, binding, model_methods)
 
     def reads(self, work: PlannedWork) -> frozenset[str]:
-        """What the gear reads of the Data Gear besides its best model, by the name under ``deliver``."""
+        """What the gear reads of the one before it besides the best model, by the name under ``deliver``."""
         return self.own.reads() - {BEST}
 
     def files(self, work: PlannedWork) -> dict[str, dict[str, Any]]:
@@ -426,12 +453,6 @@ class Gear:
         return self.own.asks[name].get("format") == FOLDER_FORMAT
 
 
-def read_instead(after: str) -> str:
-    """The change of a ready file that goes on from the Data Gear, for a plan where it goes on from the gear
-    ``after``."""
-    return f"Read the gear {after}: write ${{gears.{after}.…}} for every ${{gears.{DATA_GEAR}.…}}"
-
-
 def has_test_set(work: PlannedWork, facts: PlanFacts) -> bool:
     """Whether the plan has a test set, and it is there."""
     return Role.BENCHMARK in given_data(work, facts.plan.prepared)
@@ -471,14 +492,14 @@ class Gears:
         return name in self._gears
 
     @property
-    def first(self) -> Gear:
-        """The Data Gear, with which every plan starts."""
-        return self._gears[DATA_GEAR]
+    def main(self) -> Gear:
+        """The gear that does the work which a request describes in its block ``workflow``."""
+        return next(gear for gear in self if gear.takes_workflow)
 
     @property
     def extra(self) -> list[Gear]:
-        """The gears that a plan can have after its Data Gear."""
-        return [gear for gear in self if gear.name != DATA_GEAR]
+        """The gears that a request can name in its block ``gears``."""
+        return [gear for gear in self if not gear.takes_workflow]
 
     def of(self, gear: str) -> Gear:
         """The gear with this name in a plan, such as ``hpo-2``. An old plan may name one that the site does
@@ -524,11 +545,14 @@ def _classes(code: SkillCode) -> dict[str, GearClass]:
         if skill.gear == FINAL_STAGE:
             raise _invalid(f"The gear of the skill {skill.name} needs another name: {FINAL_STAGE} is taken")
         made = gear_class(code, skill)
-        asks = made.questions is None and skill.gear != DATA_GEAR
+        asks = made.questions is None and not made.takes_workflow
         own = gear_work(code.folders, skill, cards, asks)
         found[skill.gear] = (skill, made, own)
-    if DATA_GEAR not in found:
-        raise _invalid(f"No skill has the gear {DATA_GEAR}, with which every plan starts")
+    main = [skill.name for skill, made, _ in found.values() if made.takes_workflow]
+    if len(main) != 1:
+        have = f"these do: {', '.join(main)}" if main else "none does"
+        what = "the gear that does the work of a request (takes_workflow)"
+        raise _invalid(f"One skill needs {what}, but {have}")
     return found
 
 
@@ -561,5 +585,4 @@ __all__ = [
     "complete_rounds",
     "gear_class",
     "has_test_set",
-    "read_instead",
 ]

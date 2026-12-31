@@ -4,7 +4,7 @@
 
 A file never repeats a value that the user has approved. It says ``${plan.epochs}``, and here is what that
 means: for this plan, this gear and the model that the gear works on. This module has the values that every
-gear can use. Each gear adds its own (``khai.harness.cv.plan.gear.Gear.approved``): the Data Gear has
+gear can use. Each gear adds its own (``khai.harness.cv.plan.gear.Gear.approved``): the DEFT loop has
 ``rounds``, and a search for better training settings has ``trials``.
 """
 
@@ -80,9 +80,11 @@ class GearValues:
         """What KHAI has prepared of the model, such as its start ``checkpoint``."""
         return self.facts.plan.prepared[MODELS][model.host.id]
 
-    def reads(self, after: str) -> dict[str, Mapping[str, str]]:
-        """What the file of a gear can read when it goes on from the gear ``after``. It can read no other
-        gear, because that one may have had another model."""
+    def reads(self, after: str | None) -> dict[str, Mapping[str, str]]:
+        """What the file of a gear can read when it goes on from the gear ``after``: nothing for None. It can
+        read no other gear, because that one may have had another model."""
+        if after is None:
+            return {}
         source = next(run for run in self.facts.runs if run.gear == after)
         return {after: _hands_on(self.store, source.run_id)}
 

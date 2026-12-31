@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Which gears of a CV plan may run next, and on which model."""
 
+from dataclasses import replace
+
 import pytest
 from cv_plan_support import MODEL
 from cv_request_support import copied, made, offers, offers_after, ran, small
@@ -30,9 +32,10 @@ def why(desk, request, *runs, **prepared):
 
 
 # ---- one model after the other -----------------------------------------------------------------------------
-def test_the_first_gear_works_on_the_model_that_the_user_approved(desk):
+def test_a_plan_begins_with_the_model_that_the_user_approved(desk):
     assert offers(desk, {}) == [("data", MODEL, None)]
-    assert offers(desk, SEARCH) == [("data", MODEL, None)]
+    assert offers(desk, SEARCH) == [("data", MODEL, None)]  # there are no rows yet that a search could use
+    assert why(desk, {})["data"].startswith("it does what the user has asked for: ")
 
 
 def test_a_plan_with_one_model_has_no_second_gear(desk):
@@ -163,17 +166,50 @@ def test_the_best_model_gets_small_copies_once(desk):
     assert offers(desk, FAST, good, ran("model", 2), **GEARS_OF) == []
 
 
+def test_no_code_says_which_gear_comes_first(desk):
+    """The plan supervisor chooses, as the skill ``next-gear`` tells it."""
+    assert offers(desk, FAST) == [("data", MODEL, None), ("model", MODEL, None)]
+    assert why(desk, FAST)["model"] == (
+        "only an engine of a small copy shows the latency_ms. No gear has made a model yet, so these would be"
+        " copies of the start model"
+    )
+    # the loop is still to do after the copies of the start model, and then its model gets copies too
+    slow = copied(SLOW, number=1)
+    assert offers(desk, FAST, slow, **GEARS_OF) == [("data", MODEL, None)]
+    assert offers(desk, FAST, copied(FITS, number=1), **GEARS_OF) == [("data", MODEL, None)]
+    better = made(0.9, number=2, rows=True)
+    assert offers(desk, FAST, slow, better, **GEARS_OF) == [("model-2", MODEL, "data")]
+
+
+def test_a_plan_that_only_wants_copies_needs_no_other_gear(desk):
+    """The Model Gear scores the start model itself, so nothing is left for the Data Gear."""
+    request = {**FAST, "workflow": {"intent": {"evaluate": True}}}
+    assert [gear for gear, _, _ in offers(desk, request)] == ["data", "model"]
+    scored = {"baseline": made(0.88).delivered["best"]}
+    for copy in (SLOW, FITS):
+        run = copied(copy, number=1)
+        run = replace(run, delivered={**run.delivered, **scored})
+        assert offers(desk, request, run, **GEARS_OF) == []
+    # a gap analysis is more than that
+    both = {**FAST, "workflow": {"intent": {"analyze": True}}}
+    assert offers(desk, both, run, **GEARS_OF) == [("data", MODEL, None)]
+
+
 @pytest.mark.parametrize(
     ("request_", "run"),
     [
         ({"deployment": HERE}, made(0.9, rows=True)),
         ({**FAST, "gears": {"model": None}}, made(0.9, rows=True)),
-        (FAST, ran()),
     ],
-    ids=["the user has no limit", "the user wants none", "there is no model"],
+    ids=["the user has no limit", "the user wants none"],
 )
 def test_there_are_no_small_copies_when(desk, request_, run):
     assert offers(desk, request_, run, data=MODEL) == []
+
+
+def test_without_a_better_model_the_start_model_can_still_be_copied(desk):
+    """The loop has ended before it had made anything."""
+    assert offers(desk, FAST, ran(), data=MODEL) == [("model", MODEL, None)]
 
 
 def test_the_supervisor_reads_why_small_copies_can_be_made(desk):

@@ -58,7 +58,7 @@ Of the skill `data-gear`, for the Data Gear:
 | File | For a plan that | Steps to take out |
 | --- | --- | --- |
 | `workflow.yaml` | improves a model in rounds (the DEFT loop) | `review`, and the line in `mine` that reads it, when the plan has [no review](cv-workflow-plans.md#the-review-of-a-round); `generate` when the plan does not generate; `benchmark` and `final:` when it has no test set |
-| `workflows/score-only.yaml` | only scores a model | |
+| `workflows/score-only.yaml` | only scores a model. A plan that also wants small copies and no accuracy target can leave this gear out: the Model Gear scores the model itself | |
 | `workflows/gap-only.yaml` | only looks where a model fails | |
 | `workflows/mining-only.yaml` | only picks rows for the user | `benchmark` when it has no test set |
 | `workflows/train-only.yaml` | trains on a training set of the user | `benchmark` and `final:` when it has no test set |

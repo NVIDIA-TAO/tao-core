@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """What KHAI has to know about the gear ``model``: small copies of the best model, for the GPU that it will
-run on.
+run on. When no gear has made a model yet, the best model is the one that the plan starts with.
 
 A plan has this gear when the request names it. It also has it when the user limits something that only shows
 where the model runs, such as how fast it is: without an engine for that GPU nobody can measure it. When KHAI
@@ -30,10 +30,10 @@ from khai.harness.cv.plan.data import used_data
 from khai.harness.cv.plan.gear import Offer, Standing, Stop, has_test_set
 from khai.harness.cv.plan.models import GearModel
 from khai.harness.cv.plan.results import judged_targets, missed, number_text, tried_copies
-from khai.harness.cv.plan.spec import CALIBRATION, DATA_GEAR, EXTRA_GEARS, PRECISIONS, WHY_NOT, PlannedWork
+from khai.harness.cv.plan.spec import CALIBRATION, EXTRA_GEARS, PRECISIONS, WHY_NOT, PlannedWork
 from khai.harness.cv.plan.stale import AGAIN
 from khai.harness.cv.plan.texts import shown_of_engine
-from khai.harness.cv.plan.values import GearValues
+from khai.harness.cv.plan.values import START, GearValues
 from khai.harness.cv.planner.feasibility import dataset_folder_issues
 from khai.harness.cv.registries.bindings import HostBinding
 from khai.harness.cv.report.tables import change_text, fmt, kept_text, note_lines
@@ -62,7 +62,9 @@ SKILLS = frozenset(
 _QUANTIZE, _METHOD = Module.QUANTIZE.value, "ptq_{}"  # the method that makes a copy at a precision
 # The methods of the other steps, as their step cards name them
 _FIXED = {Module.COMPILE.value: Method.TENSORRT.value, Module.MEASURE.value: Method.TRT_LATENCY.value}
-_COPIED = f"${{gears.{DATA_GEAR}.{BEST}.checkpoint}}"  # what the ready file makes copies of
+# In the ready file: what it makes copies of, and the step that scores the start model
+_COPIED, _ORIGINAL = f"${{gears.data.{BEST}.checkpoint}}", "original"
+_START = f"${{plan.{START}}}"
 
 
 class Questions(Document):
@@ -201,27 +203,31 @@ class Gear(general.Gear):
     # ---- the plan runs -------------------------------------------------------------------------------------
     def offers(self, now: Standing) -> Iterator[Offer]:
         """Once for each best model, also for one that is good enough: how fast a model is shows only an
-        engine of its copy."""
+        engine of its copy. Before any gear has made a model, that is the start model."""
         best, work = now.best, now.work
-        if self.name not in work.extra_gears or best is None or best.evaluation is None:
+        if self.name not in work.extra_gears or now.is_done(self.name):
             return
-        source = best.run.gear
+        if best is not None and best.evaluation is None:
+            return  # nobody could say what a copy has lost
         goals = [one for one in judged_targets(work.targets, best).values() if one["target"] is not None]
         unknown = [one["metric"] for one in goals if one["value"] is None and one["metric"] in MEASURED]
         if unknown:
             why = f"only an engine of a small copy shows the {' and the '.join(dict.fromkeys(unknown))}"
         else:
             why = "the user wants a small copy of the best model"
-        if missed(work.targets, best):
+        if best is None:
+            why += ". No gear has made a model yet, so these would be copies of the start model"
+        elif missed(work.targets, best):
             why += ". But the best model misses a target, and a small copy is never more accurate"
-        model = self.site.models.of(work, now.facts, source)
-        yield Offer(self.next_name(now), model, source, why)
+        yield self.offer(now, why)
 
     def file(self, work: PlannedWork, facts: PlanFacts, offer: Offer) -> dict[str, Any]:
         """One loop for all precisions, with the data and the model of this plan."""
         leave_out, change, source = [], [], _copied(work, offer.after)
         if source != _COPIED:
             change.append(f"Write {source} for every {_COPIED}")
+        if offer.after is not None:
+            leave_out.append(_ORIGINAL)  # the gear before has scored the start model
         data, usual = work.extra_gears[self.name][CALIBRATION], Role.MINING_POOL.value
         if data is None:
             leave_out.append("pool")
@@ -232,7 +238,7 @@ class Gear(general.Gear):
             ]
         if not has_test_set(work, facts):
             leave_out += ("benchmark", "small-on-benchmark", "trained-on-benchmark", "start-on-benchmark")
-        elif not work.trains:
+        elif offer.after is None or not work.trains:
             leave_out.append("trained-on-benchmark")  # the start model is the one that is copied
         return {"start_from": READY_FILE, "leave_out": tuple(leave_out), "change": tuple(change)}
 
@@ -272,7 +278,7 @@ class Gear(general.Gear):
         return approved, CvKit(self.site.context.defaults, binding, methods, copied=_copied(work, after))
 
     def reads(self, work: PlannedWork) -> frozenset[str]:
-        """The start model, when the plan trains none."""
+        """The score of the start model, when the plan trains none."""
         return frozenset() if work.trains else frozenset({BASELINE})
 
     def methods(self, work: PlannedWork, model: GearModel) -> dict[str, Any]:
@@ -489,9 +495,11 @@ def calibration_role(data: Mapping[str, Any]) -> str | None:
     return next((role for role in CALIBRATES if role in data), None)
 
 
-def _copied(work: PlannedWork, after: str) -> str:
+def _copied(work: PlannedWork, after: str | None) -> str:
     """The model that small copies are made of, as a workflow file names it: the best one of the gear
-    ``after``, or the start model when the plan trains nothing."""
+    ``after``, or the start model when no gear has run before or the plan trains nothing."""
+    if after is None:
+        return _START
     return f"${{gears.{after}.{BEST if work.trains else BASELINE}.checkpoint}}"
 
 

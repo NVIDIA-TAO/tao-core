@@ -2,8 +2,9 @@
 name: model-gear
 description: >-
   The Model Gear of a plan: small copies of the best model, FP16 first and then INT8. Each copy is scored, built
-  as a TensorRT engine and measured on the GPU that the model will run on. The first copy that meets the target
-  and every limit is the result. Holds the ready workflow file of the gear. Load it to write or repair the
+  as a TensorRT engine and measured on the GPU that the model will run on: its latency, its memory and its size.
+  The first copy that meets the target and every limit is the result. It can be the only gear of a plan, for a user
+  who has a good model already. Holds the ready workflow file of the gear. Load it to write or repair the
   workflow file of a gear model, or to explain which copies were tried and what each one missed.
 images:
   pytorch: ghcr.io/nvidia-tao/khai-pytorch@sha256:1f1d345596033b3057e161adb74ae7d1e3eae5895d88f5494a1c1c5d92be5553
@@ -15,15 +16,21 @@ code: gear.py
 
 # The Model Gear: a copy that is small and fast enough
 
-The other gears make a model more accurate. The Model Gear takes the best model and makes a copy of it at a
-lower precision. The copy is smaller and faster, and it loses some accuracy. One copy is one round of the loop:
+The other gears make a model more accurate. The Model Gear measures and changes how fast a model is and how much
+memory it takes. It takes the best model and makes a copy of it at a lower precision. The copy is smaller and
+faster, and it loses some accuracy. One copy is one round of the loop:
 
 ```
 ROUND n  pick (FP16, then INT8) ─ quantize ─┬─ evaluate on proxy ─────────┬─ judge (take it, go on, or stop)
                                             └─ export ─ compile ─ measure ─┘
 ```
 
-**What it starts from:** the best model so far, `${gears.data.best.checkpoint}`.
+**What it starts from:** the best model so far.
+
+- A gear has run before it: the best model of that gear, `${gears.data.best.checkpoint}`.
+- It is the first gear of the plan: the start model, `${plan.start_checkpoint}`. It scores that model first (the step
+  `original`), so that everybody can see what a copy has lost.
+
 **What it gives:** `best`, the first copy that meets everything, with its score, its ONNX graphs, its engines and
 what was measured. When no copy does, `best` is empty and the plan keeps the model that it had. `tried` lists
 every copy with its numbers and with what it misses.
@@ -36,8 +43,14 @@ measure the engines.
 **1. Copy `workflow.yaml`.** Without a test set, take out `benchmark`, `final:` and every line that reads
 `steps.benchmark.`. The status lists under `leave_out` what this plan does not need.
 
-**2. Read the right gear.** The file says `${gears.data.best.checkpoint}`. When the best model comes from another
-gear, such as `hpo`, the status says so under `change`: write that name instead, in both places.
+**2. Copy the right model.** The file is written for a Model Gear that comes after a Data Gear, and has the step
+`original` for one that comes first. The status says under `leave_out` and `change` what fits this plan:
+
+| This gear | `${gears.data.best.checkpoint}` | The step `original` |
+|---|---|---|
+| is the first one of the plan | Write `${plan.start_checkpoint}` instead, everywhere | Keep it |
+| comes after `data` | Keep it | Take it out, and the line `baseline` under `deliver:` |
+| comes after another gear, such as `hpo` | Write the name of that gear, everywhere | Take it out, and the line `baseline` under `deliver:` |
 
 **3. Leave the settings out.** The precisions, the GPU and the batch of the deployment and every limit are in the
 approved plan (`plan_values.model`), and KHAI refuses a file that changes them.

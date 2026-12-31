@@ -53,6 +53,9 @@ changed, and no new plan can go on from them. A plan that had not ended is shown
 
 **New:**
 
+- The plan supervisor decides which gear of a plan runs first and which one next. No code has an order any more: it is in the
+  skill `next-gear`. A plan that only wants a fast or small copy of a model runs the Model Gear alone, without a Data Gear before
+  it ([how](docs/harness/cv-workflow-plans.md#which-gear-runs-first-and-which-one-next)).
 - Steps of one plan can run on different workers without shared folders and without object storage. Their files go through the
   gateway, over the workers' own connections, and nothing stays there in transit ([how](Knowledge.md#steps-on-a-worker)).
 - A pipeline of a site can leave its workflow file to the plan supervisor (`steps:` in the front matter of its `SKILL.md`).
@@ -78,6 +81,9 @@ changed, and no new plan can go on from them. A plan that had not ended is shown
 
 **Also changed:** a gateway with `KHAI_WORK_DIR` needs the worker listener, and the GPU smoke test runs a small workflow
 with the engine of the plans.
+
+**Fixed:** the Model Gear can export `siglip2-pas`. The model works with images of 256 × 256 pixels, but its export settings said
+224 × 224, so the step `model-gear/export` always failed.
 
 **New gap analysis `astra_discover`:** plans on the engine can use it. The VLM looks at failed queries and defines the failure types
 itself, instead of sorting the failures by attribute. Failures go to mining, and the image method generates for the attributes that a

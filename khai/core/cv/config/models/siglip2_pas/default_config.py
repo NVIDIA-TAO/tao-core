@@ -10,6 +10,7 @@ from khai.core.cv.config.common.peft import LoRAMergeTower
 from khai.core.cv.config.models.siglip2.default_config import (
     ExperimentConfig as SigLIP2ExperimentConfig,
 )
+from khai.core.cv.config.models.siglip2.deploy import SigLIP2ExportConfig
 from khai.core.cv.config.models.siglip2.model import SigLIP2LoRAMergeConfig, SigLIP2ModelConfig
 from khai.core.cv.config.models.siglip2_pas.dataset import SigLIP2PasDatasetConfig
 from khai.core.cv.config.models.siglip2_pas.train import SigLIP2PasTrainConfig
@@ -24,15 +25,23 @@ class SigLIP2PasModelName(Name):
     CLIP = "clip"
 
 
+IMAGE_SIZE = 256  # of the catalog checkpoint: the side of its input images, in pixels
+
+
 def tao_pas_model() -> SigLIP2ModelConfig:
     """The catalog checkpoint's model (the NVIDIA TAO SigLIP 2 PAS v2.0 teacher): the so400m patch16-256
     encoder at 256 px, read from its unmerged LoRA adapters (rank 64, alpha 128 in both towers)."""
     adapters = LoRAMergeTower(rank=64, alpha=128.0)
     return SigLIP2ModelConfig(
         variant="siglip2-so400m-patch16-256",
-        image_size=256,
+        image_size=IMAGE_SIZE,
         lora=SigLIP2LoRAMergeConfig(vision=adapters, text=adapters),
     )
+
+
+def tao_pas_export() -> SigLIP2ExportConfig:
+    """ONNX graphs with the input size of this model. A model with a fixed resolution takes no other."""
+    return SigLIP2ExportConfig(input_height=IMAGE_SIZE, input_width=IMAGE_SIZE)
 
 
 TRACE_DEPTH = 5  # ranked ids per query predict saves: the Astra gap analysis reads each query's ranking
@@ -56,4 +65,7 @@ class ExperimentConfig(SigLIP2ExperimentConfig):
     )
     dataset: SigLIP2PasDatasetConfig = Field(
         default_factory=SigLIP2PasDatasetConfig, description="Training/validation splits and preprocessing."
+    )
+    export: SigLIP2ExportConfig = Field(
+        default_factory=tao_pas_export, description="Fixed-resolution ONNX export settings."
     )

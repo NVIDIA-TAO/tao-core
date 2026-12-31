@@ -264,8 +264,8 @@ class PlanHeader:
 
 
 class ExtrasCheck(Protocol):
-    """Fills in and checks what a request says of the gears after the Data Gear (``gears``) and of the steps
-    of the site's own skills (``extra_steps``), for a site that can run them
+    """Fills in and checks what a request says of its other gears (``gears``) and of the steps of the
+    site's own skills (``extra_steps``), for a site that can run them
     (``khai.harness.cv.plan.request``)."""
 
     def __call__(
@@ -302,7 +302,7 @@ class PlanCompiler:
     A request that says nothing of the number of GPUs gets it when it is drafted, once and for all
     (``_gpu_count``): the engine books that many for each step, on whatever worker is free.
 
-    ``extras``: completes and checks the gears after the Data Gear and the steps of the site's own skills.
+    ``extras``: completes and checks the gears of the block ``gears`` and the steps of the site's own skills.
     None: a plan cannot have any."""
 
     def __init__(
@@ -541,8 +541,8 @@ class PlanCompiler:
         return _Checked(task, applied, runtime_source, benchmark_source)
 
     def _with_extras(self, task: dict[str, Any], workflow: Workflow) -> tuple[list[str], list[str]]:
-        """Complete and check the gears that the plan may run after its Data Gear, and the steps of the
-        site's own skills (``extras``): a line for each value filled in, and every issue."""
+        """Complete and check the gears of the block ``gears``, and the steps of the site's own
+        skills (``extras``): a line for each value filled in, and every issue."""
         if self._extras is not None:
             host = self._context.host(self._teachers.first(task))
             return self._extras(task, workflow, host, self._gpu_count(task)["count"])

@@ -67,7 +67,7 @@ def test_a_small_copy_meets_the_limit_that_the_model_itself_cannot_show(cv_gatew
     assert (choice["gear"], choice["skill"], choice["leave_out"], choice["change"]) == (
         "model",
         "model-gear",
-        (),
+        ("original",),
         (),
     )
     assert choice["why"] == "only an engine of a small copy shows the latency_ms"
@@ -151,7 +151,8 @@ def test_a_copy_of_a_start_model_that_nobody_has_to_train(cv_gateway):
     )
     [choice] = gateway.finish(plan_id)["next_gears"]
     assert choice["why"] == "the user wants a small copy of the best model"
-    assert choice["leave_out"] == ("pool", "trained-on-benchmark")  # there is no data for an INT8 copy
+    # the start model has its score, and there is no data for an INT8 copy
+    assert choice["leave_out"] == ("original", "pool", "trained-on-benchmark")
     view, folder = gateway.finish(plan_id, "model"), Folder(gateway, plan_id)
     found = view["delivery"]
     assert (view["status"], found["stop"]) == ("completed", "completed")  # it has no target to meet
@@ -166,6 +167,76 @@ def test_a_copy_of_a_start_model_that_nobody_has_to_train(cv_gateway):
         f" reaches retrieval_map 0.499 on the proxy set. Its engine was measured on {RTX_NAME}: latency_ms is"
         " 8.000; memory_mb is 900. The start model had 0.500."
     )
+
+
+# ---- the Model Gear alone ----------------------------------------------------------------------------------
+ONLY_COPIES = {
+    **intent(evaluate=True),
+    "roles": ("proxy", "benchmark"),
+    "gears": {"model": {}},
+    "deployment": {"device": "local", "runtime": "trt"},
+}
+
+
+def limited(**limits):
+    """A user who only limits what an engine shows, and says nothing about the accuracy."""
+    return {"objectives": [{"metric": "retrieval_map"}], "guards": wants(0.5, **limits)["kpi"]["guards"]}
+
+
+def test_a_plan_that_only_wants_a_fast_model_runs_only_the_model_gear(cv_gateway):
+    """The supervisor may begin with the copies. Nothing is trained, and no Data Gear runs."""
+    gateway = cv_gateway()
+    plan_id = gateway.start(**ONLY_COPIES, kpi=limited(latency_ms=10))
+    assert [one["gear"] for one in gateway.view(plan_id)["next_gears"]] == ["data", "model"]
+    view, folder = gateway.finish(plan_id, "model"), Folder(gateway, plan_id)
+    found = view["delivery"]
+    assert (view["status"], found["stop"]) == ("candidate_found", "target_met")
+    assert [run.gear for run in gateway.engine_store.runs(plan_id)] == ["model"]
+    assert tried(found) == [("start", "fp16", [])]
+    assert folder.files == {*ALWAYS, *COPY_FILES, "siglip2-pas.fp16.model"}
+    scores = found["test"]["score"]
+    assert (scores["winner"], scores["original"], scores["baseline"]) == (0.499, None, 0.5)
+    text = dict(gateway.told(plan_id))["ended"]
+    assert text.startswith(
+        f"Plan {plan_id} has ended after 1 small copy. **The target was met:** the small copy at fp16 reaches"
+        " retrieval_map 0.499 on the proxy set"
+    )
+    assert "The start model had 0.500." in text
+
+
+def test_when_no_copy_of_the_start_model_fits_the_user_reads_what_was_measured(cv_gateway):
+    gateway = cv_gateway()
+    plan_id = gateway.start(**ONLY_COPIES, kpi=limited(latency_ms=2))
+    view, folder = gateway.finish(plan_id, "model"), Folder(gateway, plan_id)
+    found = view["delivery"]
+    assert (view["status"], found["stop"]) == ("exhausted", "no_fit")
+    missing = "at fp16, latency_ms is 8.000 (target: 2 or less)"
+    assert view["reason"].endswith(f"no other gear is left: no small copy meets every target: {missing}")
+    assert tried(found) == [("start", "fp16", ["latency_ms"])]
+    # there is no model to deliver, so nobody looks at the test set
+    assert (found["model"], found["test"]["score"]) == (None, None)
+    [run] = gateway.engine_store.runs(plan_id)
+    assert run.part != FINAL
+    text = dict(gateway.told(plan_id))["ended"]
+    assert missing in text and "was not measured" not in text
+    # the table has the score of the start model, which this gear has measured itself
+    assert any(line.startswith("| r1 | fp16 | start | 0.500 → 0.499 ") for line in folder.report)
+    assert "## Rounds" not in folder.report  # those are of a gear that has not run
+
+
+def test_a_loop_can_still_run_after_copies_of_the_start_model(cv_gateway):
+    """An unusual order, but the supervisor may choose it: the copies of the loop's model come last."""
+    gateway = cv_gateway()
+    plan_id = gateway.start(**wants(0.505, latency_ms=5))
+    first = gateway.finish(plan_id, "model")
+    assert (first["status"], [one["gear"] for one in first["next_gears"]]) == ("awaiting_decision", ["data"])
+    second = gateway.finish(plan_id)
+    assert [one["gear"] for one in second["next_gears"]] == ["model-2"]
+    view = gateway.finish(plan_id, "model-2")
+    found = view["delivery"]
+    assert (view["status"], found["stop"]) == ("candidate_found", "target_met")
+    assert [run.gear for run in gateway.engine_store.runs(plan_id)] == ["model", "data", "model-2"]
+    assert found["test"]["score"]["original"] == 0.53
 
 
 # ---- copies that miss something ----------------------------------------------------------------------------

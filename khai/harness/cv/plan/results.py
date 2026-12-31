@@ -17,7 +17,7 @@ from typing import Any
 from khai.core.cv.comparison import is_better
 from khai.core.cv.vocab import Operation
 from khai.core.workflow.names import PlanStatus, Reason, RunState
-from khai.harness.cv.handed_on import BEST, COPIES
+from khai.harness.cv.handed_on import BASELINE, BEST, COPIES
 from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.cv.report.steps import Tries, run_steps, work_of
 from khai.harness.cv.rules import JUDGE_PRECISION
@@ -56,15 +56,17 @@ class GearResult:
 
 
 def gear_result(store: WorkflowStore, run: RunRecord) -> GearResult | None:
-    """What a gear has made so far; None when that is nothing. A gear that makes small copies has made nothing
-    that the plan could use, as long as no copy meets every target."""
+    """What a gear has made so far; None when that is nothing. A gear that makes small copies has made
+    nothing that the plan could use, as long as no copy meets every target. But when it was the first gear of
+    the plan, it has the score of the model that it copied."""
     best = (run.delivered or {}).get(BEST)
     if (copy := delivered_copy(run)) is not None:
         return GearResult(run, copy["checkpoint"], copy["evaluation"], copy)
     if best is not None:
         return GearResult(run, best, None) if is_artifact(best) else GearResult(run, best["checkpoint"], best)
     if COPIES in (run.delivered or {}):
-        return None
+        start = run.delivered.get(BASELINE)
+        return None if start is None else GearResult(run, None, start)
     tries = [one for one in store.tries(run.run_id) if one.part != FINAL]
     steps = run_steps(store, run)
     if any(work_of(step) == JUDGE_PRECISION for step in steps.values()):
@@ -95,6 +97,8 @@ def best_result(store: WorkflowStore, runs: Sequence[RunRecord], kpi: Mapping[st
 def _beats(found: GearResult, best: GearResult, kpi: Mapping[str, Any]) -> bool:
     if found.copy is not None or best.copy is not None:
         return found.copy is not None  # it meets every target, and nothing else has been measured in full
+    if (found.model is None) != (best.model is None):
+        return best.model is None  # the score of the start model is there anyway, and no gear has made it
     if found.evaluation is None or best.evaluation is None:
         return best.evaluation is None and found.evaluation is not None
     try:
@@ -131,10 +135,10 @@ def missed(targets: Mapping[str, Mapping[str, Any]], result: GearResult | None) 
 
 def copies_run(runs: Sequence[RunRecord], result: GearResult | None) -> RunRecord | None:
     """The gear that has judged small copies of the best model of the plan (``best_result``); None when none
-    has. It comes after the gear that has made that model."""
+    has. It comes after the gear that has made that model, or has scored the start model itself."""
     if result is None or result.copy is not None:
         return None if result is None else result.run
-    later = [run for run in runs if run.number > result.run.number and tried_copies(run)]
+    later = [run for run in runs if run.number >= result.run.number and tried_copies(run)]
     return later[-1] if later else None
 
 
@@ -165,7 +169,7 @@ def verdict(work: PlannedWork, runs: Sequence[RunRecord], result: GearResult | N
         status, reason = _judgement(goals, [misses_text(one, work.targets) for one in tried])
     else:
         status, reason = _done(last, lacks_copy=work.makes_copies and result.copy is None)
-    return Verdict(status, reason, result.run.run_id, shown)
+    return Verdict(status, reason, result.run.run_id, shown, to_score=result.model is not None)
 
 
 def _judgement(goals: Sequence[Mapping[str, Any]], copies: Sequence[str]) -> tuple[PlanStatus, str]:

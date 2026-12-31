@@ -70,7 +70,7 @@ def test_khai_finds_its_gears_in_the_folders_of_their_skills():
         ("hpo", "hpo-gear"),
         ("model", "model-gear"),
     ]
-    assert gears.first.name == "data" and [gear.name for gear in gears.extra] == ["hpo", "model"]
+    assert gears.main.name == "data" and [gear.name for gear in gears.extra] == ["hpo", "model"]
 
 
 def test_a_new_folder_is_a_new_gear(skills):
@@ -88,8 +88,11 @@ def test_two_skills_cannot_have_the_same_gear(skills):
     )
 
 
-def test_a_plan_needs_a_gear_that_it_starts_with(skills):
-    assert refused(skills.folder) == "No skill has the gear data, with which every plan starts"
+def test_one_gear_does_the_work_that_a_request_describes(skills):
+    said = "One skill needs the gear that does the work of a request (takes_workflow), but "
+    assert refused(skills.folder) == f"{said}none does"
+    skills.add("polish", "polish", f"{OWN}\nclass Gear(general.Gear):\n    takes_workflow = True\n")
+    assert refused(SKILLS_ROOT, skills.folder) == f"{said}these do: data-gear, polish"
 
 
 @pytest.mark.parametrize(
@@ -108,7 +111,16 @@ def test_a_wrong_file_is_refused_with_its_skill(skills, code, problem):
     assert problem in message and "polish" in message
 
 
-# ---- what a gear may not decide ----------------------------------------------------------------------------
+# ---- when a gear may run -----------------------------------------------------------------------------------
+@pytest.fixture
+def polish(skills, tmp_path):
+    """A site with a gear that has no code of its own."""
+    skills.add("polish", "polish")
+    desk = CvDesk(tmp_path / "site")
+    desk.use_gears(gears_of(SKILLS_ROOT, skills.folder))
+    return desk
+
+
 @pytest.fixture
 def pushy(skills, tmp_path):
     """A site with a gear that wants to run after every other one."""
@@ -124,23 +136,38 @@ def test_a_gear_that_the_user_has_not_approved_never_runs(pushy):
     assert offers(pushy, {"gears": {"polish": None}}, made(0.5), data=MODEL) == []
 
 
-def test_a_gear_runs_once_for_each_best_model(pushy):
-    wanted = {"gears": {"polish": {}}}
-    assert offers(pushy, wanted, made(0.5), data=MODEL) == [("polish", MODEL, "data")]
+def test_a_gear_without_code_has_something_to_do_once_for_each_best_model(polish):
+    wanted, data = {"gears": {"polish": {}}}, made(0.5)
+    assert offers(polish, wanted, data, data=MODEL) == [("polish", MODEL, "data")]
     # it has made nothing, or no better model: once more would do the same again
-    assert offers(pushy, wanted, made(0.5), ran("polish", 2), data=MODEL, polish=MODEL) == []
-    assert offers(pushy, wanted, made(0.5), made(0.4, "polish", 2), data=MODEL, polish=MODEL) == []
+    assert offers(polish, wanted, data, ran("polish", 2), data=MODEL, polish=MODEL) == []
+    assert offers(polish, wanted, data, made(0.4, "polish", 2), data=MODEL, polish=MODEL) == []
     # its own model is the best one now
-    assert offers(pushy, wanted, made(0.5), made(0.6, "polish", 2), data=MODEL, polish=MODEL) == []
+    assert offers(polish, wanted, data, made(0.6, "polish", 2), data=MODEL, polish=MODEL) == []
     # another gear has made a better model since
-    better = [made(0.5), made(0.6, "polish", 2), made(0.7, "hpo", 3)]
+    better = [data, made(0.6, "polish", 2), made(0.7, "hpo", 3)]
     models = {"data": MODEL, "polish": MODEL, "hpo": MODEL}
-    assert offers(pushy, wanted, *better, **models) == [("polish-2", MODEL, "data")]
+    assert offers(polish, wanted, *better, **models) == [("polish-2", MODEL, "hpo")]
+
+
+def test_a_plan_can_begin_with_any_gear_that_reads_no_other_one(polish):
+    """No code says which one comes first. The plan supervisor chooses."""
+    wanted = {"gears": {"polish": {}}}
+    assert offers(polish, wanted) == [("data", MODEL, None), ("polish", MODEL, None)]
+    # the work that the user has described is still to do after it
+    assert offers(polish, wanted, ran("polish"), polish=MODEL) == [("data", MODEL, None)]
+
+
+def test_a_gear_can_say_itself_when_it_runs(pushy):
+    wanted = {"gears": {"polish": {}}}
+    assert ("polish", MODEL, "data") in offers(pushy, wanted)
+    again = offers(pushy, wanted, made(0.5), ran("polish", 2), data=MODEL, polish=MODEL)
+    assert again == [("polish-2", MODEL, "data")]
 
 
 def test_a_plan_never_tries_more_models_than_approved(pushy, monkeypatch):
     offer = Offer("data-2", MODEL, None, "one more")
-    monkeypatch.setattr(pushy.requests.gears.first, "offers", lambda now: iter([offer]))
+    monkeypatch.setattr(pushy.requests.gears.main, "offers", lambda now: iter([offer]))
     assert offers(pushy, {}, made(0.5), data=MODEL) == []
 
 
@@ -241,6 +268,13 @@ def test_a_wrong_answer_is_refused_in_code(relabel, change, problem):
     answers = {"share": 0.5, "data": {"labels": str(relabel.labels)}, **change}
     [found] = relabel.refused(gears={"relabel": answers})
     assert problem in found
+
+
+def test_a_gear_waits_for_the_one_that_its_file_reads(relabel):
+    wanted = {"gears": {"relabel": {"share": 0.5, "data": {"labels": str(relabel.labels)}}}}
+    assert relabel.requests.gears.of("relabel").own.goes_on_from == "data"
+    assert offers(relabel, wanted) == [("data", MODEL, None)]
+    assert offers(relabel, wanted, made(0.5), data=MODEL) == [("relabel", MODEL, "data")]
 
 
 def test_its_file_may_use_its_own_step_cards_and_the_answers(relabel):

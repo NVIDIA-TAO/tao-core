@@ -37,7 +37,7 @@ from khai.harness.cv.objects import ObjectStore
 from khai.harness.cv.plan.models import GEARS
 from khai.harness.cv.plan.prepare import MODELS, SKIPPED
 from khai.harness.cv.plan.results import delivered_copy, gear_result, judged_targets
-from khai.harness.cv.plan.spec import DATA_GEAR, PlannedWork, kind_of
+from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.cv.report import record, root_causes
 from khai.harness.cv.report.files import DeliveryFiles
 from khai.harness.cv.report.layout import GAP_REPORT_FILE, MODEL_CARD
@@ -274,7 +274,7 @@ class _Delivery:
             "gpu_hours": limits.gpu_seconds / SECONDS_PER_HOUR,
             "gpu_hours_used": used_gpu_seconds(self.site.store, self.plan) / SECONDS_PER_HOUR,
             "max_teachers": self.work.max_models,
-            "teachers_used": sum(kind_of(run.gear) == DATA_GEAR for run in self.facts.runs),
+            "teachers_used": len({self._model_of(run) for run in self.facts.runs}),
             **{name: shown[name] for name in ("gpu_count", "gpu_count_basis") if name in shown},
             **({} if limits.wall_seconds is None else {"wall_clock_s": limits.wall_seconds}),
         }
@@ -288,8 +288,8 @@ class _Delivery:
             return _STOP_CASES[plan.status]
         limit = plan.decision.limit if plan.decision else None
         reason = limit or (last.reason if last is not None else None) or Reason.SUPERVISOR
-        gear = DATA_GEAR if last is None else last.gear
-        name = stop_name(self.work, self.gears.of(gear), str(getattr(reason, "value", reason)))
+        gear = self.gears.main if last is None else self.gears.of(last.gear)
+        name = stop_name(self.work, gear, str(getattr(reason, "value", reason)))
         if plan.status is PlanStatus.EXHAUSTED and name in _NOT_ALL:
             return _NOT_ALL[name]
         return name

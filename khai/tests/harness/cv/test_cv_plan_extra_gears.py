@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""What a request says about the gears after the Data Gear: completed, checked and shown to the user."""
+"""What a request says about its other gears (the block ``gears``): completed, checked, and shown to the user
+before the approval."""
 
 from dataclasses import replace
 
 import pytest
 from cv_plan_support import MODEL
+from cv_request_support import cv_request
 
 from khai.harness.cv.plan.spec import PlannedWork
 
@@ -132,12 +134,25 @@ MODEL_GEAR = {"deployment": {"device": "rtx-pro-6000", "runtime": "trt"}}
         ({"model": {"precisions": ["fp4"]}}, "gears/model: Invalid settings: precisions"),
         ({"model": {"precisions": ["fp32"]}}, "gears/model: Invalid settings: precisions"),
         ({"model": {"precisions": ["fp16", "fp16"]}}, "precisions must name each precision once"),
-        ({"tuning": {}}, "gears/tuning: KHAI has no such gear. A plan can go on with hpo and model"),
+        ({"tuning": {}}, "gears/tuning: KHAI has no such gear. A plan can also have hpo and model"),
     ],
 )
 def test_a_wrong_answer_about_a_gear_is_refused_with_its_place(desk, gears, problem):
     [found] = desk.refused(gears=gears, **MODEL_GEAR)
     assert problem in found
+
+
+def test_a_user_who_only_limits_the_speed_needs_no_metric_and_no_target(desk):
+    """KHAI fills in the metric without a target, and adds the gear that measures the speed."""
+    score = {"intent": {"evaluate": True}}
+    request = cv_request(desk.data, workflow=score, deployment={"device": "local", "runtime": "trt"})
+    limits = [{"task": "system", "metric": "latency_ms", "max": 10}]
+    draft = desk.requests.draft({**request, "kpi": {"guards": limits}})
+    [objective] = draft["task"]["kpi"]["objectives"]
+    assert (objective["metric"], objective.get("target")) == ("retrieval_map", None)
+    assert [one["max"] for one in draft["task"]["kpi"]["guards"]] == [10]
+    assert list(draft["summary"]["execution_constraints"]["gears"]) == ["model"]
+    assert any("no target given" in line for line in draft["defaults_applied"])
 
 
 def test_every_wrong_answer_is_named_at_once(desk):

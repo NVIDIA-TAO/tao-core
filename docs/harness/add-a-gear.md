@@ -1,8 +1,8 @@
 # Add a gear of your own
 
-A plan is made of gears that run one after the other. KHAI has three: the Data Gear (DEFT, `data`), the search for better
-training settings (`hpo`) and the Model Gear (small copies, `model`). You can add another one next to them. A gear is a folder
-in `khai/skills/`. No file outside this folder has to change.
+A plan is made of gears that run one after the other. The plan supervisor decides which one runs first and which one next. KHAI
+has three: the Data Gear (DEFT, `data`), the search for better training settings (`hpo`) and the Model Gear (small copies,
+`model`). You can add another one next to them. A gear is a folder in `khai/skills/`. No file outside this folder has to change.
 
 Status: implemented. In the tests the example runs in whole plans with a made-up model. It has also run once with a real model
 (`siglip2-pas`), after one short round of DEFT: `retrieval_map` on the proxy set went from 0.630 to 0.677.
@@ -12,7 +12,7 @@ Status: implemented. In the tests the example runs in whole plans with a made-up
 | You want | What fits |
 | --- | --- |
 | One more step in the DEFT loop | [A step of your own](add-your-own.md) |
-| Something that happens after the DEFT loop, with the best model of the plan | A gear |
+| Something that is done with the best model of the plan, or with its start model | A gear |
 | Other work that needs no DEFT loop before it | [A pipeline](add-a-pipeline.md) |
 
 ## The smallest gear: a skill without Python code
@@ -67,8 +67,10 @@ gears:
 2. **KHAI checks the answers in code**: the type, the smallest and the largest value, and whether a file is there. A question
    without a rule in `asks` has the rule of the step card that reads the answer.
 3. **The user sees the gear in the proposal**, with every value. A file that the user names is pinned by its SHA-256.
-4. **After the Data Gear, KHAI offers it.** The plan supervisor decides whether it is worth its GPU-hours. It reads your
-   `SKILL.md` for that, so write there when the gear helps and when it does not.
+4. **KHAI offers it as soon as there is what its workflow file reads.** A file that reads `${gears.data.…}`, as this one does,
+   needs a gear before it. A file that reads only `${plan.…}`, such as `${plan.start_checkpoint}`, can run as the first gear of
+   a plan. The plan supervisor decides when it runs and whether it is worth its GPU-hours. It reads your `SKILL.md` for that,
+   so write there when the gear helps, when it does not, and what has to run before it.
 5. **The plan supervisor writes the workflow file** from yours. It may only use the step cards that your file uses. Steps that
    need the test set are left out when the plan has none.
 6. **The report has a part "Gear polish"**, with the scores before and after.
@@ -101,7 +103,8 @@ class Gear(general.Gear):
 | --- | --- |
 | What the user is asked, with more than simple questions | `questions` (a `Document` class), `complete`, `shown` |
 | What the proposal says about it | `limits_text`, `warnings` |
-| When it may run, and on which model | `offers` |
+| When it has something to work with, and on which model | `offers` |
+| Whose result it goes on from | `source` |
 | Which ready file it starts from, and what to change in it | `file` |
 | What its workflow file may use | `approved` |
 | What the user hears after a round and at the end | `round_text`, `ended_text` |
@@ -115,7 +118,7 @@ with all methods is `harness/cv/plan/gear.py`.
 
 These rules are in KHAI's own code, and `gear.py` has no method for them:
 
-- A gear runs only when the user has approved it, and only once for each best model of the plan.
+- A gear runs only when the user has approved it.
 - The plan keeps to its budget and its time, and never tries more models than approved.
 - Nothing trains on the test set or chooses a model with it.
 - KHAI judges the targets by the measured scores.

@@ -225,7 +225,7 @@ files, actions and settings that it names may not exist any more.
   id and, optionally, the checkpoint reference to start from), its workflow settings and binding
   configuration, and its GPU budget. The service copies the workflow, datasets, KPI and deployment
   from the plan.
-- **Gear gate.** *(Superseded: see [which gear runs next](cv-workflow-plans.md#which-gear-runs-next))* After the Data Gear, the agent judges the teacher on accuracy (the KPI's
+- **Gear gate.** *(Superseded: see [which gear runs first, and which one next](cv-workflow-plans.md#which-gear-runs-first-and-which-one-next))* After the Data Gear, the agent judges the teacher on accuracy (the KPI's
   objectives) and performance (the latency and memory guards):
   - accuracy not met → next teacher;
   - accuracy met but performance not → Model Gear;
@@ -438,6 +438,14 @@ files, actions and settings that it names may not exist any more.
   recovery after a restart and the end of a plan are those of every other step, and the worker needs four
   more commands but no second set of rules. The sandbox has what the container has: nothing in the commands
   can widen it. See [on a GPU worker](../integrations/code-sandbox.md#on-a-gpu-worker).
+- **The harness has no order of gears.** Before, code offered only the Data Gear at the start of a plan, so a plan that only
+  wanted a fast model had to run a Data Gear first. Now KHAI asks every gear at every decision, and the plan supervisor
+  chooses, with the skill `next-gear`. Three kinds of rules are kept apart. *What protects the user* is in the harness: the
+  approval, the budget, the time, the closed test set, the judged targets. *What a gear needs to run at all* is in its
+  `gear.py`: a search needs the rows of a Data Gear, and no gear does the same work twice on the same model. *What is worth its
+  GPU-hours, and in which order,* is only in the skill. So a wrong choice of the supervisor can waste GPU-hours up to the
+  approved budget, but it cannot run something that the user has not approved. See
+  [which gear runs first, and which one next](cv-workflow-plans.md#which-gear-runs-first-and-which-one-next).
 
 ## Limitations
 
