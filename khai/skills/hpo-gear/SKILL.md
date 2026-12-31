@@ -7,7 +7,7 @@ description: >-
   file of a gear hpo, or to explain what a search has done and why it ended.
 images:
   pytorch: ghcr.io/nvidia-tao/khai-pytorch@sha256:1f1d345596033b3057e161adb74ae7d1e3eae5895d88f5494a1c1c5d92be5553
-  data_services: ghcr.io/nvidia-tao/khai-data-services@sha256:f2ab2e1d70e833bb9493705f9a74383b654496917a9886a8f5b586d42a60ac94
+  data_services: ghcr.io/nvidia-tao/khai-data-services@sha256:d74b81514e8f13c1f31c94055f31ef28e73e36301533eb22f4103674c35a428f
 gear: hpo
 code: gear.py
 ---

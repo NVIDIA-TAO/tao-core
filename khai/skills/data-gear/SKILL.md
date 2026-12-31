@@ -3,7 +3,7 @@ name: data-gear
 description: DEFT, KHAI's data-gear loop, improves a computer-vision model on its own failures (the built-in model today is siglip2-pas, text-to-person retrieval). Explains what DEFT is, the purpose of each op in a round (evaluate, analyze, route, review, mine, generate/SDG, train, keep-best) and of the data setup before it (snapshot, check_disjoint), which gear container runs each op, and when the loop stops. In KHAI, it holds the ready workflow files of the Data Gear and says which steps to take out. Outside KHAI, scripts/deft.py runs the loop step by step in the pinned images. Use when asked to improve a model with mined or synthetic data, to write the workflow file of a Data Gear, to run, resume or judge a DEFT round, to decide whether to stop, or to find which op skill (data-gear/data, data-gear/evaluate, data-gear/analyze, data-gear/route, data-gear/review, data-gear/mine, data-gear/generate, data-gear/groups, data-gear/train, data-gear/keep-best) covers a step.
 images:
   pytorch: ghcr.io/nvidia-tao/khai-pytorch@sha256:1f1d345596033b3057e161adb74ae7d1e3eae5895d88f5494a1c1c5d92be5553
-  data_services: ghcr.io/nvidia-tao/khai-data-services@sha256:f2ab2e1d70e833bb9493705f9a74383b654496917a9886a8f5b586d42a60ac94
+  data_services: ghcr.io/nvidia-tao/khai-data-services@sha256:d74b81514e8f13c1f31c94055f31ef28e73e36301533eb22f4103674c35a428f
   deploy: ghcr.io/nvidia-tao/khai-deploy@sha256:a5afc822b8662b64a299d3a12ae50bdf5fd6573c49727d273c9afa74dceb07a8
 gear: data
 code: gear.py
