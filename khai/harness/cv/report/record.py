@@ -712,7 +712,7 @@ def render(record: Mapping[str, Any], gears: "Gears") -> str:
         *_settings_lines(record),
         *_agreed_lines(record),
         *_delivered_lines(final),
-        f"- **Cost so far:** {_cost_text(record)}",
+        f"- **{_cost_label(record)}:** {_cost_text(record)}",
         f"- **Main caveat:** {header['main_caveat']}",
     ]
     actions = record["next_actions"]
@@ -1572,8 +1572,8 @@ def _next_actions(
 def first_screen(record: Mapping[str, Any]) -> dict[str, str]:
     """The texts of the first screen of ``report.md``, for another layout of the same report
     (``report.html``): the ``title``, the ``kpi`` on the tuning set with its ``target``, ``why_stopped``, the
-    ``model`` to use, the ``cost`` so far, the ``test_set``, the ``main_caveat`` and how to go on
-    (``resume``)."""
+    ``model`` to use, the ``cost`` under its ``cost_label`` (so far while the plan runs), the ``test_set``,
+    the ``main_caveat`` and how to go on (``resume``)."""
     header = record["header"]
     headline, stop = header["headline"], header["stop"]
     return {
@@ -1584,10 +1584,16 @@ def first_screen(record: Mapping[str, Any]) -> dict[str, str]:
         "why_stopped": f"{stop['case'].replace('_', ' ')} ({stop['rule']}; {stop['observed']})",
         "model": _model_text(record["final"], stop["case"]),
         "cost": _cost_text(record),
+        "cost_label": _cost_label(record),
         "test_set": header["test_set"],
         "main_caveat": header["main_caveat"],
         "resume": _resume_text(record),
     }
+
+
+def _cost_label(record: Mapping[str, Any]) -> str:
+    """``Cost`` of an ended plan, ``Cost so far`` of one that still runs."""
+    return "Cost" if record["header"]["record_state"] == FINAL else "Cost so far"
 
 
 def _cost_text(record: Mapping[str, Any]) -> str:

@@ -30,7 +30,7 @@ def _record(state=run_record.FINAL, **changes):
     return build(plan | changes, state)
 
 
-def test_the_first_screen_says_the_kpi_why_it_stopped_the_model_and_the_cost_so_far():
+def test_the_first_screen_says_the_kpi_why_it_stopped_the_model_and_the_cost():
     record = _record()
     shown = page.render(record)
     texts = run_record.first_screen(record)
@@ -39,6 +39,7 @@ def test_the_first_screen_says_the_kpi_why_it_stopped_the_model_and_the_cost_so_
     assert "<div class=big>0.500 → 0.620" in shown and "target ≥ 0.900, short by 0.280" in shown
     assert "<div class=big>1.200 GPU-h</div><div>of 2 · 1.500 hours since it started</div>" in shown
     assert "35,977 planning-model tokens in 9 calls" in shown
+    assert "<h3>Cost</h3>" in shown  # the plan has ended: no "so far"
     assert "siglip2-pas.model" in shown  # the model to use
 
 
@@ -68,7 +69,9 @@ def test_each_root_cause_has_the_step_model_tokens_spent_on_it():
 
 
 def test_a_long_word_wraps_inside_its_tile():
-    assert ".tile{overflow-wrap:anywhere}" in page.render(_record())
+    shown = page.render(_record())
+    assert ".tile{overflow-wrap:anywhere}" in shown
+    assert "td.n{text-align:right;white-space:nowrap}" in shown  # "169,972 / 114,590" stays on one line
 
 
 def test_the_words_of_the_record_are_escaped():
@@ -78,5 +81,5 @@ def test_the_words_of_the_record_are_escaped():
 
 def test_a_running_plan_has_a_page_without_a_model():
     shown = page.render(_record(run_record.RUNNING, status="running"))
-    assert "not chosen yet: the plan is running" in shown
+    assert "not chosen yet: the plan is running" in shown and "<h3>Cost so far</h3>" in shown
     assert "<h2>KPI and cost by round</h2>" in shown

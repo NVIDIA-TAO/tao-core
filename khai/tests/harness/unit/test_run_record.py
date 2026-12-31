@@ -195,7 +195,7 @@ def test_each_round_reports_its_kpi_beside_its_gpu_hours_hours_and_planning_mode
     assert (two["gpu_hours"], two["wall_hours"], two["planning_model"]) == (0.5, None, None)
     report = render(record).splitlines()
     cost = "1.200 of 2 GPU-hours, 1.500 hours, 35,977 planning-model tokens in 9 calls"
-    assert f"- **Cost so far:** {cost}" in report
+    assert f"- **Cost:** {cost}" in report
     table = report[report.index("### KPI and cost by round") :]
     assert table[2:6] == [
         "| Round | Tuning retrieval_map, before → after | GPU-hours | Hours | Planning-model calls "
@@ -274,7 +274,7 @@ def test_a_plan_whose_model_calls_nobody_counts_says_so_in_its_cost():
     plan["planning_model"] = None
     report = render(build(plan, run_record.FINAL))
     cost = "1.200 of 2 GPU-hours, 1.500 hours, planning-model tokens not recorded"
-    assert f"- **Cost so far:** {cost}" in report
+    assert f"- **Cost:** {cost}" in report
 
 
 def test_a_plan_without_rounds_has_no_table_of_their_cost():

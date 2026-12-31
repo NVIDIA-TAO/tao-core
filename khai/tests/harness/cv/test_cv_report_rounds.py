@@ -287,6 +287,24 @@ def test_a_round_adds_up_what_its_steps_say_they_used_of_the_models_they_call(cv
     assert first["cost"]["step_model"] == used
 
 
+def test_a_step_that_an_earlier_plan_did_adds_nothing_to_the_step_model_usage(cv_site, monkeypatch):
+    used = {"calls": 3, "input_tokens": 900, "output_tokens": 30}
+    site = cv_site(model={"vlm_usage": used})
+    plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"epochs": 3})
+    run = site.drive(plan, workflow_file("data-gear", "review"))
+    saved = site.store.tries
+    taken = {"plan_id": "plan-earlier", "step": "rounds.gap"}
+
+    def tries(run_id):
+        return [
+            replace(one, reused_from=taken) if one.key.step.endswith("gap") else one for one in saved(run_id)
+        ]
+
+    monkeypatch.setattr(site.store, "tries", tries)
+    first, _ = rounds_of(site, run)
+    assert first["cost"]["step_model"] is None  # the earlier plan's report counted it
+
+
 def test_a_round_whose_steps_say_nothing_of_their_models_has_no_step_model_usage(cv_site):
     site = cv_site()
     plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"epochs": 3})

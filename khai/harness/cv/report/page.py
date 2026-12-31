@@ -52,7 +52,7 @@ h2{font-size:18px;margin:32px 0 8px;padding-top:8px;border-top:1px solid var(--l
 margin:12px 0}
 table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
 th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--muted);font-weight:600;font-size:12px}td.n{text-align:right}
+th{color:var(--muted);font-weight:600;font-size:12px}td.n{text-align:right;white-space:nowrap}
 .scroll{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}
 details{margin:8px 0}summary{cursor:pointer;color:var(--info)}
 ol,ul{padding-left:22px}.note{color:var(--muted);font-size:13px}
@@ -99,7 +99,7 @@ def _first_screen(record: Mapping[str, Any], texts: Mapping[str, str]) -> str:
         ),
         _tile("Why it stopped", f"<div>{_e(texts['why_stopped'])}</div>"),
         _tile("Model to use", f"<div>{_e(texts['model'])}</div>"),
-        _tile("Cost so far", _cost_tile(record)),
+        _tile(texts["cost_label"], _cost_tile(record)),
         _tile(
             "Next",
             "<ol>" + "".join(f"<li>{_action(one)}</li>" for one in actions) + "</ol>"
