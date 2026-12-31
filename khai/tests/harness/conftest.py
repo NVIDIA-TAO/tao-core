@@ -7,6 +7,7 @@ import contextlib
 
 import pytest
 from harness_support import site
+from quick_disk import no_disk_waits
 
 from khai.core.cv.config import ConfigSpec, installed
 from khai.harness.cv.context import CvContext
@@ -36,4 +37,10 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 @pytest.fixture(scope="module", autouse=True)
 def _fixture_models():
     with installed(_FIXTURE):
+        yield
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _quick_disk():
+    with no_disk_waits():
         yield
