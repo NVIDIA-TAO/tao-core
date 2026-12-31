@@ -13,7 +13,7 @@ from pathlib import Path
 from khai_eval.adapters import adapter_for
 from khai_eval.errors import ConfigError, GraderError
 from khai_eval.grader import grade_deft, measure, score_files
-from khai_eval.record import RESULTS, read_lines, summary
+from khai_eval.record import MANIFEST, RESULTS, read_lines, summary
 from khai_eval.schema import DEFT, load_run, load_task
 from khai_eval.trial import run_all
 
@@ -51,8 +51,8 @@ def _parser() -> argparse.ArgumentParser:
     scored.add_argument("--output", type=Path, help="a new folder for the predictions of --checkpoint")
     scored.set_defaults(do=_score)
 
-    table = commands.add_parser("summary", help="print the table of a results folder")
-    table.add_argument("folder", type=Path)
+    table = commands.add_parser("summary", help="print one table of one or more results folders")
+    table.add_argument("folders", type=Path, nargs="+", metavar="folder")
     table.set_defaults(do=_summary)
     return parser
 
@@ -113,8 +113,30 @@ def _score(options: argparse.Namespace) -> int:
 
 
 def _summary(options: argparse.Namespace) -> int:
-    print(summary(read_lines(options.folder / RESULTS)), end="")
+    folders = options.folders
+    if len({folder.resolve() for folder in folders}) != len(folders):
+        raise ConfigError("the same results folder is given twice")
+    rows = []
+    hidden: dict[str, tuple[str | None, Path]] = {}
+    for folder in folders:
+        found = read_lines(folder / RESULTS)
+        if len(folders) > 1:
+            _same_hidden_test(folder, {row["task"] for row in found}, hidden)
+        rows += found
+    print(summary(rows), end="")
     return 0
+
+
+def _same_hidden_test(folder: Path, tasks: set[str], hidden: dict[str, tuple[str | None, Path]]) -> None:
+    """Scores of one task can only be compared on the same hidden test. ``hidden``: what the folders before used."""
+    try:
+        used = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))["hidden_test_sha256"]
+    except (ValueError, KeyError, TypeError):
+        raise ConfigError(f"{folder / MANIFEST}: does not say which hidden test was used") from None
+    for task in tasks:
+        first, where = hidden.setdefault(task, (used, folder))
+        if first != used:
+            raise ConfigError(f"{where} and {folder} scored {task} on different hidden tests: not comparable")
 
 
 if __name__ == "__main__":

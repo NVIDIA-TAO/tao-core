@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from khai_eval.cli import main
-from khai_eval.record import RESULTS, append_line
+from khai_eval.record import MANIFEST, RESULTS, append_line, write_json
 
 ROOT = Path(__file__).parents[1]
 PAS = str(ROOT / "tasks" / "pas-retrieval-01.yaml")
@@ -14,8 +14,8 @@ PAS = str(ROOT / "tasks" / "pas-retrieval-01.yaml")
 
 @pytest.fixture(autouse=True)
 def locations(monkeypatch, tmp_path):
-    for name in ("EVAL_PAS_DATA", "EVAL_PAS_HIDDEN", "EVAL_KHAI_CHECKOUT", "EVAL_KHAI_ENV_FILE",
-                 "EVAL_HARNESS"):
+    for name in ("EVAL_PAS_DATA", "EVAL_PAS_HIDDEN", "EVAL_PAS_LIGHT_DATA", "EVAL_PAS_LIGHT_HIDDEN",
+                 "EVAL_KHAI_CHECKOUT", "EVAL_KHAI_ENV_FILE", "EVAL_HARNESS"):
         monkeypatch.setenv(name, str(tmp_path))
 
 
@@ -23,7 +23,7 @@ def test_the_files_in_the_repo_are_valid(capsys):
     tasks = [part for path in sorted((ROOT / "tasks").glob("*.yaml")) for part in ("--task", str(path))]
     assert main(["check", *tasks, "--run", str(ROOT / "runs" / "v0.1.yaml")]) == 0
     printed = capsys.readouterr().out
-    assert printed.count(": ok") == 3
+    assert printed.count(": ok") == 4
     assert "anchors.start is not measured" in printed
 
 
@@ -49,10 +49,33 @@ def test_score_of_a_checkpoint_needs_a_run_file(capsys, tmp_path):
     assert "--run" in capsys.readouterr().err
 
 
+def results(folder, khai="v0.1", task="pas", hidden="a"):
+    append_line(folder / RESULTS, {"task": task, "khai": khai, "variant": "full", "grade": "T", "s": 1.0,
+                                   "gain": 0.2, "provisional": False, "infra_invalid": False,
+                                   "cost": {"gpu_hours": 3, "tokens": 5}})
+    if hidden:
+        write_json(folder / MANIFEST, {"hidden_test_sha256": hidden})
+    return str(folder)
+
+
 def test_summary_prints_the_table(tmp_path, capsys):
-    append_line(tmp_path / RESULTS, {"task": "pas", "khai": "v0.1", "variant": "full", "grade": "T", "s": 1.0,
-                                     "gain": 0.2, "provisional": False, "infra_invalid": False,
-                                     "cost": {"gpu_hours": 3, "tokens": 5}})
+    results(tmp_path, hidden=None)
     assert main(["summary", str(tmp_path)]) == 0
     assert "0 / 0 / 1" in capsys.readouterr().out
     assert main(["summary", str(tmp_path / "none")]) == 2
+
+
+def test_summary_puts_two_versions_in_one_table(tmp_path, capsys):
+    folders = [results(tmp_path / "1"), results(tmp_path / "2", khai="v0.2"),
+               results(tmp_path / "3", task="other", hidden="b")]
+    assert main(["summary", *folders]) == 0
+    printed = capsys.readouterr().out
+    assert [printed.count(start) for start in ("| pas | v0.1 |", "| pas | v0.2 |", "| other | v0.1 |")] == [1, 1, 1]
+
+
+def test_summary_refuses_what_cannot_be_compared(tmp_path, capsys):
+    first = results(tmp_path / "1")
+    for other, reason in ((results(tmp_path / "2", hidden="b"), "different hidden tests"),
+                          (first, "given twice"), (results(tmp_path / "3", hidden=None), "manifest.json")):
+        assert main(["summary", first, other]) == 2
+        assert reason in capsys.readouterr().err

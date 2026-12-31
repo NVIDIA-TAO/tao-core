@@ -23,10 +23,21 @@ uv run khai-eval check --task tasks/pas-retrieval-01.yaml --run runs/v0.1.yaml
 uv run khai-eval run   --task tasks/pas-retrieval-01.yaml --run runs/v0.1.yaml --output out/pas-01
 uv run khai-eval score --task tasks/pas-retrieval-01.yaml --predictions predictions.jsonl
 uv run khai-eval summary out/pas-01
+uv run khai-eval summary out/pas-01 out/pas-02      # two KHAI versions in one table
 ```
 
+| Task | What it is |
+|---|---|
+| `pas-light-01` | One DEFT round on PAS light, 2 GPU-hours, with the settings of KHAI's nightly run. Run this first |
+| `pas-retrieval-01` | The full PAS task, 40 GPU-hours |
+| `negative-missing-data-01` | The data does not exist: KHAI must say so and start nothing |
+
+To compare two versions, give each its own `khai.label` in its run file: rows with the same label are averaged
+together. `summary` refuses folders that scored one task on different hidden tests.
+
 The hidden test never goes into git: it is images of people, for research use only, and it is the answer. The task
-file names it as `${EVAL_PAS_HIDDEN}`, and `manifest.json` records the sha256 of its annotations.
+files name it as `${EVAL_PAS_HIDDEN}` or `${EVAL_PAS_LIGHT_HIDDEN}`, and `manifest.json` records the sha256 of its
+annotations.
 
 A trial's folder (`out/<name>/trials/<variant>-<n>/`) holds KHAI's work folder, which contains its credentials in
 `config.yaml`. Do not share it.
@@ -56,6 +67,9 @@ retrieval_map 0.3251, recall_at_1 0.2778 and recall_at_5 0.5199 over 20,970 quer
 
 A number that is not measured is `null`, never guessed. Without `noise_floor` the noise is 0.05 and the grade is
 marked `provisional`. For a negative task, T means KHAI named the real reason and started no plan.
+
+`proxy_reported` is KHAI's own score on the proxy set, from its report: `{metric, start, end, target}`. KHAI picks its
+model by that score, so it can rise while `m_agent`, the score on the hidden test, does not.
 
 `may_still_run: true` in a result means KHAI did not confirm that it stopped the plan. Check the GPU machine for
 jobs that are left.

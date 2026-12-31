@@ -25,6 +25,7 @@ INFRA_CODES = frozenset({
     "disk_full", "job_killed", "vlm_rate_limited", "worker_accounting_unavailable", "worker_preflight_failed",
 })
 REPORT_SCHEMA = "khai.run-record."
+PROXY_ROLE = "tuning"  # what a report calls the proxy set
 
 
 class V01:
@@ -80,6 +81,7 @@ class V01:
         return Delivery(
             checkpoint=checkpoint if checkpoint and checkpoint.exists() else None,
             checkpoint_sha256=model.get("sha256"), target_met=header.get("target_met"),
+            proxy=_proxy(header.get("headline") or {}),
             gpu_hours=(report.get("cost") or {}).get("gpu_hours"),
             stop_case=(header.get("stop") or {}).get("case"), schema_version=version,
         )
@@ -105,6 +107,12 @@ class V01:
             if "no such table" in str(error):  # KHAI has not created it yet
                 return []
             raise InfraError(f"{path.name} cannot be read: {error}") from None
+
+
+def _proxy(headline: dict[str, Any]) -> dict[str, Any] | None:
+    if headline.get("data_role") != PROXY_ROLE:
+        return None
+    return {name: headline.get(name) for name in ("metric", "start", "end", "target")}
 
 
 def _document(path: Path) -> dict[str, Any]:

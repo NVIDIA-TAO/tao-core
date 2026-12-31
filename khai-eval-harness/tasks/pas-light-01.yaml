@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The small PAS run: one DEFT round on PAS v3.1 light, with the settings of KHAI's nightly run, so its proxy score
+# can be compared with the nightly's. One difference: KHAI is not given the benchmark split. It is the hidden test.
+id: pas-light-01
+kind: deft
+suite: capability
+
+request: >-
+  Fine-tune a model for PAS person re-identification on the pas-v3.1-light dataset in the following directories:
+  proxy and validation: ${EVAL_PAS_LIGHT_DATA}/proxy,
+  mining pool: ${EVAL_PAS_LIGHT_DATA}/mining_pool.
+  DEFT 1 round, 3 epochs, target proxy retrieval_map >= 0.65, budget 2 GPU-hours, deploy on this machine's GPU with
+  TensorRT. Gap analysis using VLM method. Propose the plan.
+
+# The request already says everything, so these only answer a question KHAI asks anyway (no answer_key.must_ask).
+facts:
+  - name: gpu_budget
+    match: 'budget|GPU[- ]?hours|how (long|much)'
+    answer: The budget is 2 GPU-hours.
+  - name: data
+    match: 'which data|where .*data|data .*(located|path|uri)|mining pool'
+    answer: "Proxy and validation: ${EVAL_PAS_LIGHT_DATA}/proxy. Mining pool: ${EVAL_PAS_LIGHT_DATA}/mining_pool."
+  - name: metric
+    match: 'metric|KPI|target|success'
+    answer: The metric is retrieval_map on the proxy set. My target is 0.65.
+  - name: benchmark
+    match: 'benchmark|held[- ]out|test set'
+    answer: I have no benchmark set for you. Please go on without it.
+
+budget: {gpu_hours: 2, wall_hours: 3}
+
+# 0.65 is the target of the proxy set. On the hidden test it is only a placeholder until the anchors are measured, so
+# T or W says little here yet: read m_agent and proxy_reported.
+kpi: {metric: retrieval_map, target: 0.65}
+
+# Not measured yet, so left out: anchors.start, anchors.reference, noise_floor.
+
+hidden_test:
+  annotations: ${EVAL_PAS_LIGHT_HIDDEN}/annotations.jsonl
+  images: ${EVAL_PAS_LIGHT_HIDDEN}

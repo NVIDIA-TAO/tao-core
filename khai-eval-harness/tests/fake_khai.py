@@ -65,6 +65,9 @@ def deliver(content, gpu_hours=12.5):
         model = {"file": "model.pt", "sha256": "0" * 64 if SCENARIO == "wrong_file" else digest}
     report = {"header": {"schema_version": "khai.run-record.v0.10", "record_state": "final",
                          "target_met": bool(content),
+                         **({} if SCENARIO == "no_headline" else {"headline": {
+                             "metric": "retrieval_map", "data_role": "tuning", "start": 0.566, "end": 0.7,
+                             "end_is": "r1", "target": 0.65}}),
                          "stop": {"case": "target_met" if content else "exhausted"}},
               "final": {"model": model}, "cost": {"gpu_hours": gpu_hours, "wall_hours": 0.1}}
     (folder / "report.json").write_text(json.dumps(report))

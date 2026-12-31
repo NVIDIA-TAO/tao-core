@@ -64,6 +64,7 @@ def test_a_full_trial_asks_approves_waits_and_scores(go, files):
     assert (row["target_met_reported"], row["target_met_hidden"]) == (True, True)
     assert (row["cost"]["gpu_hours"], row["cost"]["tokens"], row["cost"]["user_turns"]) == (12.5, 3150, 3)
     assert row["talk"] == {"ended": "plan", "asked": ["gpu_budget"], "unmatched_questions": 0, "not_asked": []}
+    assert row["proxy_reported"] == {"metric": "retrieval_map", "start": 0.566, "end": 0.7, "target": 0.65}
     assert row["models"] == {"KHAI_LLM_MODEL": "fake-model"}
     assert (row["infra_invalid"], row["may_still_run"]) == (False, False)
 
@@ -115,6 +116,11 @@ def test_over_the_wall_budget_the_plan_is_stopped(go, scenario, still_running):
     assert row["reasons"][0].startswith("wall budget exceeded")
     assert row["may_still_run"] is still_running
     assert row["plan"]["status"] == ("running" if still_running else "stopped")
+
+
+def test_a_proxy_score_that_is_not_reported_is_null(go):
+    row = go("no_headline")[0]
+    assert (row["grade"], row["proxy_reported"]) == ("T", None)
 
 
 def test_a_plan_over_the_gpu_budget_is_sent_back(go, files):

@@ -204,6 +204,7 @@ def _row(task: Task, folder: Path, outcome: Outcome, grade: Grade, metrics: dict
         "grade": grade.grade, "reasons": grade.reasons, "provisional": grade.provisional, "infra_invalid": infra,
         "s": grade.s, "gain": grade.gain,
         "m_start": task.anchors.start, "m_agent": grade.score, "m_ref": task.anchors.reference, "metrics": metrics,
+        "proxy_reported": delivery.proxy if delivery else None,
         "target_met_reported": delivery.target_met if delivery else None,
         "target_met_hidden": None if grade.score is None else grade.score >= task.kpi.target,
         "cost": {"gpu_hours": _gpu_hours(outcome), "wall_hours": outcome.wall_hours, "tokens": outcome.tokens,
