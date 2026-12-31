@@ -29,7 +29,7 @@ changed, and no new plan can go on from them. A plan that had not ended is shown
 **The gears are skills now, in `khai/skills`:**
 
 - Each gear is a master skill: `data-gear` (the DEFT loop), `hpo-gear` and `model-gear`. It has the workflow file, what KHAI has to know
-  about the gear (`gear.py`), and the steps in its folder. A workflow file names a step by both folders, such as `data-gear/mine`
+  about the gear (`gear.py`; `model-gear` has neither), and the steps in its folder. A workflow file names a step by both folders, such as `data-gear/mine`
   ([where a skill is](khai/skills/README.md#where-a-skill-is)).
 - The master skills name the images with their address, in the front matter of their `SKILL.md`. A tag such as `:v1.0` is enough.
   KHAI lets the workers pull the images before the first step of a gear, and keeps the digest for the whole gear
@@ -37,6 +37,9 @@ changed, and no new plan can go on from them. A plan that had not ended is shown
 - A site can add its own without a change of KHAI's Python code: [a step](docs/harness/add-your-own.md),
   [a gear](docs/harness/add-a-gear.md), [a pipeline](docs/harness/add-a-pipeline.md) or [a model](docs/harness/add-a-model.md).
   `khai workflow check` says what is wrong with it.
+- `model-gear` has the operations that make a given model fast enough for a device, and the knowledge for them. An agent chooses
+  the operations and their order. KHAI adds the gear to no plan by itself: a limit on the latency or the memory gives a warning, and
+  counts as not met until somebody has measured it. `planner.gears.model` is no longer in the CV defaults.
 - Intake and the CV agent can load the master skills too. The answers of the user are checked in code.
 
 **Changed for workers:**
@@ -54,8 +57,8 @@ changed, and no new plan can go on from them. A plan that had not ended is shown
 **New:**
 
 - The plan supervisor decides which gear of a plan runs first and which one next. No code has an order any more: it is in the
-  skill `next-gear`. A plan that only wants a fast or small copy of a model runs the Model Gear alone, without a Data Gear before
-  it ([how](docs/harness/cv-workflow-plans.md#which-gear-runs-first-and-which-one-next)).
+  skill `next-gear`. So a plan can also begin with another gear than the Data Gear
+  ([how](docs/harness/cv-workflow-plans.md#which-gear-runs-first-and-which-one-next)).
 - Steps of one plan can run on different workers without shared folders and without object storage. Their files go through the
   gateway, over the workers' own connections, and nothing stays there in transit ([how](Knowledge.md#steps-on-a-worker)).
 - A pipeline of a site can leave its workflow file to the plan supervisor (`steps:` in the front matter of its `SKILL.md`).

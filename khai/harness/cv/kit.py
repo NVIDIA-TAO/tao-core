@@ -29,7 +29,6 @@ from khai.core.cv.validation import json_schema
 from khai.core.cv.vocab import ComponentId, Module, Operation, operation_component
 from khai.core.workflow.cards import NO_NETWORK, VALUE_TYPES, StepCard
 from khai.core.workflow.references import fill, references, whole
-from khai.harness.cv.calibration import calibration_problems
 from khai.harness.cv.context import VLM_GAP_METHODS
 from khai.harness.cv.contracts import OPERATION_USES, contract
 from khai.harness.cv.formats import formats
@@ -62,9 +61,6 @@ class CvKit:
 
     ``read_later``: what a later gear of the plan reads of this one, by its name under ``deliver``.
 
-    ``copied``: for a gear that makes small copies of a model, the one that they are made from, as a file
-    names it.
-
     ``training``: for a gear that tries out training settings, the ones that hold for all of its trainings, by
     step card. (Settings under ``Approved.settings`` would be all that a training step can have.)"""
 
@@ -78,11 +74,10 @@ class CvKit:
         only_kinds: Collection[str] | None = None,
         scores_model: bool = True,
         read_later: Collection[str] = (),
-        copied: str | None = None,
         training: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self.binding, self.scores_model = binding, scores_model
-        self.read_later, self.copied = frozenset(read_later), copied
+        self.read_later = frozenset(read_later)
         self.kinds, self.only_kinds, self.training = kinds, only_kinds, training or {}
         # one or several for each module
         self.methods = {
@@ -144,7 +139,6 @@ class CvKit:
         found += _wrong_routes(draft)
         found += _wrong_own_steps(draft)
         found += data_problems(draft, approved)
-        found += calibration_problems(draft, approved)
         found += lost_results(draft, approved, self.scores_model)
         found += lost_for_later(draft, self.read_later)
         return found
@@ -167,7 +161,7 @@ class CvKit:
         elif operation == Operation.ANALYZE:
             job.update(model=spec.id, task_profiles=[spec.task_profile])
         elif component == ComponentId.QUANTIZER:
-            yield from self._complete_copy(step, job)
+            self._complete_quantizer(step, job)
         if spec.image is not None and (own_program or component == ComponentId.QUANTIZER):
             step.task["image"] = spec.image
         yield from self._complete_methods(step, job)
@@ -181,14 +175,11 @@ class CvKit:
         if step.runtime and (problem := self._config_problem(step.runtime)):
             yield problem
 
-    def _complete_copy(self, step: DraftStep, job: Mapping[str, Any]) -> Iterator[str]:
-        """The program that makes a small copy opens the model itself, so its request says how."""
+    def _complete_quantizer(self, step: DraftStep, job: Mapping[str, Any]) -> None:
+        """The program that quantizes a model opens the model itself, so its request says how."""
         request, count = job["request"], step.requirements["gpu"]
         config = pin_gpus(self.config, count) if count else self.config
         request.update(model=self.binding.model, pack=self.binding.pack, config=config)
-        source = step.connected(request.get("checkpoint"))
-        if source is not None and self.copied not in (None, source):
-            yield f"makes a copy of {source}, but the best model of the plan is {self.copied}"
 
     def _config_of(self, step: DraftStep) -> dict[str, Any]:
         """The model's settings for a step. Those that the user has approved for a training step are part of

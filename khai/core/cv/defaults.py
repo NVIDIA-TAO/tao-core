@@ -24,7 +24,6 @@ from khai.core.cv.vocab import (
     HpoMethod,
     Module,
     Orientation,
-    QuantizedPrecision,
 )
 
 # Read workflow identities only when validating a supplied configuration.
@@ -142,20 +141,10 @@ class HpoPlan(Document):
     sample_attempts: int = Field(20, ge=1, le=100)
 
 
-class ModelPlan(Document):
-    """The ``planner.gears.model`` section: the small copies of a plan that does not say their
-    ``precisions`` (the questions of the skill ``model-gear``)."""
-
-    precisions: list[QuantizedPrecision] = Field(
-        [QuantizedPrecision.FP16, QuantizedPrecision.INT8], min_length=1
-    )
-
-
 class ExtraGears(Document):
     """The ``planner.gears`` section: the gears that a plan may have besides its ``workflow``."""
 
     hpo: HpoPlan = HpoPlan()
-    model: ModelPlan = ModelPlan()
 
 
 class Planner(Document):
@@ -466,7 +455,6 @@ def default_values() -> dict[str, Any]:
                     "grid_points": 3,
                     "sample_attempts": 20,
                 },
-                "model": {"precisions": ["fp16", "int8"]},
             },
         },
         "runner": {

@@ -150,7 +150,8 @@ def test_a_pipeline_gives_its_steps_what_a_user_would_give_a_loop(site):
     found = site(**one, sign_score=COUNT).check()
     assert of(found, SCORE) == [
         (ERROR, "its input rows takes file, but no step gives that."),
-        (ERROR, "the master skill names no image signs. It has pytorch, data_services and deploy"),
+        (ERROR, "the master skill names no image signs. It has pytorch, data_services, deploy, pytorch_int8"
+            " and deploy_jetson"),
         (NOTE, "SKILL.md has no YAML with this step, so the plan supervisor must guess where it goes"),
     ]
 

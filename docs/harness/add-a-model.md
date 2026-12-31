@@ -34,7 +34,7 @@ data_format: semantic.class-mask
 operations: [predict, evaluate, train, analyze, embed, mine, infer]
 ```
 
-- **The DEFT loop needs `evaluate`, `mine` and `train`.** The small copies of the Model Gear need `export` too.
+- **The DEFT loop needs `evaluate`, `mine` and `train`.** The Model Gear needs `export` too.
 - **A search for better training settings (HPO)** tries out the settings that the configuration of the model marks for it
   ([how](../core/cv-configuration.md#settings-that-a-search-can-try-out)).
 - **Settings for several GPUs**: with `num_gpus` and `gpu_ids` in its configuration, a training can use several GPUs. Without
@@ -60,7 +60,8 @@ ok     data-gear/mine         mine.segformer in the image of models.json
 ok     data-gear/train/train  train.segformer in the image of models.json
 note   data-gear/generate     not in the workflow: neither the request nor the model segformer names a synthetic method, so every round mines the data pool
 ok     hpo               a search can try out train.lr, train.weight_decay, train.decoder_lr_multiplier
-note   model-gear        not for this model: KHAI cannot export the model segformer
+note   model-gear        not for this model: the gear model needs an answer to this question (string): The device that the model will run on, such as Jetson AGX Thor
+note   model-gear        not for this model: the gear model needs an answer to this question (string): The type of its GPU, as the worker on it registers it
 note   a request         has to name the file of a start model: the model brings none
 note   a request         has to give scoring/segmentation.semantic.v1/class_ids: The ids of the classes in the masks, in the order of the model's outputs.
 note   data-gear/SKILL.md     the gateway does not take this model from the image of models.json yet. Write in the front matter of …/khai/skills/data-gear/SKILL.md: images: {<a name>: <its address>}, models: {segformer: <that name>}. Then start it again
@@ -90,8 +91,8 @@ runs.
    ```
 
    The name of the image has small letters, digits and `_`. Name every model that you want to use; the others of the image stay
-   unknown. When KHAI's own image has the model, name that one: `models: {segformer: pytorch}`. The search (`hpo`) and the small
-   copies (`model-gear`) take the model from the same image, so you write this only once.
+   unknown. When KHAI's own image has the model, name that one: `models: {segformer: pytorch}`. The search (`hpo`) takes
+   the model from the same image, so you write this only once.
 3. **Start the gateway again.** It reads the skills only at its start. A gateway in OpenShell or in Docker has the skills in its
    image, so build that again first (`khai/scripts/build_image.sh`).
 

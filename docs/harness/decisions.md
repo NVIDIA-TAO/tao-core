@@ -468,7 +468,7 @@ files, actions and settings that it names may not exist any more.
   on a decision used to start a driver that ran the parked session again, saved running for the
   whole pass, so every answer to the decision was refused (`decision_not_pending`) and the next such
   read started the next pass.
-- **The Model Gear session cannot run `compress` yet.** *(Superseded: small copies are built: [small copies of the best model](cv-workflow-plans.md#small-copies-of-the-best-model). Distillation is not)* Its `fit` and `measure_students` steps are
+- **The Model Gear session cannot run `compress` yet.** *(Superseded: the session is gone. The operations of the Model Gear are step cards now, in [`khai/skills/model-gear`](../../khai/skills/model-gear/SKILL.md), and no plan adds them by itself. Distillation is not built)* Its `fit` and `measure_students` steps are
   not built (`runner/steps/model_gear.py`), and khai.cv's Model Gear methods (quantize, nas, distill,
   measure, compile) are not implemented, and the deploy image's `measure` methods that time the
   engines are skeletons; a production Model Gear session (a segment plan's too) fails with the

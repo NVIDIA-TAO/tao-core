@@ -48,7 +48,7 @@ class Continuation:
     def _gear(self, run: RunRecord) -> dict[str, Any]:
         rounds, said = self.store.rounds(run.run_id), "a step of it has failed"
         if run.reason is not None:
-            stop = stop_name(self.old, self.gears.of(run.gear), run.reason)
+            stop = stop_name(self.gears.of(run.gear), run.reason)
             said = why(stop, self.old, self.gears)
         ran = {"rounds": complete_rounds(rounds)} if rounds else {}
         return {"gear": run.gear, **ran, "reason": run.reason, "why": said}

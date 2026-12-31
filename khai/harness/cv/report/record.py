@@ -12,10 +12,10 @@ The KPI's change from the start checkpoint (the baseline) to the delivered model
 relative, for the plan and for each round. A plan that runs one workflow rather than the DEFT loop (an
 evaluation, a gap analysis, mining or training on its own) also gets its ``outcome``: what its evaluation
 scored, a summary of its gap analysis and what it mined. A plan can have several gears, one after the other
-(``gears``). A round that has tried training ``settings`` is a trial, and one with a ``copy`` has made a small
-copy of a model. What only one gear knows is in its class (``khai.harness.cv.plan.gear``): why its rounds
-end, what the user can do then, and its section of the report. ``check`` refuses a record that contradicts
-itself; ``render`` prints ``report.md`` from the record.
+(``gears``). A round that has tried training ``settings`` is a trial. What only one gear
+knows is in its class (``khai.harness.cv.plan.gear``): why its rounds end, what the user can do then, and its
+section of the report. ``check`` refuses a record that contradicts itself; ``render`` prints ``report.md``
+from the record.
 
 The test set (the request's benchmark) is scored once, after the final checkpoint was chosen: the
 delivered Data Gear checkpoint (the winner) and the checkpoint it started from (the baseline) on the
@@ -77,8 +77,9 @@ DATA_GEAR = "data"
 # that ended the loop before it did anything about its failures aimed at nothing, and is no attempt of a root
 # cause (whose ``attempts`` can be empty); v0.18 a round can send failure groups to a step of the site that
 # makes rows for them (``OWN_ROUTE``): these rows are among the ``generated`` ones; v0.19 the synthetic images
-# of a plan that only makes images (``outcome.generation`` and ``final.generated``)
-SCHEMA_VERSION = "khai.run-record.v0.19"
+# of a plan that only makes images (``outcome.generation`` and ``final.generated``); v0.20 the fields of v0.13
+# for small copies of a model are gone (``copy``, ``made_from``, ``original`` and the stop case ``no_fit``)
+SCHEMA_VERSION = "khai.run-record.v0.20"
 # the steps a round's router sends failures to
 MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
 RECORD_FILE, REPORT_FILE = "report.json", "report.md"
@@ -143,7 +144,6 @@ START = "start"  # the delivered checkpoint is the one the attempt started from
 KEEP_BEST_RULE = "keep a round only when it beats the best tuning-set score so far"
 KEEP_TRAINED_RULE = "keep the trained checkpoint as it is (the workflow judges no candidate)"
 NOTHING_TRAINED_RULE = "the workflow trains nothing: the end score is the start checkpoint's"
-SMALL_COPY_RULE = "take the first small copy that meets every target, the most accurate precision first"
 MINED = {"aimed_at": "all failed samples", "how": "searched the data pool"}
 TRAINED = {"aimed_at": "the whole training set", "how": "trained on the user's training set"}
 # What a round aimed at that ended the loop before it did anything about its failures, by its reason
@@ -163,7 +163,6 @@ GENERATE_ROUTE = "generate synthetic images"
 OWN_ROUTE = "make training rows with a step of the site"
 OTHER_GROUPS = "nothing: the round generated images for other groups"
 ONE_RUN = "one training run per round"
-ENGINES_NOT_SCORED = "the TensorRT engines were not scored, only the small copy that they were built from"
 # How each stop case is decided (``stop_case``) and what it says. The gears have more: ``Gear.stops``.
 STOP_RULES = {
     "max_rounds": "stop when every round of the plan has run",
@@ -191,25 +190,19 @@ VOCABULARY = {
         POOL: "where KHAI searches for new training images",
         TEST: "scores the final result once, at the end; never trained on, never used to choose",
         TRAINING: "the user's own training set: trained on as it is, never used to choose",
-        CALIBRATION: "shows which values are usual inside the model, for its int8 copy; never trained on, "
+        CALIBRATION: "shows which values are usual inside the model, to quantize it; never trained on, "
         "never used to choose",
     },
     "gears": "the parts of the plan's work, in the order in which they ran: data (the DEFT loop, or the one "
-    "workflow that the user asked for), hpo (the search for better training settings) and model (small "
-    "copies of the best model); data-2 is the second gear of its kind. Each has why it ended (stop), how "
-    "many rounds, trials or copies it ran, and the tuning-set score of the best model when it ended (none "
-    "for a gear model without a copy that meets every target)",
+    "workflow that the user asked for) and hpo (the search for better training settings); data-2 is the "
+    "second gear of its kind. Each has why it ended (stop), how many rounds or trials it ran, and the "
+    "tuning-set score of the best model when it ended",
     "trial": "one round of the gear hpo: the start model was trained once more, on the same rows, with other "
     "training settings. Its settings name only what differs from the plan's own settings: none for the trial "
     "that uses exactly those",
-    "copy": "one round of the gear model: a copy of the best model at a lower precision, which is smaller "
-    "and faster and loses some accuracy. Its score is the one of the copy as a PyTorch model. What was "
-    "measured (latency_ms, memory_mb and so on) is of the TensorRT engines that were built from it, all "
-    "together, on the GPU measured_on. The engines themselves were not scored: their answers can differ a "
-    "little from those of the copy. misses names the targets that the copy misses; none: it was taken",
     "test_change": "the winner's test-set score minus the baseline's (the start checkpoint's), scored once "
     "on the held-out benchmark after the final checkpoint was chosen; independent of tuning: it chose "
-    "nothing. original is the score of the model that a delivered small copy was made from",
+    "nothing",
     "times_used": "how many plans have scored a model on this test set: this plan, unless it took the score "
     "over (taken_from), and the plans that it builds on. Whoever knows an earlier score can be guided by it, "
     "so a test set that is used many times is a weaker proof",
@@ -357,13 +350,8 @@ def build(plan: Mapping[str, Any], state: str, gears: "Gears") -> dict[str, Any]
         start = end
     compares = not unjudged or any(map(_is_trial, rounds))
     rule = KEEP_BEST_RULE if compares else KEEP_TRAINED_RULE if trained else NOTHING_TRAINED_RULE
-    made_from = _made_from(rounds, delivered_round)
-    if made_from is not None:
-        rule = SMALL_COPY_RULE if rule == NOTHING_TRAINED_RULE else f"{rule}; then {SMALL_COPY_RULE}"
     route = TRAINED if unjudged and trains else MINED
-    caveats = [] if made_from is None else [ENGINES_NOT_SCORED]
-    if trained:
-        caveats.append(f"{ONE_RUN}, so the run-to-run spread is not measured")
+    caveats = [f"{ONE_RUN}, so the run-to-run spread is not measured"] if trained else []
     test = plan.get("test") if "benchmark" in plan["data"] else None
     test_set = _test_set(test, "benchmark" in plan["data"], case)
     scored = (test or {}).get("status") == SCORED
@@ -423,7 +411,7 @@ def build(plan: Mapping[str, Any], state: str, gears: "Gears") -> dict[str, Any]
         },
         "final": _final(
             plan.get("delivered"),
-            {"delivered": delivered_round, "selection_rule": rule, "made_from": made_from},
+            {"delivered": delivered_round, "selection_rule": rule},
             {"metric": kpi["metric"], "start": start, "end": end},
             _test(test),
         ),
@@ -441,7 +429,6 @@ def build(plan: Mapping[str, Any], state: str, gears: "Gears") -> dict[str, Any]
             r["key"]: {
                 **_iteration(r, kpi["metric"]),
                 **(gears.of(r["gear"]).aim(r) or _aim(r, route)),
-                "copy": _copy(r, rounds),
             }
             for r in rounds
         },
@@ -465,7 +452,6 @@ def build(plan: Mapping[str, Any], state: str, gears: "Gears") -> dict[str, Any]
         ],
         "not_checked": [
             *([] if scored else ["the test set: " + test_set]),
-            *([] if made_from is None else [f"the accuracy of the engines: {ENGINES_NOT_SCORED}"]),
             "near copies and the same person or object across the tuning set and the data pool: not measured",
             *([f"the run-to-run spread: {ONE_RUN}"] if trained else []),
             "whether the gain holds on live traffic",
@@ -627,24 +613,6 @@ def trials(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def copies(record: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """The small copies of the best model, from the record's ``iterations``: the ``precision`` of each one,
-    the round whose model it was ``made_from``, its tuning-set ``scores``, what was ``measured`` of its engine
-    and on which GPU (``measured_on``), the targets that it ``misses`` (None: it was not judged) and whether
-    it was taken (``kept``; ``failed`` and ``taken_from`` as in ``rounds``)."""
-    return [
-        {
-            "copy": key,
-            **it["copy"],
-            "scores": it["scores"],
-            "kept": it["kept"],
-            **_only_if_any(it, "failed", "taken_from"),
-        }
-        for key, it in record["iterations"].items()
-        if it.get("copy")
-    ]
-
-
 def _only_if_any(iteration: Mapping[str, Any], *names: str) -> dict[str, Any]:
     """The fields of an iteration that say something about it; most have none of them."""
     return {name: iteration[name] for name in names if iteration.get(name)}
@@ -692,7 +660,7 @@ def render(record: Mapping[str, Any], gears: "Gears") -> str:
             else []
         ),
         *(
-            f"- **{one['metric']}:** {_value_text(one, record)}; target {_goal(one)}"
+            f"- **{one['metric']}:** {_value_text(one)}; target {_goal(one)}"
             for one in header.get("other_targets") or ()
         ),
         f"- **Test set:** {header['test_set']}",
@@ -1126,27 +1094,10 @@ def _delivered_round(
     if card is None or card.get("from") is None:
         return None
     made = [r for r in rounds if r["attempt"] == card["from"]["attempt"]]
-    if unjudged and not trained and not any(r.get("copy") for r in made):
+    if unjudged and not trained:
         return START
     kept = [r["key"] for r in made if r["effect"].get("kept") or (unjudged and r["gear"] == DATA_GEAR)]
     return kept[-1] if kept else START
-
-
-def _made_from(rounds: Sequence[Mapping[str, Any]], key: str | None) -> str | None:
-    """The round that trained the model of which the round ``key`` has made a small copy (``START``: none
-    did, it is the start checkpoint). None when the round has made no copy."""
-    copy = next((r.get("copy") for r in rounds if r["key"] == key), None)
-    if not copy:
-        return None
-    # the first one: a later round can have the same model, such as a trial with the settings of the plan
-    trained = (r for r in rounds if not r.get("copy"))
-    return next((r["key"] for r in trained if r["effect"].get("checkpoint") == copy["made_from"]), START)
-
-
-def _copy(record: Mapping[str, Any], rounds: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
-    """The small copy that a round has made, with the round of its model in place of a checksum."""
-    copy = record.get("copy")
-    return {**copy, "made_from": _made_from(rounds, record["key"])} if copy else None
 
 
 def _change(rounds: Sequence[Mapping[str, Any]], delivered: str | None) -> dict[str, Any] | None:
@@ -1346,8 +1297,7 @@ def _final(
 
 def _test(test: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """``final.test``: a scored benchmark's ``metric`` with the ``winner``'s and the ``baseline``'s score
-    on it (None: that one was not scored), their ``change`` (winner minus baseline), the score of the
-    ``original`` that a small copy was made from (None: the winner is no copy, or one of the baseline), how
+    on it (None: that one was not scored), their ``change`` (winner minus baseline), how
     many samples it averages (``of``), the scored ``checkpoint`` and its ``gpu_hours``, how many plans have
     used the test set (``times_used``; None in a plan that ran no workflow files) and the earlier ones that
     this score comes from (``taken_from``), as the test role (``data_role``); a failed one's ``reason``; None
@@ -1364,7 +1314,6 @@ def _test(test: Mapping[str, Any] | None) -> dict[str, Any] | None:
         "winner": test["winner"],
         "baseline": test.get("baseline"),
         "change": changes(test.get("baseline"), test["winner"])["absolute_change"],
-        "original": test.get("original"),
         "of": test.get("of"),
         "checkpoint": test.get("checkpoint"),
         "gpu_hours": test.get("gpu_hours"),
@@ -1384,8 +1333,6 @@ def test_set(test: Mapping[str, Any] | None) -> str:
         start = "the baseline has no score on it"
         if baseline is not None:
             start = f"baseline {fmt(float(baseline))}, change {signed(winner - baseline)}"
-        if test.get("original") is not None:
-            start += f"; the model that this small copy was made from has {fmt(float(test['original']))}"
         used, before = test.get("times_used") or 1, test.get("taken_from")
         when = f"scored{' once,' if used == 1 else ''} after the final checkpoint was chosen"
         if before:
@@ -1502,9 +1449,7 @@ def _next_actions(
     ]
     ended = list(dict.fromkeys(filter(None, said)))
     if case == "accuracy_met":
-        ended.append(
-            "measure the other targets where the model will run, or let KHAI make small copies of it"
-        )
+        ended.append("measure the other targets where the model will run")
     if data_end in GOES_ON_AFTER:
         ended += suggestions
     return [*({"who": "you", "what": one, "from_cause": None} for one in ended), *actions]
@@ -1519,12 +1464,9 @@ def _tokens(usage: Mapping[str, Any] | None) -> str:
     )
 
 
-def _value_text(judged: Mapping[str, Any], record: Mapping[str, Any]) -> str:
+def _value_text(judged: Mapping[str, Any]) -> str:
     """The value of a target besides the KPI, or why it has none."""
-    if judged["value"] is not None:
-        return fmt(judged["value"])
-    of_copies = any(judged["metric"] in one["measured"] for one in copies(record))
-    return "measured only of the small copies" if of_copies else "not measured"
+    return "not measured" if judged["value"] is None else fmt(judged["value"])
 
 
 def _pct(value: float | None) -> str:
@@ -1600,8 +1542,7 @@ def _resume_text(record: Mapping[str, Any]) -> str:
 def _settings_lines(record: Mapping[str, Any]) -> list[str]:
     """The training settings of the delivered model, when a search has found them."""
     checkpoints = (record["final"] or {}).get("checkpoints") or {}
-    trained = checkpoints.get("made_from") or checkpoints.get("delivered")
-    made_by = _trials(record).get(trained)
+    made_by = _trials(record).get(checkpoints.get("delivered"))
     if made_by is None:
         return []
     return [f"- **Its training settings:** {settings_text(made_by['settings'])}; the others are the plan's"]
@@ -1859,20 +1800,14 @@ def _model_text(final: Mapping[str, Any] | None, case: str) -> str:
         return "none: the plan only makes images"
     model = final["model"]
     size = model.get("size_bytes")  # none in a record older than v0.10
-    made_from = final["checkpoints"].get("made_from")  # none in a record older than v0.13
     shown = {
         "round": final["checkpoints"]["delivered"],
-        "a small copy of": _whose(made_from) if made_from else None,
         "teacher": model["teacher"],
         "size": f"{model_size(size)} ({size:,} bytes)" if isinstance(size, int) else None,
         "sha256": model["sha256"],
     }
     details = ", ".join(f"{name} {value}" for name, value in shown.items() if value is not None)
     return f"{model['file'] or 'no local file'}" + (f" ({details})" if details else "")
-
-
-def _whose(round: str) -> str:
-    return "the start checkpoint" if round == START else f"the model of {round}"
 
 
 def model_size(size_bytes: int) -> str:
@@ -1890,7 +1825,6 @@ __all__ = [
     "build",
     "changes",
     "check",
-    "copies",
     "kpi_change",
     "model_size",
     "render",

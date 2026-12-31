@@ -11,7 +11,6 @@ gear can use. Each gear adds its own (``khai.harness.cv.plan.gear.Gear.approved`
 from collections.abc import Mapping
 from typing import Any
 
-from khai.core.cv.kpi import objectives
 from khai.core.workflow.files import parse_lock
 from khai.harness.cv.context import CvContext
 from khai.harness.cv.jobs import pin_gpus
@@ -56,8 +55,7 @@ def given_data(work: PlannedWork, prepared: Mapping[str, Any]) -> dict[str, str]
 class GearValues:
     """What a plan allows the file of any of its gears, for ``Gear.approved``. ``facts``: the plan as things
     stand. ``work``: what it does. KHAI has prepared the gear
-    (``khai.harness.cv.plan.prepare``). ``beyond_target``: the model before meets the target, and the gear
-    looks for a better one all the same."""
+    (``khai.harness.cv.plan.prepare``)."""
 
     def __init__(
         self,
@@ -65,10 +63,8 @@ class GearValues:
         store: WorkflowStore,
         facts: PlanFacts,
         work: PlannedWork,
-        beyond_target: bool = False,
     ) -> None:
         self.context, self.store, self.facts, self.work = context, store, facts, work
-        self.beyond_target = beyond_target
         self.data = given_data(work, facts.plan.prepared)
 
     def binding(self, model: GearModel) -> ModelBinding:
@@ -115,18 +111,13 @@ class GearValues:
 
     def _common(self, binding: ModelBinding, start: Mapping[str, Any] | None) -> dict[str, Any]:
         """The values that every gear can use."""
-        target = own_kpi(binding, self.work.gears["kpi"])
-        if self.beyond_target:  # without its number a target says which model is better, and never "enough"
-            goals = objectives(target)
-            goals = [{name: one for name, one in goal.items() if name != "target"} for goal in goals]
-            target = {**target, "objectives": goals}
         return {
             "model": binding.model,
             "task": task_name(binding),
             "data_format": binding.format,
             **({START: start} if start else {}),
             DATA: self.data,
-            "target": target,
+            "target": own_kpi(binding, self.work.gears["kpi"]),
         }
 
 

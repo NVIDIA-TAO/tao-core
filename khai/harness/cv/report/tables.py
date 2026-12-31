@@ -64,7 +64,7 @@ def settings_text(settings: Mapping[str, Any]) -> str:
 
 
 def note_lines(iterations: Mapping[str, Mapping[str, Any]]) -> list[str]:
-    """Below a table of rounds, trials or small copies: why some have failed, and which of them an earlier
+    """Below a table of rounds or trials: why some have failed, and which of them an earlier
     plan has done."""
     lines = [f"- {key} failed: {nested(it['failed'])}" for key, it in iterations.items() if it.get("failed")]
     done_in: dict[str, list[str]] = {}

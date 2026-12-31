@@ -228,6 +228,59 @@ def test_a_card_that_mines_or_trains_must_ask_for_the_check(uses, step):
     ]
 
 
+# ---- the data that a model is quantized with ---------------------------------------------------------------
+def quantizing(role, after=("data-gear/data/check_disjoint",), **changes):
+    """The loop with a step in front that quantizes the start model with the data of ``role``, and the plan for
+    it: the card takes a checkpoint and a data set."""
+    request = {
+        "checkpoint": "${inputs.model.checkpoint}",
+        "calibration": "${inputs.data}",
+        "calibration_role": role,
+    }
+    formats = {"model": "khai.evaluation", "data": "khai.dataset.v1"}
+    inputs = {name: {"format": form, "required": True} for name, form in formats.items()}
+    cards = card("model-gear/quantize", request, inputs=inputs, after=list(after))
+    document = loop()
+    given = {"model": "${steps.baseline.outputs.evaluation}", "data": data(role)}
+    document["steps"].insert(-1, {"id": "smaller", "uses": "model-gear/quantize", "inputs": given})
+    chosen = methods(quantize={"name": "ptq", "params": {}})
+    return document, cv_plan(chosen=chosen, offer={"cards": cards}, **changes)
+
+
+def test_a_model_is_quantized_with_the_pool_and_opened_with_its_own_settings():
+    """The program is none of the model, so its request says which model it is and how to open it."""
+    document, plan = quantizing("pool", gpus=2)
+    step = inner(plan.compile(document).document, "smaller")
+    request = step["task"]["job"]["request"]
+    assert (request["model"], request["pack"]) == (plan.binding.model, plan.binding.pack)
+    # the plan has two GPUs, and this step uses one of them
+    assert request["config"]["train"] == {**plan.binding.config["train"], "num_gpus": 1, "gpu_ids": [0]}
+    assert "disjoint" in step["needs"]
+
+
+@pytest.mark.parametrize(
+    ("role", "problem"),
+    [
+        (
+            "proxy",
+            "smaller.data: takes the calibration set or the mining pool or the training set, but"
+            f" {data('proxy')} is the proxy set",
+        ),
+        ("benchmark", f"smaller: {CLOSED}"),
+    ],
+)
+def test_no_model_is_quantized_with_the_data_that_scores_it(role, problem):
+    document, plan = quantizing(role)
+    assert plan.problems(document) == [problem]
+
+
+def test_a_model_is_quantized_only_after_the_data_sets_were_compared():
+    document, plan = quantizing("pool", after=())
+    assert plan.problems(document) == [
+        "smaller: the card model-gear/quantize must name the check of the data sets in after:"
+    ]
+
+
 # ---- the other data sets -----------------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "id, input, given, takes, gets",

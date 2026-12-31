@@ -91,7 +91,7 @@ def test_every_skill_of_khai_passes(tmp_path):
         "data-gear/SKILL.md",
         "data-gear/mine",
         "data-gear/review",
-        "model-gear/ladder/pick",
+        "model-gear/quantize",
     }
     texts = {one.about: one.text for one in found if one.level == OK}
     assert texts["data-gear/route"] == "calls scripts/route.py:route inside KHAI (no GPU)"
@@ -216,7 +216,8 @@ def test_it_says_what_there_is_to_do_before_the_gateway_loads_it(tmp_path, mine)
         (
             ERROR,
             "label-check",
-            "the master skill names no image label_check. It has pytorch, data_services and deploy",
+            "the master skill names no image label_check. It has pytorch, data_services, deploy,"
+            " pytorch_int8 and deploy_jetson",
         ),
         (NOTE, "label-check", f"{write}. Then check it again"),
     ]
@@ -311,7 +312,8 @@ def errors(tmp_path, mine, *changes, **site):
 
 def test_an_image_that_the_site_does_not_have(tmp_path, mine):
     assert errors(tmp_path, mine, images=("other",)) == [
-        "the master skill names no image label_check. It has pytorch, data_services, deploy and other"
+        "the master skill names no image label_check. It has pytorch, data_services, deploy, other,"
+        " pytorch_int8 and deploy_jetson"
     ]
 
 

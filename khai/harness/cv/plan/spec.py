@@ -34,10 +34,6 @@ TEST_SET_HOURS = "test_set_gpu_hours"  # in their ``budget``: what the score of 
 EXTRA_GEARS = "gears"  # in a request, and in the limits: the gears that the plan may run besides its own work
 EXTRA_STEPS = "extra_steps"  # the same for steps of the site's own skills in this work
 MINED_ROWS = "mined_rows"  # in the limits, under ``rounds``: an agent may limit the rows (``review``)
-# In the limits of a gear that makes small copies of the best model: at which precisions, and the role of the
-# data for an INT8 copy
-PRECISIONS, CALIBRATION = "precisions", "calibration"
-WHY_NOT = "why_not"  # in the limits, under ``deployment``: why KHAI cannot build an engine for it here
 NEXT_MODEL = "propose"  # the action that only the DEFT loop has, in a plan profile (``Workflow.profile``)
 ROUNDS = "rounds"  # the plan value that limits the loop of a Data Gear
 # What ``${plan.…}`` can name in a Data Gear, by its first name (``khai.harness.cv.plan.values``)
@@ -121,11 +117,6 @@ class PlannedWork:
         return self.keeps_best or bool(self.extra_gears)
 
     @property
-    def makes_copies(self) -> bool:
-        """Whether one of its gears may make small copies of its best model."""
-        return any(PRECISIONS in settings for settings in self.extra_gears.values())
-
-    @property
     def trains(self) -> bool:
         """Whether it makes a model."""
         return CHECKPOINT in self.profile.delivers
@@ -146,15 +137,13 @@ class PlannedWork:
     @property
     def scores_test_set(self) -> bool:
         """Whether the model that it makes is scored on the test set, once and at the end."""
-        return (self.trains or self.makes_copies) and Role.BENCHMARK.value in self.task["data"]
+        return self.trains and Role.BENCHMARK.value in self.task["data"]
 
     # ---- its data and its settings -------------------------------------------------------------------------
     @property
     def data(self) -> dict[str, Any]:
-        """The data of the request that it uses, by role: what its steps read, the test set, and what an INT8
-        copy of the model is made with."""
-        roles = tuple(one[CALIBRATION] for one in self.extra_gears.values() if one.get(CALIBRATION))
-        return used_data(self.workflow, self.task["data"], also=roles)
+        """The data of the request that it uses, by role: what its steps read, and the test set."""
+        return used_data(self.workflow, self.task["data"])
 
     @property
     def settings(self) -> Mapping[str, Any]:
@@ -255,7 +244,6 @@ class PlannedWork:
 
 
 __all__ = [
-    "CALIBRATION",
     "EXTRA_GEARS",
     "EXTRA_STEPS",
     "IMAGE_GROUPS",
@@ -263,11 +251,9 @@ __all__ = [
     "PATIENCE",
     "NO_PLAIN_VALUES",
     "PLAN_VALUES",
-    "PRECISIONS",
     "PlannedWork",
     "ROUNDS",
     "SERVERS",
     "TEST_SET_HOURS",
-    "WHY_NOT",
     "kind_of",
 ]

@@ -7,13 +7,13 @@ brought says the class of the gear (``khai.harness.cv.plan.gear``), with the wor
 a plan gets two short paragraphs: the result, and then what it took and where it is.
 """
 
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from khai.core.workflow.names import PlanStatus, StepType
 from khai.core.workflow.references import has_reference
 from khai.harness.cv.limits import most_text
-from khai.harness.cv.plan.results import misses_text, number_text, target_text
+from khai.harness.cv.plan.results import target_text
 from khai.harness.cv.plan.spec import (
     EXTRA_GEARS,
     EXTRA_STEPS,
@@ -23,7 +23,7 @@ from khai.harness.cv.plan.spec import (
 )
 from khai.harness.cv.report.record import START, TEST_NOT_GIVEN
 from khai.harness.cv.report.tables import settings_text
-from khai.harness.cv.targets import ACCURACY, LATENCY_METRIC, MEMORY_METRIC, wanted
+from khai.harness.cv.targets import ACCURACY, wanted
 from khai.harness.cv.task import ONE_GPU_MODEL
 from khai.harness.workflow.plans.records import Plan
 from khai.harness.workflow.words import how_many, listed
@@ -72,7 +72,9 @@ def limits_text(constraints: Mapping[str, Any], gears: "Gears") -> str:
     if hours := budget.get(TEST_SET_HOURS):
         more = f"{hours:g} GPU-hour{'' if hours == 1 else 's'}"
         text.append(f"The score on the test set comes last, and may use {more} on top of that.")
-    text += [gear.absent_text(constraints) for gear in gears.extra if gear.name not in has]
+    if target := (constraints.get("deployment") or {}).get("target"):
+        named = ", ".join(map(str, target.values()))
+        text.append(f"The plan keeps your deployment target ({named}), but makes no file for it.")
     return " ".join(filter(None, text))
 
 
@@ -106,13 +108,6 @@ def model_text(work: PlannedWork, whose: str = "the") -> str:
     """What a plan's model is: the best of several, the one that it trained, or the one that it only
     looked at."""
     return f"{whose} {'best model' if work.is_judged else 'trained model' if work.trains else 'model'}"
-
-
-def shown_of_engine(work: PlannedWork, measured: Collection[str]) -> list[str]:
-    """The numbers of an engine that the user hears of: those with a limit, or else the two that people ask
-    for first."""
-    limited = [one["metric"] for one in work.targets.values() if one["metric"] in measured]
-    return list(dict.fromkeys(limited)) or [one for one in (LATENCY_METRIC, MEMORY_METRIC) if one in measured]
 
 
 def reaches(work: PlannedWork, effect: Mapping[str, Any]) -> str:
@@ -153,7 +148,6 @@ def _how_it_ended(plan: Plan, work: PlannedWork, gears: "Gears") -> str:
     over = {
         "round": _rounds_over(plan.delivery) if work.is_loop else 0,
         "trial": sum(map(_is_over, plan.delivery.get("trials") or ())),
-        "small copy": sum(map(_is_over, plan.delivery.get("copies") or ())),
     }
     ran = [how_many(number, thing) for thing, number in over.items() if number]
     after = f" after {listed(ran)}" if ran else ""
@@ -167,54 +161,35 @@ def _how_it_ended(plan: Plan, work: PlannedWork, gears: "Gears") -> str:
 def _rounds_over(found: Mapping[str, Any]) -> int:
     """How many rounds the work has had, without one that was cut off before it had judged its model."""
     rounds = [row for row in found.get("rounds") or () if "choice" in row]  # the others are the start models
-    cut_off = found["stop"] in _CUT_OFF and not found.get("trials") and not found.get("copies")
+    cut_off = found["stop"] in _CUT_OFF and not found.get("trials")
     return sum(_is_over(row) or not cut_off for row in rounds)
 
 
 def _is_over(row: Mapping[str, Any]) -> bool:
-    """Whether a round, a trial or a small copy has judged its model, or has failed."""
+    """Whether a round or a trial has judged its model, or has failed."""
     return row["kept"] is not None or "failed" in row
-
-
-def _delivered_copy(found: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """The small copy that the user gets; None when it is another model."""
-    return next((one for one in found.get("copies") or () if one["copy"] == found["round"]), None)
 
 
 def _result(work: PlannedWork, found: Mapping[str, Any]) -> Iterator[str]:
     """What came out of the work, one or more sentences for each thing."""
-    goal, outcome, copy = found["targets"][ACCURACY], found["outcome"] or {}, _delivered_copy(found)
-    trained_in = copy["made_from"] if copy else found["round"]
-    tried = [trial["settings"] for trial in found.get("trials") or () if trial["trial"] == trained_in]
+    goal, outcome = found["targets"][ACCURACY], found["outcome"] or {}
+    tried = [trial["settings"] for trial in found.get("trials") or () if trial["trial"] == found["round"]]
     if goal["value"] is not None:
         said = _how_the_targets_stand(found["targets"]) if work.is_judged else ""
-        model = f"the small copy at {copy['precision']}" if copy else model_text(work)
-        yield _sentence(f"{said}{model} reaches {score_text(goal)}")
-        if copy:
-            yield from _engine_of(work, copy, found["targets"])
+        yield _sentence(f"{said}{model_text(work)} reaches {score_text(goal)}")
         for settings in tried:
-            made = "the model that it was made from" if copy else "it"
-            yield f"A trial of the search has made {made}, with {settings_text(settings)}."
+            yield f"A trial of the search has made it, with {settings_text(settings)}."
         start = found["kpi_change"]["baseline"]
-        if work.trains and trained_in == START:
-            yield f"That is {'a copy of ' if copy else ''}the start model: no training has made a better one."
-        elif (work.trains or copy) and start is not None:
+        if work.trains and found["round"] == START:
+            yield "That is the start model: no training has made a better one."
+        elif work.trains and start is not None:
             yield f"The start model had {start:.3f}."
     elif work.trains:
         scored = f"{model_text(work)} was not scored on the proxy set"
         yield _sentence(scored) if found["model"] else "It has made no model."
-    # an earlier model may have copies too, which say nothing about this one
-    of_it = [one for one in found.get("copies") or () if one["made_from"] == found["round"]]
-    of_copies = [one for one in of_it if one["misses"]]
     for name, one in found["targets"].items():
-        known = any(one["metric"] in other["measured"] for other in of_copies) and one["value"] is None
-        if name != ACCURACY and one["target"] is not None and not one["met"] and not known:
+        if name != ACCURACY and one["target"] is not None and not one["met"]:
             yield f"Its {target_text(one)}."
-    if of_copies:
-        missing = [misses_text({**one, "metrics": one["scores"]}, found["targets"]) for one in of_copies]
-        yield f"No small copy of it meets every target: {'; '.join(missing)}."
-    elif work.makes_copies and copy is None and goal["value"] is not None:
-        yield "There is no finished small copy of it."
     if gaps := outcome.get("gap_analysis"):
         groups = how_many(gaps["failure_groups"], "group")
         yield f"The gap analysis{_whose(work, gaps, bool(tried))} found {groups} of failures."
@@ -244,18 +219,6 @@ def _how_the_targets_stand(targets: Mapping[str, Mapping[str, Any]]) -> str:
     return f"**{said}:** "
 
 
-def _engine_of(
-    work: PlannedWork, copy: Mapping[str, Any], targets: Mapping[str, Mapping[str, Any]]
-) -> Iterator[str]:
-    """What was measured of the engine of the small copy, beside the limits of the user."""
-    measured = copy["measured"]
-    limited = [one for name, one in targets.items() if name != ACCURACY and one["metric"] in measured]
-    told = [target_text(one) for one in limited]
-    told = told or [f"{one} is {number_text(measured[one])}" for one in shown_of_engine(work, measured)]
-    if told:
-        yield f"Its engine was measured on {copy['measured_on']}: {'; '.join(told)}."
-
-
 def _whose(work: PlannedWork, gaps: Mapping[str, Any], searched: bool) -> str:
     """Whose failures a gap analysis found, when the plan has more than one model. ``searched``: the best one
     comes from a search, which analyses nothing."""
@@ -268,17 +231,15 @@ def _whose(work: PlannedWork, gaps: Mapping[str, Any], searched: bool) -> str:
 
 def _test_set(work: PlannedWork, found: Mapping[str, Any]) -> str:
     """The score of the test set, or why there is none; empty when the user has given no test set."""
-    test, model = found["test"], "the small copy" if _delivered_copy(found) else model_text(work)
+    test = found["test"]
     score = test["score"]
     if test["test_set"] == TEST_NOT_GIVEN:
         return ""
     if score is None or "winner" not in score:
         return f"Test set: {test['test_set']}."
-    others = {"the model that it was made from": score.get("original"), "the start model": score["baseline"]}
-    told = [
-        f"{model} has {score['metric']} {score['winner']:.3f}",
-        *(f"{name} {value:.3f}" for name, value in others.items() if value is not None),
-    ]
+    told = [f"{model_text(work)} has {score['metric']} {score['winner']:.3f}"]
+    if score["baseline"] is not None:
+        told.append(f"the start model {score['baseline']:.3f}")
     text = f"On the test set, which has decided nothing, {_clauses(told)}."
     if before := score.get("taken_from"):
         text += f" The score is the one of {listed(before)}, because the model is the same."
@@ -319,6 +280,5 @@ __all__ = [
     "model_text",
     "reaches",
     "score_text",
-    "shown_of_engine",
     "why",
 ]

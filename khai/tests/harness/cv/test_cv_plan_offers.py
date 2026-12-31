@@ -2,11 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Which gears of a CV plan may run next, and on which model."""
 
-from dataclasses import replace
-
 import pytest
 from cv_plan_support import MODEL
-from cv_request_support import copied, made, offers, offers_after, ran, small
+from cv_request_support import made, offers, offers_after, ran
 
 SECOND = {"id": "siglip2-pas-b", "model": MODEL}
 PREFERRED = {"id": "siglip2-pas-c", "model": MODEL, "priority": 5}
@@ -147,126 +145,16 @@ def test_a_model_without_these_settings_is_not_searched(desk, monkeypatch):
     assert offers(desk, SEARCH, made(0.6, rows=True), data=MODEL) == []
 
 
-# ---- small copies of the best model ------------------------------------------------------------------------
-HERE = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
-LATENCY = {"task": "system", "metric": "latency_ms", "max": 5}
-FAST = {"kpi": {"objectives": [{"target": 0.85}], "guards": [LATENCY]}, "deployment": HERE}
-COPIES = {"gears": {"model": {}}, "deployment": HERE}
-SLOW = small("fp16", 0.89, "latency_ms", latency_ms=8.0)
-FITS = small("int8", 0.87, latency_ms=4.0)
-GEARS_OF = {"data": MODEL, "model": MODEL, "hpo": MODEL}
-
-
-def test_the_best_model_gets_small_copies_once(desk):
-    good = made(0.9, rows=True)
-    assert offers(desk, FAST, good, **GEARS_OF) == [("model", MODEL, "data")]
-    assert offers(desk, FAST, good, copied(SLOW), **GEARS_OF) == []
-    assert offers(desk, FAST, good, copied(SLOW, FITS), **GEARS_OF) == []
-    # also when the gear has ended before it had judged any copy
-    assert offers(desk, FAST, good, ran("model", 2), **GEARS_OF) == []
+# ---- which gear comes first --------------------------------------------------------------------------------
+FAST = {"deployment": {"device": "rtx-pro-6000", "gpu_type": "RTX PRO 6000"}}
 
 
 def test_no_code_says_which_gear_comes_first(desk):
-    """The plan supervisor chooses, as the skill ``next-gear`` tells it."""
-    assert offers(desk, FAST) == [("data", MODEL, None), ("model", MODEL, None)]
-    assert why(desk, FAST)["model"] == (
-        "only an engine of a small copy shows the latency_ms. No gear has made a model yet, so these would be"
-        " copies of the start model"
-    )
-    # the loop is still to do after the copies of the start model, and then its model gets copies too
-    slow = copied(SLOW, number=1)
-    assert offers(desk, FAST, slow, **GEARS_OF) == [("data", MODEL, None)]
-    assert offers(desk, FAST, copied(FITS, number=1), **GEARS_OF) == [("data", MODEL, None)]
+    """The plan supervisor chooses, as the skill ``next-gear`` tells it. Each gear works once on a model."""
+    request, of = {"gears": {"model": FAST}}, {"data": MODEL, "model": MODEL}
+    assert offers(desk, request) == [("data", MODEL, None), ("model", MODEL, None)]
+    # the loop is still to do after the start model was made faster, and its model needs the same again
+    first = ran("model", 1)
+    assert offers(desk, request, first, **of) == [("data", MODEL, None)]
     better = made(0.9, number=2, rows=True)
-    assert offers(desk, FAST, slow, better, **GEARS_OF) == [("model-2", MODEL, "data")]
-
-
-def test_a_plan_that_only_wants_copies_needs_no_other_gear(desk):
-    """The Model Gear scores the start model itself, so nothing is left for the Data Gear."""
-    request = {**FAST, "workflow": {"intent": {"evaluate": True}}}
-    assert [gear for gear, _, _ in offers(desk, request)] == ["data", "model"]
-    scored = {"baseline": made(0.88).delivered["best"]}
-    for copy in (SLOW, FITS):
-        run = copied(copy, number=1)
-        run = replace(run, delivered={**run.delivered, **scored})
-        assert offers(desk, request, run, **GEARS_OF) == []
-    # a gap analysis is more than that
-    both = {**FAST, "workflow": {"intent": {"analyze": True}}}
-    assert offers(desk, both, run, **GEARS_OF) == [("data", MODEL, None)]
-
-
-@pytest.mark.parametrize(
-    ("request_", "run"),
-    [
-        ({"deployment": HERE}, made(0.9, rows=True)),
-        ({**FAST, "gears": {"model": None}}, made(0.9, rows=True)),
-    ],
-    ids=["the user has no limit", "the user wants none"],
-)
-def test_there_are_no_small_copies_when(desk, request_, run):
-    assert offers(desk, request_, run, data=MODEL) == []
-
-
-def test_without_a_better_model_the_start_model_can_still_be_copied(desk):
-    """The loop has ended before it had made anything."""
-    assert offers(desk, FAST, ran(), data=MODEL) == [("model", MODEL, None)]
-
-
-def test_the_supervisor_reads_why_small_copies_can_be_made(desk):
-    good, two = made(0.9), [LATENCY, {"task": "system", "metric": "memory_mb", "max": 600}]
-    assert why(desk, FAST, good, data=MODEL) == {
-        "model": "only an engine of a small copy shows the latency_ms"
-    }
-    both = {**FAST, "kpi": {**FAST["kpi"], "guards": two}}
-    assert why(desk, both, good, data=MODEL)["model"].endswith("shows the latency_ms and the memory_mb")
-    named = why(desk, COPIES, good, data=MODEL)
-    assert named == {"model": "the user wants a small copy of the best model"}
-    missed = why(desk, FAST, made(0.6), data=MODEL)["model"]
-    assert missed.endswith(". But the best model misses a target, and a small copy is never more accurate")
-
-
-def test_small_copies_are_made_of_the_best_model_of_all_gears(desk):
-    request = {**FAST, **SEARCH}
-    runs = [made(0.6, rows=True), made(0.9, "hpo", 2, model="b")]
-    assert offers(desk, request, *runs, **GEARS_OF) == [("model", MODEL, "hpo")]
-
-
-def test_a_better_model_can_help_when_no_copy_fits(desk):
-    """The model is good enough, but its copies are not: a more accurate one has more to lose."""
-    desk.change(bindings=[SECOND])
-    request, good = {**TWO, **FAST, "kpi": {**KPI, "guards": [LATENCY]}, **SEARCH}, made(0.9, rows=True)
-    models = {**GEARS_OF, "data-2": SECOND["id"]}
-    assert offers(desk, request, good, **models) == [("model", MODEL, "data")]
-    missed = why(desk, request, good, copied(SLOW), **models)
-    assert list(missed) == ["data-2", "hpo"]
-    assert all(
-        one.startswith("no small copy of the best model meets every target") for one in missed.values()
-    )
-    # a copy that fits is what the user wants
-    assert offers(desk, request, good, copied(SLOW, FITS), **models) == []
-
-    # the search has found a better model, which gets small copies of its own
-    better = made(0.95, "hpo", 3, model="b")
-    assert offers(desk, request, good, copied(SLOW), better, **models)[-1] == ("model-2", MODEL, "hpo")
-
-
-def test_such_a_gear_looks_for_the_best_model_that_it_can_find(desk):
-    request, good = {**FAST, **SEARCH}, made(0.9, rows=True)
-
-    def beyond(gear, *runs):
-        found, work, facts = offers_after(desk, request, *runs, **GEARS_OF)
-        return found.beyond_target(work, facts, gear)
-
-    assert not beyond("data")
-    assert not beyond("hpo", made(0.6, rows=True))  # it goes on until the model meets its target
-    assert not beyond("model", good)
-    assert beyond("hpo", good, copied(SLOW))
-    assert beyond("hpo", good, copied(SLOW), ran("hpo", 3))  # the same when it runs already
-    assert not beyond("model-2", good, copied(SLOW), made(0.95, "hpo", 3, model="b"))
-
-
-def test_without_a_target_the_copy_is_the_last_thing_that_is_missing(desk):
-    request = {**COPIES, **TRAIN, "gears": {"model": {}, "hpo": {}}}
-    request["kpi"] = {"objectives": [{"metric": "retrieval_map"}]}
-    assert offers(desk, request, made(0.6), **GEARS_OF) == [("hpo", MODEL, "data"), ("model", MODEL, "data")]
-    assert offers(desk, request, made(0.6), copied(FITS), **GEARS_OF) == []
+    assert offers(desk, request, first, better, **of) == [("model-2", MODEL, "data")]

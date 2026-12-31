@@ -3,13 +3,13 @@
 """Which data each step of a CV workflow may read.
 
 A plan has one folder for each role: ``proxy`` (models are compared on it), ``mining_pool`` (rows are picked
-from it), ``training`` (a training set of the user), ``calibration`` (for a smaller copy of the model) and
+from it), ``training`` (a training set of the user), ``calibration`` (to quantize the model) and
 ``benchmark`` (the test set). Whatever a workflow file says:
 
 - a folder enters through one ``snapshot`` step, which freezes it, so every step reads the same rows
 - each step gets the data of the role that it is made for: nothing trains on the rows that models are
-  compared on, and no small copy is calibrated with them
-- before rows are picked, a model is trained or a copy is calibrated, one step has compared all data sets,
+  compared on, and no quantized model is calibrated with them
+- before rows are picked, a model is trained or quantized, one step has compared all data sets,
   also the test set
 - the test set goes to three places and no other: that comparison, the picking of rows (which leaves out what
   looks like a test image; KHAI itself connects it) and the scores under ``final:``
@@ -21,7 +21,7 @@ from typing import Any
 from khai.core.cv.vocab import Operation, Role
 from khai.core.workflow.references import Reference, references, whole
 from khai.harness.cv.formats import DATASET
-from khai.harness.cv.rules import ACCUMULATE, NEXT_PRECISION
+from khai.harness.cv.rules import ACCUMULATE
 from khai.harness.workflow.compile import Approved, Draft, DraftStep, Part
 
 DATA = "data"  # ``${plan.data.<role>}``: the folders of the plan
@@ -33,7 +33,7 @@ _SHOWN = {
     Role.BENCHMARK.value: "the test set",
     Role.CALIBRATION.value: "the calibration set",
 }
-# The data that a small copy may be calibrated with: the first one that a plan has is the best one
+# The data that a quantized model may be calibrated with
 CALIBRATES = (Role.CALIBRATION.value, Role.MINING_POOL.value, Role.TRAINING.value)
 # The roles that each part of a Job's request takes
 _TAKES = {
@@ -181,7 +181,7 @@ class _Data:
                 yield f'{step.name}: only a score of the test set can be under "final:"'
 
     def _comparison_problems(self) -> Iterator[str]:
-        """Rows are picked, models are trained and copies are calibrated only after one step has compared all
+        """Rows are picked, models are trained and quantized only after one step has compared all
         data sets."""
         kinds = (Operation.MINE, Operation.TRAIN, Operation.QUANTIZE)
         working = [step for step in self.draft.steps if step.operation in kinds]
@@ -220,8 +220,6 @@ def _takes(step: DraftStep) -> dict[str, tuple[str, ...]]:
     """The roles that each input of the step takes, as far as KHAI knows them."""
     if step.rule == ACCUMULATE:
         return {"pool": (Role.MINING_POOL.value,)}
-    if step.rule == NEXT_PRECISION:
-        return {"calibration": CALIBRATES}
     parts: Mapping[str, tuple[str, ...]] = _TAKES.get(step.operation, {})
     request = _request(step)
     if step.operation == Operation.EVALUATE and step.part is Part.FINAL:

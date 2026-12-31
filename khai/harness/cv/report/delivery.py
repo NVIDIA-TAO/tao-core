@@ -10,8 +10,6 @@ KHAI makes all of it from what the workflow engine has saved, so no number in it
   found for it, and the names of the other files
 - ``<model>.model``: the best model, when the plan trains one
 - ``training/``: what the training of that model has logged
-- ``<model>.<precision>.model``: the small copy of that model, when one meets every target. With it come its
-  graphs (``onnx/``), its engine for each graph (``engines/``) and what was measured (``measurement.json``)
 - ``gap_report.json``, ``root_cause_ledger.json`` and its report: the last gap analysis
 - ``mined_selection.json`` and ``mined_samples.jsonl``: the rows of a plan that mines and does not train
 - ``generated/``: the images of a plan that only makes images, with a row for each caption. The folder has the
@@ -28,15 +26,13 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from khai.core.cv.schema import workflow_id
-from khai.core.cv.schema.deploy import parse_engine_metadata
-from khai.core.cv.schema.export import parse_export_metadata
 from khai.core.cv.vocab import Operation, Role
 from khai.core.workflow.names import PlanStatus, Reason
 from khai.harness.cv.kit import HYPERPARAMETERS
 from khai.harness.cv.objects import ObjectStore
 from khai.harness.cv.plan.models import GEARS
 from khai.harness.cv.plan.prepare import MODELS, SKIPPED
-from khai.harness.cv.plan.results import delivered_copy, gear_result, judged_targets
+from khai.harness.cv.plan.results import gear_result, judged_targets
 from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.cv.report import record, root_causes
 from khai.harness.cv.report.files import DeliveryFiles
@@ -44,7 +40,7 @@ from khai.harness.cv.report.layout import GAP_REPORT_FILE, MODEL_CARD
 from khai.harness.cv.report.rounds import RunRounds, mined_by_kind
 from khai.harness.cv.report.steps import Tries, gears_read, in_short, run_steps
 from khai.harness.cv.rules import ROUTE
-from khai.harness.cv.targets import ACCURACY, MEASURED, engine_numbers
+from khai.harness.cv.targets import ACCURACY
 from khai.harness.logs import log_event
 from khai.harness.workflow.objects import bare, is_artifact
 from khai.harness.workflow.plans.domain import PlanFacts, Verdict
@@ -64,9 +60,6 @@ LEDGER_FILE = "root_cause_ledger.json"
 SELECTION_FILE, SAMPLES_FILE = "mined_selection.json", "mined_samples.jsonl"
 GENERATED_FOLDER = "generated"
 MODEL_SUFFIX, TRAINING_FOLDER = ".model", "training"
-# Of a small copy: its graphs and how to feed them, its engines each with its facts, and what was measured
-GRAPHS_FOLDER, GRAPHS_FILE = "onnx", "export.json"
-ENGINES_FOLDER, ENGINE_FILE, MEASUREMENT_FILE = "engines", "engine.json", "measurement.json"
 
 # The stop case of the report for how a plan has ended, where that alone decides it
 _STOP_CASES = {
@@ -120,8 +113,7 @@ class PlanReports:
 
 class _Delivery:
     """The delivery of one plan. ``run``: the gear with the best result, which is delivered; None when no gear
-    has made anything. ``copy``: the small copy that is delivered, with all that belongs to it; None when the
-    result is no copy."""
+    has made anything."""
 
     def __init__(
         self, site: PlanReports, facts: PlanFacts, work: PlannedWork, verdict: Verdict, gears: "Gears"
@@ -130,9 +122,7 @@ class _Delivery:
         self.plan, self.folder = facts.plan, facts.delivery
         self.files = DeliveryFiles(self.folder, site.objects)
         self.run = next((run for run in facts.runs if run.run_id == verdict.run_id), None)
-        self.copy: Mapping[str, Any] | None = delivered_copy(self.run) if self.run is not None else None
-        makes_model = work.trains or self.copy is not None
-        self.model: Mapping[str, Any] | None = verdict.result.get("model") if makes_model else None
+        self.model: Mapping[str, Any] | None = verdict.result.get("model") if work.trains else None
         self.metrics = verdict.result.get("metrics") or {}
         self.targets = verdict.result.get("targets") or judged_targets(work.targets, None)
         self.tries = self._tries(self.run)
@@ -148,13 +138,13 @@ class _Delivery:
     def deliver(self) -> dict[str, Any]:
         """Write everything, and say what is there."""
         before = _names(self.files.before(MODEL_CARD))
-        files = {**self._analysis(), **self._logs(), **self._copy_files()}
+        files = {**self._analysis(), **self._logs()}
         card = self._card(files, self._mined(), self._generated())
         made = self.write(card)
         checkpoints = made["final"]["checkpoints"]
-        rounds, trials, copies = record.rounds(made), record.trials(made), record.copies(made)
+        rounds, trials = record.rounds(made), record.trials(made)
         for trial in trials:
-            if trial["trial"] == (checkpoints["made_from"] or checkpoints["delivered"]):
+            if trial["trial"] == checkpoints["delivered"]:
                 card["training_settings"] = trial["settings"]
         card["kpi_change"] = record.kpi_change(made)
         card["test"] = {"test_set": made["header"]["test_set"], "score": made["final"]["test"]}
@@ -183,7 +173,6 @@ class _Delivery:
             "can_continue": made["resume"]["new_plan"] is not None,
             **({"rounds": rounds} if rounds else {}),
             **({"trials": trials} if trials else {}),
-            **({"copies": copies} if copies else {}),
             **({"extra_steps": made["extra_steps"]} if made["extra_steps"] else {}),
         }
 
@@ -248,7 +237,7 @@ class _Delivery:
             "teacher": self._model_of(run),
             "methods": self.site.rounds.methods(run),
             "rounds": self.site.rounds.of(run),
-            "stop": stop_name(self.work, self.gears.of(run.gear), run.reason),
+            "stop": stop_name(self.gears.of(run.gear), run.reason),
             "score": None if found is None else found.metrics.get(metric),
             "gpu_hours": used / SECONDS_PER_HOUR,
         }
@@ -289,7 +278,7 @@ class _Delivery:
         limit = plan.decision.limit if plan.decision else None
         reason = limit or (last.reason if last is not None else None) or Reason.SUPERVISOR
         gear = self.gears.main if last is None else self.gears.of(last.gear)
-        name = stop_name(self.work, gear, str(getattr(reason, "value", reason)))
+        name = stop_name(gear, str(getattr(reason, "value", reason)))
         if plan.status is PlanStatus.EXHAUSTED and name in _NOT_ALL:
             return _NOT_ALL[name]
         return name
@@ -304,7 +293,7 @@ class _Delivery:
                 "title": workflow.title,
                 "steps": list(dict.fromkeys(step["step"] for step in workflow.steps())),
             },
-            "metrics": {name: one for name, one in self.metrics.items() if name not in MEASURED},
+            "metrics": dict(self.metrics),
             "gap_report": None if analysis is None else analysis.outputs["gaps"],
         }
 
@@ -334,15 +323,14 @@ class _Delivery:
             if ended.get("failures"):
                 return {"status": record.FAILED, "reason": failures_text(ended["failures"])}
             return _unscored(_NOT_SCORED.get(ended.get("halted"), "no step of its workflow file does it"))
-        metric, trained = self.targets[ACCURACY]["metric"], self._trained()["sha256"]
+        metric = self.targets[ACCURACY]["metric"]
         begun = self.plan.prepared[MODELS][self._model_of(self.run)]["checkpoint"]["sha256"]
-        start, original = scores.get(begun), scores.get(trained) if self.copy and trained != begun else None
+        start = scores.get(begun)
         return {
             "status": record.SCORED,
             "metric": metric,
             "winner": best["metrics"][metric],
             "baseline": start["metrics"][metric] if start else None,
-            "original": original["metrics"][metric] if original else None,
             "of": best["provenance"].get("sample_count"),
             "checkpoint": bare(self.model),
             "gpu_hours": self._test_hours(),
@@ -375,8 +363,7 @@ class _Delivery:
     ) -> dict[str, Any]:
         """The model card, after the model itself is in the folder."""
         task, key = self.work.task, self._model_of(self.run)
-        name = f"{key}.{self.copy['precision']}" if self.copy else key
-        file = None if self.model is None else self.files.put(self.model, f"{name}{MODEL_SUFFIX}")
+        file = None if self.model is None else self.files.put(self.model, f"{key}{MODEL_SUFFIX}")
         size = None if file is None else (self.folder / file).stat().st_size
         files = {**files, **{name: mined[one] for name, one in _MINED_FILES.items() if one in mined}}
         if "annotations" in generated:
@@ -396,7 +383,6 @@ class _Delivery:
             "size_bytes": size,
             "size": None if size is None else record.model_size(size),
             "source": None if file is None else self.model["uri"],
-            **({"copy": self._copy_facts()} if self.copy else {}),
             **({"files": files} if files else {}),
             **({"mined": mined} if mined else {}),
             **({"generated": generated} if generated else {}),
@@ -436,53 +422,11 @@ class _Delivery:
             log_event(_LOGGER, "plan.root_cause_report_skipped", plan_id=plan_id, error=repr(error))
         return files
 
-    def _trained(self) -> Mapping[str, Any] | None:
-        """The delivered model as it was trained: for a small copy the model that it was made from."""
-        if self.copy is None:
-            return self.model
-        made = (one for one in self.tries.all(Operation.QUANTIZE) if one.outputs)
-        by_copy = {one.outputs["checkpoint"]["sha256"]: one.request["inputs"]["checkpoint"] for one in made}
-        return by_copy[self.model["sha256"]]
-
-    def _copy_facts(self) -> dict[str, Any]:
-        """What a small copy is, for the model card."""
-        measurement = self.copy["measurement"]
-        target = measurement.get("target") or {}
-        return {
-            "precision": self.copy["precision"],
-            "made_from": self._trained()["sha256"],
-            "measured": engine_numbers(measurement),
-            "measured_on": target.get("measured_on"),
-            "batch": target.get("batch"),
-        }
-
-    def _copy_files(self) -> dict[str, str]:
-        """What belongs to a small copy: the model that it was made from, when the plan has trained it; its
-        graphs under the names that ``export.json`` gives them; its engines, and what was measured of them."""
-        if self.copy is None:
-            return {}
-        graphs, read = self.copy["graphs"], self.site.objects.read_json
-        described = parse_export_metadata(read(bare(graphs["metadata"])))
-        stored = {one["sha256"]: one for one in graphs["files"]}
-        entries = [one for graph in described.graphs for one in (graph.file, *graph.external_data)]
-        found = {f"{GRAPHS_FOLDER}/{one.path}": stored[one.sha256] for one in (*entries, *described.sidecars)}
-        found[f"{GRAPHS_FOLDER}/{GRAPHS_FILE}"] = graphs["metadata"]
-        for built in self.copy["engine"]["engines"]:
-            folder = f"{ENGINES_FOLDER}/{built['graph']}"
-            engine = parse_engine_metadata(read(bare(built["metadata"]))).engine
-            found[f"{folder}/{engine.path}"] = built["engine"]
-            found[f"{folder}/{ENGINE_FILE}"] = built["metadata"]
-        if self.work.trains:
-            found[f"{self._model_of(self.run)}{MODEL_SUFFIX}"] = self._trained()
-        files = {name: self.files.put(one, name) for name, one in found.items()}
-        text = json.dumps(self.copy["measurement"], indent=2)
-        return {**files, MEASUREMENT_FILE: self.files.save(MEASUREMENT_FILE, text)}
-
     def _logs(self) -> dict[str, str]:
         """What the training of the delivered model has logged."""
         if self.model is None:
             return {}
-        model = self._trained()["sha256"]
+        model = self.model["sha256"]
         trained = [
             one.outputs
             for run in self._origins()
@@ -560,13 +504,11 @@ def _by_group(
     return found
 
 
-def stop_name(work: PlannedWork, gear: "Gear", reason: str | None) -> str | None:
+def stop_name(gear: "Gear", reason: str | None) -> str | None:
     """Why a gear has ended, as the report names it (``record.STOP_RULES``, ``Gear.stops``). ``reason``: what
     the engine says; None while the gear runs."""
     if reason in gear.stop_names:
         return gear.stop_names[reason]
-    if reason == "target_met" and not work.has_target:
-        return Reason.COMPLETED.value  # the first small copy fits, because nobody has asked for more
     return _REASONS.get(reason, reason)
 
 

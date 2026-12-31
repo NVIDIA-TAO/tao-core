@@ -29,7 +29,7 @@ Intake makes the intent clear and writes the request → CV agent: TaskSpec comp
   defaults → plan proposal → Intake shows it, the user approves → plan (queued)
   → plan scheduler submits → plan supervisor writes the workflow file of a gear, KHAI compiles it
   → the engine runs its steps on the workers → plan supervisor: the next gear that is on offer
-    (Data Gear → another model, HPO, Model Gear), or the end
+    (Data Gear → another model, HPO), or the end
   → the best model is scored on the test set → delivery and report
 user stops the plan → KHAI stops it at once
 user changes the plan → Intake posts a plan command → plan supervisor: a changed plan

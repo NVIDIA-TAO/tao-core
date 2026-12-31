@@ -8,12 +8,10 @@ script (``Scripted``).
 """
 
 import asyncio
-import itertools
 import json
 import re
 from types import SimpleNamespace
 
-import pytest
 from container_support import IMAGE
 from cv_gateway_support import EXAMPLES, writes_the_next_file
 from cv_plan_support import FILES, IMAGES, cv_plan, inner, methods, workflow_file
@@ -145,17 +143,13 @@ def test_the_examples_of_a_change_make_a_new_request(desk):
     assert mining == {"name": "knn_embedding", "params": {"max_samples": 4000}}
     searches = after["a search for better training settings"]
     assert "gears" not in before["task"] and list(searches["task"]["gears"]) == ["hpo"]
-    copies = after["small copies of the model"]
-    for changed in (copies, after["a limit on the speed"]):
-        assert changed["task"]["gears"] == {"model": {"precisions": ["fp16", "int8"]}}
     [own] = after["one more step, which this site has added"]["task"]["extra_steps"]
     assert (own["uses"], own["settings"]) == ("label-check", {"min_score": 0.25})
-    assert len(after) == 8
-    # Two of the rows say how to take a gear out again.
-    out = re.findall(r"`(\{[^`]*null\}\})`", SKILLS.skills["plan-command"].instructions)
-    for with_gear, leave_out in zip((searches, copies), out, strict=True):
-        without = desk.requests.draft(desk.requests.changed(with_gear, json.loads(leave_out)))
-        assert "gears" not in without["summary"]["execution_constraints"]
+    assert len(after) == 7
+    # One of the rows says how to take a gear out again.
+    [leave_out] = re.findall(r"`(\{[^`]*null\}\})`", SKILLS.skills["plan-command"].instructions)
+    without = desk.requests.draft(desk.requests.changed(searches, json.loads(leave_out)))
+    assert "gears" not in without["summary"]["execution_constraints"]
 
 
 # ---- the agent ---------------------------------------------------------------------------------------------
@@ -197,56 +191,6 @@ def test_the_supervisor_writes_the_file_of_a_gear_and_starts_it(cv_gateway):
     assert written["steps"] == ready["steps"]
 
 
-def test_the_supervisor_can_begin_with_the_model_gear_and_needs_no_other_one(cv_gateway):
-    """The user only wants a fast copy of a model. What the status and the skills say is enough to write
-    a file that scores the start model and copies it."""
-    gateway = cv_gateway()
-    limits = [{"task": "system", "metric": "latency_ms", "max": 10}]
-    plan_id = gateway.start(
-        **QUICK,
-        kpi={"objectives": [{"metric": "retrieval_map"}], "guards": limits},
-        deployment={"device": "local", "runtime": "trt"},
-    )
-    wake(gateway, writes_the_next_file(plan_id, "model"), plan_id)
-    gateway.carry_on(plan_id)
-    view = gateway.view(plan_id)
-    assert (view["status"], [one["gear"] for one in view["gears"]]) == ("candidate_found", ["model"])
-    assert view["targets"]["latency"]["met"]
-    written = gateway.written(plan_id)
-    assert inner(written, "original")["inputs"]["checkpoint"] == "${plan.start_checkpoint}"
-    assert "${gears." not in write_yaml(written)
-
-
-HERE = {"device": "local", "runtime": "trt"}
-BETTER = {"objectives": [{"target": 0.505}]}  # one round of the loop reaches it
-FAST = [{"task": "system", "metric": "latency_ms", "max": 10}]  # what an FP16 copy meets
-
-
-@pytest.mark.parametrize(
-    ("request_", "gears"),
-    [
-        ({"kpi": BETTER}, ["data"]),
-        ({**QUICK, "kpi": {"objectives": [{"metric": "retrieval_map"}], "guards": FAST}}, ["model"]),
-        ({"kpi": {**BETTER, "guards": FAST}}, ["data", "model"]),
-    ],
-    ids=["accuracy", "speed", "both"],
-)
-def test_the_supervisor_writes_only_the_files_of_the_gears_that_the_plan_needs(cv_gateway, request_, gears):
-    """One file each time it is woken. The next gear gets its file only after the one before has ended, and
-    KHAI ends the plan after the last one."""
-    gateway = cv_gateway()
-    plan_id = gateway.start(**request_, deployment=HERE)
-    for number, gear in enumerate(gears, start=1):
-        assert gateway.view(plan_id)["status"] == "awaiting_decision"
-        wake(gateway, writes_the_next_file(plan_id, gear), plan_id)
-        assert [file.gear for file in gateway.store.files(plan_id)] == gears[:number]
-        gateway.carry_on(plan_id)
-    runs = gateway.engine_store.runs(plan_id)
-    assert [run.gear for run in runs] == gears
-    assert all(before.ended_at <= after.started_at for before, after in itertools.pairwise(runs))
-    assert gateway.view(plan_id)["status"] == "candidate_found"
-
-
 def test_the_supervisor_reads_the_order_of_the_gears_in_a_skill():
     """No code has it, so the skill has to name every gear of KHAI, and what a plan wants of it."""
     text = SKILLS.skills["next-gear"].instructions
@@ -254,7 +198,7 @@ def test_the_supervisor_reads_the_order_of_the_gears_in_a_skill():
     rows = [row.split("|")[1:3] for row in first.splitlines()[2:]]
     assert {wants.split(":")[0].strip(): gear.strip() for wants, gear in rows} == {
         "A model that is better at its task, or to know how good it is": "`data`",
-        "Only speed, less memory or small copies": "`model`",
+        "Only speed or less memory": "`model`",
         "Both": "`data`",
     }
 

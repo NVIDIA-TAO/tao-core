@@ -43,9 +43,6 @@ task.py  gears.py  defaults.py  methods.py  gpus.py  limits.py
 kit.py  roles.py  jobs.py  formats.py  handed_on.py
                 what KHAI adds to a workflow file and refuses in it, the data that a step may read, the Job
                 requests of the steps, the file formats, and what a file hands on
-deft/  hpo/  model/
-                the rules in code: routing, joined rows and the best checkpoint (DEFT), the search space and its
-                trials (HPO), the order of the small copies (Model Gear)
 plan/           the plans of a gateway: from a request to a plan, the gears on offer, the choice of the best model,
                 changes, going on from an ended plan, old_plans.py for plans of earlier versions
 pipelines/      plans for a pipeline that a site has added

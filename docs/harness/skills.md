@@ -22,8 +22,8 @@ khai/skills/
     analyze/  data/  evaluate/  generate/  groups/  keep-best/  mine/  review/  route/  train/
   hpo-gear/       # the search for better training settings
     propose/
-  model-gear/     # small copies of the best model
-    compile/  export/  ladder/  measure/  quantize/
+  model-gear/     # a given model, made fast enough for a device
+    export/  quantize/  edit-graph/  build-plugin/  compile/  run-engine/  measure/  …
   next-gear/  plan-command/  run-code/  workflow-yaml/    # procedures of the agents, for no gear alone
 ```
 
@@ -98,9 +98,9 @@ The bundle also holds the DEFT skill set: `data-gear` and the op skills in its f
 `data-gear/review` is the one skill whose step is done by an agent of its own. Its whole `SKILL.md` is what that agent
 follows ([agent steps](agent-steps.md)). The plan supervisor reads it too, to write the step into a file.
 
-Two more gears have a skill set of their own, for KHAI alone: `hpo-gear` with one op skill (a search for better
-training settings), and `model-gear` with five (small copies of the best model). `khai/tests/checks/test_gear_skills.py` checks that they match their step cards and ready
-files.
+`hpo-gear` has a skill set of its own, for KHAI alone, with one op skill (a search for better training settings).
+`khai/tests/checks/test_gear_skills.py` checks that these gears match their step cards and ready files. `model-gear` has the
+operations that make a model fast on a device, and no ready file; `test_model_gear_skill.py` checks it.
 
 The plan supervisor has all of them in its index. `khai/tests/checks/test_deft_skills.py` checks that
 the loader accepts them and that they still match KHAI's contracts, step cards and ready files.

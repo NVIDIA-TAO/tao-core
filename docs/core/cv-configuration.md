@@ -229,16 +229,15 @@ requests (`data-gear-request.v1`, `model-gear-request.v1`) carry it as an option
 
 A request's `gears` (optional) says what the plan may do besides its `workflow`, by the name of the gear. Core only checks this
 form. What can be said about a gear is in the folder of its skill, so the planner checks it. A site can have
-[gears of its own](../harness/add-a-gear.md). Those of KHAI have these settings, and each one is optional:
+[gears of its own](../harness/add-a-gear.md). Those of KHAI have these settings:
 
-- `hpo` (`khai/skills/hpo-gear/gear.py`): the search for better training settings, with `trials` (at most `MAX_TRIALS`, 50), `method`, `seed`,
+- `hpo` (`khai/skills/hpo-gear/gear.py`): the search for better training settings. Each setting is optional: `trials` (at most `MAX_TRIALS`, 50), `method`, `seed`,
   `default_first`, `space` (a `HyperparameterSpace`), `gpus_per_trial` and `epochs`. `null` counts as not asked for.
   What a request leaves out comes from the defaults' `planner.gears.hpo` (`trials` 8, `method` `random`, `seed` 0,
   `default_first` true), which also has the limits of every search space: `grid_points` (3), how many values a grid takes
   from a range without a `step`, and `sample_attempts` (20), how many draws in a row may be nothing new.
-- `model` (`khai/skills/model-gear/gear.py`): small copies of the best model, with `precisions` (each one of `QuantizedPrecision`, none twice).
-  The defaults' `planner.gears.model.precisions` are `[fp16, int8]`. `null` stays in the request, because it says something:
-  KHAI adds this gear by itself for a limit on the latency or the memory, and `null` turns that off.
+- `model` (`khai/skills/model-gear/SKILL.md`): the `deployment` (`device`, `gpu_type`, `runtime`, `batch`) and the `limits` that the
+  front matter of the skill asks for. KHAI never adds this gear by itself, and it has no defaults here.
 
 A defaults file without `planner.gears`, or without a part of it, loads with the same values. See [the plans](../harness/cv-workflow-plans.md#more-than-the-data-gear-the-block-gears).
 

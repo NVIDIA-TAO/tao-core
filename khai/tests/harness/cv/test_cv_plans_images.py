@@ -88,9 +88,8 @@ def test_the_user_sees_what_will_be_made(desk):
         (images("shoe color=pink", SHOES), "zimage_t2i_v2 cannot make shoe color=pink. It can make: "),
         (images(SHOES, params={"count": 20, "milestone": 10}), "count (20, the images for each group)"),
         ({**images(SHOES), "methods": {"synthetic": {"name": "copy_paste"}}}, "has only copy_paste"),
-        (images(SHOES, gears={"model": {}}), "only a model with a score can be copied"),
     ],
-    ids=["a group it does not know", "more of one group than in all", "another method", "small copies"],
+    ids=["a group it does not know", "more of one group than in all", "another method"],
 )
 def test_images_that_cannot_be_made_are_refused_before_the_proposal(cv_gateway, request_, says):
     assert says in issues(cv_gateway().refused(**request_))

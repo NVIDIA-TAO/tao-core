@@ -11,17 +11,14 @@ what its card and the workflow file say, and the report shows its outputs.
 ROUTE, ACCUMULATE = "deft.route", "deft.accumulate"
 CHECK_TARGET, KEEP_BEST = "deft.check_target", "deft.keep_best"
 PROPOSE = "hpo.propose"
-NEXT_PRECISION, JUDGE_PRECISION = "model.next_precision", "model.judge_precision"
-RULES = frozenset({ROUTE, ACCUMULATE, CHECK_TARGET, KEEP_BEST, PROPOSE, NEXT_PRECISION, JUDGE_PRECISION})
+RULES = frozenset({ROUTE, ACCUMULATE, CHECK_TARGET, KEEP_BEST, PROPOSE})
 
 OWN_STEP = "site.own"  # in a routing: where the failures go that a step of the site makes rows for
 
 __all__ = [
     "ACCUMULATE",
     "CHECK_TARGET",
-    "JUDGE_PRECISION",
     "KEEP_BEST",
-    "NEXT_PRECISION",
     "OWN_STEP",
     "PROPOSE",
     "ROUTE",

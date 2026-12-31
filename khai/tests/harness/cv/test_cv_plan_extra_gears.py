@@ -115,9 +115,6 @@ def test_a_search_that_the_plan_cannot_run_is_refused(desk, search, request_, wh
     assert desk.refused(gears={"hpo": search}, **request_) == [why]
 
 
-MODEL_GEAR = {"deployment": {"device": "rtx-pro-6000", "runtime": "trt"}}
-
-
 @pytest.mark.parametrize(
     ("gears", "problem"),
     [
@@ -130,20 +127,16 @@ MODEL_GEAR = {"deployment": {"device": "rtx-pro-6000", "runtime": "trt"}}
         ({"hpo": {"space": {"params": {}}}}, "gears/hpo: Invalid settings: space.params: "),
         ({"hpo": {"space": {"params": {LR: {"low": 1e-5}}}}}, "low and high together"),
         ({"hpo": {"when": "always"}}, "gears/hpo: Invalid settings: when: "),
-        ({"model": {"precisions": []}}, "gears/model: Invalid settings: precisions: "),
-        ({"model": {"precisions": ["fp4"]}}, "gears/model: Invalid settings: precisions"),
-        ({"model": {"precisions": ["fp32"]}}, "gears/model: Invalid settings: precisions"),
-        ({"model": {"precisions": ["fp16", "fp16"]}}, "precisions must name each precision once"),
         ({"tuning": {}}, "gears/tuning: KHAI has no such gear. A plan can also have hpo and model"),
     ],
 )
 def test_a_wrong_answer_about_a_gear_is_refused_with_its_place(desk, gears, problem):
-    [found] = desk.refused(gears=gears, **MODEL_GEAR)
+    [found] = desk.refused(gears=gears)
     assert problem in found
 
 
 def test_a_user_who_only_limits_the_speed_needs_no_metric_and_no_target(desk):
-    """KHAI fills in the metric without a target, and adds the gear that measures the speed."""
+    """KHAI fills in the metric without a target. It adds no gear for the speed."""
     score = {"intent": {"evaluate": True}}
     request = cv_request(desk.data, workflow=score, deployment={"device": "local", "runtime": "trt"})
     limits = [{"task": "system", "metric": "latency_ms", "max": 10}]
@@ -151,7 +144,7 @@ def test_a_user_who_only_limits_the_speed_needs_no_metric_and_no_target(desk):
     [objective] = draft["task"]["kpi"]["objectives"]
     assert (objective["metric"], objective.get("target")) == ("retrieval_map", None)
     assert [one["max"] for one in draft["task"]["kpi"]["guards"]] == [10]
-    assert list(draft["summary"]["execution_constraints"]["gears"]) == ["model"]
+    assert "gears" not in draft["summary"]["execution_constraints"]
     assert any("no target given" in line for line in draft["defaults_applied"])
 
 

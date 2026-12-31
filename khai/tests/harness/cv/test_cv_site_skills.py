@@ -23,6 +23,10 @@ from khai.harness.workflow.skills import SkillFolders
 OTHER = "registry.example/other:v2"
 
 
+# Only data-gear/scripts/deft.py runs the image deploy, outside KHAI. No step card has it
+OF_STEPS = {name: address for name, address in IMAGES.items() if name != "deploy"}
+
+
 def refused(make):
     """Why ``make`` does not go."""
     with pytest.raises(ValidationError) as error:
@@ -53,13 +57,15 @@ def test_the_master_skills_of_khai_agree(tmp_path):
     found = SiteSkills.of(site_config(tmp_path))
     assert found.root == SKILLS_ROOT
     assert (found.own, found.models) == (frozenset(), {})
-    assert found.images == found.khai_images == IMAGES
-    assert found.images.keys() == {"pytorch", "data_services", "deploy"}
+    assert found.images == IMAGES
+    assert found.khai_images == OF_STEPS
+    assert found.images.keys() == {"pytorch", "data_services", "deploy", "pytorch_int8", "deploy_jetson"}
 
 
 def test_every_step_of_khai_names_an_image_of_its_master_skills(tmp_path):
     cards = SkillFolders(SKILLS_ROOT).cards().values()
-    assert {card.body["task"].get("image") for card in cards} - {None} == IMAGES.keys()
+    named = {card.body["task"].get("image") for card in cards} - {None}
+    assert named == OF_STEPS.keys()
     assert SkillFolders(SKILLS_ROOT).folders().keys() == KHAIS_SKILLS
 
 
@@ -69,7 +75,7 @@ def test_a_site_adds_its_skills_and_their_images(tmp_path, skills):
     found = SiteSkills.of(site_config(tmp_path), root)
     assert found.own == {"label-check"}
     assert found.images == {**IMAGES, "label_check": IMAGE}
-    assert found.khai_images == IMAGES  # a smoke test calls khai-op, which only these have
+    assert found.khai_images == OF_STEPS  # a smoke test calls khai-op, which only these have
     assert {"data-gear/mine", "label-check"} <= set(found.folders.cards())
 
 
@@ -140,16 +146,17 @@ def test_the_rest_of_a_site_file_is_read_as_before(tmp_path):
 
 # ---- what cannot be right ----------------------------------------------------------------------------------
 def test_everything_that_does_not_fit_is_told_at_once(tmp_path, skills):
-    root = skills(models={"segformer": "my_pytorch", "dinov3": "deploy"})
+    root = skills(models={"segformer": "my_pytorch", "dinov3": "data_services"})
     change_front(root / "hpo-gear", images={"pytorch": OTHER}, models={"dinov3": "pytorch"})
     error = refused(lambda: SiteSkills.of(site_config(tmp_path), root))
     assert error.code == "invalid_master_skill"
     assert sorted(error.detail["problems"]) == [
         "data-gear/SKILL.md: models.segformer names the image my_pytorch, but images has no such name. It has"
-        " data_services, deploy, pytorch",
+        " data_services, deploy, deploy_jetson, pytorch, pytorch_int8",
         f"images.pytorch is {IMAGES['pytorch']} in data-gear/SKILL.md, but {OTHER} in hpo-gear/SKILL.md. The"
         " gears of a plan share their images, so write the same address in both",
-        "models.dinov3 is in the image deploy in data-gear/SKILL.md, but in pytorch in hpo-gear/SKILL.md",
+        "models.dinov3 is in the image data_services in data-gear/SKILL.md, but in pytorch in"
+        " hpo-gear/SKILL.md",
     ]
 
 

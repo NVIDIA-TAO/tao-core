@@ -21,8 +21,7 @@ always advises to mine). A group with ``until`` is gone once the model was train
 stays open in the ledger, as in the real one. ``mines``: how many rows a mining run picks. ``ledger``: what
 the gap analysis writes in the place of its ledger. ``likes``: how much better it gets with other training
 settings, ``{setting: {value: more}}``, such as ``{"train.optim.scheduler": {"linear": 0.1}}``.
-``again``: how much better it gets when it is trained once more. ``copies``: what a small copy of it loses and
-brings (``worker_copies``).
+``again``: how much better it gets when it is trained once more.
 
 A Job is a process of its own, with its own environment, as in a container: ``starter().start`` starts one
 quickly, and ``python worker_image.py run --job …`` does the same.
@@ -46,7 +45,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from worker_copies import Copies, loss
 
 from khai.core.cv.config.models import loader
 from khai.core.cv.config.tuning import check_overrides
@@ -144,7 +142,7 @@ def groups_left(weights: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [group for group in weights["groups"] if weights["rows"] < group.get("until", math.inf)]
 
 
-class Work(Copies):
+class Work:
     """One Job of a component: ``invoke_with_context`` does what its operation says."""
 
     def __init__(self, job: Mapping[str, Any]) -> None:
@@ -178,7 +176,7 @@ class Work(Copies):
         if role == Role.BENCHMARK and not self.job.get("sealed_grant"):
             raise ValueError("Only the final score may read the test set")
         data, rows, _ = dataset_rows(self.artifacts, request["dataset"], role)
-        score = weights["base"] + weights["gain"] * weights["rows"] + weights.get("tuned", 0) - loss(weights)
+        score = weights["base"] + weights["gain"] * weights["rows"] + weights.get("tuned", 0)
         score = round(min(1.0, score), 6)
         failed = {query for group in groups_left(weights) for query in group["queries"]}
         queries = [

@@ -17,7 +17,7 @@ SKILLS = Path(__file__).resolve().parents[2] / "skills"
 CARDS = SkillFolders(SKILLS).cards()
 # The skill of each gear, with the reasons on its step cards that never end its loop: in a search, a trial
 # that brings no better model says nothing about the next one
-GEARS = {"data-gear": set(), "hpo-gear": {"no_gain"}, "model-gear": set()}
+GEARS = {"data-gear": set(), "hpo-gear": {"no_gain"}}
 OF_ENGINE = {Reason.MAX_ROUNDS.value, Reason.BUDGET.value, Reason.WALL_CLOCK.value}
 
 

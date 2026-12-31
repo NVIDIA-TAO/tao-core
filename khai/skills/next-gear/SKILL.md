@@ -34,7 +34,7 @@ about the gears of KHAI itself.
 | `targets` | What the plan has to reach. `retrieval_map` and other scores say how good the model is at its task. `latency_ms`, `memory_mb` and the like say how fast and how small it is, and only an engine shows them |
 | `next_gears` | The gears that may run now, and `why` each one is offered |
 | `standing` | How the plan would end now (`would_end_as`, `because`). Its `result.targets` has each target with its `value` and whether it is `met`. A target without a `value` was not measured, and counts as missed |
-| `gears` | What has run: the `reason` why each gear has ended, its `rounds` (for `hpo` the trials, for `model` the small copies) and `gpu_hours`. `rounds_taken_over`, if it is there: how many of these rounds an earlier plan had done. They used none of these GPU-hours |
+| `gears` | What has run: the `reason` why each gear has ended, its `rounds` (for `hpo` the trials) and `gpu_hours`. `rounds_taken_over`, if it is there: how many of these rounds an earlier plan had done. They used none of these GPU-hours |
 | `budget` | `gpu_hours`, `gpu_hours_used` and `seconds_left`, for all gears together |
 
 ## How to decide
@@ -44,47 +44,38 @@ about the gears of KHAI itself.
    | The plan wants | Run first | Then |
    |---|---|---|
    | A model that is better at its task, or to know how good it is: a target for a score such as mAP, or a `work` that does more than score the model (a DEFT loop, a training, a gap analysis, mining) | `data` | See 2 |
-   | Only speed, less memory or small copies: `work` only scores the model, and no target for a score has a number | `model` | The plan needs no `data`: the Model Gear scores the start model itself |
+   | Only speed or less memory: `work` only scores the model, and no target for a score has a number | `model` | The plan needs no `data`: the Model Gear works on the start model |
    | Both | `data` | `model`, when `data` has ended |
 
-   Never run `model` first in a plan that also trains. Its copies would be made of the start model, and the better
-   model needs new ones, so their GPU-hours are lost. When `next_gears` has only one gear, run that one.
+   A plan has `model` only when the user has asked for it by name. Never run it first in a plan that also trains: it
+   would make the start model faster, and the better model needs the same work again, so its GPU-hours are lost. When
+   `next_gears` has only one gear, run that one.
 
    This also holds for a plan that goes on from an ended one (`earlier_plan`): KHAI does not repeat what was
    finished there, so the gear soon comes to what is new.
 2. **A gear has ended. Look at the targets first.**
-   - Every target is met: nothing has to be better. End the plan with `finish`. (One exception: the plan
-     has no limit on speed or memory, but `next_gears` has `model`. Then the user has asked for the small
-     copy itself: run it.)
+   - Every target is met: nothing has to be better. End the plan with `finish`.
    - A target is missed: look for a gear in `next_gears` that can change the number which falls short.
-     No gear in the list can change it: `finish`.
+     No gear in the list can change it: `finish`. That holds for a limit on speed or memory, unless the skill of a gear
+     says that it measures this.
 
    | Gear | What it changes | It fits best when |
    |---|---|---|
    | `data-2` | How good the model is at its task: another model of the plan starts from the beginning | The target is far away, or the last rounds of the first model brought almost nothing |
    | `hpo` | The same number: the best model is trained again with other training settings, on the same data | The target is close. A search most often brings a small gain |
-   | `model` | How fast the model is and how much memory it takes, on the GPU that it will run on. It makes small copies of the best model, each with its engine. A copy is never more accurate than its model | Every target for accuracy is met, and a limit on speed or memory is missed or was not measured |
 
    The plan may offer several. Take `data-2` before `hpo` when the target is far away: the search then works
-   on the better one of the two models. Take `model` last: while a target for accuracy is missed, no copy can
-   meet every target, and its GPU-hours are lost.
+   on the better one of the two models.
 
    `next_gears` can have other gears too, which somebody has added to KHAI. Load the skill of such a gear
    (`skill`) before you decide: it says what the gear changes, what has to run before it, and when it is worth its
    GPU-hours. The user has approved it by its name, so run it unless its skill or the numbers speak against it.
-3. **The small copies all miss something** (`model` has ended with `no_fit`). `because` says what each one
-   misses. Look at the last copy:
-   - It is accurate enough, but too slow or too large: another training changes nothing there, because the
-     model keeps its size. `finish`, and name that limit in the note.
-   - It is not accurate enough: a better model has more to lose. Run `data`, `hpo` or `data-2`, if there is one. That
-     gear does not stop at the target, which the model had met before. It looks for the best model that it can
-     find, so its `target` in `plan_values` has no number. After it, `model-2` makes copies of the new model.
-4. **Then ask whether it is worth it.** Do not run a gear when:
+3. **Then ask whether it is worth it.** Do not run a gear when:
    - it has run already on the same best model, and there is nothing new for it to work with
    - what is left is clearly too little. Going by `gears`, divide the GPU-hours of the last gear by its rounds,
      without those that were taken over. When less than one such round is left, no new model comes out of it. A
-     trial of `hpo` costs about as much as one round. A small copy costs less, because nothing is trained for it
-5. **In doubt, run it.** The user approved the budget for all the gears of the plan, and KHAI keeps to it.
+     trial of `hpo` costs about as much as one round
+4. **In doubt, run it.** The user approved the budget for all the gears of the plan, and KHAI keeps to it.
 
 ## Then
 

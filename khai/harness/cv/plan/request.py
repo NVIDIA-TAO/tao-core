@@ -129,16 +129,10 @@ class Requests:
             constraints["budget"] = {**constraints["budget"], TEST_SET_HOURS: hours}
         if rows is not None and work.is_loop and review.is_open(model.methods, {}):
             constraints["rounds"] = {**constraints["rounds"], MINED_ROWS: review.shown(rows)}
-        others = [gear for gear in self.gears.extra if gear not in asked]
-        why_not = {gear.name: gear.why_not(work, model.host) for gear in others}
-        for gear in others:
-            constraints |= gear.absent(constraints, why_not[gear.name])
         warnings = [
             *(summary.get("warnings") or ()),
             *_unused_gpus(work, model),
-            *_unmeasured(
-                work, model, asked, {metric: why_not[one.name] for one in others for metric in one.measures}
-            ),
+            *_unmeasured(work, model, asked),
             *(warning for gear in asked for warning in gear.warnings(work)),
         ]
         shown = {
@@ -386,24 +380,19 @@ def _unused_gpus(work: PlannedWork, model: GearModel) -> Iterator[dict[str, Any]
         }
 
 
-def _unmeasured(
-    work: PlannedWork, model: GearModel, gears: Sequence[Gear], why_not: Mapping[str, Sequence[str]]
-) -> Iterator[dict[str, Any]]:
-    """The limits of the user that no step of this plan can measure. How fast the model is, or how much memory
-    it takes, shows only an engine of the Model Gear. ``gears``: those that the request names.
-    ``why_not``: for a metric that only another gear can measure, why the plan cannot have that gear."""
+def _unmeasured(work: PlannedWork, model: GearModel, gears: Sequence[Gear]) -> Iterator[dict[str, Any]]:
+    """The limits of the user that no step of this plan can measure, such as how fast the model is: that shows
+    only where it is deployed. ``gears``: those that the request names."""
     known = {*model.host.binding.spec.metrics, *(metric for gear in gears for metric in gear.measures)}
     for target in work.targets.values():
         metric = target["metric"]
         if target["target"] is None or metric in known:
             continue
-        reasons = [*why_not.get(metric, ())]
-        because = f" KHAI cannot build an engine to measure it: {'; '.join(reasons)}." if reasons else ""
         yield {
             "code": "guard_not_measured",
             "message": f"No step of this plan measures {metric}, so the plan cannot say whether it is"
-            f" {wanted(target)}. This target counts as not met until somebody has measured it.{because}",
-            "details": {"metric": metric, **({"reasons": reasons} if reasons else {})},
+            f" {wanted(target)}. This target counts as not met until somebody has measured it.",
+            "details": {"metric": metric},
         }
 
 

@@ -75,14 +75,11 @@ def test_a_site_can_change_what_an_extra_gear_does_when_the_request_does_not_say
     shipped = load()["planner"]["gears"]
     values = {"trials": 8, "method": "random", "seed": 0, "default_first": True}
     assert shipped["hpo"] == {**values, "grid_points": 3, "sample_attempts": 20}
-    assert shipped["model"] == {"precisions": ["fp16", "int8"]}
-    own = {"hpo": {"trials": 3}, "model": {"precisions": ["fp16"]}}
+    own = {"hpo": {"trials": 3}}
     changed = load({"planner": {"gears": own}})["planner"]["gears"]
-    assert changed == {"hpo": {**shipped["hpo"], "trials": 3}, "model": {"precisions": ["fp16"]}}
+    assert changed == {"hpo": {**shipped["hpo"], "trials": 3}}
     with pytest.raises(ValueError, match="trials"):
         load({"planner": {"gears": {"hpo": {"trials": MAX_TRIALS + 1}}}})
-    with pytest.raises(ValueError, match="precisions"):
-        load({"planner": {"gears": {"model": {"precisions": []}}}})
 
 
 def test_the_defaults_that_an_older_plan_was_saved_with_are_still_valid():

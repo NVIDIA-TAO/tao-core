@@ -259,12 +259,13 @@ def test_the_user_sees_the_images_and_approves_no_others(desk):
     small = desk.draft(workflow=GAPS)
     images = {name: IMAGES[name] for name in ("data_services", "pytorch")}
     assert constraints(small)["images"] == images
-    draft = desk.draft(gears={"model": {}}, deployment={"device": "local", "runtime": "trt"})
-    assert constraints(draft)["images"] == {**images, "deploy": IMAGES["deploy"]}
-    desk.pull(deploy="registry.example/deploy:v2")
+    own = ("pytorch_int8", "deploy_jetson")
+    draft = desk.draft(gears={"model": {"deployment": {"device": "a board", "gpu_type": RTX}}})
+    assert constraints(draft)["images"] == {**images, **{name: IMAGES[name] for name in own}}
+    desk.pull(deploy_jetson="registry.example/deploy:v2")
     stale = desk.requests.stale(draft)
     assert stale["code"] == "images_changed"
-    assert f"deploy was {IMAGES['deploy']}, now registry.example/deploy:v2" in stale["message"]
+    assert f"deploy_jetson was {IMAGES['deploy_jetson']}, now registry.example/deploy:v2" in stale["message"]
     assert desk.requests.stale(small) is None  # that plan has no use for it
 
 

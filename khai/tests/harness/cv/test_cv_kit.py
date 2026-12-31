@@ -25,6 +25,7 @@ from khai.core.cv.container import Stage
 from khai.core.cv.resolved import EMBEDDING_SPACE, SCORING, Uses, resolve
 from khai.core.cv.vocab import Module
 from khai.harness.cv.formats import EVALUATION, ROWS
+from khai.harness.cv.jobs import method_of
 from khai.harness.skills import SKILLS_ROOT
 from khai.harness.workflow.compile import settings_problems
 from khai.harness.workflow.skills import SkillFolders
@@ -162,6 +163,69 @@ def test_a_step_runs_no_other_method_than_the_approved_one():
     plan = cv_plan(offer=card("data-gear/mine", {"method": {"mining": "hybrid_mining"}}))
     assert plan.problems(loop()) == [
         "rounds.mine: runs the mining method hybrid_mining, but the approved plan has knn_embedding"
+    ]
+
+
+# One of the approved methods, which another step picks while the plan runs
+PICKS = ["knn_embedding", "hybrid_mining"]
+PICKED = "${steps.route.outputs.status}"
+
+
+def picking(*approved, enum=PICKS, **params):
+    """A plan with these mining methods, and a mining card whose setting ``pick`` says which one runs."""
+    task = CARDS["data-gear/mine"].body["task"]
+    rule = {"type": "string", **({"enum": enum} if enum else {})}
+    job = {**task["job"], "method": {"mining": "${with.pick}"}}
+    own = {"params": {"pick": rule}, "task": {**task, "job": job}}
+    chosen = methods(mining=[{"name": name, "params": params.get(name, {})} for name in approved])
+    return cv_plan(chosen=chosen, offer=card("data-gear/mine", **own))
+
+
+def picked(value=PICKED, **lines):
+    """The loop whose mining step gets its method from ``value``."""
+    document = loop()
+    inner(document, "mine")["with"] = {"pick": value, **lines}
+    return document
+
+
+def test_a_step_can_run_each_method_that_the_plan_has():
+    """Which one it runs is known only in its round."""
+    step = inner(picking(*PICKS).compile(picked()).document, "mine")
+    job, settings = step["task"]["job"], step["task"]["job"]["settings"]["mining"]
+    assert step["check_with"]["pick"]["enum"] == PICKS
+    assert settings.keys() == set(PICKS) and settings["knn_embedding"] != settings["hybrid_mining"]
+    for name in PICKS:
+        assert method_of(job, "mining", {"pick": name}) == (name, settings[name])
+
+
+def test_a_step_cannot_run_a_method_that_the_plan_does_not_have():
+    """The value that stands for it is refused in the round."""
+    step = inner(picking("hybrid_mining").compile(picked()).document, "mine")
+    assert step["check_with"]["pick"]["enum"] == ["hybrid_mining"]
+    with pytest.raises(ValueError, match="has the mining method hybrid_mining, not knn_embedding"):
+        method_of(step["task"]["job"], "mining", {"pick": "knn_embedding"})
+
+
+def test_a_value_that_the_user_gave_for_one_of_the_methods_is_kept():
+    plan = picking(*PICKS, knn_embedding={"top_k": 40})
+    assert inner(plan.compile(picked()).document, "mine")["with"]["top_k"] == 40
+    assert plan.problems(picked(top_k=10)) == [
+        "rounds.mine: top_k is 10, but the approved plan says 40. Leave the line out"
+    ]
+
+
+def test_a_file_can_say_itself_which_of_the_methods_runs():
+    step = inner(picking(*PICKS).compile(picked("hybrid_mining")).document, "mine")
+    assert method_of(step["task"]["job"], "mining", step["with"])[0] == "hybrid_mining"
+    assert picking("knn_embedding").problems(picked("hybrid_mining")) == [
+        "rounds.mine: runs the mining method hybrid_mining, but the approved plan has knn_embedding"
+    ]
+
+
+def test_a_card_must_say_which_values_choose_the_method():
+    assert picking(*PICKS, enum=None).problems(picked()) == [
+        "rounds.mine: the card data-gear/mine must list the values of pick (enum:): they say"
+        " which method runs"
     ]
 
 

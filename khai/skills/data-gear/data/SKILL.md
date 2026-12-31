@@ -24,7 +24,7 @@ Step cards (`skill.yaml`): `data-gear/data/snapshot` and `data-gear/data/check_d
 
 - One `snapshot` step for each folder of the plan that the file needs: `folder: ${plan.data.<role>}` with
   `role: <role>`. It hands on `dataset`. Later steps read that, never the folder.
-- One `check_disjoint` step over all of them. KHAI refuses a file that mines, trains or makes a small copy
+- One `check_disjoint` step over all of them. KHAI refuses a file that mines, trains or quantizes a model
   without it, and a plan with a test set always has the test set in it.
 
 ## Inputs: the folder

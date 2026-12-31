@@ -224,8 +224,7 @@ class CvDomain:
     def _approved(
         self, work: PlannedWork, facts: PlanFacts, gear: str, model: GearModel
     ) -> tuple[Approved, CvKit]:
-        beyond = self.offers.beyond_target(work, facts, gear)
-        values = GearValues(self.context, self.site.store, facts, work, beyond)
+        values = GearValues(self.context, self.site.store, facts, work)
         after = self.offers.source(work, facts, gear)
         return self.gears.of(gear).approved(values, gear, model, after)
 
@@ -263,11 +262,11 @@ class CvDomain:
 
     def progress_text(self, facts: PlanFacts, run: RunRecord, round: RoundRecord | None) -> str:
         """What a round or a whole gear has brought. Empty for a round of a search that is no trial, because
-        nothing was left to try, and for a trial or a small copy that was stopped."""
+        nothing was left to try, and for a trial that was stopped."""
         work, gear, rounds = self._work(facts), self.gears.of(run.gear), self.site.reports.rounds.of(run)
         if round is None:
             judged = judged_targets(work.targets, gear_result(self.site.store, run))
-            model, stop = self.models.of(work, facts, run.gear), stop_name(work, gear, run.reason)
+            model, stop = self.models.of(work, facts, run.gear), stop_name(gear, run.reason)
             better = any(one["effect"]["kept"] for one in rounds)
             return gear.ended_text(work, model, texts.why(stop, work, self.gears), judged, better)
         made = next((one for one in rounds if one["iteration"] == round.round), None)

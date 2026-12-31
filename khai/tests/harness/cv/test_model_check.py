@@ -21,6 +21,11 @@ from khai.harness.skills import SKILLS_ROOT
 RETRIEVAL, SEGMENTER, NAME = "our-retrieval", "our-segmenter", "ours"
 IMAGE = f"registry.example/large@sha256:{'b' * 64}"
 CALLS = "it calls {}, so the gateway needs that in its settings (/model)"
+ANSWERS = (
+    "The device that the model will run on, such as Jetson AGX Thor",
+    "The type of its GPU, as the worker on it registers it",
+)
+OPEN = "not for this model: the gear model needs an answer to this question (string): {}"
 CLASSES = "scoring/segmentation.semantic.v1/class_ids"
 SEARCHED = "a search can try out {}"
 # What the steps run for the model of KHAI, and what they need
@@ -78,7 +83,7 @@ def test_a_model_of_khai(tmp_path):
             for level, uses, text in OF_KHAI
         ),
         (OK, "hpo-gear", SEARCHED.format(", ".join(f"train.optim.{name}" for name in settings))),
-        (OK, "model-gear", "KHAI can make copies of it: fp16, int8"),
+        *((NOTE, "model-gear", OPEN.format(one)) for one in ANSWERS),
     ]
 
 
@@ -104,7 +109,7 @@ def test_a_model_that_only_a_file_describes(tmp_path, described):
             " every round mines the data pool",
         ),
         (NOTE, "hpo-gear", "not for this model: it has no setting for a search"),
-        (NOTE, "model-gear", f"not for this model: KHAI cannot export the model {SEGMENTER}"),
+        *((NOTE, "model-gear", OPEN.format(one)) for one in ANSWERS),
         (NOTE, "a request", "has to name the file of a start model: the model brings none"),
         (
             NOTE,

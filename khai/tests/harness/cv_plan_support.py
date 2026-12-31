@@ -16,12 +16,10 @@ from skill_support import KHAIS_CODE
 from workflow_support import RTX, worker
 
 from khai.core.cv.defaults import load, with_methods
-from khai.core.cv.kpi import SYSTEM_TASK
 from khai.core.cv.vocab import ArtifactSchema, Method
 from khai.core.errors import ValidationError
 from khai.core.workflow.cards import GATEWAY_SANDBOX
 from khai.harness.cv.context import VLM_GAP_METHODS
-from khai.harness.cv.formats import EVALUATION
 from khai.harness.cv.jobs import pin_gpus
 from khai.harness.cv.kit import CvKit
 from khai.harness.cv.methods import IMAGE_CHECKER, IMAGE_GENERATOR, VISION_MODEL
@@ -39,8 +37,8 @@ METRIC = "retrieval_map"
 SKILLS = SkillFolders(SKILLS_ROOT)
 CARDS = SKILLS.cards()
 DEFT_SKILLS = frozenset(card.skill for card in CARDS.values())
-# The ready files: ``data-gear``, ``hpo-gear`` and ``model-gear`` are the ones at the top of these skills
-FILES = {skill: SKILLS_ROOT / skill / "workflow.yaml" for skill in ("data-gear", "hpo-gear", "model-gear")}
+# The ready files: ``data-gear`` and ``hpo-gear`` are the ones at the top of these skills
+FILES = {skill: SKILLS_ROOT / skill / "workflow.yaml" for skill in ("data-gear", "hpo-gear")}
 FILES |= {path.stem: path for skill in FILES for path in SKILLS_ROOT.glob(f"{skill}/workflows/*.yaml")}
 IMAGES = {name: url for master in SKILLS.masters().values() for name, url in master.images.items()}
 SERVERS = {
@@ -88,16 +86,6 @@ def methods(
         }
         chosen["synthetic"] = {"name": Method.ZIMAGE_T2I_V2.value, "params": params}
     return {**chosen, **changes}
-
-
-def copy_methods(*precisions: str, **changes: Any) -> dict[str, Any]:
-    """The methods of a Model Gear that may make a copy at each of these precisions."""
-    quantize = [{"name": f"ptq_{precision}", "params": {}} for precision in precisions]
-    measured = {
-        "compile": {"name": "tensorrt", "params": {}},
-        "measure": {"name": "trt_latency", "params": {}},
-    }
-    return {"quantize": quantize, **measured, **changes}
 
 
 @dataclass(frozen=True)
@@ -198,44 +186,6 @@ def cv_plan(
     )
 
 
-def copy_plan(
-    *precisions: str,
-    limits: tuple[Mapping[str, Any], ...] = (),
-    deployment: Mapping[str, Any] | None = None,
-    chosen: Mapping[str, Any] | None = None,
-    values: Mapping[str, Any] | None = None,
-    **changes: Any,
-) -> CvPlan:
-    """The plan of a Model Gear that comes after the gear ``data`` (``cv_plan`` says what else can be
-    changed). ``limits``: what its engines have to keep, such as ``at_most("latency_ms", 5)``."""
-    precisions = precisions or ("fp16", "int8")
-    given = {
-        "precisions": list(precisions),
-        "max_precisions": len(precisions),
-        "limits": list(limits),
-        "deployment": {
-            "device": "rtx-pro-6000",
-            "runtime": "trt",
-            "batch": None,
-            "gpu_type": "RTX PRO 6000",
-            **(deployment or {}),
-        },
-    }
-    options = {
-        "gear": "model",
-        "rounds": "max_precisions",
-        "gears": {"data": {"best": EVALUATION}},
-        "narrows": {"copied": "${gears.data.best.checkpoint}"},
-        "chosen": copy_methods(*precisions) if chosen is None else chosen,
-    }
-    return cv_plan(values={**given, **(values or {})}, **{**options, **changes})
-
-
-def at_most(metric: str, limit: float) -> dict[str, Any]:
-    """A limit on something that is measured of an engine."""
-    return {"task": SYSTEM_TASK, "metric": metric, "max": limit}
-
-
 def workflow_file(name: str = "data-gear", *without: str) -> dict[str, Any]:
     """A workflow file that KHAI ships (``FILES``; ``data-gear`` is the whole loop), to be changed.
     ``without``: the steps that a plan has no use for, such as ``benchmark`` for a plan without a test set;
@@ -288,9 +238,6 @@ __all__ = [
     "SERVERS",
     "SKILLS",
     "START",
-    "at_most",
-    "copy_methods",
-    "copy_plan",
     "cv_plan",
     "drop",
     "endpoint",

@@ -30,7 +30,7 @@ from khai.harness.workflow.words import how_many
 from .ready_files import allowed_skills, problems, ready_file
 from .report import section
 
-# The methods that this gear never uses: they are for small copies of a model
+# The methods that this gear never uses: they make a model faster on a device
 _NOT_HERE = (Module.QUANTIZE.value, Module.COMPILE.value, Module.MEASURE.value)
 
 

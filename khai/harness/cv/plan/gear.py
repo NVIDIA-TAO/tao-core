@@ -11,7 +11,7 @@ which gear it is:
 The class says what no workflow file can say: what the user is asked, when the gear is offered, what its
 workflow file may use, and what the chat and the report tell of it. It extends the class ``Gear`` here, whose
 methods are the general rules, so it only has the ones that are different for its gear. KHAI's own gears are
-made in the same way: ``gear.py`` in ``skills/data-gear``, ``skills/hpo-gear`` and ``skills/model-gear``.
+made in the same way: ``gear.py`` in ``skills/data-gear`` and ``skills/hpo-gear``.
 
 What protects the user is no part of such a class. KHAI itself makes sure that a plan only runs gears that the
 user has approved (``khai.harness.cv.plan.offers``), keeps to the budget and the time, judges the targets by
@@ -214,14 +214,6 @@ class Gear:
         answers = self._answers(self.asked(work))
         return nested({**answers.values, **answers.files})
 
-    def why_not(self, work: PlannedWork, host: HostBinding) -> list[str]:
-        """Why a plan without this gear could not have it, for a gear that has ``measures``."""
-        return []
-
-    def absent(self, constraints: Mapping[str, Any], why_not: Sequence[str]) -> Mapping[str, Any]:
-        """What the limits that the user sees say because the plan does not have this gear."""
-        return {}
-
     def warnings(self, work: PlannedWork) -> Iterator[dict[str, Any]]:
         """What the user should know before they approve the gear: ``code``, ``message`` and ``details``."""
         yield from ()
@@ -233,10 +225,6 @@ class Gear:
         answers = answers or settings
         said = f" ({settings_text(answers)})" if answers else ""
         return f"It may run the gear {self.name}{said}: {_first_sentence(self.skill.description)}"
-
-    def absent_text(self, constraints: Mapping[str, Any]) -> str:
-        """What the user should know of a plan without this gear. Empty: nothing."""
-        return ""
 
     def refusal(self, work: PlannedWork) -> dict[str, Any] | None:
         """Why a proposal with this gear cannot be approved any more, because the site is not the same now:

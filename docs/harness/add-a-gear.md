@@ -1,8 +1,9 @@
 # Add a gear of your own
 
 A plan is made of gears that run one after the other. The plan supervisor decides which one runs first and which one next. KHAI
-has three: the Data Gear (DEFT, `data`), the search for better training settings (`hpo`) and the Model Gear (small copies,
-`model`). You can add another one next to them. A gear is a folder in `khai/skills/`. No file outside this folder has to change.
+has three: the Data Gear (DEFT, `data`), the search for better training settings (`hpo`) and the Model Gear (a model that is fast
+enough on a device, `model`). You can add another one next to them. A gear is a folder in `khai/skills/`. No file outside this
+folder has to change.
 
 Status: implemented. In the tests the example runs in whole plans with a made-up model. It has also run once with a real model
 (`siglip2-pas`), after one short round of DEFT: `retrieval_map` on the proxy set went from 0.630 to 0.677.
@@ -110,9 +111,8 @@ class Gear(general.Gear):
 | What the user hears after a round and at the end | `round_text`, `ended_text` |
 | Its part of the report | `section`, `next_step` |
 
-The gears of KHAI are made in the same way: [`data-gear/gear.py`](../../khai/skills/data-gear/gear.py),
-[`hpo-gear/gear.py`](../../khai/skills/hpo-gear/gear.py) and [`model-gear/gear.py`](../../khai/skills/model-gear/gear.py). The base class
-with all methods is `harness/cv/plan/gear.py`.
+The gears of KHAI are made in the same way: [`data-gear/gear.py`](../../khai/skills/data-gear/gear.py) and
+[`hpo-gear/gear.py`](../../khai/skills/hpo-gear/gear.py). `model-gear` has no such file: it is only a skill. The base class with all methods is `harness/cv/plan/gear.py`.
 
 ## What a gear cannot change
 

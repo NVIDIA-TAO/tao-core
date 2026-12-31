@@ -329,7 +329,7 @@ It returns the outputs of the card by their names. KHAI's own rules are made in 
 
 ## What holds for such a step
 
-- **Only in Data Gears.** A search (HPO) and a Model Gear do not have it.
+- **Only in Data Gears.** A search (HPO) does not have it.
 - **A change of the plan** that adds the step, or changes its settings, needs a new approval. Taking it out does not.
 - **What is done stays done.** With another `min_score`, a plan that goes on repeats only this step and what depends on it.
 - **The report** of the plan has a section on it: what each round gave, and of rows only how many there are.

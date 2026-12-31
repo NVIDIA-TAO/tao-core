@@ -19,9 +19,8 @@
   of the first worker with that many. A request that needs several instances (`train.num_nodes` > 1) is
   refused with the most GPUs one instance has.
 - `gears` (optional) is what the plan may do besides its `workflow`. `{"hpo": {}}` adds the search for better training
-  settings, and the draft fills in its trials, method, seed and first trial from `planner.gears.hpo`. `{"model": {}}` adds
-  small copies of the best model, and the draft fills in their precisions. The draft adds that gear by itself for a limit
-  that only an engine shows, such as `latency_ms`, unless the request has `{"model": null}`. Any other
+  settings, and the draft fills in its trials, method, seed and first trial from `planner.gears.hpo`. The draft
+  adds no gear by itself, also not for a limit on the speed. Any other
   [gear of the site](add-a-gear.md) stands here by its name, with the answers to its questions; `catalog.planning.gears` lists all
   gears that can stand here. The order in which they run is no part of the request: the plan supervisor decides it. See
   [the plans on the workflow engine](cv-workflow-plans.md#more-than-the-data-gear-the-block-gears).

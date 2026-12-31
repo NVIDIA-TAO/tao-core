@@ -5,7 +5,7 @@
 from dataclasses import replace
 
 import pytest
-from cv_request_support import NoSteps, copied, made, small
+from cv_request_support import NoSteps, made
 
 from khai.core.workflow.names import PlanStatus
 from khai.harness.cv.plan.continued import Continuation, kept_settings
@@ -14,7 +14,6 @@ from khai.harness.cv.plan.spec import PlannedWork
 from khai.harness.workflow.store import DONE, OPEN, STOPPED_ROUND, RoundRecord
 
 LATENCY = {"task": "system", "metric": "latency_ms", "max": 10}
-HERE = {"device": "rtx-pro-6000", "runtime": "trt"}  # the GPU of the desk's worker
 FIVE = {"deft_mining": {"iterations": 5}}
 SEARCH = {"gears": {"hpo": {"trials": 6}}}
 
@@ -163,58 +162,6 @@ def test_a_search_gets_further_with_more_trials_or_others(desk, change, more):
     assert found == (None if more is None else {"data": ["more than 2 rounds"], **more})
 
 
-# ---- small copies of the model -----------------------------------------------------------------------------
-COPIES = {
-    "kpi": {"objectives": [{"target": 0.85}], "guards": [LATENCY]},
-    "deployment": HERE,
-    "gears": {"model": {"precisions": ["fp16"]}},
-}
-BOTH = {"gears": {"model": {"precisions": ["fp16", "int8"]}}}
-MET = best(0.9, "target_met")
-
-
-def limit(value):
-    """A change to this limit of the latency."""
-    return {"kpi": {"guards": [{**LATENCY, "max": value}]}}
-
-
-@pytest.mark.parametrize(
-    ("change", "gets_further"),
-    [({}, False), (BOTH, False), (limit(6), False), ({**BOTH, **limit(6)}, True), (limit(9), False)],
-    ids=["the same", "another copy", "faster", "faster, with another copy", "a limit that it keeps too"],
-)
-def test_a_copy_that_meets_every_target_is_the_last_one(desk, change, gets_further):
-    copy = copied(small("fp16", 0.88, latency_ms=8.0), reason="target_met")
-    found = needs(desk, change, MET, copy, rounds={"data": 2, "model": 1}, **COPIES)
-    wanted = {"data": ["more than 2 rounds", "a harder target"]}
-    assert found == (None if gets_further else {**wanted, "model": ["other targets, or another precision"]})
-
-
-@pytest.mark.parametrize(
-    ("score", "change", "gets_further"),
-    [
-        (0.88, {}, False),
-        (0.88, BOTH, True),
-        (0.88, limit(20), True),
-        (0.88, limit(11), False),
-        (0.8, BOTH, False),
-    ],
-    ids=["the same", "another copy", "slower", "not slow enough", "too inaccurate for another one"],
-)
-def test_copies_that_all_miss_something_need_another_one_or_other_targets(desk, score, change, gets_further):
-    misses = ["latency_ms"] if score > 0.85 else ["retrieval_map", "latency_ms"]
-    copy = copied(small("fp16", score, *misses, latency_ms=12.0), reason="no_fit")
-    found = needs(desk, change, MET, copy, rounds={"data": 2, "model": 1}, **COPIES)
-    assert (found is None) is gets_further
-    if not gets_further:
-        assert found["model"] == ["other targets, or another precision"]
-
-
-def test_small_copies_of_a_model_that_is_good_enough_are_something_new(desk):
-    more = {"gears": {"model": {}}}
-    assert needs(desk, more, MET, deployment=HERE, **FIVE) is None
-
-
 # ---- the steps of the site's own skills --------------------------------------------------------------------
 CHECK = """
 name: label-check
@@ -324,9 +271,8 @@ BATCH = {"dataset.train.batch_size": 16}
 AGREED = {
     "data-gear/train/train": {"epochs": 2, "hyperparameters": BATCH},
     "data-gear/mine": {"max_samples": 500},
-    "model-gear/quantize": {"calibration_samples": 100},
 }
-TRAINING, MINING, COPYING = AGREED
+TRAINING, MINING = AGREED
 
 
 @pytest.mark.parametrize(
@@ -336,12 +282,9 @@ TRAINING, MINING, COPYING = AGREED
         ({"deft_mining": {"epochs": 3}}, {**AGREED, TRAINING: {"hyperparameters": BATCH}}),
         (SMALLER_BATCH, {}),
         ({"methods": {"mining": {"name": "knn_embedding"}}}, {TRAINING: AGREED[TRAINING]}),
-        ({"gears": {"model": None}}, {TRAINING: AGREED[TRAINING], MINING: AGREED[MINING]}),
-        ({"deployment": {"batch": 4}}, {TRAINING: AGREED[TRAINING], MINING: AGREED[MINING]}),
     ],
-    ids=["more rounds", "epochs", "the model", "a method", "no copies", "the deployment"],
+    ids=["more rounds", "epochs", "the model", "a method"],
 )
 def test_an_agreed_setting_holds_until_the_request_says_something_else_about_it(desk, change, kept):
-    before = {"deployment": HERE, "gears": {"model": {}}}
-    found = goes_on(desk, change, best(0.6), **before)
+    found = goes_on(desk, change, best(0.6))
     assert kept_settings(AGREED, found.old, found.new, desk.requests.gears) == kept

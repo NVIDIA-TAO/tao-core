@@ -1039,7 +1039,7 @@ def _execution_constraints(
             {
                 "deployment": {
                     "target": dict(task["deployment"]),
-                    "model_gear": "conditional_on_stage_results_policy_and_remaining_budget",
+                    "model_gear": "not_in_this_plan",
                     "artifact_guaranteed": False,
                     "evidence_required": (
                         "Delivered artifact and measured validation results, not target settings."

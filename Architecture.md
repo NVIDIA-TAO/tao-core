@@ -98,7 +98,7 @@ the worker never holds S3 credentials).
    disk space), brings the files there, runs the program and saves what it made. The file of the Data Gear is
    the DEFT loop unless the request asked for another kind of plan, see [Kinds of plans](#kinds-of-plans).
 4. When the gear has ended, the plan supervisor decides what comes next: another model, the search for better
-   training settings, small copies of the model (the Model Gear), or the end. KHAI offers only gears that have
+   training settings, or the end. KHAI offers only gears that have
    something to work with, and has no order for them. Rules in code, not in prompts, enforce the budget, the
    deadline and stop requests. The GPU-hour budget counts, for each step, its GPUs times the hours that its
    program ran. A budget or maximum runtime above the site's maximum (`limits.max_gpu_hours`,
@@ -183,7 +183,7 @@ The benchmark is the test set: KHAI never trains on it and never uses it to choo
 to keep its samples out of mining, and to check that no two data sets share a sample.
 
 KHAI scores it once, after the best model of the plan has been chosen: that model, and the checkpoint that the
-plan started from (the baseline). For a small copy, the model that it was made from is scored too. This has GPU
+plan started from (the baseline). This has GPU
 hours of its own (the CV defaults' `planner.plan.final_benchmark_gpu_hours`, 1 GPU-hour), so the test set is also
 scored when the GPU-hours of the plan are used up. It is not scored when you stop the plan, when the time of the
 plan is up, or when the plan makes no model. The plan supervisor never sees the score before the plan has ended,
@@ -200,7 +200,7 @@ anyway. A plan given no benchmark, or an `if_present` one that was not there, sa
 
 A new plan can [go on from any plan that has ended](docs/harness/cv-workflow-plans.md#going-on-from-an-ended-plan), also from
 one of another conversation. Say which plan, and what should be different: "One more round on
-top of plan-3f2a9c81d04e", or "Go on from that plan with small copies of its model". The new plan has the whole request of the
+top of plan-3f2a9c81d04e", or "Go on from that plan with a search for better training settings". The new plan has the whole request of the
 old one, with your change in it, and limits of its own. KHAI does not repeat the finished steps of the old plan. The proposal
 says how many they are, what is different, and when the new plan would bring nothing new.
 

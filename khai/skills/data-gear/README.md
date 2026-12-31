@@ -96,9 +96,9 @@ of an op from there, as a file.
 
 ## Keeping it current
 
-- The addresses of the images are under `images` in the front matter of `SKILL.md`. The skills
-  `hpo-gear` and `model-gear` name the same images, and a gateway does not start when two addresses of
-  one name differ. So change a new image in all of them.
+- The addresses of the images are under `images` in the front matter of `SKILL.md`. The skill
+  `hpo-gear` names the same images, and a gateway does not start when two addresses of one name differ. So change
+  a new image in both. `model-gear` has images of its own, with names of their own.
 - `khai/tests/checks/test_deft_skills.py` fails on drift. It checks:
   - that KHAI's skill loader accepts every skill (front matter, UTF-8, at most 32 KiB a file);
   - that `deft.py` reads the images of `SKILL.md`, and that the master skills agree on them;

@@ -124,7 +124,7 @@ budget reason) did not fail: say how much it used of what, and that to continue 
 the user can approve a budget increase (more GPU hours, or a longer maximum runtime), which KHAI
 runs as a new plan from this one only after the user approves it; nothing continues on its own.
 
-When the question compares a baseline with an optimized or candidate result (such as a small copy of a model
+When the question compares a baseline with an optimized or candidate result (such as a quantized model
 against the model itself), give for each metric both values, the change (optimized minus baseline) and the percent
 change, and say in words whether it is an improvement or a regression by the metric's direction (accuracy:
 higher is better; latency and memory: lower is better, so a latency that drops is an improvement).

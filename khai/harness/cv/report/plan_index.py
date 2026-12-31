@@ -64,8 +64,9 @@ from khai.harness.cv.targets import ACCURACY, targets
 from khai.harness.masking import masked_json
 from khai.harness.workflow.plans import trace as request_trace
 
-# 2: plan_config and the CONFIG_COLUMNS; 3: trials; 4: small copies; 5: continues; 6: pipelines of a site
-SCHEMA_VERSION = 6
+# 2: plan_config and the CONFIG_COLUMNS; 3: trials; 4: small copies; 5: continues; 6: pipelines of a site;
+# 7: no small copies any more
+SCHEMA_VERSION = 7
 TABLE = "plans"
 META_TABLE = "index_meta"  # the index's encoding and its generated columns' definitions
 # JSONB (SQLite 3.45+) is read without parsing text; an older SQLite keeps the JSON text.
@@ -228,8 +229,8 @@ COLUMNS = (
         "stop_case",
         "TEXT",
         "why it stopped: target_met, max_rounds, no_gain, no_failures, needs_review, no_data_left,"
-        " max_trials or no_settings_left (its search for better training settings ended), no_fit (no small"
-        " copy of its model met every target), accuracy_met (only its KPI was met), teachers_tried,"
+        " max_trials or no_settings_left (its search for better training settings ended),"
+        " accuracy_met (only its KPI was met), teachers_tried,"
         " budget, wall_time, user_stop, supervisor, worker_failed, not_repaired, step_failed, completed (a"
         " workflow that judges no candidate ran its steps), running, or the reason that a step of a"
         " pipeline gave",
@@ -260,12 +261,6 @@ COLUMNS = (
         "trials",
         "INTEGER",
         "how many trainings it ran to search for better training settings (HPO); 0 without a search",
-    ),
-    Column("small_copies", "INTEGER", "how many small copies of its model it tried (the Model Gear)"),
-    Column(
-        "copy_precision",
-        "TEXT",
-        "the precision of the small copy that it delivered (fp16, int8); null when it delivered none",
     ),
     Column(
         "continues",
@@ -599,8 +594,6 @@ def index_row(facts: Mapping[str, Any], session_id: str) -> dict[str, Any]:
         "record_state": results["record_state"],
         "rounds": results["round_count"],
         "trials": results["trial_count"],
-        "small_copies": results["copy_count"],
-        "copy_precision": results["copy_precision"],
         "gpu_hours_used": results["gpu_hours_used"],
         "images_added": results["images_added"],
         "mined_samples": mined.get("count"),
@@ -989,7 +982,7 @@ def _kpi(gears: Mapping[str, Any], report: Mapping[str, Any], card: Mapping[str,
 
 def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, Any]:
     """What came of the plan, from its run record and its model card: why it stopped, its rounds (those of a
-    search for better training settings are its trials, those of the Model Gear its small copies), the root
+    search for better training settings are its trials), the root
     causes its gap analyses found, its cost, what a mining-only plan mined and the outcome of a single
     workflow or a pipeline."""
     header = _mapping(report.get("header"))
@@ -1007,8 +1000,6 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
         "stop_rule": stop.get("rule"),
         "round_count": kinds.count(run_record.DATA_GEAR) or _loop_rounds(report),
         "trial_count": kinds.count("hpo"),
-        "copy_count": kinds.count("model"),
-        "copy_precision": _mapping(card.get("copy")).get("precision"),
         "training_settings": card.get("training_settings"),
         "extra_steps": report.get("extra_steps") or [],
         "rounds": [
@@ -1019,7 +1010,6 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
                     for field in (
                         "aimed_at",
                         "settings",
-                        "copy",
                         "review",
                         "mined",
                         "generated",

@@ -16,7 +16,7 @@ not run in real containers yet.
 | You want | What fits |
 | --- | --- |
 | One more step in the DEFT loop, such as a check of the mined rows | [A step of your own](add-your-own.md) |
-| The DEFT loop, a search or small copies for a model of yours | [A model of your own](add-a-model.md) |
+| The DEFT loop or a search for a model of yours | [A model of your own](add-a-model.md) |
 | One more part of a plan, after the DEFT loop | [A gear of your own](add-a-gear.md) |
 | Other work: a model that cannot mine, or other steps in another order | A pipeline |
 
@@ -29,7 +29,7 @@ Three things to know first:
 - **Only the admin of the site can add a pipeline**, because its programs run on the workers. KHAI trusts every
   skill in `khai/skills`.
 - **It is a plan of its own.** The user asks for it, answers its questions and approves it. The plan then has this pipeline
-  and nothing else: no DEFT loop, no search, no small copies.
+  and nothing else: no DEFT loop, no search.
 - **KHAI does not judge the result**, because it does not know what your numbers mean. A plan has done its work when every
   step has run. The report shows the numbers as your steps gave them.
 

@@ -111,18 +111,16 @@ class CvBench(Bench):
 
     def plan(
         self,
-        *precisions: str,
         roles: tuple[str, ...] = ROLES,
         values: Mapping[str, Any] | None = None,
         make: Callable[..., CvPlan] = cv_plan,
         **changes: Any,
     ) -> CvPlan:
-        """An approved plan on the data and the model of this site: ``cv_plan``, or ``copy_plan`` with its
-        ``precisions``."""
+        """An approved plan on the data and the model of this site: ``cv_plan``."""
         folders = {role: str(self.data / role) for role in roles}
         given = {"data": folders, "start_checkpoint": self.start_model, **(values or {})}
         config = {"gap_options": {"vocab_dir": str(self.data / "words")}}
-        return make(*precisions, roles=roles, values=given, config=config, **changes)
+        return make(roles=roles, values=given, config=config, **changes)
 
     def trained(self, **changes: Any) -> dict[str, Any]:
         """What a Data Gear hands on: its best model, which was trained on 6 rows. ``changes``: what else the

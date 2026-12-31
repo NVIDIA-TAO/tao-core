@@ -21,8 +21,7 @@ and checks it (``khai.harness.cv.planner``), and its plan runs one revision (one
     budget: {gpu_hours: 20, wall_clock_s: 172800}
     gpu_devices: [0, 1]       # optional: the worker GPUs (host indexes) the gears use; all when left out
     # gpu_count: 2            # ... or how many GPUs of the worker they use (with gpu_devices: as many)
-    gears: {hpo: {trials: 8}, model: {precisions: [fp16]}}   # optional: what the plan may do after its Data
-                              # Gear, by the name of the gear
+    gears: {hpo: {trials: 8}}  # optional: what the plan may do besides ``workflow``, by the name of the gear
     extra_steps:              # optional: steps of the site's own skills, run too (``ExtraStep``)
       - {uses: label-check, purpose: Check the captions of the mined rows before training}
 
@@ -230,9 +229,8 @@ class Requirements(Document):
     # else every GPU of the worker. The GPU-hour budget counts each of these GPUs (GPUs x hours).
     gpu_count: Optional[GpuCount] = None
     # What the plan may do besides ``workflow``, by the name of the gear, each with the user's answers to its
-    # questions (``{}``: the defaults). ``null``: the user does not want it, although KHAI would add it, such
-    # as the Model Gear for a limit on speed. The plan supervisor decides which gear runs when, and
-    # whether it is worth it. The skill of a gear says what can be asked (``khai.harness.cv.plan.gear``)
+    # questions (``{}``: the defaults). ``null``: the user does not want it. The plan supervisor decides
+    # which gear runs when, and whether it is worth it. The skill of a gear says what can be asked (``khai.harness.cv.plan.gear``)
     gears: Optional[dict[Text, Optional[Object]]] = None
     extra_steps: Optional[list[ExtraStep]] = None  # an empty list: none
     target: Optional[Target] = None

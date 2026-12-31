@@ -196,7 +196,6 @@ def execution_disclosure(constraints: Mapping[str, Any]) -> str:
         f"Execution conditions: configured budget {budget_text}{runtime_text}; worker enforcement is not "
         "verified by this proposal/status. Stop requests may overshoot during detection and shutdown. "
         f"{round_text}. Quality, no-improvement, data, budget or stop rules may end execution earlier. "
-        "Model Gear and deployment are conditional on results, policy and remaining budget. "
         "A deployment target does not guarantee an artifact; completion requires delivered evidence."
     )
 

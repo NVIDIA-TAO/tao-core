@@ -18,7 +18,6 @@ ONE_MORE = {"deft_mining": {"iterations": 3}}
 FOLDERS = ["proxy", "pool", "benchmark"]  # they are read again, because the user may have changed them
 CODE = {  # it runs in a moment
     *("target", "rounds.route", "rounds.collect", "rounds.keep"),
-    *("ladder.pick", "ladder.judge"),
 }
 ROUND = ["rounds.gap", "rounds.mine", "rounds.generate", "rounds.train", "rounds.evaluate"]
 
@@ -78,31 +77,6 @@ def test_one_more_round_runs_only_that_round(cv_gateway):
 
     sql = "SELECT plan_id FROM plans WHERE continues IS NOT NULL"
     assert gateway.plans.past_plans.search(ANNA, sql)["rows"] == [{"plan_id": second}]
-
-
-def test_small_copies_of_the_best_model_of_an_ended_plan(cv_gateway):
-    """The loop stands in the new plan too, but none of its programs runs."""
-    gateway = cv_gateway(model={"gain": 0.004})  # it meets its target in round 2
-    here = {"deployment": {"device": "rtx-pro-6000", "runtime": "trt"}}
-    first = gateway.start(**here, gears={"model": None})
-    assert gateway.finish(first)["status"] == "candidate_found"
-
-    copies = {"gears": {"model": {"precisions": ["fp16"]}}}
-    summary = gateway.service.draft(ANNA, copies, first)["summary"]
-    assert summary["continues"]["different"] == [
-        "the plan may go on with small copies of its best model, at fp16"
-    ]
-    assert "warnings" not in summary
-    second = gateway.start(continues=first, **copies)
-    assert gateway.finish(second)["status"] == "awaiting_decision"
-    assert [programs(gateway, second, number) for number in range(3)] == [FOLDERS, [], []]
-
-    view = gateway.finish(second, "model")
-    assert (view["status"], view["delivery"]["round"]) == ("candidate_found", "model.r1")
-    ladder = [f"ladder.{step}" for step in ("quantize", "evaluate", "export", "compile", "measure")]
-    assert programs(gateway, second, 1, "model") == ladder
-    # only the copy is new to the test set
-    assert programs(gateway, second, 0, "model") == ["disjoint", "small-on-benchmark"]
 
 
 def test_the_test_set_is_not_used_again_without_a_better_model(cv_gateway):

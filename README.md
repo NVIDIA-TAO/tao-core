@@ -6,7 +6,7 @@ KHAI is an agentic system that turns your request for a computer-vision model in
 describe what you need in a chat through the `khai` CLI: the data, the accuracy KPI and how many loops
 to run. KHAI's agents make the request clear, propose a plan and, once you approve it, run it as GPU
 Jobs on a worker machine: the **Data Gear** improves a teacher model on your data with the DEFT loop,
-and the **Model Gear** makes the result deployable. Today the built-in model is `siglip2-pas`, SigLIP 2
+and the operations of the **Model Gear** make a model fast enough for a device. Today the built-in model is `siglip2-pas`, SigLIP 2
 image/text encoders for person attribute search (PAS), for the task `embedding.retrieval.v1`.
 
 This page gets KHAI running. The current limitations are listed in the
