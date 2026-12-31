@@ -5,7 +5,7 @@ never saw.
 
 ```
 task.yaml + run.yaml
-  → start a clean KHAI gateway (new work folder, database and ports)
+  → start a clean KHAI: gateway + GPU worker (new work folder, database and ports)
   → simulated user: request → answers → "I approve this plan"
   → wait for the final report.json
   → embed and score the delivered checkpoint on the hidden test
@@ -25,6 +25,10 @@ uv run khai-eval score --task tasks/pas-retrieval-01.yaml --predictions predicti
 uv run khai-eval summary out/pas-01
 uv run khai-eval summary out/pas-01 out/pas-02      # two KHAI versions in one table
 ```
+
+`run` needs a Linux machine with an NVIDIA GPU and Docker, and a user in the `docker` group (not root). KHAI takes no
+dataset from outside its data store, so the train and proxy data go inside `EVAL_KHAI_DATA`. The hidden test stays
+outside it: `run` refuses to start otherwise.
 
 | Task | What it is |
 |---|---|

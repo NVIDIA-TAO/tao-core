@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """A stand-in for the KHAI gateway: same REST API, same store tables, same delivery files, no model and no GPU.
+With ``--config`` it is the GPU worker instead: it says it is registered and waits.
 
 ``FAKE_SCENARIO`` picks what it does. The table definitions are copied from KHAI v0.1 (harness/cv/loop/store.py and
 integrations/telemetry/store.py), cut to the tables the harness reads.
@@ -18,8 +19,9 @@ from pathlib import Path
 
 SCENARIO = os.environ.get("FAKE_SCENARIO", "happy")
 WORK = Path(os.environ["KHAI_WORK_DIR"])
+CONFIG = sys.argv[2] if sys.argv[1:2] == ["--config"] else None
 LOOP = WORK / "state" / "loop.sqlite"
-TELEMETRY = Path(os.environ["KHAI_DATABASE_PATH"]).with_name("telemetry.sqlite")
+TELEMETRY = Path(os.environ.get("KHAI_DATABASE_PATH", WORK)).with_name("telemetry.sqlite")
 SESSION, PLAN = "session-1", "plan-1"
 
 LOOP_TABLES = """
@@ -158,10 +160,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    if SCENARIO == "no_start":
-        sys.exit("cannot start")
     if leaked := {"KHAI_LEAKED", "EVAL_LEAKED"} & set(os.environ):
         sys.exit(f"settings of the harness's own shell reached the trial: {leaked}")
+    if CONFIG:
+        port = json.loads(Path(CONFIG).read_text())["host_port"]
+        print(f"INFO Registered with host 127.0.0.1:{port} as worker fake (lease 30s)", flush=True)
+        time.sleep(600)
+    if SCENARIO == "no_start":
+        sys.exit("cannot start")
     json.loads((WORK / "site.json").read_text())
     LOOP.parent.mkdir(parents=True)
     with sqlite3.connect(LOOP) as made:

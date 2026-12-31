@@ -16,7 +16,7 @@ TASK = {
     "kpi": {"metric": "retrieval_map", "target": 0.45},
     "hidden_test": {"annotations": "${EVAL_HIDDEN}/annotations.jsonl", "images": "${EVAL_HIDDEN}/images"},
 }
-RUN = {"khai": {"label": "v0.1", "checkout": "/khai", "command": ["khai"]}, "trials": 2}
+RUN = {"khai": {"label": "v0.1", "checkout": "/khai", "command": ["khai"], "worker": ["w"]}, "trials": 2}
 
 
 @pytest.fixture
@@ -81,6 +81,9 @@ def test_a_run_gets_the_defaults(load):
     ({"trials": 0}, "at least 1"),
     ({"trials": 1.5}, "whole number"),
     ({"khai__command": []}, "must not be empty"),
+    ({"khai__worker": []}, "must not be empty"),
+    ({"khai__stores": {"data": "relative"}}, "khai.stores.data"),
+    ({"khai__stores": {"other": "/a"}}, "khai.stores.other"),
     ({"limits": {"poll_seconds": 0}}, "limits.poll_seconds"),
 ])
 def test_a_wrong_run_names_the_field(load, changes, message):

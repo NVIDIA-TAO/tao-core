@@ -15,7 +15,8 @@ PAS = str(ROOT / "tasks" / "pas-retrieval-01.yaml")
 @pytest.fixture(autouse=True)
 def locations(monkeypatch, tmp_path):
     for name in ("EVAL_PAS_DATA", "EVAL_PAS_HIDDEN", "EVAL_PAS_LIGHT_DATA", "EVAL_PAS_LIGHT_HIDDEN",
-                 "EVAL_KHAI_CHECKOUT", "EVAL_KHAI_ENV_FILE", "EVAL_HARNESS"):
+                 "EVAL_KHAI_CHECKOUT", "EVAL_KHAI_ENV_FILE", "EVAL_KHAI_DATA", "EVAL_KHAI_MODELS", "EVAL_HARNESS",
+                 "EVAL_GPU"):
         monkeypatch.setenv(name, str(tmp_path))
 
 

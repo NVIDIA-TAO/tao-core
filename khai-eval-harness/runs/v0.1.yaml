@@ -6,6 +6,10 @@ khai:
   label: khai_v0.1.0
   checkout: ${EVAL_KHAI_CHECKOUT}
   command: ["${EVAL_KHAI_CHECKOUT}/.venv/bin/python", -m, khai.apps.cli.main, gateway, serve]
+  # The GPU worker the gateway sends its jobs to. It needs Docker, from a user in the docker group (not root).
+  worker: ["${EVAL_KHAI_CHECKOUT}/.venv/bin/python", -m, khai.integrations.compute.workers.bootstrap]
+  # KHAI only takes datasets inside its data store. Downloaded models are kept in the other one between trials.
+  stores: {data: "${EVAL_KHAI_DATA}", models: "${EVAL_KHAI_MODELS}"}
   adapter: v01
   # The credentials file: passed to KHAI by path, never read or recorded by the harness.
   env_file: ${EVAL_KHAI_ENV_FILE}

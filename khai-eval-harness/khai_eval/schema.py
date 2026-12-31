@@ -90,13 +90,17 @@ class Task:
 
 @dataclass(frozen=True)
 class Khai:
-    """The KHAI under test. ``checkout``: its ``khai/`` folder. ``command`` starts the gateway there.
+    """The KHAI under test. ``checkout``: its ``khai/`` folder. ``command`` starts the gateway there and ``worker``
+    its GPU worker, which runs the plan's jobs in Docker (the harness adds ``--config``). ``stores``: the ``data``
+    and ``models`` folders KHAI may read, kept between trials; KHAI refuses a dataset outside ``data``.
     ``env_file`` holds the credentials: it is passed to KHAI by path and never read or recorded here."""
 
     label: str
     checkout: str
     command: list[str]
+    worker: list[str]
     adapter: str = "v01"
+    stores: dict[str, str] = field(default_factory=dict)
     env_file: str | None = None
     site_file: str | None = None
     env: dict[str, str] = field(default_factory=dict)
@@ -173,8 +177,11 @@ def load_run(path: str | Path) -> Run:
     run = _load(Run, path)
     if run.trials < 1:
         raise ConfigError(f"{path}: trials: must be at least 1")
-    if not run.khai.command or (run.grader is not None and not run.grader.embed):
-        raise ConfigError(f"{path}: khai.command and grader.embed: must not be empty")
+    if not run.khai.command or not run.khai.worker or (run.grader is not None and not run.grader.embed):
+        raise ConfigError(f"{path}: khai.command, khai.worker and grader.embed: must not be empty")
+    for name, folder in run.khai.stores.items():
+        if name not in ("data", "models") or not Path(folder).is_absolute():
+            raise ConfigError(f"{path}: khai.stores.{name}: only data and models, each an absolute path")
     names = [variant.name for variant in run.variants]
     if not names or len(set(names)) != len(names):
         raise ConfigError(f"{path}: variants: needs at least one, with unique names")

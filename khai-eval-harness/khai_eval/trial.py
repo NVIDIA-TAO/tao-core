@@ -48,6 +48,7 @@ def run_all(task: Task, run: Run, files: dict[str, Path], output: Path, say: Cal
     """Every trial of ``run`` on ``task``. Rows go to ``results.jsonl`` as they finish; an ``infra_invalid`` trial
     is run again, up to ``limits.infra_retries`` times, and stays in the results."""
     adapter_for(run.khai.adapter)
+    _check_stores(task, run)
     if (output / record.RESULTS).exists():
         raise ConfigError(f"{output} already has results: give a new --output")
     record.write_json(output / record.MANIFEST, _manifest(task, run, files))
@@ -68,6 +69,16 @@ def run_all(task: Task, run: Run, files: dict[str, Path], output: Path, say: Cal
                 if not row["infra_invalid"]:
                     break
     return rows
+
+
+def _check_stores(task: Task, run: Run) -> None:
+    """KHAI may read everything in its stores, so the hidden test cannot be in one."""
+    for name, store in run.khai.stores.items():
+        if not Path(store).is_dir():
+            raise ConfigError(f"khai.stores.{name}: {store} is not a folder")
+        for hidden in (task.hidden_test.annotations, task.hidden_test.images) if task.hidden_test else ():
+            if Path(hidden).resolve().is_relative_to(Path(store).resolve()):
+                raise ConfigError(f"the hidden test {hidden} is inside KHAI's {name} store {store}: move it out")
 
 
 def run_trial(task: Task, run: Run, variant: Variant, folder: Path) -> dict[str, Any]:
@@ -231,7 +242,8 @@ def _manifest(task: Task, run: Run, files: dict[str, Path]) -> dict[str, Any]:
         "created": record.utc_now(),
         "harness": record.git_state(record.HARNESS),
         "khai": {"label": run.khai.label, "checkout": run.khai.checkout, "adapter": run.khai.adapter,
-                 "command": run.khai.command, "env_file": run.khai.env_file, "site_file": run.khai.site_file,
+                 "command": run.khai.command, "worker": run.khai.worker, "stores": run.khai.stores,
+                 "env_file": run.khai.env_file, "site_file": run.khai.site_file,
                  **record.git_state(run.khai.checkout)},
         "files": {name: {"path": str(path), "sha256": record.sha256(path)} for name, path in files.items()},
         "hidden_test_sha256": hidden_sha,

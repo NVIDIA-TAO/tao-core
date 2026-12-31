@@ -43,11 +43,11 @@ def go(files):
         facts=[Fact("gpu_budget", "budget", "40 GPU-hours")], answer_key=AnswerKey(["gpu_budget"]),
         anchors=Anchors(0.3, 0.95), noise_floor=0.01,
         hidden_test=HiddenTest(str(files / "hidden" / "annotations.jsonl"), str(files / "hidden")))
-    khai = Khai("fake", str(files), [sys.executable, str(FAKE)])
+    khai = Khai("fake", str(files), [sys.executable, str(FAKE)], [sys.executable, str(FAKE)])
     grader = Grader([sys.executable, str(files / "embed.py"), "{checkpoint}", "{data}", "{output}"])
     limits = Limits(max_turns=5, turn_seconds=10, start_seconds=20, poll_seconds=0.05, stop_seconds=1)
 
-    def start(scenario, trials=1, limits=limits, grader=grader, **changes):
+    def start(scenario, trials=1, limits=limits, grader=grader, khai=khai, **changes):
         env = {"FAKE_SCENARIO": scenario, "FAKE_HIDDEN": str(files / "hidden"), "FAKE_MARKER": str(files / "marker")}
         run = Run(khai, trials, [Variant("full", env)], grader, limits)
         return run_all(replace(task, **changes), run, {"task": files / "task.yaml"}, files / "out", lambda _: None)
@@ -99,6 +99,46 @@ def test_machine_failures_have_no_grade_and_are_run_again(go, scenario, reason):
     rows = go(scenario)
     assert [(row["grade"], row["infra_invalid"], row["attempt"]) for row in rows] == [(None, True, 1), (None, True, 2)]
     assert reason in rows[0]["reasons"][0]
+
+
+def worker(script):
+    return Khai("fake", ".", [sys.executable, str(FAKE)], [sys.executable, "-c", script])
+
+
+@pytest.mark.parametrize("script, reason", [
+    ("raise SystemExit(1)", "GPU worker stopped while starting"),
+    ("import time; print('Connecting', flush=True); time.sleep(60)", "GPU worker was not ready in 2 s")])
+def test_without_a_registered_gpu_worker_the_machine_is_to_blame(go, script, reason):
+    limits = Limits(start_seconds=2, infra_retries=0)
+    rows = go("happy", limits=limits, khai=worker(script))
+    assert [(row["grade"], row["infra_invalid"]) for row in rows] == [(None, True)]
+    assert reason in rows[0]["reasons"][0]
+
+
+def test_a_gpu_worker_that_dies_during_the_plan_is_a_crash(go):
+    row = go("never", khai=worker("import time; print('Registered with host', flush=True); time.sleep(3)"))[0]
+    assert (row["grade"], row["infra_invalid"], row["may_still_run"]) == ("F", False, True)
+    assert "KHAI crashed while the plan was running" in row["reasons"]
+
+
+def test_khai_and_its_worker_get_the_stores_and_nothing_else(go, files):
+    for name in ("data", "models"):
+        (files / name).mkdir()
+    stores = {"data": str(files / "data"), "models": str(files / "models")}
+    command = [sys.executable, str(FAKE)]
+    assert go("happy", khai=Khai("fake", str(files), command, command, stores=stores))[0]["grade"] == "T"
+    trial = files / "out" / "trials" / "full-1"
+    site = json.loads((trial / "khai-work" / "site.json").read_text())
+    assert {name: store["root"] for name, store in site["stores"].items()} == stores
+    config = json.loads((trial / "worker" / "worker.json").read_text())
+    assert config["allowed_mount_roots"] == [str(trial / "khai-work"), *stores.values()]
+    assert (config["host"], config["data_dir"]) == ("127.0.0.1", str(trial / "khai-work"))
+
+
+def test_a_hidden_test_inside_a_store_is_refused(go, files):
+    command = [sys.executable, str(FAKE)]
+    with pytest.raises(ConfigError, match="is inside KHAI's data store"):
+        go("happy", khai=Khai("fake", str(files), command, command, stores={"data": str(files)}))
 
 
 def test_a_machine_failure_that_passes_leaves_one_graded_trial(go):

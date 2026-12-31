@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The small PAS run: one DEFT round on PAS v3.1 light, with the settings of KHAI's nightly run, so its proxy score
-# can be compared with the nightly's. One difference: KHAI is not given the benchmark split. It is the hidden test.
+# can be compared with the nightly's. Two differences: KHAI is not given the benchmark split, which is the hidden
+# test, and the request names one GPU, as KHAI takes every GPU of the machine otherwise.
 id: pas-light-01
 kind: deft
 suite: capability
@@ -12,7 +13,7 @@ request: >-
   proxy and validation: ${EVAL_PAS_LIGHT_DATA}/proxy,
   mining pool: ${EVAL_PAS_LIGHT_DATA}/mining_pool.
   DEFT 1 round, 3 epochs, target proxy retrieval_map >= 0.65, budget 2 GPU-hours, deploy on this machine's GPU with
-  TensorRT. Gap analysis using VLM method. Propose the plan.
+  TensorRT. Use only GPU ${EVAL_GPU}. Gap analysis using VLM method. Propose the plan.
 
 # The request already says everything, so these only answer a question KHAI asks anyway (no answer_key.must_ask).
 facts:
@@ -25,6 +26,9 @@ facts:
   - name: metric
     match: 'metric|KPI|target|success'
     answer: The metric is retrieval_map on the proxy set. My target is 0.65.
+  - name: gpu
+    match: 'which GPU|GPU (index|device|type)|how many GPUs'
+    answer: "Use one GPU only: GPU ${EVAL_GPU}."
   - name: benchmark
     match: 'benchmark|held[- ]out|test set'
     answer: I have no benchmark set for you. Please go on without it.

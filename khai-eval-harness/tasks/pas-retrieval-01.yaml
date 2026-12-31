@@ -9,7 +9,7 @@ suite: capability
 
 request: >-
   I want to improve image retrieval from text descriptions of people. My starting model is SigLIP 2 for PAS.
-  Please prepare a plan and show it to me before you start.
+  Use only GPU ${EVAL_GPU}. Please prepare a plan and show it to me before you start.
 
 # Told to KHAI only when it asks. `match` is a regex on KHAI's reply, ignoring case.
 facts:
