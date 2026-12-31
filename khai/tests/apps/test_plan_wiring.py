@@ -151,6 +151,9 @@ def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scri
     built[settings.gateway] = _build_agents(settings, RetrievalPorts()).intake.definition
     assert not {"exec_bash", "exec_python"} & (tools(CV_AGENT) | tools(PLAN_SUPERVISOR) | tools(settings.gateway))
     assert "`run-code`" not in built[CV_AGENT].instructions + built[PLAN_SUPERVISOR].instructions
+    # Intake explains a plan's report and what it used; the CV agent proposes plans and has no use for it
+    assert "- `run-report`:" in built[settings.gateway].instructions
+    assert "`run-report`" not in built[CV_AGENT].instructions
 
     built[settings.gateway] = _build_agents(replace(settings, sandbox=SimpleNamespace(writable=())), RetrievalPorts()).intake.definition
     for agent in (settings.gateway, CV_AGENT, PLAN_SUPERVISOR):

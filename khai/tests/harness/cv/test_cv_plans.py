@@ -73,6 +73,10 @@ def test_a_plan_that_meets_its_target_delivers_its_best_model(cv_gateway):
     score = found["test"]["score"]
     assert (score["winner"], score["baseline"], score["of"]) == (1.0, 0.5, 4)
     assert found["gpu_hours"]["used"] > 0 and found["gpu_hours"]["test_set"] > 0
+    used = found["cost"]  # what the plan used, for Intake to explain (the skill run-report)
+    assert used["plan"]["gpu_hours"] == found["gpu_hours"]["used"]
+    assert [one["round"] for one in used["by_round"]] == ["r1", "r2"]
+    assert all(0 < one["gpu_hours"] <= used["plan"]["gpu_hours"] for one in used["by_round"])
 
     delivered = {*FAILURES, *MODEL_FILES, "root_cause_report_round_02.md"}
     assert set(found["files"]) == delivered
@@ -84,6 +88,10 @@ def test_a_plan_that_meets_its_target_delivers_its_best_model(cv_gateway):
     assert file_sha256(folder.path / "training" / "training_log.jsonl") == log["sha256"]
     assert folder.report[0] == f"# KHAI run {plan_id}: reached the target"
     assert folder.read("report.json")["header"]["target_met"] is True
+    standing = folder.read("report.json")["root_cause_standing"]  # from the ledger of the last gap analysis
+    ledger = folder.read("root_cause_ledger.json")
+    assert (standing["latest_round"], standing["found"]) == (2, len(ledger["causes"]))
+    assert "## I. Root cause to result" in folder.report and "## II. Root cause analysis" in folder.report
 
     [(event, text)] = gateway.told(plan_id)
     assert event == "ended"
@@ -134,8 +142,8 @@ def test_a_plan_ends_well_when_nothing_is_left_to_fix(cv_gateway, until, best, o
     advice = [cause["suggestion"]["action"] for cause in causes]
     assert advice == ([] if best == "start" else ["mine", "generate"])
 
-    aimed_at = f"| {last['round']} | nothing: no failure is left |"
-    assert any(line.startswith(aimed_at) for line in folder.report)
+    aimed_at = "| nothing: no failure is left |"  # in the rounds summary
+    assert any(line.startswith(f"| {last['round']} |") and aimed_at in line for line in folder.report)
     [(_, told)] = gateway.told(plan_id)
     assert f"has ended {over}, because the gap analysis found nothing left to fix." in told
     assert NOTHING_LEFT in told
@@ -147,10 +155,11 @@ def test_a_plan_whose_failures_need_a_person_shows_them(cv_gateway):
     found, report = gateway.finish(plan_id)["delivery"], Folder(gateway, plan_id).report
     look = "look at the failures in the gap report: no rule for the failures of the kind nobody.knows"
     assert (found["stop"], found["round"], found["next"]) == ("needs_review", "start", [look])
-    assert "| RC-01 | accessory=black hat | n/a (2 affected in r1) | open |" in report
-    assert "| RC-02 | accessory=black bag | n/a (1 affected in r1) | open |" in report
-    aimed_at = "| r1 | nothing: a person has to look at the failures first |"
-    assert any(line.startswith(aimed_at) for line in report)
+    # each cause's row, in the root-cause report of the ledger, has the share that the run gives it
+    assert any("| accessory=black hat |" in line and "| n/a (2 affected in r1) |" in line for line in report)
+    assert any("| accessory=black bag |" in line and "| n/a (1 affected in r1) |" in line for line in report)
+    aimed_at = "| nothing: a person has to look at the failures first |"  # in the rounds summary
+    assert any(line.startswith("| r1 |") and aimed_at in line for line in report)
     assert not any("every failure goes to mining" in line for line in report)  # nothing was mined
 
 

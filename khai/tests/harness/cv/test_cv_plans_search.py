@@ -237,7 +237,8 @@ def test_a_trial_that_fails_is_left_out(cv_gateway):
     assert "failed" not in first and (best["kept"], best["trial"]) == (True, found["round"])
     report = folder.report
     assert "- hpo.r2 failed: the loss is not a number (op_failed)" in report
-    [row] = [line for line in report if line.startswith("| hpo.r2 |")]
+    rounds = report[: report.index("### Rounds summary")]  # that table has a row of each round again
+    [row] = [line for line in rounds if line.startswith("| hpo.r2 |")]
     assert row.endswith(" | failed |")
 
 
@@ -278,7 +279,9 @@ def test_a_plan_that_is_stopped_in_its_search_delivers_the_best_trial_so_far(cv_
     gateway.run(plan_id, "hpo", strict(gateway, plan_id))
     gateway.carry_on(plan_id)
     told = [text for event, text in gateway.told(plan_id) if event == "progress"]
-    assert told[-1].endswith("0.600 on the proxy set; the best one before it had 0.500.")
+    said, used = told[-1].rsplit("; it used ", 1)  # what the round has brought, then what it has used
+    assert said.endswith("0.600 on the proxy set; the best one before it had 0.500")
+    assert used.endswith(" hours.") and " GPU-hours" in used
     assert "trial 2 of 4 (train.optim.scheduler " in told[-1]
 
     gateway.service.post_command(ANNA, gateway.key(), plan_id, CommandKind.STOP, "that is enough")

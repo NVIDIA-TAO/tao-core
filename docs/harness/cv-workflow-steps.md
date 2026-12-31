@@ -176,9 +176,15 @@ the step; exit codes 2 and 3 are `bad_request`; anything else is `program_error`
 | `khai.measurement` | How fast these engines are, and how much memory they take | `checkpoint`, `holds` |
 | `khai.deployable` | A small copy that meets everything, with all that belongs to it | `checkpoint`, `precision`, `evaluation` |
 | `khai.fit-rungs` | Every copy so far, with its numbers and with what it misses | |
+| `khai.model-usage` | What a step used of a model that it calls itself (requests, input and output tokens), in all and for each failure group (`by_group`, optional) | `calls`, `input_tokens` |
 
 The first three are stored files. KHAI keeps the others as JSON, and checks them too when a program of another skill
 wrote them.
+
+The report adds up every output in the format `khai.model-usage` of the steps of a round: the tokens of the models that
+the steps call themselves (the "step models", such as the gap analysis's VLM), beside the planning model's. Any step
+can give one: name it in the outputs of its card (`model_usage: {format: khai.model-usage, from: result.…, required:
+false}`). A try that an earlier plan did is not counted again.
 
 ## How it is tested
 

@@ -39,7 +39,7 @@ from khai.harness.agents.feedback_agent import (
     feedback_agent_binding,
     feedback_agent_definition,
 )
-from khai.harness.agents.intake import IntakeAgent, intake_definition
+from khai.harness.agents.intake import REPORT_SKILL, IntakeAgent, intake_definition
 from khai.harness.agents.plan_observations import plan_observations_binding
 from khai.harness.agents.plan_supervisor import (
     PlanSupervisor,
@@ -887,7 +887,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     skills = replace(load_skills(plans.skills.root), questions=questions)
     scripts = (SANDBOX_SKILL,) if settings.sandbox is not None else ()
     readable = (*skills.masters(), *scripts)
-    for_planning = skills.only(readable, "planning")
+    for_planning = skills.only((*readable, REPORT_SKILL), "planning")
     registry.register(skills.binding())
     registry.register(for_planning.binding())
     cv_definition = cv_agent_definition(
@@ -913,7 +913,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
 
         cv_definition, gateway_definition = with_scripts(cv_definition), with_scripts(gateway_definition)
     cv_definition = for_planning.add_to(cv_definition, readable)
-    gateway_definition = for_planning.add_to(gateway_definition, readable)
+    gateway_definition = for_planning.add_to(gateway_definition, (*readable, REPORT_SKILL))
     feedback = feedback_agent_definition(agent_model, internal)
     definitions = AgentCatalog(definitions=(cv_definition, feedback, gateway_definition))
     if policy is not None:

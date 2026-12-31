@@ -5,7 +5,9 @@ that belongs to it.
 
 KHAI makes all of it from what the workflow engine has saved, so no number in it comes from an agent:
 
-- ``report.json`` and ``report.md``: the report (``khai.harness.cv.report.record``), new after each round
+- ``report.json`` and ``report.md``: the report (``khai.harness.cv.report.record``), new after each round,
+  with the KPI and the cost (GPU-hours, hours, planning-model tokens) of each round
+- ``report.html``: the same report as one page (``khai.harness.cv.report.page``), written with it
 - ``model_card.json``: the model, its targets, its score on the test set, the training settings that a search
   found for it, and the names of the other files
 - ``<model>.model``: the best model, when the plan trains one
@@ -38,10 +40,10 @@ from khai.harness.cv.plan.models import GEARS
 from khai.harness.cv.plan.prepare import MODELS, SKIPPED
 from khai.harness.cv.plan.results import delivered_copy, gear_result, judged_targets
 from khai.harness.cv.plan.spec import DATA_GEAR, PlannedWork, kind_of
-from khai.harness.cv.report import record, root_causes
+from khai.harness.cv.report import page, record, root_causes
 from khai.harness.cv.report.files import DeliveryFiles
 from khai.harness.cv.report.layout import GAP_REPORT_FILE, MODEL_CARD
-from khai.harness.cv.report.rounds import RunRounds, mined_by_kind
+from khai.harness.cv.report.rounds import RunRounds, Usage, mined_by_kind
 from khai.harness.cv.report.steps import Tries, gears_read, in_short, run_steps
 from khai.harness.cv.rules import ROUTE
 from khai.harness.cv.targets import ACCURACY, MEASURED, engine_numbers
@@ -86,7 +88,6 @@ _NOT_SCORED = {
     Reason.USER.value: "the user stopped the plan first",
 }
 
-Usage = Callable[[str], Mapping[str, int] | None]
 
 
 class PlanReports:
@@ -103,7 +104,7 @@ class PlanReports:
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.plans, self.store, self.objects, self.usage, self.clock = plans, store, objects, usage, clock
-        self.rounds = RunRounds(store, objects)
+        self.rounds = RunRounds(store, objects, usage)
 
     def write(self, facts: PlanFacts, work: PlannedWork, verdict: Verdict, gears: "Gears") -> None:
         """Write the report of a plan that goes on. ``verdict``: how its results stand now. ``gears``: what
@@ -166,6 +167,7 @@ class _Delivery:
             "model_size": {"bytes": card["size_bytes"], "text": card["size"]} if card["file"] else None,
             "model_card": str(self.folder / MODEL_CARD),
             "report": str(self.folder / record.REPORT_FILE),
+            "page": str(self.folder / record.PAGE_FILE),
             "record": str(self.folder / record.RECORD_FILE),
             "files": sorted(_names(card)),
             "stop": made["header"]["stop"]["case"],
@@ -178,6 +180,8 @@ class _Delivery:
                 "budget": made["constraints"]["budget"]["limit"],
                 "test_set": self._test_hours(),
             },
+            "planning_model": made["cost"].get("planning_model"),
+            "cost": record.costs(made),
             "outcome": made["outcome"],
             "next": [one["what"] for one in made["next_actions"] if one["who"] == "you"],
             "can_continue": made["resume"]["new_plan"] is not None,
@@ -193,7 +197,9 @@ class _Delivery:
         state = record.RUNNING if card is None else record.FINAL
         made = record.build(self._facts_of(card), state, self.gears)
         self.files.save(record.RECORD_FILE, json.dumps(made, indent=2))
-        self.files.save(record.REPORT_FILE, record.render(made, self.gears))
+        text = record.render(made, self.gears)
+        self.files.save(record.REPORT_FILE, text)
+        self.files.save(record.PAGE_FILE, page.render(made, text))
         return made
 
     def _facts_of(self, card: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -227,9 +233,31 @@ class _Delivery:
             "trains": work.trains,
             "suggestions": self._suggestions(),
             "planning_model": self.site.usage(plan.plan_id) if self.site.usage else None,
+            "planning_model_outside_rounds": self._outside_rounds(attempts),
             "wall_seconds": until - plan.started_at if plan.started_at is not None else None,
             "outcome": None if work.is_loop else self._outcome(card),
+            "root_cause_standing": self._standing() if work.is_loop else None,
             "test": None if card is None else self._test_set(),
+        }
+
+    def _outside_rounds(self, attempts: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+        """What the planning model did outside the rounds: ``before`` the first one began (making the
+        plan), ``after`` the last one ended (the test set, the end); None when nobody counts its calls. Before
+        a round has begun everything is ``before``; while one goes on nothing is ``after`` yet."""
+        usage = self.site.usage
+        if usage is None:
+            return None
+        plan_id = self.plan.plan_id
+        rounds = [one["cost"] for attempt in attempts for one in attempt["rounds"]]
+        windows = [(cost.get("started_at"), cost.get("ended_at")) for cost in rounds]
+        starts = [start for start, _ in windows if start is not None]
+        if not starts:
+            return {"before": _counted(usage(plan_id)), "after": None}
+        ends = [end for _, end in windows]
+        last = None if any(end is None for end in ends) else max(ends)
+        return {
+            "before": _counted(usage(plan_id, until=min(starts))),
+            "after": None if last is None else _counted(usage(plan_id, since=last)),
         }
 
     def _suggestions(self) -> list[str]:
@@ -436,6 +464,20 @@ class _Delivery:
             log_event(_LOGGER, "plan.root_cause_report_skipped", plan_id=plan_id, error=repr(error))
         return files
 
+    def _standing(self) -> dict[str, Any] | None:
+        """Where the root causes stand in the ledger of the last gap analysis (``root_causes.standing``); None
+        without a ledger, or with one of another version."""
+        analysis = self._last_analysis()
+        reference = analysis.outputs.get("ledger") if analysis is not None and analysis.outputs else None
+        if reference is None:
+            return None
+        try:
+            return root_causes.standing(self.site.objects.read_json(bare(reference)))
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError) as error:  # of another version
+            plan_id = self.plan.plan_id
+            log_event(_LOGGER, "plan.root_cause_standing_skipped", plan_id=plan_id, error=repr(error))
+            return None
+
     def _trained(self) -> Mapping[str, Any] | None:
         """The delivered model as it was trained: for a small copy the model that it was made from."""
         if self.copy is None:
@@ -568,6 +610,11 @@ def stop_name(work: PlannedWork, gear: "Gear", reason: str | None) -> str | None
     if reason == "target_met" and not work.has_target:
         return Reason.COMPLETED.value  # the first small copy fits, because nobody has asked for more
     return _REASONS.get(reason, reason)
+
+
+def _counted(usage: Mapping[str, int] | None) -> dict[str, int]:
+    """A count of the planning model's calls, empty ones included (no call is 0, not None)."""
+    return {name: int((usage or {}).get(name) or 0) for name in ("calls", "input_tokens", "output_tokens")}
 
 
 def _agreed(settings: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:

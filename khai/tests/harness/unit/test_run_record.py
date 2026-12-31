@@ -30,6 +30,19 @@ def render(record):
     return run_record.render(record, GEARS)
 
 
+def summary_of(report):
+    """The rounds summary of a report, row by row (by the first cell), each row by the head of its column."""
+    lines = report.splitlines() if isinstance(report, str) else report
+    start = lines.index("### Rounds summary") + 2
+    rows = []
+    for line in lines[start:]:
+        if not line.startswith("|"):
+            break
+        rows.append([cell.strip() for cell in line.strip().strip("|").split("|")])
+    heads = rows[0]
+    return {row[0]: dict(zip(heads, row, strict=True)) for row in rows[2:]}
+
+
 def _group(identity, label, failing, before, after):
     return {
         "kind": "attribute.violation",
@@ -154,7 +167,7 @@ def test_a_final_record_answers_the_first_screen_from_rules_and_measurements():
     assert (cost["wall_hours"], cost["planning_model"]["calls"], cost["images_added"]) == (1.5, 9, 600)
     report = render(record)
     assert report.startswith("# KHAI run plan-1: short of the target")
-    assert "planning model: 9 calls, 35,077 input and 900 output tokens" in report
+    assert "planning model: 9 calls, 35,977 tokens" in report  # input and output together
     assert "0.600 → 0.620 (+0.020 ± 0.010, 100 searches); target ≥ 0.900, short by 0.280" in report
     row = "| RC-01 | top outer type=shirt | 50% (20 of 40 in r1) | 0.100 → 0.300 | +0.100 | improved |"
     assert row in report
@@ -181,6 +194,167 @@ def test_a_v0_3_record_with_the_gear_agents_decision_provenance_renders_without_
         },
     }
     assert render(saved) == render(record)
+
+
+def test_each_round_reports_its_kpi_beside_its_gpu_hours_hours_and_planning_model_tokens():
+    first = _round(1, [], 0.5, 0.6)
+    tokens = {"calls": 4, "input_tokens": 12000, "output_tokens": 300}
+    first["cost"] |= {"wall_hours": 0.75, "planning_model": tokens}
+    second = _round(2, [], 0.6, 0.62)  # recorded before v0.20: no hours and tokens of its own
+    record = build(_plan([first, second]), run_record.FINAL)
+
+    one, two = record["iterations"].values()
+    assert (one["gpu_hours"], one["wall_hours"], one["planning_model"]) == (0.5, 0.75, tokens)
+    assert (two["gpu_hours"], two["wall_hours"], two["planning_model"]) == (0.5, None, None)
+    report = render(record).splitlines()
+    cost = "1.200 of 2 GPU-hours, 1.500 hours, 35,977 planning-model tokens in 9 calls"
+    assert f"- **Cost:** {cost}" in report
+    rows = summary_of(report)
+    assert list(rows) == ["start", "r1", "r2", "**total**"]
+    assert "Planning-model tokens" in rows["r1"] and "Rows added" in rows["r1"]
+    assert "Choice" not in rows["r1"] and "Verifier pass" not in rows["r1"]  # no round has them
+    pick = ("Tuning retrieval_map, before → after", "Change ± 95%", "GPU-hours", "Hours",
+            "Planning-model calls", "Planning-model tokens", "Step-model tokens", "Kept")
+    assert [rows["r1"][name] for name in pick] == [
+        "0.500 → 0.600", "+0.100 ± 0.010", "0.500", "0.750", "4", "12,300", "n/a", "yes",
+    ]
+    assert [rows["r2"][name] for name in pick] == [
+        "0.600 → 0.620", "+0.020 ± 0.010", "0.500", "n/a", "n/a", "n/a", "n/a", "yes",
+    ]
+    # the total: the plan's KPI and change, the rounds added up (no hours: r2 has none), the plan's tokens
+    assert [rows["**total**"][name] for name in pick] == [
+        "0.500 → 0.620", "+0.120", "1.000", "n/a", "9", "35,977", "n/a", "2 of 2 kept",
+    ]
+    assert rows["start"]["Tuning retrieval_map, before → after"] == "0.500"
+
+
+def test_the_planning_models_rows_outside_the_rounds_add_up_to_the_plans_count():
+    first = _round(1, [], 0.5, 0.6)
+    tokens = {"calls": 4, "input_tokens": 12000, "output_tokens": 300}
+    first["cost"] |= {"wall_hours": 0.75, "planning_model": tokens}
+    plan = _plan([first])  # the plan's count: 9 calls, 35,077 input and 900 output tokens
+    plan["planning_model_outside_rounds"] = {
+        "before": {"calls": 3, "input_tokens": 20000, "output_tokens": 400},
+        "after": {"calls": 1, "input_tokens": 1000, "output_tokens": 100},
+    }
+    record = build(plan, run_record.FINAL)
+    outside = record["cost"]["planning_model_outside_rounds"]
+    assert outside["between"] == {"calls": 1, "input_tokens": 2077, "output_tokens": 100}
+    rows = summary_of(render(record))
+    assert list(rows) == [
+        "start", "before the rounds", "r1", "between rounds", "after the rounds", "**total**",
+    ]
+    calls = [rows[name]["Planning-model calls"] for name in rows]
+    assert calls == ["", "3", "4", "1", "1", "9"]  # 3 + 4 + 1 + 1: the plan's 9
+    tokens = [rows[name]["Planning-model tokens"] for name in rows]
+    assert tokens == ["", "20,400", "12,300", "2,177", "1,100", "35,977"]
+    assert set(rows["between rounds"].values()) == {"between rounds", "", "1", "2,177"}  # its own cells only
+
+
+def test_a_round_still_going_has_no_row_after_the_rounds():
+    plan = _plan([_round(1, [], 0.5, 0.6)], status="running", card=False)
+    everything = {"calls": 9, "input_tokens": 35077, "output_tokens": 900}
+    plan["planning_model_outside_rounds"] = {"before": everything, "after": None}
+    report = render(build(plan, run_record.RUNNING))
+    rows = summary_of(report)
+    assert rows["before the rounds"]["Planning-model tokens"] == "35,977"
+    assert "after the rounds" not in report and "between rounds" not in report
+
+
+def test_the_tokens_of_the_step_models_are_told_for_each_round_and_each_root_cause():
+    shirt = {"calls": 30, "input_tokens": 60000, "output_tokens": 1500}
+    first = _round(1, [_group(*SHIRT, 12, 0.1, 0.4), _group(*GREY, 10, 0.2, 0.22)], 0.5, 0.6)
+    used = {"calls": 40, "input_tokens": 80000, "output_tokens": 2000, "by_group": {SHIRT[1]: shirt}}
+    first["cost"] |= {"step_model": used}
+    second = _round(2, [_group(*SHIRT, 10, 0.4, 0.45)], 0.6, 0.62)
+    second["cost"] |= {"step_model": {"calls": 10, "input_tokens": 20000, "output_tokens": 500, "by_group": {
+        SHIRT[1]: {"calls": 10, "input_tokens": 20000, "output_tokens": 500},
+        "a group that no failure names": {"calls": 1, "input_tokens": 1, "output_tokens": 1},
+    }}}
+    record = build(_plan([first, second]), run_record.FINAL)
+
+    assert record["iterations"]["r1"]["step_model"]["calls"] == 40
+    assert record["cost"]["step_model"] == {
+        "calls": 50,
+        "input_tokens": 100000,
+        "output_tokens": 2500,
+        "by_group": {
+            "a group that no failure names": {"calls": 1, "input_tokens": 1, "output_tokens": 1},
+            SHIRT[1]: {"calls": 40, "input_tokens": 80000, "output_tokens": 2000},
+        },
+    }
+    shirt_cause, grey_cause = record["root_causes"].values()
+    assert shirt_cause["step_model"] == {"calls": 40, "input_tokens": 80000, "output_tokens": 2000}
+    assert grey_cause["step_model"] is None  # the VLM checked none of its claims
+    report = render(record)
+    assert "35,977 planning-model tokens in 9 calls, 102,500 step-model tokens in 50 calls" in report
+    rows = summary_of(report)
+    pick = ("Root causes found / worked on / improved", "Step-model calls", "Step-model tokens")
+    # r1 found both causes, worked on both and improved the shirt; r2 worked on the shirt alone
+    assert [rows["r1"][name] for name in pick] == ["2 / 2 / 1", "40", "82,000"]
+    assert [rows["r2"][name] for name in pick] == ["0 / 1 / 0", "10", "20,500"]
+    assert [rows["**total**"][name] for name in pick] == ["2 / 2 / 1", "50", "102,500"]  # each cause once
+    assert "| RC-01 | top outer type=shirt | " in report and " | 40 | 82,000 | " in report
+    assert "step models: 50 calls, 102,500 tokens" in report
+
+
+def test_what_the_plan_used_is_given_to_the_agent_that_explains_it_by_plan_round_and_cause():
+    first = _round(1, [_group(*SHIRT, 12, 0.1, 0.4)], 0.5, 0.6)
+    shirt = {"calls": 30, "input_tokens": 60000, "output_tokens": 1500}
+    first["cost"] |= {
+        "wall_hours": 0.75,
+        "planning_model": {"calls": 4, "input_tokens": 12000, "output_tokens": 300},
+        "step_model": {
+            "calls": 40, "input_tokens": 80000, "output_tokens": 2000, "by_group": {SHIRT[1]: shirt}
+        },
+    }
+    second = _round(2, [], 0.6, 0.62)  # recorded before v0.20: nobody counted its model calls
+    plan = _plan([first, second])
+    plan["planning_model_outside_rounds"] = {
+        "before": {"calls": 3, "input_tokens": 20000, "output_tokens": 400},
+        "after": {"calls": 1, "input_tokens": 1000, "output_tokens": 100},
+    }
+    used = run_record.costs(build(plan, run_record.FINAL))
+
+    assert used["plan"] == {
+        "gpu_hours": 1.2,
+        "wall_hours": 1.5,
+        "planning_model": {"calls": 9, "input_tokens": 35077, "output_tokens": 900},
+        "step_model": {"calls": 40, "input_tokens": 80000, "output_tokens": 2000},  # without its groups
+    }
+    assert used["outside_rounds"]["between"] == {"calls": 1, "input_tokens": 2077, "output_tokens": 100}
+    assert used["by_round"] == [
+        {
+            "round": "r1",
+            "gear": "data",
+            "gpu_hours": 0.5,
+            "wall_hours": 0.75,
+            "planning_model": {"calls": 4, "input_tokens": 12000, "output_tokens": 300},
+            "step_model": {"calls": 40, "input_tokens": 80000, "output_tokens": 2000},
+        },
+        {
+            "round": "r2",
+            "gear": "data",
+            "gpu_hours": 0.5,
+            "wall_hours": None,
+            "planning_model": None,
+            "step_model": None,
+        },
+    ]
+    assert used["by_cause"] == [{"cause": "RC-01", "group": SHIRT[1], "step_model": shirt}]
+
+
+def test_a_plan_whose_model_calls_nobody_counts_says_so_in_its_cost():
+    plan = _plan([_round(1, [], 0.5, 0.6)])
+    plan["planning_model"] = None
+    report = render(build(plan, run_record.FINAL))
+    cost = "1.200 of 2 GPU-hours, 1.500 hours, planning-model tokens not recorded"
+    assert f"- **Cost:** {cost}" in report
+
+
+def test_a_plan_without_rounds_has_no_table_of_their_cost():
+    report = render(build(_plan([], card=False), run_record.RUNNING))
+    assert "### Rounds summary" not in report and "- **Cost so far:** " in report
 
 
 def test_a_cause_keeps_its_id_across_rounds_and_pauses_after_two_unclear_attempts():
@@ -228,7 +402,10 @@ def test_the_report_of_a_model_that_searches_nothing_does_not_speak_of_searches(
     assert "miou 0.830 on the held-out benchmark, 24 samples, independent of tuning" in report
     assert "| Cause | Group | Share of failures | Status |\n|---|---|---|---|\n" in report
     assert "| RC-01 | class=road | 30% (12 of 40 in r1) | open |" in report
-    assert "| r1 | all failed samples | 1,000 | 600 | 0.710 → 0.840 |" in report
+    one = summary_of(report)["r1"]
+    assert (one["Aimed at"], one["Rows added"], one["Tuning miou, before → after"]) == (
+        "all failed samples", "600", "0.710 → 0.840",
+    )
     for word in ("searches", "queries", "mAP", "seeds"):
         assert word not in report
 
@@ -277,7 +454,10 @@ def test_a_round_that_ended_early_aimed_at_nothing(cause, aimed_at):
         "r1": ("all failed samples", "searched the data pool"),
         "r2": (aimed_at, "ended the rounds"),
     }
-    assert f"| r2 | {aimed_at} | n/a | n/a | 0.620 → n/a |" in render(record)
+    two = summary_of(render(record))["r2"]
+    assert (two["Aimed at"], two["Rows added"], two["Tuning retrieval_map, before → after"]) == (
+        aimed_at, "n/a", "0.620 → n/a",
+    )
 
 
 def test_a_round_that_did_nothing_about_a_cause_is_no_attempt():
@@ -350,7 +530,10 @@ def test_a_round_that_mines_and_generates_is_reported_with_both_and_each_cause_r
     report = render(record)
     assert f"- r1: mine; {mine['choice_reason']}" in report
     assert f"- r2: mine + generate; {both['choice_reason']}" in report
-    assert "| r2 | mine + generate | 120 | 40 | 160 |" in report
+    two = summary_of(report)["r2"]
+    assert [two[name] for name in ("Choice", "Mined", "Generated", "Rows added")] == [
+        "mine + generate", "120", "40", "160",
+    ]
     # rows, not images: a synthetic image has several captioned rows, as a pool image can
     assert "760 samples (rows) added to training;" in report
     assert "images added" not in report
@@ -498,15 +681,18 @@ def test_the_report_tabulates_each_rounds_new_samples_its_training_set_and_its_s
             "kept": False,
         },
     ]
-    report = render(record)
-    assert (
-        "| Round | Choice | Mined | Generated | Added | Training set | Synthetic in it | Verifier pass "
-        "| SDG time | mAP | rank-1 | rank-5 | Kept |" in report
-    )
-    assert "| start |  |  |  |  |  |  |  |  | 0.600 | 0.700 | 0.900 |  |" in report
-    assert "| r1 | mine | 600 | 0 | 600 | 600 | 0 | n/a | n/a | 0.620 | 0.720 | 0.910 | yes |" in report
-    sdg_cells = "40% of 25 judged | 12.5 min"
-    assert f"| r2 | generate | 0 | 40 | 40 | 640 | 40 | {sdg_cells} | 0.610 | 0.710 | 0.920 | no |" in report
+    rows = summary_of(render(record))  # the rounds summary has the data of each round beside its scores
+    pick = ("Choice", "Mined", "Generated", "Rows added", "Training set (synthetic)", "Verifier pass",
+            "SDG time", "Tuning retrieval_map, before → after", "rank-1 after", "rank-5 after", "Kept")
+    assert [rows["start"][name] for name in pick] == [*[""] * 7, "0.600", "0.700", "0.900", ""]
+    assert [rows["r1"][name] for name in pick] == [
+        "mine", "600", "0", "600", "600 (0)", "", "", "0.600 → 0.620", "0.720", "0.910", "yes",
+    ]
+    assert [rows["r2"][name] for name in pick] == [
+        "generate", "0", "40", "40", "640 (40)", "40% of 25 judged", "12.5 min", "0.620 → 0.610", "0.710",
+        "0.920", "no",
+    ]
+    assert "Data and scores by round" not in render(record) and "## Rounds\n" not in render(record)
 
 
 def test_the_report_says_how_many_rows_an_agent_let_each_round_mine_and_why():
@@ -967,7 +1153,8 @@ def test_rounds_and_trials_of_a_plan_are_told_apart():
     assert "- **Its training settings:** train.optim.scheduler linear; the others are the plan's" in report
     # the range belongs to the last step from 0.640, and not to the whole way from 0.600
     assert "- **retrieval_map on the tuning set:** 0.600 → 0.700; target ≥ 0.900, short by 0.200" in report
-    [settings, better, failed, cut_off] = [line for line in report if line.startswith("| hpo.r")]
+    gear = report[: report.index("### Rounds summary")]  # that table has a row for each round too
+    [settings, better, failed, cut_off] = [line for line in gear if line.startswith("| hpo.r")]
     assert settings.startswith("| hpo.r1 | the settings of the plan | 0.640 → 0.640 ")
     assert better.startswith("| hpo.r2 | train.optim.scheduler linear | 0.640 → 0.700 (+0.060 ± 0.010, ")
     assert failed.startswith("| hpo.r3 | train.optim.vision_lr 0.000123 | n/a → n/a |")
@@ -1233,7 +1420,7 @@ def test_a_small_copy_is_no_round_and_no_trial():
 
     report = render(record).splitlines()
     assert "| model | siglip2-pas | 2 small copies | target met | 0.630 | 0.200 |" in report
-    report = report[report.index("## Small copies") :]
+    report = report[report.index("## Small copies") : report.index("### Rounds summary")]
     assert f"measured of its TensorRT engines on {GPU}. The engines themselves were not" in report[2]
     assert [line for line in report if line.startswith(("| Copy", "| model.r"))] == [
         "| Copy | Precision | Made from | Tuning retrieval_map, its model → this copy | latency_ms"
@@ -1406,3 +1593,80 @@ def test_the_test_set_says_what_the_copy_has_lost():
     record = build(_with_copies(FP16, INT8, test=test), run_record.FINAL)
     assert record["final"]["test"]["original"] == 0.61
     assert record["header"]["test_set"].endswith("; the model that this small copy was made from has 0.610")
+
+
+def test_the_report_tells_what_the_root_causes_led_to_step_by_step_and_analyses_where_they_stand():
+    from test_root_cause_report import _standing_ledger
+
+    from khai.harness.cv.report import root_causes
+
+    plan = _plan([_round(1, [], 0.5, 0.6), _round(2, [], 0.6, 0.62)])
+    plan["root_cause_standing"] = root_causes.standing(_standing_ledger())
+    report = render(build(plan, run_record.FINAL)).splitlines()
+
+    result = report[report.index("## I. Root cause to result") + 2 :]
+    assert result[0] == (
+        "DEFT lifts the tuning-set retrieval_map from 0.500 to 0.620, short of the target ≥ 0.900 by 0.280. "
+        "Most of the gain comes in r1 (+0.100 of +0.120 on the tuning set); later rounds add less (the last, "
+        "r2: +0.020)."
+    )
+    assert "- Metric: retrieval_map, on the tuning set (100 queries)." in result
+    table = result[result.index("| Step | Root cause addressed | Corrective action | Failing tuning queries "
+                                "| Tuning retrieval_map | Test retrieval_map | Gain from this step |") :]
+    assert table[2:5] == [
+        "| Base (start) | — | — | 50 (50.0%) | 0.500 | — | — |",
+        # the failing queries after a round are those of the gap analysis at the start of the next one
+        "| DEFT round 1 | Base model fails on 5 weak groups (router: 4 to mine) | **Mine:** 600 rows "
+        "| 40 (40.0%) | 0.600 | — | +0.100 ± 0.010 tuning |",
+        "| DEFT round 2 (delivered) | Same, for the 3 groups still weak (router: 1 to SDG, 1 to mine) "
+        "| **Mine:** 600 rows | 30 (30.0%) | 0.620 | — | +0.020 ± 0.010 tuning |",
+    ]
+    analysis = report[report.index("## II. Root cause analysis") + 2 :]
+    assert analysis[0].startswith("The router tracks 5 root causes (RCs). Round 1 sets the baseline")
+    assert any(line.startswith("**Takeaway:** Most of the gain comes in r1") for line in analysis)
+    assert "### Root-cause report, round 3" in analysis  # the heat map of every cause
+    assert "## What held it back" not in report  # the ledger's report has the run's causes too
+
+
+def test_the_ledgers_table_has_the_numbers_of_the_runs_own_causes_by_failure_group():
+    from test_root_cause_report import _standing_ledger
+
+    from khai.harness.cv.report import root_causes
+
+    first = _round(1, [_group(*GREY, 12, 0.1, 0.4)], 0.5, 0.6)
+    used = {"calls": 3, "input_tokens": 90, "output_tokens": 10}
+    first["cost"] |= {"step_model": {**used, "by_group": {GREY[1]: used}}}
+    plan = _plan([first])
+    plan["root_cause_standing"] = root_causes.standing(_standing_ledger())
+    lines = render(build(plan, run_record.FINAL)).splitlines()
+
+    head = next(line for line in lines if line.startswith("| ID | Failure group |"))
+    assert head.endswith(
+        "| Change vs baseline | Share of failures | Group mAP, first → last attempt "
+        "| Gain over mining seeds | Step-model calls | Step-model tokens | Next round | Why (VLM) |"
+    )
+    grey = next(line for line in lines if line.startswith("| RC-02 | bottom color=grey |"))
+    assert "| 30% (12 of 40 in r1) | 0.100 → 0.400 | +0.200 | 3 | 100 | mine |" in grey
+    other = next(line for line in lines if line.startswith("| RC-03 | viewpoint=front view |"))
+    assert "| – | – | – | – | – | sdg |" in other  # the run has no cause of that group
+    assert "Outside all groups in r1" in "\n".join(lines)
+
+
+def test_a_report_without_a_ledger_has_no_sections_about_it_and_keeps_what_held_it_back():
+    report = render(build(_plan([_round(1, [_group(*GREY, 12, 0.1, 0.4)], 0.5, 0.6)]), run_record.FINAL))
+
+    assert "Root cause to result" not in report and "Root cause analysis" not in report
+    assert "## What held it back" in report
+
+
+def test_a_running_plan_with_a_ledger_has_its_root_causes_but_no_test_score_yet():
+    from test_root_cause_report import _standing_ledger
+
+    from khai.harness.cv.report import root_causes
+
+    plan = _plan([_round(1, [], 0.5, 0.6)], status="running", card=False)
+    plan["root_cause_standing"] = root_causes.standing(_standing_ledger())
+    report = render(build(plan, run_record.RUNNING))
+
+    assert "## I. Root cause to result" in report and "## II. Root cause analysis" in report
+    assert "| DEFT round 1 | " in report and "(delivered)" not in report

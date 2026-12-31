@@ -6,7 +6,7 @@ import pytest
 from workflow_support import RTX
 
 from khai.core.workflow.names import PlanStatus
-from khai.harness.cv.plan.texts import ended_text, limits_text, why
+from khai.harness.cv.plan.texts import ended_text, limits_text, round_cost_text, why
 
 GOAL = {"metric": "retrieval_map", "target": 0.85, "direction": "maximize"}
 SPEED = {"metric": "latency_ms", "target": 40, "direction": "minimize"}
@@ -588,6 +588,42 @@ def test_a_failed_plan_only_says_what_there_is(desk):
     result, rest = ended(desk, status=status, stop="not_repaired", test=test, gpu_hours=hours, **nothing)
     assert result == "It has made no model."
     assert rest == "It used 0.00 of 5 GPU-hours. The report is in the folder /work/plan-1/delivery."
+
+
+def test_the_end_of_a_plan_says_its_planning_model_tokens(desk):
+    nothing = {"model": None, "model_size": None, "files": [], "rounds": [], "targets": {"kpi": judged(None)}}
+    test = {"test_set": "not scored (no benchmark was given)", "score": None}
+    hours = {"used": 1.2, "budget": 5, "test_set": 0.0}
+    usage = {"calls": 9, "input_tokens": 35077, "output_tokens": 900}
+    status = PlanStatus.FAILED
+    _, rest = ended(
+        desk, status=status, stop="not_repaired", test=test, gpu_hours=hours, planning_model=usage, **nothing
+    )
+    assert rest.startswith("It used 1.20 of 5 GPU-hours, and 35,977 planning-model tokens in 9 calls. The")
+
+
+@pytest.mark.parametrize(
+    ("cost", "said"),
+    [
+        (
+            {
+                "gpu_hours": 0.5,
+                "wall_hours": 0.75,
+                "planning_model": {"calls": 1, "input_tokens": 12000, "output_tokens": 300},
+            },
+            "; it used 0.50 GPU-hours, 0.75 hours and 12,300 planning-model tokens in 1 call",
+        ),
+        (
+            {"gpu_hours": 0.5, "wall_hours": 0.75, "planning_model": None},
+            "; it used 0.50 GPU-hours and 0.75 hours",
+        ),
+        ({"gpu_hours": 0.5}, "; it used 0.50 GPU-hours"),  # a round recorded before its hours and tokens were
+        ({}, ""),
+    ],
+    ids=["all of it", "nobody counts the tokens", "an older record", "nothing"],
+)
+def test_a_round_says_what_it_has_used(cost, said):
+    assert round_cost_text(cost) == said
 
 
 def test_a_gap_analysis_says_how_many_groups_it_found(desk):

@@ -40,6 +40,8 @@ CHAT_TASK_NAME = "chat"
 # The gateway agent every deployment runs. Its version stays "1", the value deployments used, so the
 # sessions and invocations they stored keep naming this agent.
 INTAKE_AGENT = AgentRef(name="intake", version="1")
+# The skill that Intake loads to explain a plan's report and what the plan used, besides the master skills
+REPORT_SKILL = "run-report"
 # The first words of every Intake request, ahead of its agent instructions.
 INTAKE_BASE_PROMPT = "You are a helpful assistant. Answer concisely and say so when you are unsure."
 

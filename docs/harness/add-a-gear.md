@@ -104,7 +104,7 @@ class Gear(general.Gear):
 | When it may run, and on which model | `offers` |
 | Which ready file it starts from, and what to change in it | `file` |
 | What its workflow file may use | `approved` |
-| What the user hears after a round and at the end | `round_text`, `ended_text` |
+| What the user hears after a round and at the end | `round_text`, `ended_text` (KHAI adds what the round used: GPU-hours, hours, planning-model tokens) |
 | Its part of the report | `section`, `next_step` |
 
 The gears of KHAI are made in the same way: [`data-gear/gear.py`](../../khai/skills/data-gear/gear.py),

@@ -262,8 +262,9 @@ class CvDomain:
         return texts.limits_text(facts.plan.spec["execution_constraints"], self.gears)
 
     def progress_text(self, facts: PlanFacts, run: RunRecord, round: RoundRecord | None) -> str:
-        """What a round or a whole gear has brought. Empty for a round of a search that is no trial, because
-        nothing was left to try, and for a trial or a small copy that was stopped."""
+        """What a round or a whole gear has brought; a round also says what it has used. Empty for a round of
+        a search that is no trial, because nothing was left to try, and for a trial or a small copy that was
+        stopped."""
         work, gear, rounds = self._work(facts), self.gears.of(run.gear), self.site.reports.rounds.of(run)
         if round is None:
             judged = judged_targets(work.targets, gear_result(self.site.store, run))
@@ -271,7 +272,8 @@ class CvDomain:
             better = any(one["effect"]["kept"] for one in rounds)
             return gear.ended_text(work, model, texts.why(stop, work, self.gears), judged, better)
         made = next((one for one in rounds if one["iteration"] == round.round), None)
-        return "" if made is None else gear.round_text(work, round.state, made)
+        said = "" if made is None else gear.round_text(work, round.state, made)
+        return f"{said}{texts.round_cost_text(made['cost'])}" if said else ""
 
     def ended_text(self, facts: PlanFacts) -> str:
         """The result of a plan that has ended."""

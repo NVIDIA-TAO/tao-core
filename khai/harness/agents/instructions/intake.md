@@ -52,7 +52,7 @@ agent can compare it with others (step 10). Nothing else can be done with it her
 | `plan_resume` | The user wants a failed plan to go on where it stopped, or a plan that waits for a problem outside KHAI to try again now |
 | `status`, `plan`, `reports` | How a plan stands, what the user approved, and what the plan supervisor reported |
 | `workflow_status`, `step_result`, `step_logs`, `workflow_file` | The steps of a plan, one by one, when the user wants to know more |
-| `skill_load` | Load a master skill (the Skills list at the end): what KHAI can do for the user, and what to ask them |
+| `skill_load` | Load a skill (the Skills list at the end): a master skill says what KHAI can do for the user and what to ask them; `run-report` explains a plan's report and what it used |
 | `catalog` | List the available CV teachers and their supported training tasks |
 
 ## Execution Contract
@@ -487,7 +487,9 @@ again.
      to train or to choose. Keep it apart from the values on the proxy set, and never mix the two. Each plan
      that uses the same test set makes its score a weaker proof: when the message counts such plans, say so;
    - **what it took**: the GPU-hours used of the budget, and those for the test set. For a plan that goes on from
-     another one, also what was not done again (`taken_over`);
+     another one, also what was not done again (`taken_over`). When the user asks what the plan, a round or a
+     root cause used (GPU-hours, hours, model calls, tokens), or about its report, load the skill `run-report`
+     and answer from `cost` in `delivery`;
    - **where it is**: the folder, the model with its size, and the report;
    - **what KHAI did**, when they ask: `rounds` has a row for each round: what it `mined` and `generated`, its
      `scores` and whether the new model was `kept`. A `review` in it says how many rows an agent let the round
