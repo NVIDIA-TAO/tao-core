@@ -10,17 +10,26 @@ word comes from the record (``khai.harness.cv.report.record``); this module only
 self-contained (no script, no outside file) and follows the reader's light or dark setting.
 """
 
+import re
 from collections.abc import Iterable, Mapping
 from html import escape
 from typing import Any
 
 from khai.harness.cv.report.record import (
     FIRST_SCREEN_ACTIONS,
+    KEPT,
+    NUMBER,
     RECORD_FILE,
+    ROUNDS_SUMMARY,
     STEP_MODELS_COUNTED,
+    SUMMARY_NOTE,
     TOP_CAUSES,
     first_screen,
+    rounds_summary,
+    summary_table,
+    total_tokens,
 )
+from khai.harness.cv.report.tables import signed
 
 STATUS_TONE = {"improved": "good", "open": "info", "paused": "warn", "hurt": "bad", "unclear": "muted"}
 CHART_WIDTH, CHART_HEIGHT, CHART_PAD = 560, 200, 32
@@ -34,14 +43,19 @@ STYLE = """
 --bad:#ff8a80;--bad-bg:#3d1f1c;--info:#8ab4f8;--info-bg:#1c2a3d;--muted-bg:#2a2a2a}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
 font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:1040px;margin:0 auto;padding:24px 16px 64px}
+main{max-width:1320px;margin:0 auto;padding:24px 16px 64px}
 h1{font-size:24px;margin:0 0 4px}
 h2{font-size:18px;margin:32px 0 8px;padding-top:8px;border-top:1px solid var(--line)}
 .sub{color:var(--muted);font-size:13px;margin-bottom:16px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
 .tile{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
 .tile{overflow-wrap:anywhere}
-.outside td{color:var(--muted)}
+.outside td{color:var(--muted)}.total td{font-weight:650;border-top:2px solid var(--line)}
+.summary td{white-space:nowrap}.heat{text-align:right;font-weight:600}
+.change{font-weight:700;text-align:right}
+.next{text-align:center;font-weight:600}.pink{color:#8a1c4a;background:#fbe3ec}
+.steps th{background:#0f6000;color:#fff}.causes td{white-space:nowrap}
+.causes td:last-child{white-space:normal;min-width:280px}.summary th,.summary td{padding:6px 6px}
 .tile h3{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 6px}
 .big{font-size:24px;font-weight:650;font-variant-numeric:tabular-nums}
 .badge{display:inline-block;border-radius:999px;padding:1px 9px;font-size:12px;font-weight:600}
@@ -62,8 +76,15 @@ svg circle{stroke:var(--accent);stroke-width:2}svg .kept{fill:var(--accent)}svg 
 """
 
 
-def render(record: Mapping[str, Any]) -> str:
-    """The page of ``record`` (a ``record.build`` record)."""
+# The sections of report.md that the page draws itself; it takes every other one as report.md has it
+CAUSES = "What held it back"
+OWN_SECTIONS = (CAUSES, "Cost", "Next steps", "Not checked", "Resume")
+
+
+def render(record: Mapping[str, Any], markdown: str = "") -> str:
+    """The page of ``record`` (a ``record.build`` record). ``markdown``: its ``report.md``, whose sections the
+    page does not draw itself (``OWN_SECTIONS``; the sections of the gears, the outcome, the data) it shows as
+    they are there, so that the page has all that ``report.md`` has."""
     header, texts = record["header"], first_screen(record)
     body = [
         f"<h1>{_e(texts['title'])}</h1>",
@@ -72,7 +93,9 @@ def render(record: Mapping[str, Any]) -> str:
         _first_screen(record, texts),
         _chart(record),
         _by_round(record),
+        _sections(markdown, CAUSES, before=True),
         _causes(record),
+        _sections(markdown, CAUSES, before=False),
         _cost(record),
         _next(record),
         _list("Not checked", record["not_checked"]),
@@ -119,14 +142,14 @@ def _cost_tile(record: Mapping[str, Any]) -> str:
     budget, cost = record["constraints"]["budget"], record["cost"]
     usage = cost.get("planning_model")
     tokens = (
-        f"{_n(usage['input_tokens'] + usage['output_tokens'])} planning-model tokens in "
+        f"{_n(total_tokens(usage))} planning-model tokens in "
         f"{_n(usage['calls'])} calls"
         if usage
         else "planning-model tokens not recorded"
     )
     steps = cost.get("step_model")
     by_steps = (
-        f"<div class=note>{_n(steps['input_tokens'] + steps['output_tokens'])} step-model tokens in "
+        f"<div class=note>{_n(total_tokens(steps))} step-model tokens in "
         f"{_n(steps['calls'])} calls</div>"
         if steps
         else ""
@@ -188,54 +211,56 @@ def _chart(record: Mapping[str, Any]) -> str:
 
 
 def _by_round(record: Mapping[str, Any]) -> str:
-    """The KPI of each round beside what the round cost."""
-    iterations = record["iterations"]
-    if not iterations:
+    """The rounds summary (``summary_table``): the start, the key numbers of each round, what it cost, and
+    their total."""
+    summary = rounds_summary(record)
+    if summary is None:
         return ""
-    metric = record["header"]["headline"]["metric"]
-    outside = record["cost"].get("planning_model_outside_rounds")
-    rows = "".join(
-        f"<tr><td>{_e(key)}</td><td>{_e(one.get('gear'))}</td>"
-        f"<td>{_f(one['tuning'][0])} → {_f(one['tuning'][1])}</td><td>{_change(one.get('change'))}</td>"
-        f"{_cells(one['gpu_hours'], one.get('wall_hours'))}"
-        f"{_usage_cells(one.get('planning_model'))}{_usage_cells(one.get('step_model'))}"
-        f"<td>{_kept(one)}</td></tr>"
-        for key, one in iterations.items()
-    )
-    if outside:
-        rows = _outside("before the rounds", outside["before"]) + rows
-        if any(outside["between"].values()):
-            rows += _outside("between rounds", outside["between"])
-        if outside["after"] is not None:
-            rows += _outside("after the rounds", outside["after"])
+    table = summary_table(summary)
+    kinds = table["kinds"]
+    shown = []
+    for row in table["rows"]:
+        cells = row["cells"]
+        if row["kind"] == "outside":
+            first, last = table["planning"][0], table["planning"][-1]
+            shown.append(
+                f"<tr class=outside><td colspan={first}>{_e(cells[0])}</td>"
+                + "".join(f"<td class=n>{_e(cell)}</td>" for cell in cells[first : last + 1])
+                + f"<td colspan={len(cells) - last - 1}></td></tr>"
+            )
+            continue
+        tds = []
+        for cell, kind in zip(cells, kinds, strict=True):
+            if kind == KEPT and row["kind"] == "round":
+                tds.append(f"<td>{_kept(row)}</td>")
+            else:
+                tds.append(f"<td class=n>{_e(cell)}</td>" if kind == NUMBER else f"<td>{_e(cell)}</td>")
+        kind = {"total": " class=total", "start": " class=outside"}.get(row["kind"], "")
+        shown.append(f"<tr{kind}>{''.join(tds)}</tr>")
+    head = "".join(f"<th>{_e(name)}</th>" for name in table["heads"])
     return (
-        "<h2>KPI and cost by round</h2><div class=scroll><table><tr><th>Round</th><th>Gear</th>"
-        f"<th>Tuning {_e(metric)}, before → after</th><th>Change ± 95%</th><th>GPU-hours</th><th>Hours</th>"
-        "<th>Planning-model calls</th><th>Planning-model tokens, in / out</th><th>Step-model calls</th>"
-        "<th>Step-model tokens, in / out</th><th>Kept</th></tr>"
-        f"{rows}</table></div>"
-        f"<p class=note>Planning model: {_e(_counted(record))}. Step models: {_e(STEP_MODELS_COUNTED)}.</p>"
+        f"<h2>{_e(ROUNDS_SUMMARY)}</h2><div class=scroll><table class=summary><tr>{head}</tr>{''.join(shown)}"
+        "</table></div>"
+        f"<p class=note>{_e(SUMMARY_NOTE)} Planning model: {_e(_counted(record))}. "
+        f"Step models: {_e(STEP_MODELS_COUNTED)}.</p>"
     )
-
-
-def _outside(name: str, usage: Mapping[str, Any]) -> str:
-    """A row of the planning model's calls outside the rounds."""
-    return f"<tr class=outside><td colspan=6>{_e(name)}</td>{_usage_cells(usage)}<td colspan=3></td></tr>"
 
 
 def _usage_cells(usage: Mapping[str, Any] | None) -> str:
-    """The calls and the tokens (input / output) of a usage, as two cells; n/a when it was not counted."""
+    """The calls and the tokens (input and output together) of a usage, as two cells; n/a when not counted."""
     if not usage:
         return "<td class=n>n/a</td><td class=n>n/a</td>"
     return (
         f"<td class=n>{_n(usage['calls'])}</td>"
-        f"<td class=n>{_n(usage['input_tokens'])} / {_n(usage['output_tokens'])}</td>"
+        f"<td class=n>{_n(total_tokens(usage))}</td>"
     )
 
 
 def _causes(record: Mapping[str, Any]) -> str:
+    """The run's own causes, for a record without the gap analysis's ledger: with one, its root-cause report
+    has their numbers (report.md's section II)."""
     base, causes = record["failure_base"], record["root_causes"]
-    if not causes:
+    if not causes or record.get("root_cause_standing"):
         return ""
 
     def row(key: str, cause: Mapping[str, Any]) -> str:
@@ -251,6 +276,7 @@ def _causes(record: Mapping[str, Any]) -> str:
         return (
             f"<tr><td>{_e(key)}</td><td>{_e(cause['name'])}</td><td>{share}</td>"
             f"<td>{_f(first)} → {_f(last)}</td>"
+            f"<td class=n>{_e(signed(attempts[-1]['gain_over_failed'] if attempts else None))}</td>"
             + (_usage_cells(cause.get("step_model")) if used else "")
             + f"<td>{_badge(STATUS_TONE.get(cause['status'], 'muted'), cause['status'])}"
             "</td></tr>"
@@ -259,7 +285,8 @@ def _causes(record: Mapping[str, Any]) -> str:
     used = any(cause.get("step_model") for cause in causes.values())
     head = (
         "<tr><th>Cause</th><th>Group</th><th>Share of failures</th><th>Group score, first → last</th>"
-        + ("<th>Step-model calls</th><th>Step-model tokens, in / out</th>" if used else "")
+        "<th>Gain over mining seeds</th>"
+        + ("<th>Step-model calls</th><th>Step-model tokens</th>" if used else "")
         + "<th>Status</th></tr>"
     )
     items = list(causes.items())
@@ -285,6 +312,140 @@ def _causes(record: Mapping[str, Any]) -> str:
     )
 
 
+def _sections(markdown: str, mark: str, *, before: bool) -> str:
+    """The sections of ``report.md`` that the page does not draw itself, in its order: those ``before`` the
+    section ``mark`` there, or those after it (all of them when it has no such section)."""
+    shown, ahead = [], mark in [part.splitlines()[0][3:].strip() for part in _parts(markdown)]
+    for part in _parts(markdown):
+        title = part.splitlines()[0][3:].strip()
+        ahead = ahead and title != mark
+        if title not in OWN_SECTIONS and ahead == before:
+            shown.append(_markdown(part))
+    return "".join(shown)
+
+
+def _parts(markdown: str) -> list[str]:
+    """The ``## `` sections of a Markdown text."""
+    return re.split(r"(?m)^(?=## )", markdown)[1:]
+
+
+_ITEM = re.compile(r"^(- |\d+\. )")
+_TABLE_RULE = re.compile(r"^\|(\s*:?-+:?\s*\|)+$")
+
+
+def _markdown(text: str) -> str:
+    """The Markdown of a section of ``report.md`` as HTML: headings, tables, lists and paragraphs, with bold,
+    code and an italic line. Every text is escaped first."""
+    out: list[str] = []
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            index += 1
+        elif line.startswith("#"):
+            level = min(len(line) - len(line.lstrip("#")), 4)
+            out.append(f"<h{level}>{_inline(line.lstrip('#').strip())}</h{level}>")
+            index += 1
+        elif line.startswith("|"):
+            table = []
+            while index < len(lines) and lines[index].startswith("|"):
+                table.append(lines[index])
+                index += 1
+            out.append(_table(table))
+        elif _ITEM.match(line):
+            tag = "ul" if line.startswith("- ") else "ol"
+            items: list[str] = []
+            while index < len(lines) and (_ITEM.match(lines[index]) or lines[index].startswith("  ")):
+                current = lines[index]
+                if current.startswith("  ") and items:
+                    items[-1] += "<br>" + _inline(current.strip())
+                else:
+                    items.append(_inline(_ITEM.sub("", current)))
+                index += 1
+            out.append(f"<{tag}>" + "".join(f"<li>{item}</li>" for item in items) + f"</{tag}>")
+        else:
+            words = []
+            while index < len(lines) and lines[index].strip() and not lines[index].startswith(("#", "|")):
+                words.append(lines[index].strip())
+                index += 1
+            out.append(f"<p>{_inline(' '.join(words))}</p>")
+    return "".join(out)
+
+
+def _table(lines: list[str]) -> str:
+    rows = [
+        [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+        for line in lines
+    ]
+    has_head = len(lines) > 1 and _TABLE_RULE.match(lines[1].replace(" ", ""))
+    head, body = (rows[0], rows[2:]) if has_head else ([], rows)
+    shown = "".join(f"<th>{_inline(cell)}</th>" for cell in head)
+    shown = f"<tr>{shown}</tr>" if shown else ""
+    paint = _painter(head, body)
+    shown += "".join(
+        "<tr>" + "".join(f"<td{paint(row, index)}>{_inline(cell)}</td>" for index, cell in enumerate(row))
+        + "</tr>"
+        for row in body
+    )
+    kind = ""
+    if head[:2] == ["Step", "Root cause addressed"]:
+        kind = " class=steps"
+    elif _is_causes(head):
+        kind = " class=causes"
+    return f"<div class=scroll><table{kind}>{shown}</table></div>"
+
+
+_ROUND_HEAD = re.compile(r"R\d+( \(baseline\))?")
+_RATE = re.compile(r"(\d+(?:\.\d+)?)%")
+REVIEW_ROWS = ("review labels", "check visibility", "review")
+NEXT_TONE = {
+    "fixed": "good", "mine": "warn", "sdg": "pink", "none": "muted", **dict.fromkeys(REVIEW_ROWS, "info")
+}
+
+
+def _is_causes(head: list[str]) -> bool:
+    """Whether a table is a root-cause report's: a column for each round and one for the next round."""
+    return any(_ROUND_HEAD.fullmatch(cell) for cell in head) and "Next round" in head
+
+
+def _painter(head: list[str], body: list[list[str]]):
+    """How the cells of a root-cause report's table are painted, as a heat map reads: each rate of a round
+    darker the higher it is (red; blue in a row that is not a model error), the next round in its colour and
+    the change in bold. Nothing for any other table."""
+    rounds = [index for index, cell in enumerate(head) if _ROUND_HEAD.fullmatch(cell)]
+    if not _is_causes(head):
+        return lambda row, index: ""
+    action = head.index("Next round")
+    change = next((index for index, cell in enumerate(head) if cell.startswith("Change vs baseline")), None)
+    rates = [float(found[1]) for row in body for index in rounds if (found := _RATE.fullmatch(row[index]))]
+    highest = max(rates, default=0.0) or 1.0
+
+    def paint(row: list[str], index: int) -> str:
+        if index == action:
+            return f" class='next {NEXT_TONE.get(row[index], 'muted')}'"
+        if index == change:
+            return " class=change"
+        found = _RATE.fullmatch(row[index]) if index in rounds else None
+        if not found:
+            return ""
+        strength = 0.12 + 0.78 * float(found[1]) / highest
+        hue = "26,95,180" if row[action] in REVIEW_ROWS else "198,40,40"
+        ink = ";color:#fff" if strength > 0.5 else ""
+        return f" class=heat style='background:rgba({hue},{strength:.2f}){ink}'"
+
+    return paint
+
+
+def _inline(text: str) -> str:
+    """Bold, italic, code and a text that is all italic, in an escaped text."""
+    shown = escape(text, quote=True)
+    shown = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", shown)
+    shown = re.sub(r"(?<![\w*])\*([^*\s][^*]*?)\*(?![\w*])", r"<i>\1</i>", shown)
+    shown = re.sub(r"`([^`]+)`", r"<code>\1</code>", shown)
+    return re.sub(r"^_(.+)_$", r"<i>\1</i>", shown)
+
+
 def _cost(record: Mapping[str, Any]) -> str:
     cost, budget = record["cost"], record["constraints"]["budget"]
     usage = cost.get("planning_model")
@@ -294,8 +455,7 @@ def _cost(record: Mapping[str, Any]) -> str:
         ("Samples (rows) added to training", _n(cost.get("images_added"))),
         (
             "Planning model",
-            f"{_n(usage['calls'])} calls, {_n(usage['input_tokens'])} input and {_n(usage['output_tokens'])} "
-            "output tokens"
+            f"{_n(usage['calls'])} calls, {_n(total_tokens(usage))} tokens"
             if usage
             else "not recorded",
         ),
@@ -305,8 +465,7 @@ def _cost(record: Mapping[str, Any]) -> str:
         rows.append(
             (
                 "Step models",
-                f"{_n(steps['calls'])} calls, {_n(steps['input_tokens'])} input and "
-                f"{_n(steps['output_tokens'])} output tokens",
+                f"{_n(steps['calls'])} calls, {_n(total_tokens(steps))} tokens",
             )
         )
     return (
@@ -327,16 +486,6 @@ def _counted(record: Mapping[str, Any]) -> str:
     """Which model calls the tokens count."""
     usage = record["cost"].get("planning_model")
     return usage["counted"] if usage else "not recorded"
-
-
-def _cells(*values: Any) -> str:
-    return "".join(f"<td class=n>{_f(value)}</td>" for value in values)
-
-
-def _change(change: Mapping[str, Any] | None) -> str:
-    if not change or change.get("change") is None:
-        return "n/a"
-    return f"{change['change']:+.3f}" + (f" ± {_f(change['ci95'])}" if change.get("ci95") is not None else "")
 
 
 def _kept(one: Mapping[str, Any]) -> str:

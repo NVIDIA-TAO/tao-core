@@ -22,16 +22,18 @@ delivered Data Gear checkpoint (the winner) and the checkpoint it started from (
 sealed benchmark (``final.test``: the KPI metric of both, their change and how many samples it
 averages; ``header.test_set`` says it in words). It is never trained on and never used to choose.
 
-Each round's cost is its GPU-hours, the hours it took and the planning-model calls and tokens tagged with the
-plan while it ran (``iterations``); ``report.md`` puts them beside the KPI in "KPI and cost by round". The
-tokens of models called outside the gateway, such as a gap analysis's VLM in a step's container, are not
-counted.
+Each round's cost is its GPU-hours, the hours it took, the planning-model calls and tokens tagged with the
+plan while it ran, and what its steps say they used of the models they call themselves, such as a gap
+analysis's VLM (``iterations``). ``rounds_summary`` puts them beside the KPI, the other scores, the rows added
+and the root causes found, worked on and improved, with a total; ``report.md`` and ``report.html`` print it
+as the "Rounds summary".
 
 Not in this version: a root cause status outside the model.
 """
 
+import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from khai.core.cv.vocab import Operation
@@ -40,6 +42,7 @@ from khai.core.workflow.references import has_reference
 from khai.harness.cv.plan.review import REVIEW_SKILL
 from khai.harness.cv.plan.spec import DATA_GEAR, kind_of
 from khai.harness.cv.registries.workflows import MAKE_IMAGES
+from khai.harness.cv.report import root_causes as ledger_report
 from khai.harness.cv.report.rounds import USAGE_FIELDS, added_usage
 from khai.harness.cv.report.steps import gave_text
 from khai.harness.cv.report.tables import (
@@ -47,9 +50,12 @@ from khai.harness.cv.report.tables import (
     change_pair,
     change_text,
     fmt,
+    kept_text,
     nested,
+    score_names,
     settings_text,
     signed,
+    steps_text,
     yes,
 )
 from khai.harness.workflow.words import how_many
@@ -90,6 +96,13 @@ MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
 RECORD_FILE, REPORT_FILE, PAGE_FILE = "report.json", "report.md", "report.html"
 RUNNING, FINAL = "running", "final"
 IMPROVED_BAR, HURT_BAR = 0.05, -0.05  # placeholders until Applied Science sets them
+IMPROVED = "improved"  # the verdict of an attempt that improved its cause
+ROUNDS_SUMMARY = "Rounds summary"
+SUMMARY_NOTE = (
+    "Root causes: found in the round, worked on by it, and improved by it (its attempt has the verdict "
+    "improved). In the total each cause counts once, and the GPU-hours and hours add up the rounds (the "
+    "plan's own, with the scores of the start model, are under Cost)."
+)
 PAUSE_AFTER = 2  # attempts without a clear improvement
 TOP_CAUSES = 5  # causes listed in the report and turned into next steps
 TOP_FAILURES = 5  # failure groups an outcome's gap analysis lists, by the analyzer's rank
@@ -446,6 +459,7 @@ def build(plan: Mapping[str, Any], state: str, gears: "Gears") -> dict[str, Any]
         "extra_steps": [_extra_step(one, plan["attempts"]) for one in plan.get("extra_steps") or ()],
         "failure_base": base,
         "root_causes": causes,
+        "root_cause_standing": plan.get("root_cause_standing"),
         "unexplained_share": unexplained,
         "iterations": {
             r["key"]: {
@@ -634,8 +648,8 @@ def costs(record: Mapping[str, Any]) -> dict[str, Any]:
         "plan": {
             "gpu_hours": cost["gpu_hours"],
             "wall_hours": cost.get("wall_hours"),
-            "planning_model": _counts(cost.get("planning_model")),
-            "step_model": _counts(cost.get("step_model")),
+            "planning_model": _counts_of(cost.get("planning_model")),
+            "step_model": _counts_of(cost.get("step_model")),
         },
         "outside_rounds": cost.get("planning_model_outside_rounds"),
         "by_round": [
@@ -644,22 +658,17 @@ def costs(record: Mapping[str, Any]) -> dict[str, Any]:
                 "gear": it.get("gear"),
                 "gpu_hours": it.get("gpu_hours"),
                 "wall_hours": it.get("wall_hours"),
-                "planning_model": _counts(it.get("planning_model")),
-                "step_model": _counts(it.get("step_model")),
+                "planning_model": _counts_of(it.get("planning_model")),
+                "step_model": _counts_of(it.get("step_model")),
             }
             for key, it in record["iterations"].items()
         ],
         "by_cause": [
-            {"cause": key, "group": cause["name"], "step_model": _counts(cause["step_model"])}
+            {"cause": key, "group": cause["name"], "step_model": _counts_of(cause["step_model"])}
             for key, cause in record["root_causes"].items()
             if cause.get("step_model")
         ],
     }
-
-
-def _counts(usage: Mapping[str, Any] | None) -> dict[str, int] | None:
-    """``usage`` without its split by group and its note."""
-    return None if usage is None else {name: usage[name] for name in USAGE_FIELDS}
 
 
 def trials(record: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -772,45 +781,21 @@ def render(record: Mapping[str, Any], gears: "Gears") -> str:
         lines.append(f"- **Plan supervisor's note:** {stop['planner_note']}")
     lines += _gear_lines(record, gears)
     lines += _outcome_lines(record)
-    base, causes = record["failure_base"], record["root_causes"]
-    if header["schema_version"] == "khai.run-record.v0.1":
-        base = None  # This report recorded a mining seed count as its failure population.
-    if base or causes:
+    lines += _standing_lines(record)
+    base, causes = _shown_base(record), record["root_causes"]
+    if (base or causes) and not record.get("root_cause_standing"):  # with a ledger, its report has them
         lines += ["", "## What held it back", ""]
         if base:
-            lines.append(
-                f"Gap analysis found {fmt(base['failed'])} failures among {fmt(base['of'])} samples "
-                f"at the start of {base['round']} ({base['data_role']} set). Groups can overlap. "
-                f"Outside all groups in {base['round']}: {_pct(record['unexplained_share'])}."
-            )
+            lines.append(_base_text(record, base))
         listed = dict(list(causes.items())[:TOP_CAUSES])
-        # only the queries of an image search have a score of their own
-        measured = any(_is_measured(attempt) for cause in listed.values() for attempt in cause["attempts"])
-        columns = " Group mAP, first → last attempt | Gain over mining seeds |" if measured else ""
-        used = any(cause.get("step_model") for cause in listed.values())
-        columns += " Step-model calls | Step-model tokens, in / out |" if used else ""
+        heads, cells_of = _cause_columns(listed)
         lines += [
             "",
-            f"| Cause | Group | Share of failures |{columns} Status |",
-            "|---" * (4 + 2 * measured + 2 * used) + "|",
+            f"| Cause | Group | {' | '.join(heads)} | Status |",
+            "|---" * (3 + len(heads)) + "|",
         ]
         for key, cause in listed.items():
-            attempts, found_in = cause["attempts"], cause["found_in"]
-            denominator = cause.get("failed_queries")
-            share = f"n/a ({fmt(cause['failing'])} affected in {found_in})"
-            if denominator is not None:
-                share = (
-                    f"{_pct(cause['share'])} ({fmt(cause['failing'])} of {fmt(denominator)} in {found_in})"
-                )
-            cells = [key, cause["name"], share]
-            if measured:
-                first = attempts[0]["group_map"][0] if attempts else None
-                last = attempts[-1]["group_map"][1] if attempts else None
-                gain = attempts[-1]["gain_over_failed"] if attempts else None
-                cells += [f"{fmt(first)} → {fmt(last)}", signed(gain)]
-            if used:
-                cells.append(_usage_cells(cause.get("step_model")))
-            lines.append(f"| {' | '.join([*cells, cause['status']])} |")
+            lines.append(f"| {' | '.join([key, cause['name'], *cells_of(cause), cause['status']])} |")
         if len(causes) > TOP_CAUSES:
             lines.append(f"\n{len(causes) - TOP_CAUSES} more causes in report.json.")
     for gear in gears:
@@ -1642,14 +1627,14 @@ def _cost_text(record: Mapping[str, Any]) -> str:
     budget, cost = record["constraints"]["budget"], record["cost"]
     usage = cost.get("planning_model")
     tokens = (
-        f"{fmt(usage['input_tokens'] + usage['output_tokens'])} planning-model tokens in "
+        f"{fmt(total_tokens(usage))} planning-model tokens in "
         f"{fmt(usage['calls'])} calls"
         if usage
         else "planning-model tokens not recorded"
     )
     steps = cost.get("step_model")
     by_steps = (
-        f", {fmt(steps['input_tokens'] + steps['output_tokens'])} step-model tokens in "
+        f", {fmt(total_tokens(steps))} step-model tokens in "
         f"{fmt(steps['calls'])} calls"
         if steps
         else ""
@@ -1660,59 +1645,490 @@ def _cost_text(record: Mapping[str, Any]) -> str:
     )
 
 
-def _kpi_cost_lines(record: Mapping[str, Any]) -> list[str]:
-    """A row for each round: the KPI on the tuning set before and after it, beside what the round cost: its
-    GPU-hours and hours, the planning model's calls and tokens while it ran, and the step models' (the models
-    that its steps call themselves, such as the gap analysis's VLM). Rows of the planning model before the
-    first round, between rounds and after the last one make the column add up to the plan's count. An older
-    record has none of these: n/a."""
-    iterations = record["iterations"]
-    if not iterations:
+def _shown_base(record: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The failures of the first gap analysis that the shares of the causes count from; none for a record of
+    v0.1, which recorded a mining seed count there."""
+    if record["header"]["schema_version"] == "khai.run-record.v0.1":
+        return None
+    return record["failure_base"]
+
+
+def _base_text(record: Mapping[str, Any], base: Mapping[str, Any]) -> str:
+    return (
+        f"Gap analysis found {fmt(base['failed'])} failures among {fmt(base['of'])} samples "
+        f"at the start of {base['round']} ({base['data_role']} set). Groups can overlap. "
+        f"Outside all groups in {base['round']}: {_pct(record['unexplained_share'])}."
+    )
+
+
+def _cause_columns(causes: Mapping[str, Mapping[str, Any]]) -> tuple[list[str], Any]:
+    """The columns of the run's own causes: their heads, and the cells of one cause: its share of the
+    failures, for the queries of an image search (which have a score of their own) its group's score from the
+    first attempt to the last and its gain over the mining seeds, and its step-model calls and tokens."""
+    measured = any(_is_measured(attempt) for cause in causes.values() for attempt in cause["attempts"])
+    used = any(cause.get("step_model") for cause in causes.values())
+    heads = [
+        "Share of failures",
+        *(["Group mAP, first → last attempt", "Gain over mining seeds"] if measured else []),
+        *(["Step-model calls", "Step-model tokens"] if used else []),
+    ]
+
+    def cells_of(cause: Mapping[str, Any]) -> list[str]:
+        attempts, found_in = cause["attempts"], cause["found_in"]
+        denominator = cause.get("failed_queries")
+        share = f"n/a ({fmt(cause['failing'])} affected in {found_in})"
+        if denominator is not None:
+            share = f"{_pct(cause['share'])} ({fmt(cause['failing'])} of {fmt(denominator)} in {found_in})"
+        cells = [share]
+        if measured:
+            first = attempts[0]["group_map"][0] if attempts else None
+            last = attempts[-1]["group_map"][1] if attempts else None
+            gain = attempts[-1]["gain_over_failed"] if attempts else None
+            cells += [f"{fmt(first)} → {fmt(last)}", signed(gain)]
+        if used:
+            cells += _usage_cells(cause.get("step_model")).split(" | ")
+        return cells
+
+    return heads, cells_of
+
+
+def _joined_columns(record: Mapping[str, Any]) -> tuple[list[str], Any] | None:
+    """The run's own columns of each cause (``_cause_columns``) for the ledger's table, joined by the failure
+    group; a group that the run has no cause of has none."""
+    causes = record["root_causes"]
+    if not causes:
+        return None
+    heads, cells_of = _cause_columns(causes)
+    by_group = {cause["name"]: cause for cause in causes.values()}
+
+    def joined(group: str) -> list[str]:
+        cause = by_group.get(group)
+        return cells_of(cause) if cause else ["–"] * len(heads)
+
+    return heads, joined
+
+
+RESULT_SECTION, STANDING_SECTION = "I. Root cause to result", "II. Root cause analysis"
+ACTION_WORDS = {"mine": "mine", "generate": "SDG"}
+MOSTLY_FIRST = 0.4  # the share of the plan's gain from which its first round brings most of it
+
+
+def _standing_lines(record: Mapping[str, Any]) -> list[str]:
+    """What the root causes of the gap analysis's ledger led to, step by step (``RESULT_SECTION``), and the
+    analysis of where they stand, with the root-cause report of the latest round (``STANDING_SECTION``). None
+    without a ledger."""
+    standing = record.get("root_cause_standing")
+    if not standing:
         return []
-    metric = record["header"]["headline"]["metric"]
-    outside = record["cost"].get("planning_model_outside_rounds")
+    return [
+        *_result_lines(record, standing),
+        "",
+        f"## {STANDING_SECTION}",
+        "",
+        *ledger_report.analysis_lines(standing, _gained(record)),
+        *(["", _base_text(record, base)] if (base := _shown_base(record)) else []),
+        "",
+        *ledger_report.report_lines(standing, _joined_columns(record)),
+    ]
+
+
+def _data_rounds(record: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    return list(_of_gear(record, DATA_GEAR).items())
+
+
+def _gained(record: Mapping[str, Any]) -> str | None:
+    """Where the gain on the tuning set came from: most of it in round 1, or spread over the rounds."""
+    gains = [(key, (it.get("change") or {}).get("change")) for key, it in _data_rounds(record)]
+    gains = [(key, gain) for key, gain in gains if gain is not None]
+    total = record["header"]["headline"].get("absolute_change")
+    if not gains or not total or total <= 0:
+        return None
+    first_key, first = gains[0]
+    if first >= MOSTLY_FIRST * total:
+        last_key, last = gains[-1]
+        later = f"; later rounds add less (the last, {last_key}: {last:+.3f})" if len(gains) > 1 else ""
+        share = f"{first:+.3f} of {total:+.3f} on the tuning set"
+        return f"Most of the gain comes in {first_key} ({share}){later}."
+    best_key, best = max(gains, key=lambda one: one[1])
+    return f"The gain is spread over the rounds; the largest is {best_key}'s ({best:+.3f} of {total:+.3f})."
+
+
+def _result_lines(record: Mapping[str, Any], standing: Mapping[str, Any]) -> list[str]:
+    """The plan in a paragraph, how it is measured, and a row for the start and one for each round of the Data
+    Gear: the root causes it addressed, what it did about them, the failing tuning queries after it (the gap
+    analysis of the round after it; none after the last), the KPI on the tuning set after it and on the test
+    set for the delivered round, and the gain from it."""
+    headline = record["header"]["headline"]
+    metric = headline["metric"]
+    failing = {one["round"]: one for one in standing["rounds"]}
+    final = record["final"] or {}  # none while the plan runs
+    test = final.get("test") or {}
+    scored = test.get("winner") is not None
+    delivered = (final.get("checkpoints") or {}).get("delivered")
+    first = failing.get(1)
     lines = [
         "",
-        "### KPI and cost by round",
+        f"## {RESULT_SECTION}",
         "",
-        f"| Round | Tuning {metric}, before → after | GPU-hours | Hours | Planning-model calls "
-        "| Planning-model tokens, in / out | Step-model calls | Step-model tokens, in / out |",
-        "|---|---|---|---|---|---|---|---|",
+        _result_text(record, test if scored else None),
+        "",
+        "Metric and test-set setup:",
+        "",
+        f"- Metric: {metric}, on the tuning set"
+        + (f" ({fmt(first['queries'])} queries)" if first and first["queries"] else "")
+        + (f" and once on the held-out test set ({fmt(test.get('of'))} queries)" if scored else "")
+        + ".",
+        "- A query fails when the gap analysis finds that its result misses what it asks for. The gap "
+        "report, the routing and the mining use only the tuning set, so the failing counts in the table are "
+        "of it"
+        + (f": {_failing_cell(first)} at the start" if first else "")
+        + ".",
+        f"- Target: {_goal(headline)}.",
+        "",
+        f"| Step | Root cause addressed | Corrective action | Failing tuning queries | Tuning {metric} "
+        f"| Test {metric} | Gain from this step |",
+        "|---|---|---|---|---|---|---|",
+        f"| Base (start) | — | — | {_failing_cell(first)} | {fmt(headline['start'])} "
+        f"| {fmt(test.get('baseline')) if scored else '—'} | — |",
     ]
-    if outside:
-        lines.append(_outside_row("before the rounds", outside["before"]))
-    for key, one in iterations.items():
-        before, after = one["tuning"]
+    for index, (key, it) in enumerate(_data_rounds(record)):
+        number = _round_number(key)
+        actions = [
+            *([f"**Mine:** {fmt(it['mined'])} rows"] if it.get("mined") else []),
+            *([f"**Generate:** {fmt(it['generated'])} images"] if it.get("generated") else []),
+        ]
+        best = key == delivered
+        gain = f"{_change_cell(it.get('change'))} tuning"
+        if best and scored:
+            gain += f"; {signed(test.get('change'))} test, from the base"
         lines.append(
-            f"| {key} | {fmt(before)} → {fmt(after)} | {fmt(one['gpu_hours'])} "
-            f"| {fmt(one.get('wall_hours'))} | {_usage_cells(one.get('planning_model'))} "
-            f"| {_usage_cells(one.get('step_model'))} |"
+            f"| DEFT round {number or key}{' (delivered)' if best else ''} "
+            f"| {_addressed(failing.get(number), index)} | {'; '.join(actions) or 'nothing'} "
+            f"| {_failing_cell(failing.get(number + 1) if number else None)} | {fmt(it['tuning'][1])} "
+            f"| {fmt(test['winner']) if best and scored else '—'} | {gain} |"
         )
-    if outside and any(outside["between"].values()):
-        lines.append(_outside_row("between rounds", outside["between"]))
-    if outside and outside["after"] is not None:
-        lines.append(_outside_row("after the rounds", outside["after"]))
-    lines += ["", f"Step models: {STEP_MODELS_COUNTED}."]
+    lines += [
+        "",
+        "Failing tuning queries: those that the gap analysis found failing after the step, at the start of "
+        "the next round (none after the last round). The test set scores only the start and the delivered "
+        "model.",
+    ]
     return lines
 
 
-def _outside_row(name: str, usage: Mapping[str, Any]) -> str:
-    return f"| {name} |  |  |  | {_usage_cells(usage)} |  |  |"
+def _result_text(record: Mapping[str, Any], test: Mapping[str, Any] | None) -> str:
+    """The plan in a sentence or two: the KPI from the start to the end against its target, the test set, and
+    where the gain came from."""
+    headline = record["header"]["headline"]
+    met = record["header"]["target_met"]
+    target = (
+        "" if headline["target"] is None
+        else f", {'meeting' if met else 'short of'} the target {_goal(headline)}"
+        + (f" by {fmt(headline['gap'])}" if not met and headline.get("gap") else "")
+    )
+    text = (
+        f"DEFT lifts the tuning-set {headline['metric']} from {fmt(headline['start'])} to "
+        f"{fmt(headline['end'])}{target}."
+    )
+    if test:
+        text += (
+            f" On the held-out test set: {fmt(test['baseline'])} → {fmt(test['winner'])} "
+            f"({signed(test.get('change'))})."
+        )
+    gained = _gained(record)
+    return f"{text} {gained}" if gained else text
+
+
+def _addressed(round_: Mapping[str, Any] | None, index: int) -> str:
+    """The weak groups that the gap analysis found at the start of a round, and where its router sent the open
+    root causes (also those of earlier rounds that it no longer lists)."""
+    if not round_:
+        return "n/a"
+    actions = round_.get("actions") or {}
+    sent = ", ".join(
+        f"{count} to {ACTION_WORDS.get(action, action)}" for action, count in sorted(actions.items())
+    )
+    found = (
+        f"Base model fails on {round_['weak']} weak groups" if index == 0
+        else f"Same, for the {round_['weak']} groups still weak"
+    )
+    return found + (f" (router: {sent})" if sent else "")
+
+
+def _failing_cell(round_: Mapping[str, Any] | None) -> str:
+    if not round_ or round_["failed"] is None or round_["queries"] is None:
+        return "n/a"
+    share = f" ({round_['failed'] / round_['queries']:.1%})" if round_["queries"] else ""
+    return f"{fmt(round_['failed'])}{share}"
+
+
+def _round_number(key: str) -> int | None:
+    """The number of a round of the Data Gear as the gap analysis counts it (``r3`` → 3); None for another."""
+    found = re.fullmatch(r"r(\d+)", key)
+    return int(found[1]) if found else None
+
+
+def rounds_summary(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The rounds summary that ``report.md`` and ``report.html`` print: a row for each round or trial with its
+    key numbers, and their ``total``. None for a plan that ran no round.
+
+    Each row: the ``round`` and its ``gear``; the KPI on the tuning set before and after it (``tuning``) and
+    its ``change``; its other tuning-set ``scores`` after it (``metrics``: their names, the KPI's left out);
+    the router's ``choice`` and what it ``aimed_at``; the rows it ``mined``, ``generated`` and ``added`` to
+    training, its ``training_set`` and the ``synthetic`` rows in it, its ``verifier`` (pass rate, judged) and
+    ``generation_minutes``; its root ``causes``: how many it ``found``, ``worked_on`` and
+    ``improved`` (an attempt with the verdict improved); its ``gpu_hours``, ``wall_hours``, ``planning_model``
+    and ``step_model``; and whether it was ``kept`` (or why it ``failed``). ``outside``: the planning model's
+    calls outside the rounds. ``start``: the KPI and the scores of the start model. ``shown``: which of the
+    columns that only some gears fill (choice, aim, data, training set, generation) any round has.
+
+    The ``total``: the KPI from the start to the delivered model with the plan's change and that model's
+    scores; the sums of the rows (rows added, GPU-hours, hours, step-model calls and tokens); the planning
+    model's calls and tokens of the whole plan, which the rounds and the rows outside them add up to; the
+    causes each counted once (found, worked on in any round, improved in any round); and how many rounds were
+    kept."""
+    iterations = record["iterations"]
+    if not iterations:
+        return None
+    header, causes = record["header"], list(record["root_causes"].values())
+    headline = header["headline"]
+    scored = [{"scores": one.get("scores") or {}} for one in iterations.values()]
+    metrics = score_names(scored, headline["metric"])[1:]
+    rows = []
+    for key, one in iterations.items():
+        tried = [attempt for cause in causes for attempt in cause["attempts"] if attempt["round"] == key]
+        rows.append(
+            {
+                "round": key,
+                "gear": one.get("gear"),
+                "tuning": one["tuning"],
+                "change": one.get("change"),
+                "scores": {name: (one.get("scores") or {}).get(name) for name in metrics},
+                "choice": (one.get("choice") or {}).get("actions"),
+                "aimed_at": one.get("aimed_at"),
+                "mined": one.get("mined"),
+                "generated": one.get("generated"),
+                "added": one.get("added"),
+                "training_set": one.get("training_set"),
+                "synthetic": one.get("training_synthetic"),
+                "verifier": (one.get("verifier_pass_rate"), one.get("verifier_judged")),
+                "generation_minutes": _minutes(one.get("generation_seconds")),
+                "causes": {
+                    "found": sum(cause["found_in"] == key for cause in causes),
+                    "worked_on": len(tried),
+                    "improved": sum(attempt.get("verdict") == IMPROVED for attempt in tried),
+                },
+                "gpu_hours": one.get("gpu_hours"),
+                "wall_hours": one.get("wall_hours"),
+                "planning_model": one.get("planning_model"),
+                "step_model": one.get("step_model"),
+                "kept": one.get("kept"),
+                "failed": one.get("failed"),
+            }
+        )
+    delivered = iterations.get(headline["end_is"]) or {}
+    cost = record["cost"]
+    total = {
+        "tuning": (headline["start"], headline["end"]),
+        "change": headline.get("absolute_change"),
+        "scores": {name: (delivered.get("scores") or {}).get(name) for name in metrics},
+        "choice": None,
+        "aimed_at": "",
+        "mined": _measured_sum(row["mined"] for row in rows),
+        "generated": _measured_sum(row["generated"] for row in rows),
+        "added": _measured_sum(row["added"] for row in rows),
+        "training_set": rows[-1]["training_set"],  # the last round's: it holds every row added before
+        "synthetic": rows[-1]["synthetic"],
+        "verifier": (None, None),
+        "generation_minutes": _measured_sum(row["generation_minutes"] for row in rows if row["generated"]),
+        "causes": {
+            "found": sum(row["causes"]["found"] for row in rows),
+            "worked_on": sum(1 for cause in causes if cause["attempts"]),
+            "improved": sum(
+                1 for cause in causes if any(one.get("verdict") == IMPROVED for one in cause["attempts"])
+            ),
+        },
+        "gpu_hours": _measured_sum(row["gpu_hours"] for row in rows),
+        "wall_hours": _measured_sum(row["wall_hours"] for row in rows),
+        "planning_model": _counts_of(cost.get("planning_model")),
+        "step_model": _counts_of(cost.get("step_model")),
+        "kept": sum(row["kept"] is True for row in rows),
+        "rounds": len(rows),
+    }
+    first = next(iter(iterations.values()))
+    return {
+        "metric": headline["metric"],
+        "metrics": metrics,
+        "start": {"tuning": headline["start"], "scores": first.get("scores_before") or {}},
+        "rows": rows,
+        "outside": cost.get("planning_model_outside_rounds"),
+        "total": total,
+        "shown": {
+            "choice": any(row["choice"] is not None for row in rows),
+            "aimed_at": any(row["aimed_at"] for row in rows),
+            "data": any(row[name] is not None for row in rows for name in ("mined", "generated")),
+            "training": any(row["training_set"] is not None for row in rows),
+            "generation": any(row["generated"] for row in rows),
+        },
+    }
+
+
+def _measured_sum(values: Iterable[Any]) -> Any:
+    """The sum of the values; None when one of them was not measured, so that no total is short."""
+    known = list(values)
+    return None if not known or None in known else sum(known)
+
+
+def _counts_of(usage: Mapping[str, Any] | None) -> dict[str, int] | None:
+    """``usage`` without its split by group and its note."""
+    return None if usage is None else {name: usage[name] for name in USAGE_FIELDS}
+
+
+TEXT, NUMBER, KEPT = "text", "number", "kept"  # how a column of the rounds summary is shown
+PLANNING = "planning"  # the columns that the rows of the planning model outside the rounds fill
+
+
+def summary_table(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """The rounds summary (``rounds_summary``) as a table for ``report.md`` and ``report.html`` alike: its
+    ``heads``, the ``kinds`` of its columns (``TEXT``, ``NUMBER``, ``KEPT``), its ``planning`` columns, and
+    its ``rows``: the start, each round, the planning model's rows outside the rounds (``outside``: a name,
+    then cells only in its columns) and the ``total``. A column shows only when some round has its numbers:
+    the router's choice, what the round aimed at, what was mined and generated, the training set, the
+    verifier and the time to generate."""
+    shown, metrics = summary["shown"], summary["metrics"]
+    columns: list[tuple[str, str, Any]] = [
+        ("Round", TEXT, lambda row: row["round"]),
+        ("Gear", TEXT, lambda row: row.get("gear") or ""),
+        *([("Choice", TEXT, lambda row: steps_text(row["choice"]) if row["choice"] is not None else "")]
+          if shown["choice"] else []),
+        *([("Aimed at", TEXT, lambda row: row["aimed_at"] or "")] if shown["aimed_at"] else []),
+        (f"Tuning {summary['metric']}, before → after", TEXT, lambda row: f"{fmt(row['tuning'][0])} → "
+                                                                       f"{fmt(row['tuning'][1])}"),
+        ("Change ± 95%", TEXT, lambda row: row["change_text"]),
+        *((f"{METRIC_LABELS.get(name, name)} after", NUMBER, lambda row, name=name: fmt(row["scores"][name]))
+          for name in metrics),
+        *([("Mined", NUMBER, lambda row: fmt(row["mined"])),
+           ("Generated", NUMBER, lambda row: fmt(row["generated"]))] if shown["data"] else []),
+        ("Rows added", NUMBER, lambda row: fmt(row["added"])),
+        *([("Training set (synthetic)", NUMBER, _training_text)] if shown["training"] else []),
+        *([("Verifier pass", NUMBER, lambda row: _verifier_text(*row["verifier"])),
+           ("SDG time", NUMBER, lambda row: _minutes_text(row["generation_minutes"]))]
+          if shown["generation"] else []),
+        ("Root causes found / worked on / improved", NUMBER,
+         lambda row: "{found} / {worked_on} / {improved}".format(**row["causes"])),
+        ("GPU-hours", NUMBER, lambda row: fmt(row["gpu_hours"])),
+        ("Hours", NUMBER, lambda row: fmt(row["wall_hours"])),
+        ("Planning-model calls", PLANNING, lambda row: _usage_of(row["planning_model"], "calls")),
+        ("Planning-model tokens", PLANNING, lambda row: _usage_of(row["planning_model"], "tokens")),
+        ("Step-model calls", NUMBER, lambda row: _usage_of(row["step_model"], "calls")),
+        ("Step-model tokens", NUMBER, lambda row: _usage_of(row["step_model"], "tokens")),
+        ("Kept", KEPT, lambda row: row["kept_text"]),
+    ]
+    heads = [head for head, _, _ in columns]
+    kinds = [NUMBER if kind == PLANNING else kind for _, kind, _ in columns]
+    planning = [index for index, (_, kind, _) in enumerate(columns) if kind == PLANNING]
+
+    def cells(row: Mapping[str, Any]) -> list[str]:
+        return [cell(row) for _, _, cell in columns]
+
+    start = summary["start"]
+    start_cells = [
+        "start", "", *([""] if shown["choice"] else []), *([""] if shown["aimed_at"] else []),
+        fmt(start["tuning"]), "",
+        *(fmt(start["scores"].get(name)) for name in metrics),
+    ]
+    start_cells += [""] * (len(heads) - len(start_cells))
+    rows: list[dict[str, Any]] = [{"kind": "start", "cells": start_cells}]
+    outside = summary["outside"]
+    if outside:
+        rows.append(_outside_cells("before the rounds", outside["before"], len(heads), planning))
+    for row in summary["rows"]:
+        shown_row = {**row, "change_text": _change_cell(row["change"]),
+                     "kept_text": kept_text(row) if row["kept"] is not None or row["failed"] else "n/a"}
+        rows.append(
+            {"kind": "round", "cells": cells(shown_row), "kept": row["kept"], "failed": row["failed"]}
+        )
+    if outside and any(outside["between"].values()):
+        rows.append(_outside_cells("between rounds", outside["between"], len(heads), planning))
+    if outside and outside["after"] is not None:
+        rows.append(_outside_cells("after the rounds", outside["after"], len(heads), planning))
+    total = summary["total"]
+    shown_total = {**total, "round": "total", "gear": "", "change_text": signed(total["change"]),
+                   "kept_text": f"{total['kept']} of {total['rounds']} kept"}
+    rows.append({"kind": "total", "cells": cells(shown_total)})
+    return {"heads": heads, "kinds": kinds, "planning": planning, "rows": rows}
+
+
+def _outside_cells(name: str, usage: Mapping[str, Any], width: int, planning: list[int]) -> dict[str, Any]:
+    """A row of the planning model's calls outside the rounds: its name and the planning model's cells."""
+    cells = [name, *[""] * (width - 1)]
+    cells[planning[0]], cells[planning[1]] = _usage_of(usage, "calls"), _usage_of(usage, "tokens")
+    return {"kind": "outside", "cells": cells}
+
+
+def _usage_of(usage: Mapping[str, Any] | None, what: str) -> str:
+    """The calls of a usage, or its tokens (input and output together); n/a when they were not counted."""
+    if not usage:
+        return "n/a"
+    return fmt(usage["calls"] if what == "calls" else total_tokens(usage))
+
+
+def _training_text(row: Mapping[str, Any]) -> str:
+    return f"{fmt(row['training_set'])} ({fmt(row['synthetic'])})"
+
+
+def _verifier_text(rate: float | None, judged: int | None) -> str:
+    return "" if rate is None else f"{rate:.0%} of {fmt(judged)} judged"
+
+
+def _minutes_text(minutes: float | None) -> str:
+    return "" if minutes is None else f"{minutes} min"
+
+
+def _kpi_cost_lines(record: Mapping[str, Any]) -> list[str]:
+    """The rounds summary (``rounds_summary``, ``summary_table``) as a Markdown table, under the section of
+    the cost: a start row, a row for each round, rows of the planning model before the first round, between
+    rounds and after the last one (so that its column adds up to the plan's count), and the total. An older
+    record lacks some numbers: n/a."""
+    summary = rounds_summary(record)
+    if summary is None:
+        return []
+    table = summary_table(summary)
+    heads = table["heads"]
+    lines = ["", f"### {ROUNDS_SUMMARY}", "", f"| {' | '.join(heads)} |", "|---" * len(heads) + "|"]
+    for row in table["rows"]:
+        cells = list(row["cells"])
+        if row["kind"] == "total":
+            cells[0] = "**total**"
+        lines.append("| " + " | ".join(cells) + " |")
+    lines += ["", SUMMARY_NOTE, "", f"Step models: {STEP_MODELS_COUNTED}."]
+    return lines
+
+
+def _change_cell(change: Mapping[str, Any] | None) -> str:
+    if not change or change.get("change") is None:
+        return "n/a"
+    ci95 = change.get("ci95")
+    return f"{change['change']:+.3f}" + (f" ± {ci95:.3f}" if ci95 is not None else "")
+
+
+def total_tokens(usage: Mapping[str, Any]) -> int:
+    """The tokens of a usage, input and output together: the report shows only the total."""
+    return usage["input_tokens"] + usage["output_tokens"]
 
 
 def _usage_cells(usage: Mapping[str, Any] | None) -> str:
-    """The calls and the tokens (input / output) of a usage, as two cells; n/a when it was not counted."""
+    """The calls and the tokens (input and output together) of a usage, as two cells; n/a when not counted."""
     if not usage:
         return "n/a | n/a"
-    return f"{fmt(usage['calls'])} | {fmt(usage['input_tokens'])} / {fmt(usage['output_tokens'])}"
+    return f"{fmt(usage['calls'])} | {fmt(total_tokens(usage))}"
 
 
 def _step_tokens(usage: Mapping[str, Any] | None) -> str:
     if usage is None:
         return ""
     return (
-        f"; step models: {fmt(usage['calls'])} calls, {fmt(usage['input_tokens'])} input and "
-        f"{fmt(usage['output_tokens'])} output tokens"
+        f"; step models: {fmt(usage['calls'])} calls, {fmt(total_tokens(usage))} tokens"
     )
 
 
@@ -1720,8 +2136,7 @@ def _tokens(usage: Mapping[str, Any] | None) -> str:
     if usage is None:
         return "planning-model tokens: not recorded"
     return (
-        f"planning model: {fmt(usage['calls'])} calls, {fmt(usage['input_tokens'])} input and "
-        f"{fmt(usage['output_tokens'])} output tokens ({usage['counted']})"
+        f"planning model: {fmt(usage['calls'])} calls, {fmt(total_tokens(usage))} tokens ({usage['counted']})"
     )
 
 
@@ -2092,6 +2507,7 @@ __all__ = [
     "PAGE_FILE",
     "RECORD_FILE",
     "REPORT_FILE",
+    "ROUNDS_SUMMARY",
     "RUNNING",
     "SCHEMA_VERSION",
     "STEP_MODELS_COUNTED",
@@ -2105,6 +2521,9 @@ __all__ = [
     "model_size",
     "render",
     "rounds",
+    "rounds_summary",
+    "summary_table",
+    "total_tokens",
     "settings_text",
     "stop_case",
     "test_set",

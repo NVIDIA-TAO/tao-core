@@ -237,7 +237,7 @@ def test_a_trial_that_fails_is_left_out(cv_gateway):
     assert "failed" not in first and (best["kept"], best["trial"]) == (True, found["round"])
     report = folder.report
     assert "- hpo.r2 failed: the loss is not a number (op_failed)" in report
-    rounds = report[: report.index("### KPI and cost by round")]  # that table has a row of each round again
+    rounds = report[: report.index("### Rounds summary")]  # that table has a row of each round again
     [row] = [line for line in rounds if line.startswith("| hpo.r2 |")]
     assert row.endswith(" | failed |")
 

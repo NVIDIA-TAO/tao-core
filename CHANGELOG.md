@@ -5,7 +5,7 @@
 ### The cost of each round in the report
 
 A plan's report says what each round cost beside its KPI: GPU-hours, the hours it took, and the calls and tokens of the
-planning model while it ran (`report.md`, section "KPI and cost by round"; `report.json` schema
+planning model while it ran (`report.md` and `report.html`, section "Rounds summary"; `report.json` schema
 `khai.run-record.v0.20`). The first screen has the plan's cost so far. The chat says it too: the message after each
 round ends with what the round used (GPU-hours, hours, planning-model tokens), and the message at the end of a plan adds
 its planning-model tokens. Each time the report is written, `report.html` is written beside it: the same report as one
@@ -14,7 +14,20 @@ page that opens in a browser.
 The tokens of the models that the steps call themselves (the gap analysis's VLM) are counted too, for each round and
 each root cause, when the step's image reports them (`model_usage`, format `khai.model-usage`); the table also has rows
 for the planning model's calls before the first round, between rounds and after the last one, so that it adds up to
-the plan's count.
+the plan's count. The rounds summary also has a start row, each round's router choice and aim, its other scores
+(rank-1, rank-5), the rows it mined, generated and added, its training set, its verifier and generation time, the
+root causes it found, worked on and improved, and a total row; it replaces the Data Gear's tables `Rounds` and
+`Data and scores by round`, whose notes stay as `Round notes`. Tokens are shown as one total. `report.html` now has every section of
+`report.md`.
+
+The report tells what the root causes led to and where they stand, from the gap analysis's ledger, in the form of the
+team's ASTRA reports: `I. Root cause to result` (the plan in a paragraph, its setup, and each round's root cause
+addressed, corrective action, failing tuning queries, KPI and gain) and `II. Root cause analysis` (how many root
+causes are fixed, still improve with mining, have plateaued and go to SDG, or are for a person, with their rates; the
+largest remaining item; the takeaway; the caveats; and the round's root-cause report, a heat map in `report.html`).
+Each round's `root_cause_report_round_NN.md` has the same table and analysis. With a ledger, the report's own causes
+(share of failures, group score, gain over the mining seeds, step-model tokens) join that table by failure group, in
+place of the section `What held it back`.
 
 Intake can answer what a plan, a round or a root cause used: the delivery of an ended plan has `cost` (the plan, each
 round, the planning model's calls outside the rounds, each root cause), and the new skill `run-report` says how to read

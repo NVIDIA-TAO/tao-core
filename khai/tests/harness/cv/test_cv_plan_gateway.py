@@ -72,7 +72,7 @@ def test_the_containers_and_the_folders_are_as_the_site_says(cv_gateway):
     assert {"state/plans.sqlite", "gears/files.sqlite", f"state/work/{plan_id}/plan.json"} <= kept
     assert not any("loop.sqlite" in one for one in kept)  # the database of plans that run as segments
     report = (gateway.parts.folder(plan_id) / "delivery" / "report.md").read_text()
-    assert "planning model: 7 calls, 12,000 input and 900 output tokens" in report
+    assert "planning model: 7 calls, 12,900 tokens" in report
     page = (gateway.parts.folder(plan_id) / "delivery" / "report.html").read_text()
     assert page.startswith("<!doctype html>") and "12,900 planning-model tokens in 7 calls" in page
     assert " GPU-hours, and 12,900 planning-model tokens in 7 calls." in dict(gateway.told(plan_id))["ended"]

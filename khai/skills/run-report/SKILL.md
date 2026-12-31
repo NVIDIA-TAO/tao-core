@@ -31,9 +31,11 @@ While a plan runs, its report is rewritten after each round (`record_state` `run
 | Section | What it answers |
 |---|---|
 | First screen | Why the plan stopped, the KPI on the tuning set from start to end against its target, the test set, the model to use, the cost, the main caveat, what to do next |
-| KPI and cost by round | For each round: the KPI before → after, GPU-hours, hours, planning-model calls and tokens, step-model calls and tokens. Rows before the rounds, between them and after them hold the planning model's other calls |
-| What held it back | The root causes (`RC-01`…): a failure group, its share of the failures, its score from the first to the last attempt, the step-model calls and tokens spent on it, its status |
-| Rounds, Data and scores by round | What each round mined, generated and added, and its scores |
+| Rounds summary | A start row with the start model's scores, then for each round: the router's choice and what it aimed at, the KPI before → after and its change, the other scores after it, the rows mined, generated and added, the training set (synthetic rows in it), the verifier and the time to generate when it generated, the root causes it found / worked on / improved, GPU-hours, hours, planning-model and step-model calls and tokens, kept. Rows before, between and after the rounds hold the planning model's other calls. The total row: the plan's KPI and change, the delivered model's scores, the rounds added up, each root cause once |
+| Round notes | Why a round failed or which plan did it before, how many rows an agent let a round mine and why, how each round split its failures between mining and generating |
+| I. Root cause to result | The plan in a paragraph and its setup; for the start and each round: the root cause addressed (the weak groups the gap analysis found, and where its router sent the open root causes), the corrective action (mine or generate), the failing tuning queries after it, the KPI on the tuning set, the test set for the delivered round, the gain from the step |
+| II. Root cause analysis | How many root causes are fixed, still improve with mining, have plateaued and go to generate (SDG), are no longer listed but not proved gone, or are for a person, each with its rates; the largest remaining item; the takeaway and what to do next; the caveats; then the latest round's root-cause report: every root cause's model-error rate in each round (R1 is the baseline), the change, its share of the failures, its group's score from the first attempt to the last, its gain over the mining seeds, the step-model calls and tokens spent on it, the next round and the VLM's reason. Name a root cause by its id there and its group |
+| What held it back | Only in a report without the gap analysis's ledger: the root causes (`RC-01`…), a failure group each, its share of the failures, its score from the first to the last attempt, the step-model calls and tokens spent on it, its status |
 | Cost | The plan's totals |
 | Not checked | What the report does not prove |
 
@@ -48,7 +50,8 @@ While a plan runs, its report is rewritten after each round (`record_state` `run
 | `by_round` | Each round or trial: its `gear`, `gpu_hours`, `wall_hours`, `planning_model`, `step_model` |
 | `by_cause` | Each root cause that a step model worked on: its `group` and its `step_model` |
 
-Calls and tokens are `{calls, input_tokens, output_tokens}`.
+Calls and tokens are `{calls, input_tokens, output_tokens}`. Say the tokens as one total (input and output
+together), as the report does; give input and output apart only when the user asks for them.
 
 - **Planning model:** the LLM that plans and runs the plan: the plan supervisor, the agents of its steps, and
   your turns about the plan. A round counts the calls between its start and its end. The rows outside the rounds
@@ -70,7 +73,7 @@ Calls and tokens are `{calls, input_tokens, output_tokens}`.
 1. **Find the plan.** `status` with its `plan_id`. A plan that has not ended has no `delivery`: say that its
    report is still being written, and give the folder of `report.md` with what has been measured so far.
 2. **Answer the question asked**, with its numbers and their unit: `round r3 used 0.138 GPU-hours, 0.300 hours,
-   no planning-model calls, and 360 VLM calls with 142,900 input and 94,519 output tokens`.
+   no planning-model calls, and 360 VLM calls with 237,419 tokens`.
 3. **Totals:** say what they include: the planning model, the step models, or both.
 4. **Say where it is written:** the section of `report.md`, or `report.html` for the chart.
 

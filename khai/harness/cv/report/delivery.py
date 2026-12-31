@@ -197,8 +197,9 @@ class _Delivery:
         state = record.RUNNING if card is None else record.FINAL
         made = record.build(self._facts_of(card), state, self.gears)
         self.files.save(record.RECORD_FILE, json.dumps(made, indent=2))
-        self.files.save(record.REPORT_FILE, record.render(made, self.gears))
-        self.files.save(record.PAGE_FILE, page.render(made))
+        text = record.render(made, self.gears)
+        self.files.save(record.REPORT_FILE, text)
+        self.files.save(record.PAGE_FILE, page.render(made, text))
         return made
 
     def _facts_of(self, card: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -235,6 +236,7 @@ class _Delivery:
             "planning_model_outside_rounds": self._outside_rounds(attempts),
             "wall_seconds": until - plan.started_at if plan.started_at is not None else None,
             "outcome": None if work.is_loop else self._outcome(card),
+            "root_cause_standing": self._standing() if work.is_loop else None,
             "test": None if card is None else self._test_set(),
         }
 
@@ -461,6 +463,20 @@ class _Delivery:
             plan_id = self.plan.plan_id
             log_event(_LOGGER, "plan.root_cause_report_skipped", plan_id=plan_id, error=repr(error))
         return files
+
+    def _standing(self) -> dict[str, Any] | None:
+        """Where the root causes stand in the ledger of the last gap analysis (``root_causes.standing``); None
+        without a ledger, or with one of another version."""
+        analysis = self._last_analysis()
+        reference = analysis.outputs.get("ledger") if analysis is not None and analysis.outputs else None
+        if reference is None:
+            return None
+        try:
+            return root_causes.standing(self.site.objects.read_json(bare(reference)))
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError) as error:  # of another version
+            plan_id = self.plan.plan_id
+            log_event(_LOGGER, "plan.root_cause_standing_skipped", plan_id=plan_id, error=repr(error))
+            return None
 
     def _trained(self) -> Mapping[str, Any] | None:
         """The delivered model as it was trained: for a small copy the model that it was made from."""

@@ -113,7 +113,7 @@ def test_a_small_copy_meets_the_limit_that_the_model_itself_cannot_show(cv_gatew
     assert (scores["winner"], scores["original"], scores["baseline"]) == (0.51, 0.53, 0.5)
 
     report = folder.report
-    rounds = report[: report.index("### KPI and cost by round")]  # that table has a row of each round again
+    rounds = report[: report.index("### Rounds summary")]  # that table has a row of each round again
     assert [line.split(" | ")[:4] for line in rounds if line.startswith("| model")] == [
         ["| model", "siglip2-pas", "2 small copies", "target met"],
         ["| model.r1", "fp16", "data.r1", "0.530 → 0.529 (-0.001 ± 0.000, 6 searches)"],
@@ -253,7 +253,7 @@ def test_an_engine_that_cannot_be_built_does_not_cost_the_trained_model(cv_gatew
     assert folder.files == {*ALWAYS, *MODEL_FILES, *FAILURES, "root_cause_report_round_01.md"}
     assert tried(found) == [("data.r1", "fp16", None)]  # nobody could judge it
     report = folder.report
-    rounds = report[: report.index("### KPI and cost by round")]  # that table has a row of each round again
+    rounds = report[: report.index("### Rounds summary")]  # that table has a row of each round again
     [row] = [line for line in rounds if line.startswith("| model.r1 |")]
     assert row.endswith(" | n/a | n/a |")
     text = dict(gateway.told(plan_id))["ended"]
