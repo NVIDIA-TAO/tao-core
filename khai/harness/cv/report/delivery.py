@@ -231,9 +231,30 @@ class _Delivery:
             "trains": work.trains,
             "suggestions": self._suggestions(),
             "planning_model": self.site.usage(plan.plan_id) if self.site.usage else None,
+            "planning_model_outside_rounds": self._outside_rounds(attempts),
             "wall_seconds": until - plan.started_at if plan.started_at is not None else None,
             "outcome": None if work.is_loop else self._outcome(card),
             "test": None if card is None else self._test_set(),
+        }
+
+    def _outside_rounds(self, attempts: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+        """What the planning model did outside the rounds: ``before`` the first one began (making the
+        plan), ``after`` the last one ended (the test set, the end); None when nobody counts its calls. Before
+        a round has begun everything is ``before``; while one goes on nothing is ``after`` yet."""
+        usage = self.site.usage
+        if usage is None:
+            return None
+        plan_id = self.plan.plan_id
+        rounds = [one["cost"] for attempt in attempts for one in attempt["rounds"]]
+        windows = [(cost.get("started_at"), cost.get("ended_at")) for cost in rounds]
+        starts = [start for start, _ in windows if start is not None]
+        if not starts:
+            return {"before": _counted(usage(plan_id)), "after": None}
+        ends = [end for _, end in windows]
+        last = None if any(end is None for end in ends) else max(ends)
+        return {
+            "before": _counted(usage(plan_id, until=min(starts))),
+            "after": None if last is None else _counted(usage(plan_id, since=last)),
         }
 
     def _suggestions(self) -> list[str]:
@@ -572,6 +593,11 @@ def stop_name(work: PlannedWork, gear: "Gear", reason: str | None) -> str | None
     if reason == "target_met" and not work.has_target:
         return Reason.COMPLETED.value  # the first small copy fits, because nobody has asked for more
     return _REASONS.get(reason, reason)
+
+
+def _counted(usage: Mapping[str, int] | None) -> dict[str, int]:
+    """A count of the planning model's calls, empty ones included (no call is 0, not None)."""
+    return {name: int((usage or {}).get(name) or 0) for name in ("calls", "input_tokens", "output_tokens")}
 
 
 def _agreed(settings: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:

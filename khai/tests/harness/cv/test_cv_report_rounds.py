@@ -274,6 +274,26 @@ def test_each_round_counts_the_planning_model_calls_of_its_own_hours(cv_site):
         assert one["cost"]["wall_hours"] == pytest.approx((its.ended_at - its.started_at) / 3600)
 
 
+def test_a_round_adds_up_what_its_steps_say_they_used_of_the_models_they_call(cv_site):
+    hat = {"calls": 2, "input_tokens": 600, "output_tokens": 20}
+    used = {"calls": 3, "input_tokens": 900, "output_tokens": 30, "by_group": {"accessory=black hat": hat}}
+    site = cv_site(model={"vlm_usage": used})
+    plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"epochs": 3})
+    run = site.drive(plan, workflow_file("data-gear", "review"))
+    tries = site.store.tries(run.run_id)
+    analyses = {one.key.round: one.outputs["model_usage"] for one in tries if one.key.step.endswith("gap")}
+    first, _ = rounds_of(site, run)
+    assert analyses[1] == used  # the step card's output, from the result of the analysis
+    assert first["cost"]["step_model"] == used
+
+
+def test_a_round_whose_steps_say_nothing_of_their_models_has_no_step_model_usage(cv_site):
+    site = cv_site()
+    plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"epochs": 3})
+    first, _ = rounds_of(site, site.drive(plan, workflow_file("data-gear", "review")))
+    assert first["cost"]["step_model"] is None
+
+
 def test_a_round_has_no_planning_model_calls_when_nobody_counts_them(cv_site):
     site = cv_site()
     plan = site.plan(chosen=site.methods("astra_attribute", generates=True), values={"epochs": 3})

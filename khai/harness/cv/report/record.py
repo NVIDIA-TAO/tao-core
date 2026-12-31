@@ -40,6 +40,7 @@ from khai.core.workflow.references import has_reference
 from khai.harness.cv.plan.review import REVIEW_SKILL
 from khai.harness.cv.plan.spec import DATA_GEAR, kind_of
 from khai.harness.cv.registries.workflows import MAKE_IMAGES
+from khai.harness.cv.report.rounds import USAGE_FIELDS, added_usage
 from khai.harness.cv.report.steps import gave_text
 from khai.harness.cv.report.tables import (
     METRIC_LABELS,
@@ -80,8 +81,9 @@ if TYPE_CHECKING:
 # cause (whose ``attempts`` can be empty); v0.18 a round can send failure groups to a step of the site that
 # makes rows for them (``OWN_ROUTE``): these rows are among the ``generated`` ones; v0.19 the synthetic images
 # of a plan that only makes images (``outcome.generation`` and ``final.generated``); v0.20 the hours that each
-# round took and what it used of the planning model (an iteration's ``wall_hours`` and ``planning_model``;
-# None in an older record)
+# round took, what it used of the planning model and of the models that its steps call themselves (an
+# iteration's ``wall_hours``, ``planning_model`` and ``step_model``; a root cause's ``step_model``; the cost's
+# ``step_model`` and ``planning_model_outside_rounds``; None in an older record)
 SCHEMA_VERSION = "khai.run-record.v0.20"
 # the steps a round's router sends failures to
 MINE, GENERATE = Operation.MINE.value, Operation.GENERATE.value
@@ -105,6 +107,10 @@ ROLES = {  # dataset role -> its data role and what KHAI may do with it
 PLANNING_MODEL_COUNTED = (
     "llm.call events tagged with the plan: the plan supervisor, the agents of its steps, and Intake's turns "
     "about the plan; Intake's turns before the plan existed are not counted"
+)
+STEP_MODELS_COUNTED = (
+    "the models that the steps call themselves, such as the gap analysis's VLM, as each step's result says "
+    "(a khai.model-usage output); n/a for a step whose image does not say it"
 )
 # What a CV method sends off the worker, by its module and name (methods not listed send nothing).
 SENT_BY_METHOD = {
@@ -486,6 +492,8 @@ def build(plan: Mapping[str, Any], state: str, gears: "Gears") -> dict[str, Any]
                 if plan.get("planning_model") is not None
                 else None
             ),
+            "planning_model_outside_rounds": _outside_rounds(plan, rounds),
+            "step_model": _step_model(rounds),
         },
         "resume": {
             "possible": plan["resumable"],
@@ -738,10 +746,12 @@ def render(record: Mapping[str, Any], gears: "Gears") -> str:
         # only the queries of an image search have a score of their own
         measured = any(_is_measured(attempt) for cause in listed.values() for attempt in cause["attempts"])
         columns = " Group mAP, first → last attempt | Gain over mining seeds |" if measured else ""
+        used = any(cause.get("step_model") for cause in listed.values())
+        columns += " Step-model calls | Step-model tokens, in / out |" if used else ""
         lines += [
             "",
             f"| Cause | Group | Share of failures |{columns} Status |",
-            "|---" * (6 if measured else 4) + "|",
+            "|---" * (4 + 2 * measured + 2 * used) + "|",
         ]
         for key, cause in listed.items():
             attempts, found_in = cause["attempts"], cause["found_in"]
@@ -757,6 +767,8 @@ def render(record: Mapping[str, Any], gears: "Gears") -> str:
                 last = attempts[-1]["group_map"][1] if attempts else None
                 gain = attempts[-1]["gain_over_failed"] if attempts else None
                 cells += [f"{fmt(first)} → {fmt(last)}", signed(gain)]
+            if used:
+                cells.append(_usage_cells(cause.get("step_model")))
             lines.append(f"| {' | '.join([*cells, cause['status']])} |")
         if len(causes) > TOP_CAUSES:
             lines.append(f"\n{len(causes) - TOP_CAUSES} more causes in report.json.")
@@ -787,7 +799,8 @@ def render(record: Mapping[str, Any], gears: "Gears") -> str:
         f"{fmt(budget['spent'])} of {fmt(budget['limit'])} GPU-hours; "
         f"{fmt(record['cost']['wall_hours'])} hours since the plan started; "
         f"{fmt(record['cost']['images_added'])} samples (rows) added to training; "
-        f"{_tokens(record['cost']['planning_model'])}.",
+        f"{_tokens(record['cost']['planning_model'])}"
+        f"{_step_tokens(record['cost'].get('step_model'))}.",
         *_kpi_cost_lines(record),
         "",
         "## Next steps",
@@ -946,7 +959,44 @@ def _causes(rounds: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
             )
     for cause in causes.values():
         cause["status"] = _status(cause["attempts"])
+        cause["step_model"] = None
+    named = {cause["name"]: cause for cause in causes.values()}
+    for record in rounds:
+        used_by = ((record.get("cost") or {}).get("step_model") or {}).get("by_group") or {}
+        for group, used in used_by.items():
+            if group in named:
+                named[group]["step_model"] = added_usage([named[group]["step_model"] or {}, used])
+    for cause in causes.values():
+        if cause["step_model"] is not None:
+            cause["step_model"].pop("by_group")
     return causes
+
+
+def _step_model(rounds: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """What the steps of every round used of the models that they call themselves; None when no round says."""
+    said = [used for one in rounds if (used := (one.get("cost") or {}).get("step_model"))]
+    return added_usage(said) if said else None
+
+
+def _outside_rounds(plan: Mapping[str, Any], rounds: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """The planning model's calls outside the rounds: ``before`` the first round, ``between`` rounds (the
+    plan's count less the others, so that the rows add up to it) and ``after`` the last one (None while a
+    round goes on). None when nobody counts the calls."""
+    total, outside = plan.get("planning_model"), plan.get("planning_model_outside_rounds")
+    if total is None or outside is None:
+        return None
+    after = outside.get("after")
+    inside = [used for one in rounds if (used := (one.get("cost") or {}).get("planning_model"))]
+    counted = [outside["before"], after or {}, *inside]
+    between = {
+        name: max(0, int(total.get(name) or 0) - sum(int(one.get(name) or 0) for one in counted))
+        for name in USAGE_FIELDS
+    }
+    return {
+        "before": dict(outside["before"]),
+        "between": between,
+        "after": None if after is None else dict(after),
+    }
 
 
 def _gain(group: Mapping[str, Any], failed: Mapping[str, Any] | None) -> float | None:
@@ -1040,6 +1090,7 @@ def _iteration(record: Mapping[str, Any], metric: str) -> dict[str, Any]:
         "gpu_hours": _hours(record),
         "wall_hours": (record.get("cost") or {}).get("wall_hours"),
         "planning_model": (record.get("cost") or {}).get("planning_model"),
+        "step_model": (record.get("cost") or {}).get("step_model"),
         "kept": effect.get("kept"),
         "failed": effect.get("failed"),
         "taken_from": list(record.get("taken_from") or ()),
@@ -1549,36 +1600,73 @@ def _cost_text(record: Mapping[str, Any]) -> str:
         if usage
         else "planning-model tokens not recorded"
     )
+    steps = cost.get("step_model")
+    by_steps = (
+        f", {fmt(steps['input_tokens'] + steps['output_tokens'])} step-model tokens in "
+        f"{fmt(steps['calls'])} calls"
+        if steps
+        else ""
+    )
     return (
         f"{fmt(budget['spent'])} of {fmt(budget['limit'])} GPU-hours, {fmt(cost.get('wall_hours'))} hours, "
-        f"{tokens}"
+        f"{tokens}{by_steps}"
     )
 
 
 def _kpi_cost_lines(record: Mapping[str, Any]) -> list[str]:
-    """A row for each round: the KPI on the tuning set before and after it, beside what the round cost. An
-    older record has no hours and tokens of a round: n/a."""
+    """A row for each round: the KPI on the tuning set before and after it, beside what the round cost: its
+    GPU-hours and hours, the planning model's calls and tokens while it ran, and the step models' (the models
+    that its steps call themselves, such as the gap analysis's VLM). Rows of the planning model before the
+    first round, between rounds and after the last one make the column add up to the plan's count. An older
+    record has none of these: n/a."""
     iterations = record["iterations"]
     if not iterations:
         return []
     metric = record["header"]["headline"]["metric"]
+    outside = record["cost"].get("planning_model_outside_rounds")
     lines = [
         "",
         "### KPI and cost by round",
         "",
-        f"| Round | Tuning {metric}, before → after | GPU-hours | Hours | Model calls | Input tokens "
-        "| Output tokens |",
-        "|---|---|---|---|---|---|---|",
+        f"| Round | Tuning {metric}, before → after | GPU-hours | Hours | Planning-model calls "
+        "| Planning-model tokens, in / out | Step-model calls | Step-model tokens, in / out |",
+        "|---|---|---|---|---|---|---|---|",
     ]
+    if outside:
+        lines.append(_outside_row("before the rounds", outside["before"]))
     for key, one in iterations.items():
         before, after = one["tuning"]
-        usage = one.get("planning_model") or {}
         lines.append(
             f"| {key} | {fmt(before)} → {fmt(after)} | {fmt(one['gpu_hours'])} "
-            f"| {fmt(one.get('wall_hours'))} | {fmt(usage.get('calls'))} | {fmt(usage.get('input_tokens'))} "
-            f"| {fmt(usage.get('output_tokens'))} |"
+            f"| {fmt(one.get('wall_hours'))} | {_usage_cells(one.get('planning_model'))} "
+            f"| {_usage_cells(one.get('step_model'))} |"
         )
+    if outside and any(outside["between"].values()):
+        lines.append(_outside_row("between rounds", outside["between"]))
+    if outside and outside["after"] is not None:
+        lines.append(_outside_row("after the rounds", outside["after"]))
+    lines += ["", f"Step models: {STEP_MODELS_COUNTED}."]
     return lines
+
+
+def _outside_row(name: str, usage: Mapping[str, Any]) -> str:
+    return f"| {name} |  |  |  | {_usage_cells(usage)} |  |  |"
+
+
+def _usage_cells(usage: Mapping[str, Any] | None) -> str:
+    """The calls and the tokens (input / output) of a usage, as two cells; n/a when it was not counted."""
+    if not usage:
+        return "n/a | n/a"
+    return f"{fmt(usage['calls'])} | {fmt(usage['input_tokens'])} / {fmt(usage['output_tokens'])}"
+
+
+def _step_tokens(usage: Mapping[str, Any] | None) -> str:
+    if usage is None:
+        return ""
+    return (
+        f"; step models: {fmt(usage['calls'])} calls, {fmt(usage['input_tokens'])} input and "
+        f"{fmt(usage['output_tokens'])} output tokens"
+    )
 
 
 def _tokens(usage: Mapping[str, Any] | None) -> str:
@@ -1959,6 +2047,7 @@ __all__ = [
     "REPORT_FILE",
     "RUNNING",
     "SCHEMA_VERSION",
+    "STEP_MODELS_COUNTED",
     "build",
     "changes",
     "check",

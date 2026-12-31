@@ -291,6 +291,8 @@ class Work(Copies):
                 "rounds": rounds,
             }
             provenance["ledger"] = self.artifacts.put_json(weights.get("ledger", ledger))
+        if "vlm_usage" in weights:  # an image that says what its VLM used (``khai.model-usage``)
+            provenance["model_usage"] = weights["vlm_usage"]
         return {
             "schema_version": 1,
             "task_profile": request["task_profile"],

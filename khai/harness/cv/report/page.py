@@ -14,7 +14,13 @@ from collections.abc import Iterable, Mapping
 from html import escape
 from typing import Any
 
-from khai.harness.cv.report.record import FIRST_SCREEN_ACTIONS, RECORD_FILE, TOP_CAUSES, first_screen
+from khai.harness.cv.report.record import (
+    FIRST_SCREEN_ACTIONS,
+    RECORD_FILE,
+    STEP_MODELS_COUNTED,
+    TOP_CAUSES,
+    first_screen,
+)
 
 STATUS_TONE = {"improved": "good", "open": "info", "paused": "warn", "hurt": "bad", "unclear": "muted"}
 CHART_WIDTH, CHART_HEIGHT, CHART_PAD = 560, 200, 32
@@ -34,6 +40,8 @@ h2{font-size:18px;margin:32px 0 8px;padding-top:8px;border-top:1px solid var(--l
 .sub{color:var(--muted);font-size:13px;margin-bottom:16px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
 .tile{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+.tile{overflow-wrap:anywhere}
+.outside td{color:var(--muted)}
 .tile h3{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 6px}
 .big{font-size:24px;font-weight:650;font-variant-numeric:tabular-nums}
 .badge{display:inline-block;border-radius:999px;padding:1px 9px;font-size:12px;font-weight:600}
@@ -116,10 +124,17 @@ def _cost_tile(record: Mapping[str, Any]) -> str:
         if usage
         else "planning-model tokens not recorded"
     )
+    steps = cost.get("step_model")
+    by_steps = (
+        f"<div class=note>{_n(steps['input_tokens'] + steps['output_tokens'])} step-model tokens in "
+        f"{_n(steps['calls'])} calls</div>"
+        if steps
+        else ""
+    )
     return (
         f"<div class=big>{_f(budget['spent'])} GPU-h</div>"
         f"<div>of {_f(budget['limit'])} · {_f(cost.get('wall_hours'))} hours since it started</div>"
-        f"<div class=note>{_e(tokens)}</div>"
+        f"<div class=note>{_e(tokens)}</div>{by_steps}"
     )
 
 
@@ -178,19 +193,43 @@ def _by_round(record: Mapping[str, Any]) -> str:
     if not iterations:
         return ""
     metric = record["header"]["headline"]["metric"]
+    outside = record["cost"].get("planning_model_outside_rounds")
     rows = "".join(
         f"<tr><td>{_e(key)}</td><td>{_e(one.get('gear'))}</td>"
         f"<td>{_f(one['tuning'][0])} → {_f(one['tuning'][1])}</td><td>{_change(one.get('change'))}</td>"
-        f"{_cells(one['gpu_hours'], one.get('wall_hours'), *_usage(one.get('planning_model')))}"
+        f"{_cells(one['gpu_hours'], one.get('wall_hours'))}"
+        f"{_usage_cells(one.get('planning_model'))}{_usage_cells(one.get('step_model'))}"
         f"<td>{_kept(one)}</td></tr>"
         for key, one in iterations.items()
     )
+    if outside:
+        rows = _outside("before the rounds", outside["before"]) + rows
+        if any(outside["between"].values()):
+            rows += _outside("between rounds", outside["between"])
+        if outside["after"] is not None:
+            rows += _outside("after the rounds", outside["after"])
     return (
         "<h2>KPI and cost by round</h2><div class=scroll><table><tr><th>Round</th><th>Gear</th>"
         f"<th>Tuning {_e(metric)}, before → after</th><th>Change ± 95%</th><th>GPU-hours</th><th>Hours</th>"
-        "<th>Model calls</th><th>Input tokens</th><th>Output tokens</th><th>Kept</th></tr>"
+        "<th>Planning-model calls</th><th>Planning-model tokens, in / out</th><th>Step-model calls</th>"
+        "<th>Step-model tokens, in / out</th><th>Kept</th></tr>"
         f"{rows}</table></div>"
-        f"<p class=note>Tokens: {_e(_counted(record))}</p>"
+        f"<p class=note>Planning model: {_e(_counted(record))}. Step models: {_e(STEP_MODELS_COUNTED)}.</p>"
+    )
+
+
+def _outside(name: str, usage: Mapping[str, Any]) -> str:
+    """A row of the planning model's calls outside the rounds."""
+    return f"<tr class=outside><td colspan=6>{_e(name)}</td>{_usage_cells(usage)}<td colspan=3></td></tr>"
+
+
+def _usage_cells(usage: Mapping[str, Any] | None) -> str:
+    """The calls and the tokens (input / output) of a usage, as two cells; n/a when it was not counted."""
+    if not usage:
+        return "<td class=n>n/a</td><td class=n>n/a</td>"
+    return (
+        f"<td class=n>{_n(usage['calls'])}</td>"
+        f"<td class=n>{_n(usage['input_tokens'])} / {_n(usage['output_tokens'])}</td>"
     )
 
 
@@ -212,13 +251,16 @@ def _causes(record: Mapping[str, Any]) -> str:
         return (
             f"<tr><td>{_e(key)}</td><td>{_e(cause['name'])}</td><td>{share}</td>"
             f"<td>{_f(first)} → {_f(last)}</td>"
-            f"<td>{_badge(STATUS_TONE.get(cause['status'], 'muted'), cause['status'])}"
+            + (_usage_cells(cause.get("step_model")) if used else "")
+            + f"<td>{_badge(STATUS_TONE.get(cause['status'], 'muted'), cause['status'])}"
             "</td></tr>"
         )
 
+    used = any(cause.get("step_model") for cause in causes.values())
     head = (
         "<tr><th>Cause</th><th>Group</th><th>Share of failures</th><th>Group score, first → last</th>"
-        "<th>Status</th></tr>"
+        + ("<th>Step-model calls</th><th>Step-model tokens, in / out</th>" if used else "")
+        + "<th>Status</th></tr>"
     )
     items = list(causes.items())
     rest = "".join(row(key, cause) for key, cause in items[TOP_CAUSES:])
@@ -258,6 +300,15 @@ def _cost(record: Mapping[str, Any]) -> str:
             else "not recorded",
         ),
     ]
+    steps = cost.get("step_model")
+    if steps:
+        rows.append(
+            (
+                "Step models",
+                f"{_n(steps['calls'])} calls, {_n(steps['input_tokens'])} input and "
+                f"{_n(steps['output_tokens'])} output tokens",
+            )
+        )
     return (
         "<h2>Cost</h2><div class=scroll><table>"
         + "".join(f"<tr><th>{_e(name)}</th><td>{value}</td></tr>" for name, value in rows)
@@ -276,11 +327,6 @@ def _counted(record: Mapping[str, Any]) -> str:
     """Which model calls the tokens count."""
     usage = record["cost"].get("planning_model")
     return usage["counted"] if usage else "not recorded"
-
-
-def _usage(usage: Mapping[str, Any] | None) -> tuple[Any, Any, Any]:
-    usage = usage or {}
-    return usage.get("calls"), usage.get("input_tokens"), usage.get("output_tokens")
 
 
 def _cells(*values: Any) -> str:

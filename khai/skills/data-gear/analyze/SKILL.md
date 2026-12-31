@@ -108,6 +108,11 @@ decided that. On a small proxy set, lower values can still find groups.
 With `astra_discover` the ledger also has `taxonomy` (the failure types, for the next round) and `set_aside` (the
 described failures that fit no type).
 
+**What the VLM used** (`model_usage`, `khai.model-usage`, astra only, from an image that reports it): the requests of
+the analysis and of its advice call, with their input and output tokens, in all and for each failure group
+(`attribute=value`). A request about several groups gives each one call and an equal share of its tokens. KHAI's
+report shows them for each round and root cause.
+
 A cause seen for the first time is always advised to mine. route reads this ledger.
 
 ## Run it

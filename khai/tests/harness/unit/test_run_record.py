@@ -198,12 +198,75 @@ def test_each_round_reports_its_kpi_beside_its_gpu_hours_hours_and_planning_mode
     assert f"- **Cost so far:** {cost}" in report
     table = report[report.index("### KPI and cost by round") :]
     assert table[2:6] == [
-        "| Round | Tuning retrieval_map, before → after | GPU-hours | Hours | Model calls | Input tokens "
-        "| Output tokens |",
-        "|---|---|---|---|---|---|---|",
-        "| r1 | 0.500 → 0.600 | 0.500 | 0.750 | 4 | 12,000 | 300 |",
-        "| r2 | 0.600 → 0.620 | 0.500 | n/a | n/a | n/a | n/a |",
+        "| Round | Tuning retrieval_map, before → after | GPU-hours | Hours | Planning-model calls "
+        "| Planning-model tokens, in / out | Step-model calls | Step-model tokens, in / out |",
+        "|---|---|---|---|---|---|---|---|",
+        "| r1 | 0.500 → 0.600 | 0.500 | 0.750 | 4 | 12,000 / 300 | n/a | n/a |",
+        "| r2 | 0.600 → 0.620 | 0.500 | n/a | n/a | n/a | n/a | n/a |",
     ]
+
+
+def test_the_planning_models_rows_outside_the_rounds_add_up_to_the_plans_count():
+    first = _round(1, [], 0.5, 0.6)
+    tokens = {"calls": 4, "input_tokens": 12000, "output_tokens": 300}
+    first["cost"] |= {"wall_hours": 0.75, "planning_model": tokens}
+    plan = _plan([first])  # the plan's count: 9 calls, 35,077 input and 900 output tokens
+    plan["planning_model_outside_rounds"] = {
+        "before": {"calls": 3, "input_tokens": 20000, "output_tokens": 400},
+        "after": {"calls": 1, "input_tokens": 1000, "output_tokens": 100},
+    }
+    record = build(plan, run_record.FINAL)
+    outside = record["cost"]["planning_model_outside_rounds"]
+    assert outside["between"] == {"calls": 1, "input_tokens": 2077, "output_tokens": 100}
+    table = render(record).splitlines()
+    table = table[table.index("### KPI and cost by round") + 4 :]
+    assert table[:4] == [
+        "| before the rounds |  |  |  | 3 | 20,000 / 400 |  |  |",
+        "| r1 | 0.500 → 0.600 | 0.500 | 0.750 | 4 | 12,000 / 300 | n/a | n/a |",
+        "| between rounds |  |  |  | 1 | 2,077 / 100 |  |  |",
+        "| after the rounds |  |  |  | 1 | 1,000 / 100 |  |  |",
+    ]
+
+
+def test_a_round_still_going_has_no_row_after_the_rounds():
+    plan = _plan([_round(1, [], 0.5, 0.6)], status="running", card=False)
+    everything = {"calls": 9, "input_tokens": 35077, "output_tokens": 900}
+    plan["planning_model_outside_rounds"] = {"before": everything, "after": None}
+    report = render(build(plan, run_record.RUNNING))
+    assert "| before the rounds |  |  |  | 9 | 35,077 / 900 |  |  |" in report
+    assert "after the rounds" not in report and "between rounds" not in report
+
+
+def test_the_tokens_of_the_step_models_are_told_for_each_round_and_each_root_cause():
+    shirt = {"calls": 30, "input_tokens": 60000, "output_tokens": 1500}
+    first = _round(1, [_group(*SHIRT, 12, 0.1, 0.4), _group(*GREY, 10, 0.2, 0.22)], 0.5, 0.6)
+    used = {"calls": 40, "input_tokens": 80000, "output_tokens": 2000, "by_group": {SHIRT[1]: shirt}}
+    first["cost"] |= {"step_model": used}
+    second = _round(2, [_group(*SHIRT, 10, 0.4, 0.45)], 0.6, 0.62)
+    second["cost"] |= {"step_model": {"calls": 10, "input_tokens": 20000, "output_tokens": 500, "by_group": {
+        SHIRT[1]: {"calls": 10, "input_tokens": 20000, "output_tokens": 500},
+        "a group that no failure names": {"calls": 1, "input_tokens": 1, "output_tokens": 1},
+    }}}
+    record = build(_plan([first, second]), run_record.FINAL)
+
+    assert record["iterations"]["r1"]["step_model"]["calls"] == 40
+    assert record["cost"]["step_model"] == {
+        "calls": 50,
+        "input_tokens": 100000,
+        "output_tokens": 2500,
+        "by_group": {
+            "a group that no failure names": {"calls": 1, "input_tokens": 1, "output_tokens": 1},
+            SHIRT[1]: {"calls": 40, "input_tokens": 80000, "output_tokens": 2000},
+        },
+    }
+    shirt_cause, grey_cause = record["root_causes"].values()
+    assert shirt_cause["step_model"] == {"calls": 40, "input_tokens": 80000, "output_tokens": 2000}
+    assert grey_cause["step_model"] is None  # the VLM checked none of its claims
+    report = render(record)
+    assert "35,977 planning-model tokens in 9 calls, 102,500 step-model tokens in 50 calls" in report
+    assert "| r1 | 0.500 → 0.600 | 0.500 | n/a | n/a | n/a | 40 | 80,000 / 2,000 |" in report
+    assert "| RC-01 | top outer type=shirt | " in report and " | 40 | 80,000 / 2,000 | " in report
+    assert "step models: 50 calls, 100,000 input and 2,500 output tokens" in report
 
 
 def test_a_plan_whose_model_calls_nobody_counts_says_so_in_its_cost():

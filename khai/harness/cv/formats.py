@@ -37,6 +37,8 @@ ENGINES = "khai.engine-set"  # the engines that were built from the graphs, one 
 MEASUREMENT = "khai.measurement"  # how fast these engines are, and how much memory they take
 COPY = "khai.deployable"  # a copy that meets everything, with all of the above
 TRIED = "khai.fit-rungs"  # every copy that was tried, with its numbers and with what it misses
+# ... of any step
+MODEL_USAGE = "khai.model-usage"  # what a step used of a model it called itself: requests and tokens
 
 _REF = json_schema(Ref)
 
@@ -113,6 +115,7 @@ def formats() -> Mapping[str, Format]:
             measurement=MEASUREMENT,
         ),
         TRIED: _json(_all_of(copies={"type": "array", "items": tried})),
+        MODEL_USAGE: _json(_usage()),
     }
 
 
@@ -128,6 +131,15 @@ def json_formats() -> dict[str, Callable[[Any], None]]:
 
 _EMPTY = {"type": "null"}
 _TEXT = {"type": "string", "minLength": 1}
+_COUNT = {"type": "integer", "minimum": 0}
+
+
+def _usage() -> dict[str, Any]:
+    """A step's requests to a model and their tokens, in all and for each failure group (``by_group``,
+    optional: the groups of a request share it)."""
+    counts = {name: _COUNT for name in ("calls", "input_tokens", "output_tokens")}
+    one = {"type": "object", "additionalProperties": False, "required": list(counts), "properties": counts}
+    return {**one, "properties": {**counts, "by_group": {"type": "object", "additionalProperties": one}}}
 
 
 def _all_of(**properties: Mapping[str, Any]) -> dict[str, Any]:
@@ -173,6 +185,7 @@ __all__ = [
     "ROUTING",
     "ROWS",
     "SELECTION",
+    "MODEL_USAGE",
     "TRIED",
     "formats",
     "json_formats",

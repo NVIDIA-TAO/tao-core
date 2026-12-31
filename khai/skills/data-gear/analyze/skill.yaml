@@ -31,5 +31,7 @@ params_from: gap_analysis
 outputs:
   gaps: {format: khai.gap-analysis, from: result}
   ledger: {format: khai.root-cause-ledger, from: result.provenance.ledger, required: false}
+  # what the analysis used of its VLM, in all and for each failure group; an image without it gives none
+  model_usage: {format: khai.model-usage, from: result.provenance.model_usage, required: false}
 timeout: 2h
 retry: {max_attempts: 2, on: [worker_lost, image_pull_failed, rate_limited]}

@@ -23,6 +23,7 @@ from typing import Any, Protocol
 from khai.core.cv.vocab import ComponentId, Disposition, Operation, RoutingStatus
 from khai.core.workflow.files import LockedStep
 from khai.core.workflow.names import RunState, StepState
+from khai.harness.cv.formats import MODEL_USAGE
 from khai.harness.cv.jobs import method_of
 from khai.harness.cv.objects import row_count
 from khai.harness.cv.plan.review import MAX_ROWS, REVIEW_NOTE, REVIEW_SKILL
@@ -398,6 +399,8 @@ class RunRounds:
         start, end = found.window
         ended = start is not None and end is not None
         return {
+            "started_at": start,
+            "ended_at": end,
             "wall_hours": (end - start) / SECONDS_PER_HOUR if ended else None,
             "planning_model": (
                 dict(self.usage(plan_id, since=start, until=end) or {}) or None
@@ -467,7 +470,10 @@ class _Round(Tries):
             else self.output(KEEP_BEST, "accepted"),
             failed=self._failure(),
             check={"cause": self.stop, "reasons": self._to_review()},
-            cost={"gpu_hours": self._gpu_seconds(before, after) / SECONDS_PER_HOUR},
+            cost={
+                "gpu_hours": self._gpu_seconds(before, after) / SECONDS_PER_HOUR,
+                "step_model": self._step_model(),
+            },
             review=self._review(),
         )
 
@@ -569,6 +575,19 @@ class _Round(Tries):
         wanted = found if rules.get("only_kinds") is None else found & set(rules["only_kinds"])
         return [f"no rule for the failures of the kind {kind}" for kind in sorted(wanted)]
 
+    def _step_model(self) -> dict[str, Any] | None:
+        """What the steps of the round used of the models that they call themselves, such as the VLM of the
+        gap analysis: their outputs in the format ``khai.model-usage`` added up, also for each failure group.
+        A try that an earlier plan did costs nothing here. None when no step of the round says it."""
+        said = [
+            one.outputs[name]
+            for one in self.tries
+            if one.outputs and one.reused_from is None
+            for name, rule in self._steps[one.key.step].outputs.items()
+            if rule.get("format") == MODEL_USAGE and one.outputs.get(name)
+        ]
+        return added_usage(said) if said else None
+
     def _gpu_seconds(self, before: Mapping[str, Any], after: Mapping[str, Any]) -> float:
         """The GPU time of the round. The score of the model that it started from is no part of it."""
         scores_start = {
@@ -577,6 +596,23 @@ class _Round(Tries):
             if before != after and before and (one.outputs or {}).get("evaluation") == before
         }
         return sum(one.gpu_seconds for one in self.tries if one.key.step not in scores_start)
+
+
+USAGE_FIELDS = ("calls", "input_tokens", "output_tokens")
+
+
+def added_usage(usages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Usages (``khai.model-usage``) added up, also for each failure group of any of them."""
+    total: dict[str, Any] = dict.fromkeys(USAGE_FIELDS, 0)
+    groups: dict[str, dict[str, int]] = {}
+    for usage in usages:
+        for name in USAGE_FIELDS:
+            total[name] += usage.get(name) or 0
+        for group, row in (usage.get("by_group") or {}).items():
+            mine = groups.setdefault(group, dict.fromkeys(USAGE_FIELDS, 0))
+            for name in USAGE_FIELDS:
+                mine[name] += row.get(name) or 0
+    return {**total, "by_group": dict(sorted(groups.items()))}
 
 
 def _window(tries: Sequence[TryRecord]) -> tuple[float | None, float | None]:
@@ -595,10 +631,12 @@ def _seconds(record: TryRecord | None) -> float | None:
 
 
 __all__ = [
+    "USAGE_FIELDS",
     "ReadJson",
     "RoundParts",
     "RunRounds",
     "Usage",
+    "added_usage",
     "mined_by_kind",
     "round_record",
 ]

@@ -9,8 +9,12 @@ planning model while it ran (`report.md`, section "KPI and cost by round"; `repo
 `khai.run-record.v0.20`). The first screen has the plan's cost so far. The chat says it too: the message after each
 round ends with what the round used (GPU-hours, hours, planning-model tokens), and the message at the end of a plan adds
 its planning-model tokens. Each time the report is written, `report.html` is written beside it: the same report as one
-page that opens in a browser. Tokens of models called outside the gateway, such as the gap analysis's VLM in a step's
-container, are not counted.
+page that opens in a browser.
+
+The tokens of the models that the steps call themselves (the gap analysis's VLM) are counted too, for each round and
+each root cause, when the step's image reports them (`model_usage`, format `khai.model-usage`); the table also has rows
+for the planning model's calls before the first round, between rounds and after the last one, so that it adds up to
+the plan's count.
 
 ### Plans run on the workflow engine only
 
