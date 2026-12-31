@@ -8,10 +8,12 @@ script (``Scripted``).
 """
 
 import asyncio
+import itertools
 import json
 import re
 from types import SimpleNamespace
 
+import pytest
 from container_support import IMAGE
 from cv_gateway_support import EXAMPLES, writes_the_next_file
 from cv_plan_support import FILES, IMAGES, cv_plan, inner, methods, workflow_file
@@ -213,6 +215,36 @@ def test_the_supervisor_can_begin_with_the_model_gear_and_needs_no_other_one(cv_
     written = gateway.written(plan_id)
     assert inner(written, "original")["inputs"]["checkpoint"] == "${plan.start_checkpoint}"
     assert "${gears." not in write_yaml(written)
+
+
+HERE = {"device": "local", "runtime": "trt"}
+BETTER = {"objectives": [{"target": 0.505}]}  # one round of the loop reaches it
+FAST = [{"task": "system", "metric": "latency_ms", "max": 10}]  # what an FP16 copy meets
+
+
+@pytest.mark.parametrize(
+    ("request_", "gears"),
+    [
+        ({"kpi": BETTER}, ["data"]),
+        ({**QUICK, "kpi": {"objectives": [{"metric": "retrieval_map"}], "guards": FAST}}, ["model"]),
+        ({"kpi": {**BETTER, "guards": FAST}}, ["data", "model"]),
+    ],
+    ids=["accuracy", "speed", "both"],
+)
+def test_the_supervisor_writes_only_the_files_of_the_gears_that_the_plan_needs(cv_gateway, request_, gears):
+    """One file each time it is woken. The next gear gets its file only after the one before has ended, and
+    KHAI ends the plan after the last one."""
+    gateway = cv_gateway()
+    plan_id = gateway.start(**request_, deployment=HERE)
+    for number, gear in enumerate(gears, start=1):
+        assert gateway.view(plan_id)["status"] == "awaiting_decision"
+        wake(gateway, writes_the_next_file(plan_id, gear), plan_id)
+        assert [file.gear for file in gateway.store.files(plan_id)] == gears[:number]
+        gateway.carry_on(plan_id)
+    runs = gateway.engine_store.runs(plan_id)
+    assert [run.gear for run in runs] == gears
+    assert all(before.ended_at <= after.started_at for before, after in itertools.pairwise(runs))
+    assert gateway.view(plan_id)["status"] == "candidate_found"
 
 
 def test_the_supervisor_reads_the_order_of_the_gears_in_a_skill():

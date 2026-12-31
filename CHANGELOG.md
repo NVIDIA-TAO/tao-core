@@ -82,6 +82,9 @@ changed, and no new plan can go on from them. A plan that had not ended is shown
 **Also changed:** a gateway with `KHAI_WORK_DIR` needs the worker listener, and the GPU smoke test runs a small workflow
 with the engine of the plans.
 
+**Fixed:** the Model Gear can export `siglip2-pas`. The model works with images of 256 × 256 pixels, but its export settings said
+224 × 224, so the step `model-gear/export` always failed.
+
 **New gap analysis `astra_discover`:** plans on the engine can use it. The VLM looks at failed queries and defines the failure types
 itself, instead of sorting the failures by attribute. Failures go to mining, and the image method generates for the attributes that a
 type is about. The data-services image must have this method: `khai-op describe` lists the methods of an image.

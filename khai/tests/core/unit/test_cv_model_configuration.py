@@ -104,6 +104,13 @@ def test_siglip2_pas_trains_with_its_default_lora_preset_unless_a_request_choose
     assert full["dataset"]["augmentation"]["enabled"] is True
 
 
+def test_siglip2_pas_is_exported_with_the_image_size_that_it_works_with():
+    """It has a fixed resolution and takes no other one, so another size would stop every Model Gear."""
+    config = load_model("siglip2-pas")
+    size = config["model"]["image_size"]
+    assert (config["export"]["input_height"], config["export"]["input_width"]) == (size, size)
+
+
 def test_siglip2_augmentation_is_on_unless_switched_off():
     """``dataset.augmentation.enabled`` is a compatible addition: a SigLIP2 configuration that omits it augments."""
     from khai.core.cv.config.models.siglip2.dataset import SigLIP2AugmentationConfig

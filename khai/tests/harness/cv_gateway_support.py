@@ -327,12 +327,14 @@ def writes_the_next_file(plan_id: str, gear: str = "") -> Script:
         document["metadata"] |= {"plan": plan_id, "gear": choice["gear"], "skill": choice["skill"]}
         document["images"] = loaded["skills"][-1]["images"]
         text = write_yaml(document)
+    name = choice["gear"]
     checked = yield from call(
-        "workflow_compile", plan_id=plan_id, gear=choice["gear"], workflow=text, idempotency_key="check-1"
+        "workflow_compile", plan_id=plan_id, gear=name, workflow=text, idempotency_key=f"check-{name}"
     )
     assert checked.get("problems") is None, checked
-    yield from call("workflow_run", plan_id=plan_id, version=checked["version"], idempotency_key="run-1")
-    return f"I started the gear {choice['gear']}."
+    version, key = checked["version"], f"run-{name}"
+    yield from call("workflow_run", plan_id=plan_id, version=version, idempotency_key=key)
+    return f"I started the gear {name}."
 
 
 def follow(
