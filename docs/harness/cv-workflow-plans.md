@@ -34,7 +34,7 @@ containers on a GPU, up to its report. No search has run with a real model, and 
 | `plan/prepare.py` (`Preparation`) | Gets what a gear needs: the start model, weights, data folders, the worker |
 | `plan/values.py` (`GearValues`) | What `${plan.…}` means in the file of a gear |
 | `plan/results.py` | The best result of all gears, and how the plan stands with it |
-| `plan/texts.py` | What the user hears about a round, a gear and the end |
+| `plan/texts.py` | What the user hears about a round, a gear and the end; after each round, also what it used (GPU-hours, hours, planning-model tokens), and at the end the plan's planning-model tokens |
 | `report/delivery.py` (`PlanReports`) | The report while the plan runs, and the folder that the user gets |
 | `report/files.py` (`DeliveryFiles`) | How a file gets into that folder: whole, or not at all |
 | `report/rounds.py`, `report/steps.py` | What each round did, read from what the engine has saved |

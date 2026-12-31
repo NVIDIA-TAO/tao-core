@@ -5,10 +5,12 @@
 ### The cost of each round in the report
 
 A plan's report says what each round cost beside its KPI: GPU-hours, the hours it took, and the calls and tokens of the
-planning model while it ran (`report.md`, section "KPI and cost by round"; `report.json` schema `khai.run-record.v0.20`).
-The first screen has the plan's cost so far. Each time the report is written, `report.html` is written beside it: the
-same report as one page that opens in a browser. Tokens of models called outside the gateway, such as the gap
-analysis's VLM in a step's container, are not counted.
+planning model while it ran (`report.md`, section "KPI and cost by round"; `report.json` schema
+`khai.run-record.v0.20`). The first screen has the plan's cost so far. The chat says it too: the message after each
+round ends with what the round used (GPU-hours, hours, planning-model tokens), and the message at the end of a plan adds
+its planning-model tokens. Each time the report is written, `report.html` is written beside it: the same report as one
+page that opens in a browser. Tokens of models called outside the gateway, such as the gap analysis's VLM in a step's
+container, are not counted.
 
 ### Plans run on the workflow engine only
 

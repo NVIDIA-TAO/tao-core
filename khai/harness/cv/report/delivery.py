@@ -180,6 +180,7 @@ class _Delivery:
                 "budget": made["constraints"]["budget"]["limit"],
                 "test_set": self._test_hours(),
             },
+            "planning_model": made["cost"].get("planning_model"),
             "outcome": made["outcome"],
             "next": [one["what"] for one in made["next_actions"] if one["who"] == "you"],
             "can_continue": made["resume"]["new_plan"] is not None,

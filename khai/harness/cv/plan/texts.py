@@ -3,8 +3,9 @@
 """What KHAI says in the chat about a CV plan.
 
 Every number comes from the results that KHAI has saved, never from an agent. What a round and a gear have
-brought says the class of the gear (``khai.harness.cv.plan.gear``), with the words of this module. The end of
-a plan gets two short paragraphs: the result, and then what it took and where it is.
+brought says the class of the gear (``khai.harness.cv.plan.gear``), with the words of this module, and a
+round adds what it has used. The end of a plan gets two short paragraphs: the result, and then what it took
+(GPU-hours and planning-model tokens) and where it is.
 """
 
 from collections.abc import Collection, Iterator, Mapping, Sequence
@@ -138,7 +139,7 @@ def ended_text(plan: Plan, work: PlannedWork, gears: "Gears") -> str:
     """The result of a plan that has ended, from its delivery (``khai.harness.cv.report.delivery``)."""
     found = plan.delivery
     result = [_how_it_ended(plan, work, gears), *_result(work, found), _test_set(work, found)]
-    rest = [_cost(found["gpu_hours"]), _files(found)]
+    rest = [_cost(found["gpu_hours"], found.get("planning_model")), _files(found)]
     if plan.status is not PlanStatus.FAILED:
         if found["next"]:
             rest.append(f"What you can do next: {'; '.join(found['next'])}.")
@@ -287,9 +288,27 @@ def _test_set(work: PlannedWork, found: Mapping[str, Any]) -> str:
     return text
 
 
-def _cost(hours: Mapping[str, float]) -> str:
+def round_cost_text(cost: Mapping[str, Any]) -> str:
+    """What one round has used, as a clause to put after the sentence about the round: its GPU-hours, its
+    hours and the planning model's tokens, each when it is known. Empty when none is."""
+    used = [f"{cost['gpu_hours']:.2f} GPU-hours"] if cost.get("gpu_hours") is not None else []
+    if cost.get("wall_hours") is not None:
+        used.append(f"{cost['wall_hours']:.2f} hours")
+    if cost.get("planning_model"):
+        used.append(_tokens_text(cost["planning_model"]))
+    return f"; it used {listed(used)}" if used else ""
+
+
+def _cost(hours: Mapping[str, float], usage: Mapping[str, int] | None) -> str:
+    """``usage``: the planning model's calls and tokens; None when nobody counted them."""
     more = f", plus {hours['test_set']:.2f} for the test set" if hours["test_set"] else ""
-    return f"It used {hours['used']:.2f} of {hours['budget']:g} GPU-hours{more}."
+    tokens = f", and {_tokens_text(usage)}" if usage else ""
+    return f"It used {hours['used']:.2f} of {hours['budget']:g} GPU-hours{more}{tokens}."
+
+
+def _tokens_text(usage: Mapping[str, int]) -> str:
+    total = usage["input_tokens"] + usage["output_tokens"]
+    return f"{total:,} planning-model tokens in {how_many(usage['calls'], 'call')}"
 
 
 def _files(found: Mapping[str, Any]) -> str:
@@ -318,6 +337,7 @@ __all__ = [
     "limits_text",
     "model_text",
     "reaches",
+    "round_cost_text",
     "score_text",
     "shown_of_engine",
     "why",

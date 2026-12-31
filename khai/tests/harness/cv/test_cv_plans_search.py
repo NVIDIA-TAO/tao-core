@@ -279,7 +279,9 @@ def test_a_plan_that_is_stopped_in_its_search_delivers_the_best_trial_so_far(cv_
     gateway.run(plan_id, "hpo", strict(gateway, plan_id))
     gateway.carry_on(plan_id)
     told = [text for event, text in gateway.told(plan_id) if event == "progress"]
-    assert told[-1].endswith("0.600 on the proxy set; the best one before it had 0.500.")
+    said, used = told[-1].rsplit("; it used ", 1)  # what the round has brought, then what it has used
+    assert said.endswith("0.600 on the proxy set; the best one before it had 0.500")
+    assert used.endswith(" hours.") and " GPU-hours" in used
     assert "trial 2 of 4 (train.optim.scheduler " in told[-1]
 
     gateway.service.post_command(ANNA, gateway.key(), plan_id, CommandKind.STOP, "that is enough")
