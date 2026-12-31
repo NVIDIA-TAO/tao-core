@@ -210,7 +210,7 @@ def test_a_plan_that_trains_nothing_delivers_what_it_has_found(cv_gateway, wishe
     assert Folder(gateway, plan_id).files == files | ALWAYS
     [(_, text)] = gateway.told(plan_id)
     assert said in text
-    assert "train" not in text
+    assert "train" not in text.replace(found["directory"], "")  # the folder is named after this test
 
 
 def test_a_plan_that_has_ended_closes_what_its_steps_have_left_open(cv_gateway, monkeypatch):
