@@ -73,6 +73,10 @@ def test_a_plan_that_meets_its_target_delivers_its_best_model(cv_gateway):
     score = found["test"]["score"]
     assert (score["winner"], score["baseline"], score["of"]) == (1.0, 0.5, 4)
     assert found["gpu_hours"]["used"] > 0 and found["gpu_hours"]["test_set"] > 0
+    used = found["cost"]  # what the plan used, for Intake to explain (the skill run-report)
+    assert used["plan"]["gpu_hours"] == found["gpu_hours"]["used"]
+    assert [one["round"] for one in used["by_round"]] == ["r1", "r2"]
+    assert all(0 < one["gpu_hours"] <= used["plan"]["gpu_hours"] for one in used["by_round"])
 
     delivered = {*FAILURES, *MODEL_FILES, "root_cause_report_round_02.md"}
     assert set(found["files"]) == delivered

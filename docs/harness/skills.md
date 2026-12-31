@@ -24,7 +24,7 @@ khai/skills/
     propose/
   model-gear/     # small copies of the best model
     compile/  export/  ladder/  measure/  quantize/
-  next-gear/  plan-command/  run-code/  workflow-yaml/    # procedures of the agents, for no gear alone
+  next-gear/  plan-command/  run-code/  run-report/  workflow-yaml/    # procedures of the agents, for no gear alone
 ```
 
 Such a skill has the names of both folders, `data-gear/mine`, and its front matter says `mine`. Its files are its own: a
@@ -62,7 +62,9 @@ that runs it. Hidden files and `__pycache__` are skipped.
 
 The factory registers the `skill_load` bindings and gives each agent its skills. **Intake and the CV agent**
 can load the master skills only (`Skills.only(names, "planning")`): there they read what KHAI can do, for
-whom it is, and what to ask the user. Which answers are right is checked in code, not by them. **The plan
+whom it is, and what to ask the user. Which answers are right is checked in code, not by them. Intake can also
+load `run-report` (`REPORT_SKILL`): how to explain a plan's report and what the plan used, from `cost` in the
+delivery. **The plan
 supervisor** can load every skill. The plan supervisor
 (`plan_supervisor_definition(model, limits, skills)`) keeps in its instructions what it needs on
 every wake-up. It writes [workflow](workflow-plans.md) files, and has these skills (`PROCEDURES` and

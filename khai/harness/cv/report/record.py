@@ -621,6 +621,47 @@ def rounds(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     return table
 
 
+def costs(record: Mapping[str, Any]) -> dict[str, Any]:
+    """What the plan used, as the report prints it, for the agent that explains it to the user (the
+    delivery's ``cost``): the whole ``plan`` (``gpu_hours``, ``wall_hours`` and the ``planning_model`` and
+    ``step_model`` calls and tokens); the planning model's calls ``outside_rounds`` (``before`` the first
+    round, ``between`` rounds, ``after`` the last); each round or trial (``by_round``: its ``gear`` and the
+    same four); and each root cause that a step model worked on (``by_cause``: its ``group`` and
+    ``step_model``). Calls and tokens are ``{calls, input_tokens, output_tokens}``, without the split by
+    group; None where nobody counted them."""
+    cost = record["cost"]
+    return {
+        "plan": {
+            "gpu_hours": cost["gpu_hours"],
+            "wall_hours": cost.get("wall_hours"),
+            "planning_model": _counts(cost.get("planning_model")),
+            "step_model": _counts(cost.get("step_model")),
+        },
+        "outside_rounds": cost.get("planning_model_outside_rounds"),
+        "by_round": [
+            {
+                "round": key,
+                "gear": it.get("gear"),
+                "gpu_hours": it.get("gpu_hours"),
+                "wall_hours": it.get("wall_hours"),
+                "planning_model": _counts(it.get("planning_model")),
+                "step_model": _counts(it.get("step_model")),
+            }
+            for key, it in record["iterations"].items()
+        ],
+        "by_cause": [
+            {"cause": key, "group": cause["name"], "step_model": _counts(cause["step_model"])}
+            for key, cause in record["root_causes"].items()
+            if cause.get("step_model")
+        ],
+    }
+
+
+def _counts(usage: Mapping[str, Any] | None) -> dict[str, int] | None:
+    """``usage`` without its split by group and its note."""
+    return None if usage is None else {name: usage[name] for name in USAGE_FIELDS}
+
+
 def trials(record: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The trials of the searches for better training settings, from the record's ``iterations``: the
     ``settings`` that each one tried (empty for those of the plan), the rows that it trained on
@@ -2058,6 +2099,7 @@ __all__ = [
     "changes",
     "check",
     "copies",
+    "costs",
     "first_screen",
     "kpi_change",
     "model_size",

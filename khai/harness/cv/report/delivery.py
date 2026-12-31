@@ -181,6 +181,7 @@ class _Delivery:
                 "test_set": self._test_hours(),
             },
             "planning_model": made["cost"].get("planning_model"),
+            "cost": record.costs(made),
             "outcome": made["outcome"],
             "next": [one["what"] for one in made["next_actions"] if one["who"] == "you"],
             "can_continue": made["resume"]["new_plan"] is not None,

@@ -61,6 +61,7 @@ KHAIS_SKILLS = _OF_KHAI | {
     "next-gear",
     "plan-command",
     "run-code",
+    "run-report",
     "workflow-yaml",
 }
 

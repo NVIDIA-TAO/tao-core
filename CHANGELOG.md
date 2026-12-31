@@ -16,6 +16,10 @@ each root cause, when the step's image reports them (`model_usage`, format `khai
 for the planning model's calls before the first round, between rounds and after the last one, so that it adds up to
 the plan's count.
 
+Intake can answer what a plan, a round or a root cause used: the delivery of an ended plan has `cost` (the plan, each
+round, the planning model's calls outside the rounds, each root cause), and the new skill `run-report` says how to read
+it and the report.
+
 ### Plans run on the workflow engine only
 
 KHAI has a new way to run plans: the plan supervisor writes one workflow file for each gear, and an engine runs its steps

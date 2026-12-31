@@ -269,6 +269,52 @@ def test_the_tokens_of_the_step_models_are_told_for_each_round_and_each_root_cau
     assert "step models: 50 calls, 100,000 input and 2,500 output tokens" in report
 
 
+def test_what_the_plan_used_is_given_to_the_agent_that_explains_it_by_plan_round_and_cause():
+    first = _round(1, [_group(*SHIRT, 12, 0.1, 0.4)], 0.5, 0.6)
+    shirt = {"calls": 30, "input_tokens": 60000, "output_tokens": 1500}
+    first["cost"] |= {
+        "wall_hours": 0.75,
+        "planning_model": {"calls": 4, "input_tokens": 12000, "output_tokens": 300},
+        "step_model": {
+            "calls": 40, "input_tokens": 80000, "output_tokens": 2000, "by_group": {SHIRT[1]: shirt}
+        },
+    }
+    second = _round(2, [], 0.6, 0.62)  # recorded before v0.20: nobody counted its model calls
+    plan = _plan([first, second])
+    plan["planning_model_outside_rounds"] = {
+        "before": {"calls": 3, "input_tokens": 20000, "output_tokens": 400},
+        "after": {"calls": 1, "input_tokens": 1000, "output_tokens": 100},
+    }
+    used = run_record.costs(build(plan, run_record.FINAL))
+
+    assert used["plan"] == {
+        "gpu_hours": 1.2,
+        "wall_hours": 1.5,
+        "planning_model": {"calls": 9, "input_tokens": 35077, "output_tokens": 900},
+        "step_model": {"calls": 40, "input_tokens": 80000, "output_tokens": 2000},  # without its groups
+    }
+    assert used["outside_rounds"]["between"] == {"calls": 1, "input_tokens": 2077, "output_tokens": 100}
+    assert used["by_round"] == [
+        {
+            "round": "r1",
+            "gear": "data",
+            "gpu_hours": 0.5,
+            "wall_hours": 0.75,
+            "planning_model": {"calls": 4, "input_tokens": 12000, "output_tokens": 300},
+            "step_model": {"calls": 40, "input_tokens": 80000, "output_tokens": 2000},
+        },
+        {
+            "round": "r2",
+            "gear": "data",
+            "gpu_hours": 0.5,
+            "wall_hours": None,
+            "planning_model": None,
+            "step_model": None,
+        },
+    ]
+    assert used["by_cause"] == [{"cause": "RC-01", "group": SHIRT[1], "step_model": shirt}]
+
+
 def test_a_plan_whose_model_calls_nobody_counts_says_so_in_its_cost():
     plan = _plan([_round(1, [], 0.5, 0.6)])
     plan["planning_model"] = None
