@@ -56,7 +56,6 @@ from typing import Any, Protocol
 
 from khai.core.cv.schema import workflow_id
 from khai.core.errors import KhaiError, NotFoundError, ValidationError
-from khai.harness.cv.plan.spec import DATA_GEAR
 from khai.harness.cv.registries.workflows import resolve_workflow
 from khai.harness.cv.report import record as run_record
 from khai.harness.cv.report.layout import DELIVERY_DIR, GAP_REPORT_FILE, MODEL_CARD, PLAN_FILE
@@ -1001,12 +1000,12 @@ def _results(report: Mapping[str, Any], card: Mapping[str, Any]) -> dict[str, An
     actions = report.get("next_actions") if isinstance(report.get("next_actions"), list) else []
     mined = _mapping(card.get("mined"))
     # an older run record names no gear, because it only has rounds of the Data Gear
-    kinds = [_mapping(item).get("gear", DATA_GEAR) for item in iterations.values()]
+    kinds = [_mapping(item).get("gear", run_record.DATA_GEAR) for item in iterations.values()]
     return {
         "record_state": header.get("record_state"),
         "stop_case": stop.get("case"),
         "stop_rule": stop.get("rule"),
-        "round_count": kinds.count(DATA_GEAR) or _loop_rounds(report),
+        "round_count": kinds.count(run_record.DATA_GEAR) or _loop_rounds(report),
         "trial_count": kinds.count("hpo"),
         "copy_count": kinds.count("model"),
         "copy_precision": _mapping(card.get("copy")).get("precision"),

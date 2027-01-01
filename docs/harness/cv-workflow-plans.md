@@ -183,7 +183,8 @@ settings.
 
 ### More than the Data Gear: the block `gears`
 
-A plan always has a Data Gear. What it may do after that stands in the request, in the block `gears`:
+The block `workflow` of a request says what the Data Gear does: a DEFT loop, a training, a gap analysis or only a score.
+What else the plan may do stands in the block `gears`:
 
 | Gear | What it does |
 | --- | --- |
@@ -244,8 +245,10 @@ gears:
 - **An INT8 copy is made with a look at some usual images.** They come from the data set `calibration`, else from the
   `mining_pool`, else from the `training` set (`gears.model.calibration` in the limits says which). This is no training.
   When the request has none of the three, KHAI makes only the FP16 copy.
-- **A plan can do this alone:** a request that only scores a model may have the gear too. Then it copies the user's own
-  model, and nothing is trained.
+- **A plan can do this alone:** the user has a good model already, and only wants it fast or small. The request only scores the
+  model (`workflow: {intent: {evaluate: true}}`) and has the gear. Then the plan supervisor starts with the Model Gear. It
+  scores the start model (the step `original`), copies it, and nothing is trained. No Data Gear runs. Without a `workflow`,
+  the request gets the default one, which is a whole DEFT loop.
 - **When KHAI cannot do it here**, it says every reason: no connected worker has that GPU, the runtime is not TensorRT, the
   engine does not take that batch size, the model cannot be exported, the request wants another method, or no score of the
   model. A request that names the gear is refused with these reasons. A plan that has only the limit goes without the gear,
@@ -425,19 +428,29 @@ model is fetched only once:
 A source that does not answer is a problem outside KHAI, so the plan waits and tries again. A missing folder or a changed
 file ends the plan as `failed`, and the user can resume it.
 
-## Which gear runs next
+## Which gear runs first, and which one next
 
-**KHAI offers, the plan supervisor decides.** The first gear is `data`, with the approved model. After that, `plan/offers.py`
-asks every gear of the site whether it has something to work with, and offers those that the user has approved, each one only
-once for the same best model. When nothing is on offer any more, the plan ends. The skill `next-gear` says what is worth its
-GPU-hours.
+**KHAI offers, the plan supervisor decides.** No code has a first gear or an order. Before the first gear and after each one,
+`plan/offers.py` asks every gear of the site whether it has something to work with, and offers those that the user has
+approved. The plan supervisor chooses one of them, or ends the plan. When nothing is on offer any more, KHAI ends the plan.
+
+**The order is in the skill `next-gear`:**
+
+| The plan wants | The plan supervisor runs |
+| --- | --- |
+| A better model, or to know how good it is (a target for a score such as mAP, a DEFT loop, a training, a gap analysis) | `data` first |
+| Only speed, less memory or small copies | `model` alone |
+| Both | `data` first, and `model` when it has ended |
+
+**When a gear has something to work with** is in its own `gear.py`:
 
 | Gear | On offer when | What it works on |
 | --- | --- | --- |
+| `data` | It has not run yet. Not when the plan only scores the model and another gear has done that already | The start model |
 | `data-2`, `data-3`, … | The target is missed, and the plan may try another model that can do the work | The next model of the catalog |
 | `hpo`, `hpo-2`, … | The plan has the gear, the target is missed (or there is none), the best model comes from a Data Gear, and no search has run since then. After a loop, at least one round has got data | The best model so far, and the data that it was trained on |
-| `model`, `model-2`, … | The plan has the gear, and no Model Gear has worked on the best model yet. This holds for a model that meets its target too, because only an engine shows how fast it is | The best model so far |
-| [a gear of your own](add-a-gear.md) | The plan has the gear, and it has not run yet. Its `gear.py` can say it in another way | The best model so far |
+| `model`, `model-2`, … | The plan has the gear, and no Model Gear has worked on the best model yet. This holds for a model that meets its target too, because only an engine shows how fast it is | The best model so far. Before any gear has made one: the start model |
+| [a gear of your own](add-a-gear.md) | The plan has the gear, it has not worked on the best model yet, and the gear that its file reads has run. Its `gear.py` can say it in another way | The best model so far |
 
 - **A search or a Model Gear goes on from the best model of all gears**, so that is not always the last one (`Offer.after`). A
   search keeps that model until a trial is better.

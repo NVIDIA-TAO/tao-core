@@ -40,7 +40,6 @@ from khai.core.contracts.worker_channels import (
     NO_SANDBOXES,
     GpuInfo,
     WorkerRegistration,
-    machine_identity,
 )
 from khai.core.errors import CapabilityError, ProviderError
 from khai.core.workflow.names import StepType
@@ -71,6 +70,7 @@ STORAGE_URL = "s3://khai-test/engine/"
 PATHS = "KHAI_TEST_PATHS"  # in a program's environment: container path -> path on this machine, as JSON
 GPUS = "KHAI_TEST_GPUS"  # ... and the names of the GPUs that the container sees, as JSON
 OF_IMAGE = "KHAI_TEST_IMAGE"  # ... and the image that the container was made of
+THIS_MACHINE = "e" * 64  # the machine of the gateway, also where the system names none, as in a container
 PROBLEM_SECONDS = 20.0  # how long a call of a test may take before it is a fault
 TIMINGS = ComputeTimings(
     poll_seconds=0.01,
@@ -502,7 +502,7 @@ class Machine:
                 scope=self.scope,
                 target_id=f"{self.worker_id}-host",
                 gpus=gpus,
-                machine_id=machine_identity() if self.here else "f" * 64,
+                machine_id=THIS_MACHINE if self.here else "f" * 64,
                 sandbox_error=None if sandboxes else NO_SANDBOXES,
             ),
             "127.0.0.1",

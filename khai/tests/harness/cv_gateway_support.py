@@ -304,12 +304,13 @@ def outputs(gateway: CvGateway, plan_id: str, step: str, round: int = 0) -> Mapp
 
 
 # ---- how the supervisor writes a file ----------------------------------------------------------------------
-def writes_the_next_file(plan_id: str) -> Script:
+def writes_the_next_file(plan_id: str, gear: str = "") -> Script:
     """The plan supervisor's way of the skills ``next-gear`` and ``workflow-yaml``: read how the plan stands,
-    load the skills and the ready file, change it as the status says, check it and start it. When an earlier
-    plan has run the gear, its file is the one to start, as it is."""
+    load the skills and the ready file, change it as the status says, check it and start it. ``gear``: the one
+    that it chooses; without a name there has to be only one. When an earlier plan has run the gear, its file
+    is the one to start, as it is."""
     status = yield from call("status", plan_id=plan_id)
-    [choice] = status["next_gears"]
+    [choice] = [one for one in status["next_gears"] if gear in ("", one["gear"])]
     skills = ["next-gear", "workflow-yaml", choice["skill"]]
     loaded = yield from call("skill_load", names=skills)
     assert [one["skill"] for one in loaded["skills"]] == skills
@@ -326,12 +327,14 @@ def writes_the_next_file(plan_id: str) -> Script:
         document["metadata"] |= {"plan": plan_id, "gear": choice["gear"], "skill": choice["skill"]}
         document["images"] = loaded["skills"][-1]["images"]
         text = write_yaml(document)
+    name = choice["gear"]
     checked = yield from call(
-        "workflow_compile", plan_id=plan_id, gear=choice["gear"], workflow=text, idempotency_key="check-1"
+        "workflow_compile", plan_id=plan_id, gear=name, workflow=text, idempotency_key=f"check-{name}"
     )
     assert checked.get("problems") is None, checked
-    yield from call("workflow_run", plan_id=plan_id, version=checked["version"], idempotency_key="run-1")
-    return "Nothing had run yet, so I started the Data Gear."
+    version, key = checked["version"], f"run-{name}"
+    yield from call("workflow_run", plan_id=plan_id, version=version, idempotency_key=key)
+    return f"I started the gear {name}."
 
 
 def follow(

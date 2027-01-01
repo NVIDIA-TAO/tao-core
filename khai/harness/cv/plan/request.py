@@ -9,7 +9,7 @@ the complete request with its limits, and approves exactly that:
 - how many GPUs the steps get is fixed in the proposal, because the GPU budget counts each of them
 - so are the servers that the work calls; when the site changes one before the approval, the plan has to be
   proposed again
-- what the plan may do after its Data Gear is part of the limits, with every setting: each gear says what the
+- which other gears the plan may run is part of the limits, with every setting: each gear says what the
   user is asked, and what it may do (``gear``). So are the steps of the site's own skills that the user asks
   for (``extra_steps``)
 - the plan keeps the limits as the proposal showed them
@@ -107,7 +107,7 @@ class Requests:
         self._refuse_waiting(task)
         draft = self.compiler.draft(task)
         work = PlannedWork.of_draft(draft, self.context.workflows)
-        found, summary = self.gears.first.problems(work), draft["summary"]
+        found, summary = self.gears.main.problems(work), draft["summary"]
         if not found:
             model = self.models.model(work, self.models.first(work))
             asked = [gear for gear in self.gears.extra if _is_wanted(gear, draft["task"])]
@@ -180,7 +180,7 @@ class Requests:
         known = {gear.name: gear for gear in self.gears.extra}
         for name, given in (task.get(EXTRA_GEARS) or {}).items():
             if name not in known:
-                have = f"A plan can go on with {listed(known)}" if known else "A plan has only its Data Gear"
+                have = f"A plan can also have {listed(known)}" if known else "This site has no others"
                 yield f"{EXTRA_GEARS}/{name}: KHAI has no such gear. {have}"
             elif given is not None:
                 yield from known[name].question_problems(given)
@@ -196,7 +196,7 @@ class Requests:
                 yield f"data/{role}: KHAI needs a folder on the gateway's machine (its full path), not {path}"
         if type(work.patience) is not int or work.patience < 1:
             yield f"decisions/{PATIENCE}: must be a whole number of rounds, 1 or more; it is {work.patience}"
-        yield from self.extra_steps.problems(work, self.gears.first.skills(work, model))
+        yield from self.extra_steps.problems(work, self.gears.main.skills(work, model))
         spec = model.host.binding.spec
         if work.epochs is not None and not spec.manifest.get("supports_epochs"):
             yield f"{workflow_id(work.task)}/epochs: {model.host.id} does not take a number of epochs"
@@ -243,7 +243,7 @@ class Requests:
         if self._offer is None:
             return {}
         site, uses = self._offer(), set(work.extra_steps)
-        for gear in (self.gears.first, *map(self.gears.of, work.extra_gears)):
+        for gear in (self.gears.main, *map(self.gears.of, work.extra_gears)):
             skills = gear.skills(work, model)
             uses |= {card.uses for card in site.cards.values() if card.skill in skills}
             uses |= set() if skills else gear.own.steps.keys()
@@ -353,7 +353,7 @@ def _named_models(task: Any) -> list[str]:
 
 def _as_proposed(task: Any, draft: Mapping[str, Any]) -> Any:
     """The request as it was written, with everything that its ``draft`` got from the workers, the defaults
-    and the step cards of that moment: the GPU type, the gears after the Data Gear and the extra steps."""
+    and the step cards of that moment: the GPU type, the gears and the extra steps."""
     task = with_proposed_gpu(task, draft)
     completed = {name: draft["task"][name] for name in (EXTRA_GEARS, EXTRA_STEPS) if name in draft["task"]}
     return {**task, **completed} if completed else task
@@ -390,7 +390,7 @@ def _unmeasured(
     work: PlannedWork, model: GearModel, gears: Sequence[Gear], why_not: Mapping[str, Sequence[str]]
 ) -> Iterator[dict[str, Any]]:
     """The limits of the user that no step of this plan can measure. How fast the model is, or how much memory
-    it takes, shows only an engine of the Model Gear. ``gears``: those that the plan has after its Data Gear.
+    it takes, shows only an engine of the Model Gear. ``gears``: those that the request names.
     ``why_not``: for a metric that only another gear can measure, why the plan cannot have that gear."""
     known = {*model.host.binding.spec.metrics, *(metric for gear in gears for metric in gear.measures)}
     for target in work.targets.values():

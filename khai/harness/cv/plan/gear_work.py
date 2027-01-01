@@ -9,7 +9,7 @@ KHAI's own gears say in Python what to ask the user and what their workflow file
 - what the user is asked: every value ``${plan.…}`` that is not one of the plan itself (``GIVEN``), with the
   rule of the step card that takes it (``khai.harness.cv.pipelines.questions``)
 - which step cards the gear may use, and which question limits its loop
-- what it reads of the Data Gear, and which data sets
+- what it reads of the gear before it, and which data sets
 """
 
 from collections.abc import Collection, Iterator, Mapping
@@ -24,7 +24,6 @@ from khai.core.workflow.names import READY_FILE
 from khai.core.workflow.problems import refuse
 from khai.core.workflow.references import Reference, references, whole
 from khai.harness.cv.pipelines.questions import every_step, questions_of, used_cards
-from khai.harness.cv.plan.spec import DATA_GEAR
 from khai.harness.cv.roles import DATA
 from khai.harness.workflow.skills import SkillFolders, read_ready_file
 
@@ -61,12 +60,20 @@ class GearWork:
         """The format of each answer that a step can take as an input."""
         return {name: rule["format"] for name, rule in self.asks.items() if "format" in rule}
 
+    @property
+    def goes_on_from(self) -> str | None:
+        """The gear whose results the file reads, by the name that the file has for it. None: it reads none,
+        so a plan can also begin with it."""
+        return next((path[0] for path in self._of_gears()), None)
+
     def reads(self) -> frozenset[str]:
-        """What it reads of the Data Gear, by the name under ``deliver``."""
-        found = (
-            one.path for _, value in self._values() for one in references(value) if one.source == "gears"
-        )
-        return frozenset(path[1] for path in found if len(path) > 1 and path[0] == DATA_GEAR)
+        """What it reads of the gear before it, by the name under ``deliver``."""
+        return frozenset(path[1] for path in self._of_gears() if len(path) > 1)
+
+    def _of_gears(self) -> Iterator[tuple[str, ...]]:
+        """Every place where the file reads another gear."""
+        for _, value in self._values():
+            yield from (one.path for one in references(value) if one.source == "gears")
 
     def without(self, roles: Collection[str]) -> tuple[str, ...]:
         """The ids of the steps that cannot run in a plan without some data set, in the order of the file:

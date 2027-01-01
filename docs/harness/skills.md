@@ -70,7 +70,7 @@ every wake-up. It writes [workflow](workflow-plans.md) files, and has these skil
 
 | Skill | Loaded when |
 | --- | --- |
-| `next-gear` | a plan has just started or a gear has ended: which gear runs next, or whether the plan ends here |
+| `next-gear` | a plan has just started or a gear has ended: which gear runs first or next, or whether the plan ends here. The order of the gears is only here, not in the code |
 | `workflow-yaml` | before it writes a workflow file or repairs one: the format, the values of the plan, the answers of the compile step, and what to do about each kind of failure |
 | `plan-command` | the user wants a change: `replan` |
 | `data-gear`, `hpo-gear`, `model-gear`, and `data-gear/data`, `data-gear/mine`, `model-gear/quantize`… | it writes the file of a gear: the skill that `next_gears` in the status names, and the skills of the steps in its ready file |

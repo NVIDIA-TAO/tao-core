@@ -266,11 +266,13 @@ def _infer_metrics(task: dict[str, Any], context: CvContext, applied: list[str])
 
 def _measured_kpi(task: dict[str, Any], context: CvContext, applied: list[str]) -> None:
     """A KPI of the task's primary metric with no target, when neither the TaskSpec nor a default gives one:
-    the plan reports what it measures (the planner asks for a target only when its workflow judges)."""
-    owner = _primary_task(task)
-    if task.get("kpi") is not None or not isinstance(owner, str) or owner not in context.tasks.ids():
+    the plan reports what it measures (the planner asks for a target only when its workflow judges). It is
+    also added to a KPI that has only ``guards``, such as a limit on the latency."""
+    owner, kpi = _primary_task(task), task.get("kpi")
+    only_limits = isinstance(kpi, dict) and set(kpi) == {"guards"}
+    if not (kpi is None or only_limits) or not isinstance(owner, str) or owner not in context.tasks.ids():
         return
-    task["kpi"] = {"objectives": [{"metric": context.tasks.describe(owner)["primary_metric"]}]}
+    task["kpi"] = {**(kpi or {}), "objectives": [{"metric": context.tasks.describe(owner)["primary_metric"]}]}
     _note(applied, "kpi.objectives[0].metric", task["kpi"]["objectives"][0]["metric"],
           f"the primary metric of {owner}, no target given")
 

@@ -74,8 +74,14 @@ def test_every_program_that_opens_the_model_runs_in_the_models_own_image():
     steps = compiled(replace(plan, binding=ours), ladder())
     images = {id: step["task"].get("image") for id, step in steps.items() if "task" in step}
     assert {id for id, image in images.items() if image == own} == {
-        "quantize", "export", "evaluate", "small-on-benchmark", "trained-on-benchmark", "start-on-benchmark"
-    }  # fmt: skip
+        "original",
+        "quantize",
+        "export",
+        "evaluate",
+        "small-on-benchmark",
+        "trained-on-benchmark",
+        "start-on-benchmark",
+    }
     assert images["compile"] == images["measure"] == IMAGES["deploy"]
 
 

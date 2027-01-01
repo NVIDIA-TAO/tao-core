@@ -91,18 +91,19 @@ the worker never holds S3 credentials).
    the TaskSpec the CV agent wrote from it, and the request that approved the plan (for a replan,
    the change commands and their requests). It is also written to the plan's delivery folder as
    `request_trace.json`. The plan itself names those request ids (its `trace`, shown by `status`).
-3. The plan supervisor writes the workflow file of the first gear, the Data Gear, from a ready file. KHAI
-   checks and compiles it. Then the engine runs it from start to end, without waiting for the plan supervisor: for each
-   step it chooses a worker, asks it whether it is ready (the image, the GPUs, the disk space), brings the files
-   there, runs the program and saves what it made. The file is the DEFT loop unless the request asked for
-   another kind of plan, see [Kinds of plans](#kinds-of-plans).
+3. The plan supervisor chooses the first gear by what the plan wants: the Data Gear for a better or a scored
+   model, the Model Gear when only the speed or the memory counts. It writes the workflow file of this gear from
+   a ready file. KHAI checks and compiles it. Then the engine runs it from start to end, without waiting for the
+   plan supervisor: for each step it chooses a worker, asks it whether it is ready (the image, the GPUs, the
+   disk space), brings the files there, runs the program and saves what it made. The file of the Data Gear is
+   the DEFT loop unless the request asked for another kind of plan, see [Kinds of plans](#kinds-of-plans).
 4. When the gear has ended, the plan supervisor decides what comes next: another model, the search for better
    training settings, small copies of the model (the Model Gear), or the end. KHAI offers only gears that have
-   something to work with. Rules in code, not in prompts, enforce the budget, the deadline and stop requests.
-   The GPU-hour budget counts, for each step, its GPUs times the hours that its program ran. A budget or
-   maximum runtime above the site's maximum (`limits.max_gpu_hours`, `limits.max_wall_clock_s` of the CV
-   defaults) is refused before a proposal. After the last gear, the best model is scored once on the test set
-   (see [The test set](#the-test-set)).
+   something to work with, and has no order for them. Rules in code, not in prompts, enforce the budget, the
+   deadline and stop requests. The GPU-hour budget counts, for each step, its GPUs times the hours that its
+   program ran. A budget or maximum runtime above the site's maximum (`limits.max_gpu_hours`,
+   `limits.max_wall_clock_s` of the CV defaults) is refused before a proposal. After the last gear, the best
+   model is scored once on the test set (see [The test set](#the-test-set)).
 5. Intake tells you in the chat when the plan is submitted, after each round and gear, when it waits, when a
    decision waits too long and when the plan ends. When you ask why something failed or what happened to a plan,
    or the CV agent could not propose one, Intake asks the Feedback agent. It gathers the evidence

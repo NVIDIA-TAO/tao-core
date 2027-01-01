@@ -152,7 +152,7 @@ class ModelPlan(Document):
 
 
 class ExtraGears(Document):
-    """The ``planner.gears`` section: the gears that a plan may run after its Data Gear."""
+    """The ``planner.gears`` section: the gears that a plan may have besides its ``workflow``."""
 
     hpo: HpoPlan = HpoPlan()
     model: ModelPlan = ModelPlan()
