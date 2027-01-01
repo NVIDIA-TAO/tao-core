@@ -5,11 +5,10 @@ a program or the gateway stops in the middle. Only Docker and the object storage
 (``container_support``)."""
 
 import pytest
-from container_support import IMAGE, REPORT, Machine, all_ways, program
+from container_support import IMAGE, REPORT, THIS_MACHINE, Machine, all_ways, program
 from workflow_support import RTX, lock, step
 
 from khai.core.contracts.jobs import ResourceRequirements
-from khai.core.contracts.worker_channels import machine_identity
 from khai.core.workflow.names import RunState
 from khai.harness.workflow.services import Service, Services
 
@@ -27,6 +26,17 @@ out, rows, least = sys.argv[1:]
 ids = [json.loads(line)["id"] for line in open(rows)]
 json.dump({"ids": ids, "least": least, "name": os.path.basename(rows)}, open(out + "/report.json", "w"))
 """
+
+
+def saved_files(folder):
+    """Each file below ``folder`` with its content. SQLite removes a database's ``-wal`` file once its content
+    is in the database, at any moment, so that file is read before the database and may be gone."""
+    for path in sorted(folder.rglob("*"), reverse=True):
+        if path.is_file():
+            try:
+                yield path, path.read_bytes()
+            except FileNotFoundError:
+                assert path.name.endswith(("-wal", "-shm")), path
 
 
 @all_ways
@@ -265,7 +275,7 @@ def test_a_program_learns_where_its_servers_are_and_gets_only_its_own_key(bench,
             "vision_model": Service("http://localhost:8000/v1", "a-vlm", "VISION_KEY"),
             "image_generator": Service("https://paint.example/v1", key="PAINT_KEY"),
         },
-        machine_identity(),
+        THIS_MACHINE,
     )
     site = bench(services=services, keys=("VISION_KEY", "PAINT_KEY"))
     ask = program(
@@ -297,12 +307,11 @@ print("the key is", key)
     (profile,) = site.docker().profiles.values()
     assert "network_mode" not in profile.docker_options
     assert (site.step_folder("ask") / "log.txt").read_text() == "the key is [masked]\n"
-    saved = [path for path in site.folder.rglob("*") if path.is_file()]
-    assert [path for path in saved if b"the-vision-key" in path.read_bytes()] == []
+    assert [path for path, content in saved_files(site.folder) if b"the-vision-key" in content] == []
 
 
 def test_a_server_that_the_site_or_the_worker_does_not_reach_stops_the_step(bench):
-    services = Services({"vision_model": Service("http://localhost:8000/v1")}, machine_identity())
+    services = Services({"vision_model": Service("http://localhost:8000/v1")}, THIS_MACHINE)
     site = bench(Machine("w1", RTX, here=False), services=services)
     for number, (name, cause, words) in enumerate(
         [
