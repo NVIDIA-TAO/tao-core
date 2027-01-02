@@ -48,6 +48,12 @@ def healthy(monkeypatch):
     monkeypatch.setattr(system, "writeback_limits", lambda: {"dirty_ratio": 20})
 
 
+async def _probe_written(health):
+    """Wait until no write of the probe file is under way: ``close`` leaves the file to one that is."""
+    while health._write is not None and not health._write.done():
+        await asyncio.sleep(0.001)
+
+
 def _messages(caplog):
     return [record for record in caplog.records if record.getMessage().startswith("System health")]
 
@@ -259,6 +265,7 @@ def test_the_gateway_health_check_runs_from_start_until_close(tmp_path, healthy,
         with caplog.at_level(logging.INFO, logger=monitoring.__name__):
             await health.start()
             await asyncio.sleep(0.3)
+            await _probe_written(health)
             await health.close()
             checks = health.checks
             await asyncio.sleep(0.15)
@@ -304,6 +311,7 @@ def test_the_resource_monitor_checks_health_without_a_project_and_after_a_window
         during = health.checks
         await asyncio.sleep(0.15)
         assert health.checks > during  # the loop keeps checking after the window ended
+        await _probe_written(health)
         await instance.close()
         checks = health.checks
         await asyncio.sleep(0.1)
