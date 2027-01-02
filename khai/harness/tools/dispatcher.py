@@ -22,6 +22,7 @@ from khai.harness.agents.definitions import ToolRef
 from khai.harness.context.checkpoints import CheckpointPersistenceError
 from khai.harness.cv.schema import schema_issues
 from khai.harness.logs import elapsed_ms, log_event
+from khai.harness.masking import mask_secrets
 from khai.harness.tools.registry import BoundTool, ToolContext, ToolEffect, ToolRegistry
 
 _LOGGER = logging.getLogger(__name__)
@@ -31,18 +32,21 @@ LOGGED_CALL_ID_CHARS = 40
 LOGGED_CALL_ID_DIGEST_CHARS = 12
 SUMMARY_CHARS = 80
 # The argument that says most about a call, first found; else the arguments as compact JSON.
-SUMMARY_ARGUMENTS = ("script", "command", "intent", "instruction", "text", "query", "task", "name", "plan_id")
+SUMMARY_ARGUMENTS = ("command", "intent", "instruction", "text", "query", "task", "name", "plan_id")
 
 
 def call_summary(call_arguments: Mapping[str, Any]) -> str:
     """A one-line snippet of a call's arguments for the user to follow, at most ``SUMMARY_CHARS``."""
+    script = call_arguments.get("script")
+    if isinstance(script, str):
+        return f"script ({len(script)} characters)"
     for name in SUMMARY_ARGUMENTS:
         if isinstance(call_arguments.get(name), str):
             text = call_arguments[name]
             break
     else:
         text = json.dumps(call_arguments, separators=(",", ":"), default=str)
-    text = " ".join(text.split())
+    text = " ".join(mask_secrets(text).split())
     return text if len(text) <= SUMMARY_CHARS else text[: SUMMARY_CHARS - 1] + "…"
 # The argument of a write tool that makes a repeat of the identical call return its first response.
 IDEMPOTENCY_ARGUMENT = "idempotency_key"

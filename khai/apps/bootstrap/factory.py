@@ -49,7 +49,7 @@ from khai.harness.agents.plan_tools import past_plan_facts, plan_tool_bindings
 from khai.harness.agents.retrieval import RetrievalPolicy
 from khai.harness.agents.step_agent import AgentModel
 from khai.harness.agents.task_agent import SubAgent
-from khai.harness.agents.tool_support import KhaiCvToolSettings
+from khai.harness.agents.tool_support import DEFAULT_CV_MAX_TOOL_CALLS, DEFAULT_CV_MAX_TOOL_ROUNDS, KhaiCvToolSettings
 from khai.harness.context import EstimatedTokenCounter
 from khai.harness.context.builder import ContextBuilder
 from khai.harness.context.retrieval import RetrievalPorts
@@ -58,6 +58,7 @@ from khai.harness.cv.knowledge import catalog_policy, ingest_catalog
 from khai.harness.cv.plan.gateway import CvPlans, plan_paths
 from khai.harness.cv.planner.model_catalog import CvModelCatalog
 from khai.harness.cv.site import DERIVED_DIR, CvConfig
+from khai.harness.cv.site_skills import DATA_SKILL, REFERENCE_SKILLS
 from khai.harness.logs import log_event
 from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatService
@@ -66,10 +67,12 @@ from khai.harness.sessions.lifecycle import (
     SessionLifecycle,
     SessionStores,
 )
-from khai.harness.skills import load_skills
+from khai.harness.skills import Skills, load_skills
 from khai.harness.tools.dispatcher import ToolDispatcher
 from khai.harness.tools.registry import ToolRegistry
-from khai.harness.tools.sandbox import SANDBOX_SKILL, SANDBOX_TOOL_REFS, sandbox_bindings
+from khai.harness.tools.sandbox import SANDBOX_SKILL, SANDBOX_TOOL_REFS, WorkerScript, sandbox_bindings
+from khai.harness.workflow.site_containers import ContainerSite, SiteContainers
+from khai.harness.workflow.steps.worker_sandbox import run_worker_script
 from khai.integrations.storage.s3_endpoints import S3EndpointRegistry
 from khai.integrations.storage.sqlite import SQLiteAgentStore, SQLiteStoreConfig
 
@@ -111,7 +114,7 @@ class Application:
     built but not started: whoever runs the application starts it inside its event loop and
     closes it on shutdown. It signs the object URLs of its workers' transfer Jobs. ``gpu_smoke``
     runs smoke tests on that listener's workers and exists exactly when the listener does.
-    ``cv_compute`` runs the containers of the plans' steps on those workers (``WorkerComputes``); it is
+    ``cv_compute`` runs plan steps and Intake scripts on registered workers (``WorkerComputes``). It is
     started on the event loop too. ``cv_plans``: the plans, when the gateway has a CV configuration.
     """
 
@@ -130,7 +133,7 @@ class Application:
     telemetry: TelemetryRecorder | None = None
     # The gateway's system health check (its probe file in the work folder), run by the app's lifespan.
     health: SystemHealth | None = None
-    # The sandboxes agents run their scripts in (exec_bash, exec_python); None: agents have no sandbox.
+    # The gateway sandbox for local scripts. Intake can separately use a registered worker.
     sandbox: "GatewaySandbox | None" = None
     # The in-process NeMo Relay tracer (KHAI_NEMO_RELAY=true); closed, and its spans flushed, on close.
     tracing: "_RelayTracing | None" = None
@@ -259,19 +262,20 @@ class ApplicationFactory:
                     vlm_check=vlm_check(config.llm),
                 )
                 config = replace(config, cv=cv)
-            if execution is not None:
+            if worker_listener is not None and (execution is not None or config.worker_exec_image):
                 from khai.integrations.compute.backends.registered import WorkerComputes
 
                 cv_compute = WorkerComputes(
                     worker_listener,
-                    execution.root / JOURNAL_DIR,
-                    execution.worker_id,
-                    uploads=uploads,
-                    downloads=downloads,
+                    (execution.root if execution else config.database.path.parent) / JOURNAL_DIR,
+                    execution.worker_id if execution else None,
+                    uploads=uploads if execution else None,
+                    downloads=downloads if execution else None,
                     relay=worker_files,
                     telemetry=recorder,
                 )
-                config = replace(config, cv=replace(config.cv, compute=cv_compute))
+                if config.cv is not None:
+                    config = replace(config, cv=replace(config.cv, compute=cv_compute))
 
             def cv_now() -> KhaiCvToolSettings:
                 """The CV settings as they are now: the user may change the servers while the gateway runs."""
@@ -325,9 +329,18 @@ class ApplicationFactory:
                         }
                     )
                 retrieval = RetrievalPorts(memory=store.memory, knowledge=provider)
+                gpu = None
+                if cv_compute is not None and config.worker_exec_image:
+                    containers = cv_plans.containers if cv_plans else await asyncio.to_thread(
+                        SiteContainers, cv_compute, ContainerSite(jobs=config.database.path.parent / JOURNAL_DIR / "jobs")
+                    )
+                    gpu = partial(
+                        run_worker_script, containers, config.worker_exec_image, cv_plans.engine_store if cv_plans else None
+                    )
+
                 def build(model_settings, cv_settings):
                     return _build_agents(_AgentSettings(
-                        llm=model_settings, cv=cv_settings, gateway=config.gateway_agent,
+                        llm=model_settings, cv=cv_settings, gateway=config.gateway_agent, gpu=gpu,
                         knowledge=catalog, rag=config.knowledge, telemetry=recorder,
                         restart_command=RESTART[live.mode] if live else "", sandbox=sandbox,
                         plans=cv_plans, supervised=lambda: cv_now().plans_enabled,
@@ -464,15 +477,14 @@ def _job_credentials(llm: LLMSettings) -> dict[str, str]:
 
 
 def _code_sandbox(config: AppConfig, cv_plans: CvPlans | None = None) -> "GatewaySandbox | None":
-    """Where agents run their scripts, with plans: the site's datasets and the plans'
-    folders readable, nothing else of the host. What no decision may depend on stays closed in them
+    """The gateway sandbox has only scratch without CV. With CV it also reads the site's datasets and
+    plan folders and may write derived data. What no decision may depend on stays closed in them
     (``CvPlans.closed_folders``). For a gateway in an OpenShell sandbox
     (``config.exec_in_place``) on a kernel with Landlock, in place, each script narrowed first. For a
     gateway on the host (``config.exec_image``), in OpenShell sandboxes, when the SDK (the extra
     ``sandbox``) and an OpenShell gateway are there; whether it answers is seen when a script runs. What
-    another gateway left is deleted in the background. None otherwise: agents then have no ``exec_bash`` or
-    ``exec_python``."""
-    if config.cv is None or not (config.exec_in_place or config.exec_image):
+    another gateway left is deleted in the background. Intake can use workers independently."""
+    if not (config.exec_in_place or config.exec_image):
         return None
     from khai.integrations.sandbox import confine, local, openshell
 
@@ -481,21 +493,22 @@ def _code_sandbox(config: AppConfig, cv_plans: CvPlans | None = None) -> "Gatewa
     else:
         missing = openshell.missing()
     if missing is not None:
-        _LOGGER.warning("Agents run no scripts: %s", missing)
+        _LOGGER.warning("No local script sandbox: %s", missing)
         return None
     try:
-        paths = _cv_paths(config.cv)
+        paths = _cv_paths(config.cv) if config.cv else {}
     except KhaiError:  # the plans report it where they load their config
         paths = {}
     folders = {
         "read_only": tuple(paths[name] for name in ("datasets", "plans") if name in paths),
         "closed": cv_plans.closed_folders if cv_plans is not None else tuple,
-        "writable": _derived_folder(Path(config.cv.work_dir)),
+        "writable": _derived_folder(Path(config.cv.work_dir)) if config.cv else (),
     }
     if config.exec_in_place:
         sandbox: Any = local.LocalSandbox(local.LocalSandboxSettings(**folders))
     else:
-        site = hashlib.sha256(str(Path(config.cv.work_dir).resolve()).encode()).hexdigest()[:16]
+        root = config.cv.work_dir if config.cv else config.database.path
+        site = hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()[:16]
         settings = openshell.OpenShellSandboxSettings(image=config.exec_image, site=site, **folders)
         sandbox = openshell.OpenShellSandbox(settings)
     threading.Thread(target=_reap_sandboxes, args=(sandbox,), name="sandbox-reaper", daemon=True).start()
@@ -702,6 +715,7 @@ class _AgentSettings:
     rag: KnowledgeSettings | None = None
     telemetry: TelemetryRecorder | None = None
     sandbox: "GatewaySandbox | None" = None
+    gpu: WorkerScript | None = None
     plans: CvPlans | None = None
     supervised: Callable[[], bool] = lambda: True
 
@@ -812,10 +826,15 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     llm, plans = settings.llm, settings.plans
     cv = settings.cv if plans is not None else None  # without plans there is nothing for its tools to do
     model = ModelRef(provider=PROVIDER_NAME, name=llm.model_name)
+    place = None if cv is not None else (
+        "your local sandbox with no network or site mounts (load the `run-code` skill first)"
+    )
+    intake_scripts = sandbox_bindings(settings.sandbox, place, gpu=settings.gpu)
+    scripts = bool(intake_scripts)
     capabilities = ModelCapabilities(
         max_context_tokens=llm.max_context_tokens,
         max_output_tokens=llm.max_output_tokens,
-        supports_tools=cv is not None,
+        supports_tools=cv is not None or scripts,
     )
     chat_config = OpenAICompatibleConfig(
         model=model,
@@ -846,6 +865,24 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         retries=retries,
     )
     context = (llm.max_context_tokens, llm.context_reserve_tokens, llm.timeout_seconds)
+
+    for binding in intake_scripts:
+        registry.register(binding)
+    if cv is not None and settings.sandbox is not None and settings.gpu is not None:
+        for binding in sandbox_bindings(settings.sandbox):
+            registry.register(binding)
+
+    def intake_tools(definition: AgentDefinition, skills: Skills, names: tuple[str, ...]) -> AgentDefinition:
+        """Only Intake can select a worker outside a plan. CV and step agents retain their own bindings."""
+        if scripts:
+            refs = tuple(binding.ref for binding in intake_scripts)
+            definition = replace(definition, allowed_tools=(*definition.allowed_tools, *refs))
+            names = (*names, SANDBOX_SKILL)
+        readable = (*names, *REFERENCE_SKILLS)
+        bundle = skills.only(readable, "intake")
+        registry.register(bundle.binding())
+        return bundle.add_to(definition, tuple(bundle.skills))
+
     def intake_agent(definition):
         if settings.restart_command:
             instructions = definition.instructions
@@ -860,8 +897,8 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
 
     if cv is None:
         limits = ExecutionLimits(
-            max_model_turns=1,
-            max_tool_calls=0,
+            max_model_turns=DEFAULT_CV_MAX_TOOL_ROUNDS if scripts else 1,
+            max_tool_calls=DEFAULT_CV_MAX_TOOL_CALLS if scripts else 0,
             max_handoffs=0,
             max_context_tokens=llm.max_context_tokens,
             context_reserve_tokens=llm.context_reserve_tokens,
@@ -877,6 +914,8 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
             retrieval=agent_knowledge_policy(settings.rag, None, "text"),
             effort=llm.effort,
         )
+        if scripts:
+            definition = intake_tools(definition, load_skills(), (DATA_SKILL,))
         if policy is not None:
             definition = replace(definition, compaction=policy)
         return _Agents(intake=intake_agent(definition))
@@ -885,8 +924,7 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
     # CV agent load the master skills, which say what KHAI can do and what to ask the user
     questions = {name: pipeline.asks for name, pipeline in plans.pipelines.items()}
     skills = replace(load_skills(plans.skills.root), questions=questions)
-    scripts = (SANDBOX_SKILL,) if settings.sandbox is not None else ()
-    readable = (*skills.masters(), *scripts)
+    readable = skills.masters() + ((SANDBOX_SKILL,) if settings.sandbox is not None else ())
     for_planning = skills.only(readable, "planning")
     registry.register(skills.binding())
     registry.register(for_planning.binding())
@@ -904,16 +942,10 @@ def _build_agents(settings: _AgentSettings, retrieval: RetrievalPorts) -> _Agent
         agent_knowledge_policy(settings.rag, None, "text"),  # the catalog: its `catalog` tool
         effort=llm.effort,
     )
-    if settings.sandbox is not None:  # Intake, the CV agent and the plan supervisor may run scripts
-        for binding in sandbox_bindings(settings.sandbox):
-            registry.register(binding)
-
-        def with_scripts(definition: AgentDefinition) -> AgentDefinition:
-            return replace(definition, allowed_tools=(*definition.allowed_tools, *SANDBOX_TOOL_REFS))
-
-        cv_definition, gateway_definition = with_scripts(cv_definition), with_scripts(gateway_definition)
+    if settings.sandbox is not None:
+        cv_definition = replace(cv_definition, allowed_tools=(*cv_definition.allowed_tools, *SANDBOX_TOOL_REFS))
     cv_definition = for_planning.add_to(cv_definition, readable)
-    gateway_definition = for_planning.add_to(gateway_definition, readable)
+    gateway_definition = intake_tools(gateway_definition, skills, skills.masters())
     feedback = feedback_agent_definition(agent_model, internal)
     definitions = AgentCatalog(definitions=(cv_definition, feedback, gateway_definition))
     if policy is not None:

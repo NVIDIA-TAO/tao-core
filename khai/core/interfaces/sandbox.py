@@ -8,6 +8,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePath
 from typing import Any, Protocol
 
+# Reserved compute scope for short-lived projects that have no workflow to resume on restart.
+INTAKE_SCRIPTS = "intake-scripts"
+
 MAX_READ_BYTES = 8 * 1024 * 1024  # what one ``CodeSandbox.read`` gives at most
 
 

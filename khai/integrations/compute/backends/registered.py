@@ -23,6 +23,7 @@ from typing import Any
 from khai.core.contracts.scope import AccessScope
 from khai.core.contracts.worker_channels import OutdatedWorker, WorkerRegistration
 from khai.core.errors import ProviderError, ValidationError
+from khai.core.interfaces.sandbox import INTAKE_SCRIPTS
 from khai.core.telemetry import TelemetryRecorder
 from khai.integrations.compute.backends._base import TransportComputePlugin
 from khai.integrations.compute.connections import HostWorkerListener
@@ -189,7 +190,28 @@ class RegisteredCompute:
                 raise ProviderError(
                     "compute_worker_unavailable", f"No {worker} registered within {wait:g} s", retryable=True
                 ) from None
-            return await asyncio.to_thread(registered_controller, listener, registration, journals, telemetry)
+            controller = await asyncio.to_thread(
+                registered_controller, listener, registration, journals, telemetry
+            )
+            # Called once under the connection lock, before this gateway starts work on the worker.
+            # A standalone script cannot resume. Release only its orphaned projects, never plan steps.
+            for entry in await asyncio.to_thread(controller.projects.active_entries):
+                key = entry.handle.key
+                if (
+                    key.plan_id == INTAKE_SCRIPTS
+                    and key.scope == registration.scope
+                    and key.target_id == registration.target_id
+                ):
+                    deadline = time.monotonic() + timings.worker_wait_seconds
+                    while not (await controller.get_project(entry.handle)).state.terminal:
+                        if (await controller.cancel_project(entry.handle)).state.terminal:
+                            break
+                        if time.monotonic() >= deadline:
+                            raise ProviderError(
+                                "sandbox_close_unconfirmed", "A previous Intake sandbox has not stopped"
+                            )
+                        await asyncio.sleep(timings.poll_seconds)
+            return controller
 
         return cls(connect, timings, uploads, downloads)
 

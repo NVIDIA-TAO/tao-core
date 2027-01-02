@@ -10,7 +10,8 @@ adds a skill of its own as one more folder there.
 
 A skill can also be in the folder of a master skill, as the steps of a gear are. Its name is then that of both
 folders: ``khai/skills/data-gear/mine/`` is the skill ``data-gear/mine``, and its front matter says ``mine``.
-Its files are its own, and not those of the master skill. There are no skills further inside.
+Its files are its own. A nested guide with ``metadata.khai-guide: true`` stays a file of its parent,
+unless it defines a workflow or step. There are no skills further inside.
 
 A master skill puts the steps of other skills together: it has a ``workflow.yaml``, or it says more in its
 front matter (``khai.core.workflow.masters``). ``skill_load`` gives that with its instructions. Every agent
@@ -258,7 +259,22 @@ def skill_files(folder: Path) -> dict[str, Path]:
 def _inside(folder: Path) -> list[Path]:
     """The folders of the skills inside this one; none when nobody may look into it."""
     is_open = os.access(folder, os.R_OK | os.X_OK)
-    return [one for one in _folders_in(folder) if _is_skill(one)] if is_open else []
+    if not is_open:
+        return []
+    return [one for one in _folders_in(folder) if _is_skill(one) and not _guide_only(one)]
+
+
+def _guide_only(folder: Path) -> bool:
+    """Keep an explicit guide under its parent's grant. A step always has its own grant."""
+    if (folder / CARDS_FILE).is_file() or (folder / READY_FILE).is_file():
+        return False
+    meta = front_matter(folder)
+    metadata = meta.get("metadata")
+    return (
+        isinstance(metadata, Mapping)
+        and metadata.get("khai-guide") is True
+        and not is_master(meta, False)
+    )
 
 
 def _folders_in(folder: Path) -> list[Path]:
@@ -285,7 +301,13 @@ def front_matter(folder: Path) -> Mapping[str, Any]:
     """The front matter of the ``SKILL.md`` in ``folder``; empty when there is no such file. ``invalid_skill``
     for one that is not right."""
     file = folder / SKILL_FILE
-    return _front_matter(folder, file.read_text(encoding="utf-8"))[0] if file.is_file() else {}
+    if not file.is_file():
+        return {}
+    with file.open("rb") as stream:
+        text, wrong = _readable(stream.read(MAX_FILE_BYTES + 1))
+    if text is None:
+        raise _invalid(folder, f"{SKILL_FILE} is {wrong}")
+    return _front_matter(folder, text)[0]
 
 
 def _load_skill(folder: Path, digest: Any) -> Skill:
@@ -297,12 +319,26 @@ def _load_skill(folder: Path, digest: Any) -> Skill:
         digest.update(hashlib.sha256(data).digest())
         text, wrong = _readable(data)
         if text is not None:
+            if path.name == SKILL_FILE and relative != SKILL_FILE:
+                _validated_entry(path.parent, text)
             files[relative] = text
         elif path.suffix in FOR_AGENTS:
             raise _invalid(folder, f"{relative} is {wrong}")
     text = files.pop(SKILL_FILE, None)
     if text is None:
         raise _invalid(folder, f"it has no {SKILL_FILE}")
+    meta, instructions = _validated_entry(folder, text)
+    return Skill(
+        name=whole_name,
+        description=" ".join(meta["description"].split()),
+        instructions=instructions.strip("\n") + "\n",
+        files=MappingProxyType(files),
+        says={key: value for key, value in meta.items() if key not in ("name", "description")},
+    )
+
+
+def _validated_entry(folder: Path, text: str) -> tuple[Mapping[str, Any], str]:
+    """Validate a skill or a guide served as a file of another skill."""
     meta, instructions = _front_matter(folder, text)
     name, description = meta.get("name"), meta.get("description")
     if name != folder.name or len(name) > MAX_NAME_CHARS or not _NAME.fullmatch(name):
@@ -311,13 +347,7 @@ def _load_skill(folder: Path, digest: Any) -> Skill:
         raise _invalid(folder, f"its description must be text of 1 to {MAX_DESCRIPTION_CHARS} characters")
     if not instructions.strip():
         raise _invalid(folder, "its instructions are empty")
-    return Skill(
-        name=whole_name,
-        description=" ".join(description.split()),
-        instructions=instructions.strip("\n") + "\n",
-        files=MappingProxyType(files),
-        says={key: value for key, value in meta.items() if key not in ("name", "description")},
-    )
+    return meta, instructions
 
 
 def _readable(data: bytes) -> tuple[str | None, str]:

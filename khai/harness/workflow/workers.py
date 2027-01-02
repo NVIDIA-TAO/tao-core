@@ -100,7 +100,7 @@ class Placer:
 
         waiting_for = None
         for worker in sorted(fitting, key=rank):
-            free = _free_gpus(worker, wanted, booked.get(worker.worker_id, {}))
+            free = free_gpus(worker, wanted, booked.get(worker.worker_id, {}))
             if len(free) < step.gpus:
                 continue
             passed_over = self._avoided.get((place, worker.worker_id))
@@ -161,7 +161,7 @@ def _usable(worker: WorkerRegistration | OutdatedWorker, wanted: Mapping[str, An
     return indexes if named is None else tuple(index for index in indexes if index in named)
 
 
-def _free_gpus(
+def free_gpus(
     worker: WorkerRegistration, wanted: Mapping[str, Any], booked: Iterable[int]
 ) -> tuple[int, ...]:
     taken = set(booked)

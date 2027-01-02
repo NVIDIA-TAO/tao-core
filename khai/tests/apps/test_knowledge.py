@@ -633,8 +633,8 @@ def test_gateway_rag_and_worker_resources_close_together_even_on_failure(failure
         assert events[-5:] == [
             "plan_stop",
             "smoke_close",
+            "chat_close",  # release standalone sandboxes while workers are still connected
             "listener_close",
-            "chat_close",
             "rag_close",
         ]
 

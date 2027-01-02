@@ -108,6 +108,35 @@ def test_a_skill_in_the_folder_of_another_has_both_names_and_its_own_files(tmp_p
         load_skills(tmp_path)
 
 
+def test_only_explicit_guides_share_their_parents_grant(tmp_path):
+    outer = write_skill(tmp_path, "manual")
+    front = "name: {}\ndescription: Read me.\nmetadata: {{khai-guide: true}}\n"
+    write_skill(outer, "guide", front=front.format("guide"), files={"notes.md": "Details"})
+    write_skill(outer, "other")
+    write_skill(outer, "step", front=front.format("step"), files={"skill.yaml": "name: step"})
+    write_skill(outer, "plan", front=front.format("plan"), files={"workflow.yaml": "steps: []"})
+    write_skill(outer, "compose", front=front.format("compose") + "steps: [step]\n")
+
+    skills = load_skills(tmp_path)
+    assert set(skills.skills) == {"manual", "manual/other", "manual/step", "manual/plan", "manual/compose"}
+    manual = skills.only(("manual",), "planning")
+    assert load(manual, name="manual", file="guide/notes.md").output["content"] == "Details"
+    assert load(manual, name="manual", file="guide/SKILL.md").ok
+    assert not load(manual, name="manual/guide").ok
+    for name in ("step", "plan", "compose", "other"):
+        assert not load(manual, name=f"manual/{name}").ok
+        assert not load(manual, name="manual", file=f"{name}/SKILL.md").ok
+
+
+def test_guides_must_be_valid_even_when_read_as_files(tmp_path):
+    outer = write_skill(tmp_path, "manual")
+    front = "name: category\ndescription: Guide.\nmetadata: {khai-guide: true}\n"
+    category = write_skill(outer, "category", front=front)
+    write_skill(category, "detail", front="name: wrong\ndescription: Details.\n")
+    with pytest.raises(ValidationError, match="name must be the folder's"):
+        load_skills(tmp_path)
+
+
 def test_the_index_lists_the_named_skills_names_and_descriptions_but_no_instructions(tmp_path):
     write_skill(tmp_path, "mining", "Use it to mine.", "SECRET PROCEDURE")
     write_skill(tmp_path, "export", "Use it to export.")
@@ -276,6 +305,11 @@ def test_an_agent_can_read_every_text_of_a_skill_but_not_every_program(tmp_path,
     with pytest.raises(ValidationError, match=f"notes.md is {reason}"):
         load_skills(tmp_path)
 
+    child = write_skill(folder, "child")
+    (folder / "notes.md").replace(child / "SKILL.md")
+    with pytest.raises(ValidationError, match=f"SKILL.md is {reason}"):
+        load_skills(tmp_path)
+
 
 def test_missing_skill_file_and_missing_folder_stop_loading(tmp_path):
     (tmp_path / "mining" / "reference").mkdir(parents=True)
@@ -340,6 +374,28 @@ def test_the_shipped_skills_load_and_the_supervisor_names_only_shipped_skills():
     instructions = agent_instructions("plan-supervisor")
     for name in PROCEDURES:
         assert f"`{name}`" in instructions
+
+
+def test_model_catalog_links_to_categories_and_models_under_one_grant():
+    bundle = load_skills()
+    catalog = bundle.only(("model-catalog",), "intake")
+    assert "model-catalog" not in bundle.of_gears()
+    assert not any(name.startswith("model-catalog/") for name in bundle.skills)
+    master = load(catalog, name="model-catalog").output["instructions"]
+    for category, models in {
+        "depth-estimation": ("fast-foundation-stereo", "foundation-stereo"),
+        "image-retrieval": ("dinov3",),
+        "multimodal": ("siglip2", "siglip2-pas"),
+        "pose-estimation": ("foundation-pose",),
+        "segmentation": ("mask-grounding-dino", "oneformer", "segformer"),
+    }.items():
+        category_file = f"{category}/SKILL.md"
+        assert category_file in master
+        guide = load(catalog, name="model-catalog", file=category_file).output["content"]
+        for model in models:
+            path = f"{category}/{model}/SKILL.md"
+            assert path in guide
+            assert load(catalog, name="model-catalog", file=path).ok
 
 
 def test_the_plan_supervisor_sees_its_skills_index_and_summarizes_long_tool_results():

@@ -89,6 +89,20 @@ class GatewayClient:
     def list_messages(self, session_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/sessions/{_segment(session_id)}/messages")
 
+    def provenance(self, session_id: str, limit: int = 50, before: str | None = None) -> dict[str, Any]:
+        """Read one page of this session's script execution records, newest first."""
+        params: dict[str, Any] = {"limit": limit}
+        if before is not None:
+            params["before"] = before
+        page = self._request("GET", f"/v1/sessions/{_segment(session_id)}/provenance", params=params)
+        if page.get("session_id") != session_id:
+            raise GatewayError("invalid_response", "The gateway did not confirm the requested session")
+        records, cursor = page.get("records"), page.get("next_before")
+        if (not isinstance(records, list) or len(records) > limit or "next_before" not in page
+                or (cursor is not None and (not isinstance(cursor, str) or not cursor or not records))):
+            raise GatewayError("invalid_response", "Invalid script history page")
+        return page
+
     def list_plans(self, session_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/sessions/{_segment(session_id)}/plans")
 

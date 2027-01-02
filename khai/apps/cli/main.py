@@ -5,6 +5,7 @@
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 import threading
@@ -84,6 +85,9 @@ def build_parser() -> argparse.ArgumentParser:
     session.add_parser("show", help="show session metadata").add_argument(
         "session_id", help="ID or unique prefix"
     )
+    provenance = session.add_parser("provenance", help="show script execution records as JSON, newest first")
+    provenance.add_argument("session_id", help="ID or unique prefix")
+    provenance.add_argument("--limit", type=int, metavar="N", help="show only the newest N records (default all)")
     resume = session.add_parser(
         "resume", help="show a session's history and continue chatting"
     )
@@ -466,6 +470,32 @@ def _session_show(
     return 0
 
 
+def _session_provenance(
+    client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
+) -> int:
+    remaining = arguments.limit
+    if remaining is not None and remaining < 1:
+        raise GatewayError("invalid_page_size", "--limit must be a positive integer")
+    session_id = _resolve_session_id(client, arguments.session_id)
+    records = []
+    before = None
+    seen = set()
+    while remaining is None or remaining > 0:
+        size = _LIST_PAGE_SIZE if remaining is None else min(remaining, _LIST_PAGE_SIZE)
+        page = client.provenance(session_id, limit=size, before=before)
+        records.extend(page["records"])
+        if remaining is not None:
+            remaining -= len(page["records"])
+        before = page["next_before"]
+        if before is None:
+            break
+        if before in seen:
+            raise GatewayError("invalid_response", "The gateway repeated a script history cursor")
+        seen.add(before)
+    print(json.dumps(records, indent=2), file=out)
+    return 0
+
+
 def _session_resume(
     client: GatewayClient, arguments: argparse.Namespace, out: TextIO, err: TextIO
 ) -> int:
@@ -801,6 +831,7 @@ _COMMANDS: dict[
     ("session", "new"): _session_new,
     ("session", "list"): _session_list,
     ("session", "show"): _session_show,
+    ("session", "provenance"): _session_provenance,
     ("session", "resume"): _session_resume,
     ("session", "delete"): _session_delete,
     ("plan", "list"): _plan_list,

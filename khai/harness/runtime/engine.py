@@ -55,6 +55,7 @@ from khai.harness.context.builder import next_window
 from khai.harness.context.checkpoints import LoopCheckpoint
 from khai.harness.context.summaries import ContextSummary, SummaryKind
 from khai.harness.logs import bind, elapsed_ms, log_event
+from khai.harness.masking import mask_secrets
 from khai.harness.planning.manager import without_raw_error
 from khai.harness.planning.ports import PlanAgent
 from khai.harness.sessions.lifecycle import SessionLifecycle, require_gateway_message
@@ -163,7 +164,7 @@ def _as_agent_reads(message: ConversationMessage) -> ConversationMessage:
     """A transcript message as the gateway agent reads it in a later turn: an automatic message without
     its raw error (``without_raw_error``), which only the user and the turn it started see; the stored
     transcript keeps it."""
-    content = without_raw_error(message.content)
+    content = mask_secrets(without_raw_error(message.content))
     return message if content == message.content else replace(message, content=content)
 
 
@@ -250,6 +251,7 @@ class ChatService:
             raise ValidationError(
                 "message_too_long", f"Messages are limited to {MAX_USER_TEXT_CHARS} characters"
             )
+        text = mask_secrets(text)
         await self._begin_turn(session_id)
         try:
             session = await self._sessions.restore(session_id)
@@ -798,12 +800,13 @@ class ChatService:
             text = "\n\n".join((*notices, turn.text))
             kind, error_info = HarnessEventKind.OUTPUT, None
         else:
-            info = failure.info
+            info = replace(failure.info, message=mask_secrets(failure.info.message))
             kind, text, error_info = (
                 HarnessEventKind.ERROR,
                 f"The model request failed: {info.message} ({info.code})",
                 info,
             )
+        text = mask_secrets(text)
         event = HarnessEvent(
             event_id=event_id,
             request_id=request.request_id,
@@ -825,8 +828,8 @@ class ChatService:
             **(outcome.progress.to_state() if outcome.progress is not None else {}),
             **self._completion_state(turn, outcome.window, answer, outcome.created_plan_id),
         }
-        if failure is not None:
-            state["failure"] = failure.info.to_dict()
+        if error_info is not None:
+            state["failure"] = error_info.to_dict()
         completed = replace(
             invocation,
             messages=messages,
@@ -1141,7 +1144,7 @@ class ChatService:
             "api_version": API_VERSION,
             "session_id": session_id,
             "request_id": request_id,
-            "error": {"code": info.code, "message": info.message, "retryable": info.retryable},
+            "error": {"code": info.code, "message": mask_secrets(info.message), "retryable": info.retryable},
         }
         if reply is not None:
             data["message_id"] = reply["message_id"]
@@ -1175,7 +1178,7 @@ class ChatService:
 def _user_prompts(transcript: Sequence[ConversationMessage]) -> tuple[dict[str, str], ...]:
     """The user's prompts in ``transcript``, oldest first, as ``ToolContext.user_prompts``."""
     return tuple(
-        {"message_id": message.message_id, "text": message.content}
+        {"message_id": message.message_id, "text": mask_secrets(message.content)}
         for message in transcript
         if message.role is Role.USER
     )

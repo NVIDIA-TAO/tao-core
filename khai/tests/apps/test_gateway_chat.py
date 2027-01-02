@@ -7,6 +7,7 @@ import asyncio
 import json
 import unittest
 
+from khai.core.contracts.llm import FinishReason, LLMTurn
 from khai.core.errors import ProviderError
 
 from khai.apps.gateway.app import create_app
@@ -63,6 +64,26 @@ class GatewayChatTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual(body["user_message"]["content"], "hello")
         self.assertEqual(self.history(client, session_id), [("user", "hello"), ("assistant", "echo: hello")])
 
+    def test_chat_masks_credentials_before_the_model_and_in_both_public_directions(self):
+        reply = LLMTurn(text="result token=not-for-chat", finish_reason=FinishReason.END_TURN)
+        llm = ScriptedLLM(turns=[reply, reply])
+        client = self.build(llm)
+        session_id = self.new_session(client)
+        for suffix in ("", "/stream"):
+            response = client.post(
+                f"/v1/sessions/{session_id}/chat{suffix}",
+                json={"text": 'inspect --password "a private phrase" https://data/file?sig=signed'},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("result token=[redacted]", response.text)
+            self.assertNotIn("not-for-chat", response.text)
+            self.assertEqual(sent_texts(llm.requests[-1])[-1],
+                             "inspect --password [redacted] https://data/file?[redacted]")
+        self.assertEqual(self.history(client, session_id), [
+            ("user", "inspect --password [redacted] https://data/file?[redacted]"),
+            ("assistant", "result token=[redacted]"),
+        ] * 2)
+
     def test_sse_chat_streams_accepted_message_done_and_saves_both_messages(self):
         client = self.build(ScriptedLLM())
         session_id = self.new_session(client)
@@ -117,7 +138,7 @@ class GatewayChatTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual(len(self.history(client, session_id)), 6)
 
     def test_model_failure_over_rest_is_an_error_envelope_and_is_still_saved(self):
-        llm = ScriptedLLM(failures=[ProviderError("provider_timeout", "Model request timed out", retryable=True)])
+        llm = ScriptedLLM(failures=[ProviderError("provider_timeout", "timeout password=private", retryable=True)])
         client = self.build(llm)
         session_id = self.new_session(client)
 
@@ -126,13 +147,13 @@ class GatewayChatTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.json()["error"]["code"], "provider_timeout")
         self.assertTrue(response.json()["error"]["retryable"])
+        self.assertEqual(response.json()["error"]["message"], "timeout password=[redacted]")
         saved = self.history(client, session_id)
         self.assertEqual([role for role, _ in saved], ["user", "assistant"])
         self.assertIn("provider_timeout", saved[1][1])
+        self.assertNotIn("private", saved[1][1])
 
     def test_unusable_model_output_over_rest_is_a_bad_gateway_not_a_client_error(self):
-        from khai.core.contracts.llm import FinishReason, LLMTurn
-
         empty = LLMTurn(text=" ", finish_reason=FinishReason.END_TURN)
         client = self.build(ScriptedLLM(turns=[empty]))
         session_id = self.new_session(client)
@@ -140,7 +161,7 @@ class GatewayChatTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual((response.status_code, response.json()["error"]["code"]), (502, "empty_model_reply"))
 
     def test_model_failure_over_sse_is_an_error_event_inside_a_200_stream(self):
-        llm = ScriptedLLM(failures=[ProviderError("provider_timeout", "Model request timed out")])
+        llm = ScriptedLLM(failures=[ProviderError("provider_timeout", "timeout token=private")])
         client = self.build(llm)
         session_id = self.new_session(client)
 
@@ -151,6 +172,7 @@ class GatewayChatTests(TemporaryDirectoryMixin, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([name for name, _ in events], ["accepted", "error", "done"])
         self.assertEqual(events[1][1]["error"]["code"], "provider_timeout")
+        self.assertEqual(events[1][1]["error"]["message"], "timeout token=[redacted]")
         self.assertEqual(events[2][1]["status"], "failed")
 
     def test_invalid_requests_get_normal_http_errors_before_any_stream_opens(self):

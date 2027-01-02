@@ -158,6 +158,67 @@ def test_with_a_sandbox_intake_the_cv_agent_and_the_plan_supervisor_can_run_scri
         assert "- `run-code`:" in built[agent].instructions
     assert not {"exec_bash", "exec_python"} & tools(FEEDBACK_AGENT)
 
+    both = replace(settings, sandbox=SimpleNamespace(writable=()), gpu=mock.AsyncMock())
+    built[settings.gateway] = _build_agents(both, RetrievalPorts()).intake.definition
+    for agent, version in ((settings.gateway, "2"), (CV_AGENT, "1"), (PLAN_SUPERVISOR, "1")):
+        script_refs = [ref for ref in built[agent].allowed_tools if ref.name.startswith("exec_")]
+        assert len(script_refs) == 2 and all(ref.version == version for ref in script_refs)
+    assert "- `model-catalog`:" in built[settings.gateway].instructions
+    assert "- `model-catalog`:" not in built[CV_AGENT].instructions
+
+
+@pytest.mark.parametrize("local,remote", [(True, False), (False, True), (True, True)])
+def test_intake_without_cv_can_use_scripts_but_has_no_plan_tools(tmp_path, local, remote):
+    settings = _AgentSettings(
+        llm=LLMSettings(model_name="chat", base_url="https://chat.example/v1", max_context_tokens=8192, max_output_tokens=512),
+        cv=None, gateway=make_config(tmp_path).gateway_agent,
+        sandbox=SimpleNamespace(writable=()) if local else None,
+        gpu=mock.AsyncMock() if remote else None,
+    )
+    intake = _build_agents(settings, RetrievalPorts()).intake.definition
+    assert {ref.name for ref in intake.allowed_tools} == {"exec_bash", "exec_python", "skill_load"}
+    assert {ref.version for ref in intake.allowed_tools if ref.name.startswith("exec_")} == (
+        {"2"} if remote else {"1"}
+    )
+    assert intake.limits.max_tool_calls > 0 and intake.limits.max_model_turns > 1
+    assert all(f"- `{name}`:" in intake.instructions for name in ("run-code", "data-gear", "model-catalog"))
+
+
+def test_configured_worker_is_available_in_a_gateway_without_plans_or_a_local_sandbox(tmp_path):
+    from khai.apps.config.worker_listener import WorkerListenerConfig
+
+    async def check():
+        config = replace(
+            make_config(tmp_path),
+            llm=LLMSettings(model_name="chat", base_url="https://chat.example/v1",
+                            max_context_tokens=8192, max_output_tokens=512),
+            worker_listener=WorkerListenerConfig(host="127.0.0.1", port=0),
+            worker_exec_image="registry.example/tools@sha256:" + "a" * 64,
+        )
+        application = await factory.ApplicationFactory(config).open()
+        try:
+            assert application.sandbox is None and application.cv_plans is None
+            assert application.cv_compute.listener is application.worker_listener
+            refs = application.chat._agent.definition.allowed_tools
+            assert {ref.name for ref in refs if ref.version == "2"} == {"exec_bash", "exec_python"}
+        finally:
+            await application.chat.close()
+            await application.close_resources()
+
+    asyncio.run(check())
+
+
+def test_no_cv_sandbox_uses_the_pinned_image_and_mounts_no_host_data(tmp_path):
+    image = "registry.example/tao-pytorch@sha256:" + "a" * 64
+    config = replace(make_config(tmp_path), cv=None, exec_image=image)
+    with (
+        mock.patch("khai.integrations.sandbox.openshell.missing", return_value=None),
+        mock.patch.object(factory, "threading"),
+    ):
+        settings = factory._code_sandbox(config)._settings
+    assert not settings.read_only and not settings.writable
+    assert settings.image == image
+
 
 TRACED = {
     "KHAI_NEMO_RELAY": "true",
@@ -290,7 +351,7 @@ class CodeSandboxTests(unittest.TestCase):
                 self.assertLogs("khai.apps.bootstrap.factory", "WARNING") as logs,
             ):
                 self.assertIsNone(factory._code_sandbox(config))
-        self.assertIn("Agents run no scripts: there is no SDK", logs.output[0])
+        self.assertIn("No local script sandbox: there is no SDK", logs.output[0])
         threads.Thread.assert_not_called()  # and no OpenShell gateway is asked for sandboxes to delete
 
     def test_a_gateway_starts_although_openshell_does_not_answer(self):

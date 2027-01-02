@@ -1,6 +1,12 @@
 ---
 name: data-gear
-description: DEFT, KHAI's data-gear loop, improves a computer-vision model on its own failures (the built-in model today is siglip2-pas, text-to-person retrieval). Explains what DEFT is, the purpose of each op in a round (evaluate, analyze, route, review, mine, generate/SDG, train, keep-best) and of the data setup before it (snapshot, check_disjoint), which gear container runs each op, and when the loop stops. In KHAI, it holds the ready workflow files of the Data Gear and says which steps to take out. Outside KHAI, scripts/deft.py runs the loop step by step in the pinned images. Use when asked to improve a model with mined or synthetic data, to write the workflow file of a Data Gear, to run, resume or judge a DEFT round, to decide whether to stop, or to find which op skill (data-gear/data, data-gear/evaluate, data-gear/analyze, data-gear/route, data-gear/review, data-gear/mine, data-gear/generate, data-gear/groups, data-gear/train, data-gear/keep-best) covers a step.
+description: >-
+  Inspect and convert image datasets, identify independent samples, and prepare grouped
+  or multilabel train, validation and test splits. Plan, run, resume or
+  explain DEFT rounds for improving a computer vision model using its failures.
+  Use for snapshots, disjointness, evaluation, failure analysis, review, mining,
+  synthetic data, training, checkpoint selection and stopping rules. Includes the
+  approved plan's ready workflow files and the standalone DEFT instructions.
 images:
   pytorch: ghcr.io/nvidia-tao/khai-pytorch@sha256:1f1d345596033b3057e161adb74ae7d1e3eae5895d88f5494a1c1c5d92be5553
   data_services: ghcr.io/nvidia-tao/khai-data-services@sha256:d74b81514e8f13c1f31c94055f31ef28e73e36301533eb22f4103674c35a428f
@@ -9,7 +15,40 @@ gear: data
 code: gear.py
 ---
 
-# DEFT: the data-gear loop
+# Data Gear
+
+## Prepare a dataset in Intake
+
+Preserve official partitions. Confirm the intended use and what counts as an
+independent sample. Read `run-code` and load each guide below with
+`skill_load(name="data-gear", file="…")` before that operation.
+
+1. Read `inspect/SKILL.md` for unfamiliar data or uncertain grouping. Discuss
+   candidate grouping fields and multilabel IDs. Never infer identity from filenames alone.
+2. Read `convert/SKILL.md` for tables or reverse indexes. Verify counts and
+   label associations. For other layouts agree on the mapping first.
+3. For evaluation alone, keep the full benchmark intact. For a requested split,
+   read `split/SKILL.md` and return the three paths, counts and warnings. A training
+   plan requires its own approval. A DEFT mining pool needs separate input.
+
+Use Intake's `exec_bash` without a worker. Check that the source is already
+readable and use the absolute writable `derived` folder named in the tool
+description for persistent results. Substitute the real paths in the examples.
+If either mount is unavailable, explain what is missing. A path in a message
+does not grant access. Keep temporary inspection results under `work/`.
+
+Use a trusted copy of this skill's `dataset.py` and `split/split.py` (for splitting)
+if already available in a read-only tools folder. Otherwise fetch each needed
+file separately via `skill_load`. Use quoted here-documents in `exec_bash` to
+write their exact contents into a fresh `work/data-gear/` directory, retaining
+the relative paths. Create the `split/` directory first when needed. Never run
+scripts from the dataset. Use Python 3.10+ on Linux. Check the exit code and
+any stop or truncation notice before using a result.
+
+The guides `data-aug/SKILL.md` and `data-gen/SKILL.md` reserve future standalone
+operations. For synthetic examples in an approved DEFT round use the existing generate step.
+
+## DEFT and its data loop
 
 DEFT improves a model on its own failures. Each round finds where the kept checkpoint fails on
 the proxy set, gets more data for those failures (it mines similar rows from a pool of real

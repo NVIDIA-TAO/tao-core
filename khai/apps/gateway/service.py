@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING, Any
 
 from khai.core.contracts.sessions import ConversationMessage, SessionQuery, SessionState, SessionSummary
 from khai.core.errors import CapabilityError, ValidationError
+from khai.harness.masking import mask_secrets
 from khai.harness.runtime.engine import API_VERSION
 from khai.harness.sessions.lifecycle import SessionLifecycle
+from khai.harness.sessions.script_history import script_history
 
 if TYPE_CHECKING:
     from khai.harness.planning.coordinator import PlanRuntime
@@ -36,7 +38,7 @@ def _message_view(message: ConversationMessage) -> dict[str, Any]:
         "request_id": message.request_id,
         "task_id": message.task_id,
         "role": message.role.value,
-        "content": message.content,
+        "content": mask_secrets(message.content),
     }
 
 
@@ -86,6 +88,18 @@ class SessionService:
         """Return session metadata."""
         state = await self._sessions.restore(session_id)
         return {"api_version": API_VERSION, **_session_view(state)}
+
+    async def provenance(self, session_id: str, limit: int = 50, before: str | None = None) -> dict[str, Any]:
+        """Read a page of script metadata from the session's existing invocation checkpoints."""
+        if type(limit) is not int or not 0 < limit <= MAX_PAGE_SIZE:
+            raise ValidationError("invalid_page_size", f"limit must be between 1 and {MAX_PAGE_SIZE}")
+        records, cursor = await script_history(self._sessions, session_id, limit, before)
+        return {
+            "api_version": API_VERSION,
+            "session_id": session_id,
+            "records": records,
+            "next_before": cursor,
+        }
 
     async def messages(self, session_id: str) -> dict[str, Any]:
         """Return the public conversation history in transcript order."""

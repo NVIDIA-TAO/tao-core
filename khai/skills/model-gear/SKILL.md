@@ -38,6 +38,18 @@ every copy with its numbers and with what it misses.
 Nothing is trained, so a round costs less than one of the Data Gear: one evaluation, and the time to build and
 measure the engines.
 
+## Match the request to the plan
+
+Use the steps in `workflow.yaml`. Compare against the input checkpoint's score on the same frozen proxy.
+
+- `model-gear/ladder/pick` chooses the precision and `model-gear/quantize` creates the candidate.
+- `data-gear/evaluate` scores that PyTorch checkpoint. Keep the final test set out of selection.
+- `model-gear/export` writes the graphs. `model-gear/compile` builds the engines and `model-gear/measure`
+  benchmarks them on the planned deployment GPU at the approved batch size.
+- `model-gear/ladder/judge` checks the score and measurements together. Use `tried` to explain each decision.
+
+For an exploratory script, follow `run-code` if available. Keep its results separate from the plan's scores.
+
 ## Write the file
 
 **1. Copy `workflow.yaml`.** Without a test set, take out `benchmark`, `final:` and every line that reads

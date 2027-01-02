@@ -410,11 +410,12 @@ def test_a_call_about_to_run_is_announced_with_a_snippet_of_its_arguments():
 
 
 def test_the_snippet_is_the_most_telling_argument_on_one_short_line():
-    assert call_summary({"script": "ls -la\n  /data", "timeout_seconds": 5}) == "ls -la /data"
+    assert call_summary({"script": "ls -la\n  /data", "timeout_seconds": 5}) == "script (14 characters)"
+    assert call_summary({"intent": "read password=private"}) == "read password=[redacted]"
     assert call_summary({"instruction": "propose", "intent": "Train a model"}) == "Train a model"
     assert call_summary({"plan_id": "plan-1", "idempotency_key": "k"}) == "plan-1"
     assert call_summary({"limit": 3, "kind": {"a": 1}}) == '{"limit":3,"kind":{"a":1}}'
-    long = call_summary({"script": "x" * 500})
+    long = call_summary({"text": "x" * 500})
     assert len(long) == SUMMARY_CHARS and long.endswith("…")
 
 

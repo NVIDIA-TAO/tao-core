@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from khai.core.contracts.agents import AgentRef
+from khai.core.contracts.images import is_pinned
 from khai.core.contracts.scope import AccessScope
 from khai.core.errors import ValidationError
 from khai.harness.agents.intake import INTAKE_AGENT
@@ -72,6 +73,8 @@ class AppConfig:
     exec_image: str | None = None
     # Agents run their scripts in place, narrowed, in the gateway's own OpenShell sandbox.
     exec_in_place: bool = False
+    # The same KHAI_EXEC_IMAGE can be used by a worker in any gateway deployment, by digest only.
+    worker_exec_image: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.scope, AccessScope) or not isinstance(
@@ -116,6 +119,7 @@ class AppConfig:
     def from_environment(cls, environment: Mapping[str, str]) -> "AppConfig":
         """Build configuration from KHAI_* variables; the gateway agent is Intake (``INTAKE_AGENT``)."""
         _refuse_retired_settings(environment)
+        image = environment.get("KHAI_EXEC_IMAGE", "").strip()
         return cls(
             scope=AccessScope(
                 user_id=DUMMY_USER_ID,
@@ -134,6 +138,7 @@ class AppConfig:
             telemetry=TelemetrySettings.from_environment(environment),
             exec_image=exec_image(environment),
             exec_in_place=exec_in_place(environment),
+            worker_exec_image=image if is_pinned(image) else None,
         )
 
 

@@ -20,6 +20,9 @@ The steps of a gear are skills in the folder of its master skill:
 khai/skills/
   data-gear/      # the DEFT loop: SKILL.md, workflow.yaml, gear.py
     analyze/  data/  evaluate/  generate/  groups/  keep-best/  mine/  review/  route/  train/
+    inspect/  convert/  split/  data-aug/  data-gen/    # preparation guides and placeholders
+  model-catalog/  # reference guides grouped by task, then by model
+    depth-estimation/  image-retrieval/  multimodal/  pose-estimation/  segmentation/
   hpo-gear/       # the search for better training settings
     propose/
   model-gear/     # small copies of the best model
@@ -31,6 +34,11 @@ Such a skill has the names of both folders, `data-gear/mine`, and its front matt
 change in `mine/` changes neither the files nor the fingerprint of `data-gear`. There are no skills further inside, and no
 master skill inside another skill. `skill_folders(root)` finds them all, and `SkillFolders.skill_of(uses)` says which skill a
 step card is from.
+
+A child `SKILL.md` with `metadata: {khai-guide: true}` stays a file of its parent. For example,
+`skill_load(name="model-catalog", file="multimodal/siglip2/SKILL.md")` reads a guide through the
+catalog's grant. Guides share their parent's fingerprint and stay out of the skills index. A step
+card or master skill declaration always takes precedence over this marker.
 
 The instructions follow the front matter. Any other files in the folder (references, scripts) are
 served one at a time. A file for agents (`.md`, `.yaml`, `.yml`) must be UTF-8 text of at most 32 KiB
@@ -61,9 +69,9 @@ that runs it. Hidden files and `__pycache__` are skipped.
   that can load skills.
 
 The factory registers the `skill_load` bindings and gives each agent its skills. **Intake and the CV agent**
-can load the master skills only (`Skills.only(names, "planning")`): there they read what KHAI can do, for
-whom it is, and what to ask the user. Which answers are right is checked in code, not by them. **The plan
-supervisor** can load every skill. The plan supervisor
+read the master skills to learn what KHAI can do and what to ask the user. **Intake** can also read
+`model-catalog` for model-specific guidance. The site's `catalog` tool determines which models it offers.
+**The plan supervisor** can load every skill. The plan supervisor
 (`plan_supervisor_definition(model, limits, skills)`) keeps in its instructions what it needs on
 every wake-up. It writes [workflow](workflow-plans.md) files, and has these skills (`PROCEDURES` and
 `Skills.of_gears()`):
@@ -82,9 +90,10 @@ folder is in `khai/skills`. The four or five skills that a DEFT file needs fit i
 `skill_load` call.
 
 With a code sandbox (`tools/sandbox.py`), Intake, the CV agent and the plan supervisor also get
-`exec_bash`, `exec_python` and the `run-code` skill, which says what the sandbox holds (Python's
-standard library, bash tools, no network, the datasets read-only, a working folder kept between scripts),
-its limits and how to work in it. A long script result is summarized like any other long result
+`exec_bash`, `exec_python` and the `run-code` skill. By default the harness runs the script in the user's
+CPU sandbox. When Intake supplies `worker`, KHAI sends the script over the worker channel to the
+selected GPU sandbox. A path in the script does not transfer a file or grant a mount.
+A long script result is summarized like any other long result
 (below), so the skill tells the agent to keep long output in a file and print only what it needs.
 
 The bundle also holds the DEFT skill set: `data-gear` and the op skills in its folder. It has two uses:

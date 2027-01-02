@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from khai import __version__
 from khai.core.errors import CapabilityError, ErrorCategory, KhaiError
 from khai.core.worker_version import WORKER_SERVICE_VERSION
+from khai.harness.masking import mask_secrets
 from khai.harness.planning.coordinator import PlanRuntime
 from khai.harness.runtime.engine import ChatEvent, ChatService
 
@@ -169,7 +170,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: Any) -> AsyncIterator[None]:
         # Register cleanup before starting: startup failures must also release RAG/model resources.
-        # Exit callbacks run in reverse: plans, smoke jobs, listener, chat, then RAG.
+        # Drain chat before disconnecting workers so a cancelled script can release its GPU.
         async with AsyncExitStack() as cleanup:
             if close_resources is not None:
                 cleanup.push_async_callback(close_resources)
@@ -177,13 +178,20 @@ def create_app(
                 current = configuration.chat if configuration else chat
                 if current:
                     await current.close()
+            listening = False
+
+            async def close_listener():
+                if listening:
+                    await worker_listener.close()
+
+            cleanup.push_async_callback(close_listener)
             cleanup.push_async_callback(close_chat)
             if health is not None:
                 await health.start()
                 cleanup.push_async_callback(health.close)
             if worker_listener is not None:
                 await worker_listener.start()
-                cleanup.push_async_callback(worker_listener.close)
+                listening = True
                 _LOGGER.info(
                     "Worker listener on %s:%s",
                     worker_listener.bind_host,
@@ -243,7 +251,7 @@ def create_app(
     async def _khai_error(_: Request, error: KhaiError) -> JSONResponse:
         info = error.info
         return respond(
-            _envelope(_status_for(error), info.code, info.message, info.retryable)
+            _envelope(_status_for(error), info.code, mask_secrets(info.message), info.retryable)
         )
 
     @app.exception_handler(StarletteHTTPException)
@@ -317,6 +325,10 @@ def create_app(
     async def delete_session(session_id: str) -> Response:
         await service.delete(session_id)
         return Response(status_code=204)
+
+    @app.get("/v1/sessions/{session_id}/provenance")
+    async def script_provenance(session_id: str, limit: int = Query(50), before: str | None = None) -> Any:
+        return await service.provenance(session_id, limit, before)
 
     @app.get("/v1/sessions/{session_id}/messages")
     async def list_messages(session_id: str) -> Any:

@@ -25,6 +25,9 @@ The procedure.
 khai/skills/
   data-gear/      # the DEFT loop: SKILL.md, workflow.yaml, gear.py
     analyze/  data/  evaluate/  generate/  groups/  keep-best/  mine/  review/  route/  train/
+    inspect/  convert/  split/  data-aug/  data-gen/    # preparation guides and placeholders
+  model-catalog/  # reference guides grouped by task, then by model
+    depth-estimation/  image-retrieval/  multimodal/  pose-estimation/  segmentation/
   hpo-gear/       # the search for better training settings
     propose/
   model-gear/     # small copies of the best model
@@ -36,6 +39,11 @@ The steps of a gear are skills in the folder of its master skill. The name of su
 what a workflow file says: `uses: data-gear/mine`, or `uses: data-gear/train/train` when the skill has several steps.
 In the front matter and in the step card, `name` is the last folder alone (`mine`). A gear can use the steps of another
 one: `hpo-gear` and `model-gear` both evaluate with `data-gear/evaluate`. There are no skills further inside.
+
+For a nested guide that belongs to its parent, add `metadata: {khai-guide: true}` to the guide's front matter.
+Link it from the parent by its relative path. For example, ask `skill_load` for `name="model-catalog"`
+and `file="multimodal/SKILL.md"` to find `multimodal/siglip2/SKILL.md` under the same name. Guides have no
+step cards or workflows. Each step keeps its own skill and access rules.
 
 The gateway reads this folder at start-up and refuses to start if a skill is invalid. Files must be
 UTF-8 text of at most 32 KiB, unless only a step reads them. See `../../docs/harness/skills.md`.
